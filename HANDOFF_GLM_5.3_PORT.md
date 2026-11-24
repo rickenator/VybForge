@@ -8620,3 +8620,41 @@ AFTER THIS RUN, IN ORDER:
      slower weight path (/mnt/apex NFS vs righty's local copy). Measure SEC_MOE2 experts on both ranks per
      layer before assuming either.
   3. Only then re-measure end-to-end; the honest current number is "TP=2 correct, zero speedup".
+=== ROUND 230: LOCAL WEIGHTS ON BOTH NODES -- THE OLD BASELINE WAS NFS-CRIPPLED, AND THE SPLIT IS UNBALANCED ===
+LEFTY WAS READING THE CHECKPOINT OVER WI-FI NFS. /mnt/apex is apex's /usr/export mounted over wlP9s9:
+measured 38.9 MB/s (dd iflag=direct, 512 MiB) against 2.8 GB/s for righty's local NVMe. Nothing chose NFS
+for the weights -- that is just where the download landed -- but it made every timing in rounds 226-229
+meaningless (Rick: "that is going to fuck up the benchmarks"). Fixed: lefty now has its own copy at
+/srv/models/glm53-checkpoint (164 GB, 83/83 shards, pulled from RIGHTY over the RoCE rail at a measured
+704 MB/s; sda is a USB 3.x PCIe SSD sustaining 956 MB/s -- the first 102 MB/s reading was a cold artefact).
+scripts/tp_rank.sh now prefers /srv/models/glm53-checkpoint and falls back to /mnt/apex only if absent.
+TRANSPORTS (Rick's rules, now encoded): orchestration ssh goes by the TAILSCALE NAME
+(lefty.tail62b3b3.ts.net / righty.tail62b3b3.ts.net -- MagicDNS short names lefty/righty resolve to the
+same addresses); inter-node DATA rides the RoCE rail (push target 192.168.192.2, NCCL_SOCKET_IFNAME=
+enp1s0f0np0, rendezvous 192.168.192.1, bulk rsync via -o HostName=192.168.192.2 so the alias still
+supplies the identity).
+GATE, 45 layers x 2 steps, stamp artifacts/tp2/local1: PASS. world=1 anchor reproduced exactly
+(7291d8a64ab3727ecc8ef1e777e24431); pair rank0 == rank1 exactly (90600e82fd82c2964d843d86dc39baf0);
+decode aggregates worst 2.46e-13, dense bit-identical. The pair digest is IDENTICAL to the run taken over
+NFS, so the split is deterministic across I/O paths.
+WALL TIME, world=1 with local weights (the number to quote from now on):
+  decode step t=0 33.1 s, t=1 50.0 s   (over NFS these were 104.9 s and 86.0 s -- a 1.7-3.2x artefact)
+  prefill (45 layers, 20 tokens) 90.0 s, of which ffn 69.8 s
+PAIR IS STILL SLOWER THAN ONE NODE, and the reason is now measurable rather than mysterious:
+  steady state (step 1), per MoE layer, SEC_MOE2 segments:
+    world=1 : experts 271 ms + shared 40 ms = 338 ms   (all 288 experts on one node)
+    rank0   : experts  64 ms + shared(+reduce) 1599 ms = 1684 ms   <- lefty IDLES ~1.6 s/layer in the reduce
+    rank1   : experts 274 ms + shared 56 ms = 380 ms
+  decode step wall: pair 80-81 s vs world=1 50 s.
+  So the split halves NOTHING on rank1: it owns experts [144,288) and takes 274 ms for its 144 experts
+  where one node takes 271 ms for all 288. The routed tokens are skewed toward the high expert indices,
+  so an INDEX-HALVED ownership is the worst possible partition -- rank0's half is nearly idle and rank1's
+  half carries the whole cost, and the per-layer all-reduce turns that imbalance into rank0 idle time.
+NEXT, IN ORDER:
+  1. Replace the contiguous expLo/expHi ownership with a STRIDED one (e % tpWorld == tpRank) in
+     moe_tail_step, and mirror it in tail_site when that gets the split. Re-run the gate: rank0/rank1
+     decode aggregates must still agree with each other and stay within ~1e-13 of world=1.
+  2. Balance by MEASURED hotness if striding is not enough: log the per-expert routed-token counts once,
+     then hand each rank a partition of equal total tokens.
+  3. Only after the imbalance is gone does splitting tail_site (prefill = 90 s of the single-node wall)
+     make sense to measure.

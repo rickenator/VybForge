@@ -33,10 +33,14 @@ if [ -d "$HOME/Projects/Vyb/stdlib/network" ]; then
 else
   NET=/tmp/nccltest/stdlib/network; CUDA=/tmp/nccltest/bindings/cuda; STD=/tmp/nccltest/stdlib
 fi
-if [ -d /mnt/apex/rick/vybforge/glm53-checkpoint ]; then
-  GX=/mnt/apex/rick/vybforge/glm53-checkpoint
-else
+# Model dir: PREFER A LOCAL COPY ON BOTH NODES. lefty used to read /mnt/apex, which is apex's
+# /usr/export over Wi-Fi NFS at a measured 38.9 MB/s (dd iflag=direct) against 2.8 GB/s for righty's
+# local NVMe -- that asymmetry alone produced ~1 s/layer of all-reduce barrier idle and made every
+# pair measurement meaningless. /mnt/apex stays only as a fallback.
+if [ -d /srv/models/glm53-checkpoint ]; then
   GX=/srv/models/glm53-checkpoint
+else
+  GX=/mnt/apex/rick/vybforge/glm53-checkpoint
 fi
 
 rm -f "$CHAIN"

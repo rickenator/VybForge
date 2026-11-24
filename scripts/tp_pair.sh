@@ -12,8 +12,8 @@
 # the per-layer all-reduce (each enters it only while running its own pass, which is why the push has to
 # exist at all -- an idle rank 1 would block rank 0 in the first collective forever).
 #
-# Addresses that have bitten before: orchestration ssh uses the lefty/righty ALIASES (raw IPs skip
-# ~/.ssh/config's IdentityFile and fail intermittently with 255); the NCCL rendezvous is lefty's
+# Addresses: orchestration ssh goes by the TAILSCALE NAME (Rick's rule), not the LAN alias and never a
+# raw LAN IP (raw IPs skip ~/.ssh/config's IdentityFile and fail intermittently with 255); the NCCL rendezvous is lefty's
 # RoCE address 192.168.192.1, reachable from righty and from nowhere else; NCCL needs BOTH
 # NCCL_IB_HCA and NCCL_SOCKET_IFNAME or the TCP bootstrap can pick righty's Wi-Fi and the ranks
 # never meet. Endpoint is /v1/generate -- /v1/chat/completions returns 404 WITHOUT running the
@@ -30,34 +30,42 @@ IDS="785,1234,4321,111,222,333,444,555,666,777,888,999,1010,1111,1212,1313,1414,
 HTTP0=18660
 HTTP1=18661
 TPPORT=18460
+# Orchestration ssh goes by the TAILSCALE NAME (Rick's rule) -- stable across LAN/DHCP changes, and
+# never a raw IP (raw IPs bypass ~/.ssh/config's IdentityFile and fail intermittently with 255).
+# Inter-node DATA (the prompt push, NCCL/NCCL rendezvous, any rsync) rides the RoCE rail instead:
+# 192.168.192.1 = lefty, 192.168.192.2 = righty.
+TS_L=lefty.tail62b3b3.ts.net
+TS_R=righty.tail62b3b3.ts.net
+TS_L_ROCE=192.168.192.1
+TS_R_ROCE=192.168.192.2
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/artifacts/tp2/$STAMP"
 
 say() { echo "== $*"; }
 
 cleanup_ranks() {   # kill by PID, never by pattern (a pattern matches the ssh command line itself)
-  for H in lefty righty; do
+  for H in "$TS_L" "$TS_R"; do
     ssh -o ConnectTimeout=5 "$H" 'for p in $(ps -eo pid,cmd | grep "[g]lm_serve.vyb" | awk "{print \$1}"); do kill -9 $p 2>/dev/null; done' || true
   done
 }
 
 stage() {
   say "staging runner + engine check"
-  ssh -o ConnectTimeout=8 lefty  'mkdir -p /srv/models/vybforge/scripts'
-  ssh -o ConnectTimeout=8 righty 'mkdir -p /srv/models/vybforge/scripts'   # righty has no scripts/ dir staged
-  scp -q "$ROOT/scripts/tp_rank.sh" lefty:/srv/models/vybforge/scripts/tp_rank.sh || echo "   STAGE tp_rank lefty FAILED"
-  scp -q "$ROOT/scripts/tp_rank.sh" righty:/srv/models/vybforge/scripts/tp_rank.sh || echo "   STAGE tp_rank righty FAILED"
-  ssh -o ConnectTimeout=8 lefty  'chmod +x /srv/models/vybforge/scripts/tp_rank.sh'
-  ssh -o ConnectTimeout=8 righty 'chmod +x /srv/models/vybforge/scripts/tp_rank.sh'
+  ssh -o ConnectTimeout=8 "$TS_L"  'mkdir -p /srv/models/vybforge/scripts'
+  ssh -o ConnectTimeout=8 "$TS_R" 'mkdir -p /srv/models/vybforge/scripts'   # righty has no scripts/ dir staged
+  scp -q "$ROOT/scripts/tp_rank.sh" "$TS_L":/srv/models/vybforge/scripts/tp_rank.sh || echo "   STAGE tp_rank lefty FAILED"
+  scp -q "$ROOT/scripts/tp_rank.sh" "$TS_R":/srv/models/vybforge/scripts/tp_rank.sh || echo "   STAGE tp_rank righty FAILED"
+  ssh -o ConnectTimeout=8 "$TS_L"  'chmod +x /srv/models/vybforge/scripts/tp_rank.sh'
+  ssh -o ConnectTimeout=8 "$TS_R" 'chmod +x /srv/models/vybforge/scripts/tp_rank.sh'
   say "staging glm_serve.vyb + glm53 modules to BOTH ranks (the engine must be the same binary on each)"
   for d in native/host native/glm53; do
-    rsync -a "$ROOT/$d/" "lefty:/srv/models/vybforge/$d/" || echo "   STAGE lefty $d FAILED"
-    rsync -a "$ROOT/$d/" "righty:/srv/models/vybforge/$d/" || echo "   STAGE righty $d FAILED"
+    rsync -a "$ROOT/$d/" "$TS_L:/srv/models/vybforge/$d/" || echo "   STAGE lefty $d FAILED"
+    rsync -a "$ROOT/$d/" "$TS_R:/srv/models/vybforge/$d/" || echo "   STAGE righty $d FAILED"
   done
-  for H in lefty righty; do
+  for H in "$TS_L" "$TS_R"; do
     ssh -o ConnectTimeout=8 "$H" 'md5sum /srv/models/vybforge/native/host/glm_serve.vyb' | sed "s|^|   $H |"
   done
-  ssh -o ConnectTimeout=8 righty 'ls -d /srv/models/glm53-checkpoint >/dev/null 2>&1 && echo "   righty model present" || echo "   RIGHTY MODEL MISSING"'
+  ssh -o ConnectTimeout=8 "$TS_R" 'ls -d /srv/models/glm53-checkpoint >/dev/null 2>&1 && echo "   righty model present" || echo "   RIGHTY MODEL MISSING"'
 }
 
 start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
@@ -66,7 +74,7 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   # is verified by its listener, not by this call's exit status.
   local H=$1 R=$2 W=$3 P=$4 LOG=$5
   local PUSH=""
-  if [ "$R" = "0" ] && [ "$W" != "1" ]; then PUSH="VYBFORGE_TP_HTTP_PEER=192.168.192.2 VYBFORGE_TP_HTTP_PORT=$HTTP1"; fi
+  if [ "$R" = "0" ] && [ "$W" != "1" ]; then PUSH="VYBFORGE_TP_HTTP_PEER=$TS_R_ROCE VYBFORGE_TP_HTTP_PORT=$HTTP1"; fi
   timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/tp2_chain$R.txt $PUSH setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null & echo launched" >/dev/null 2>&1
   echo "   rank $R ($H) launched, log $LOG"
 }
@@ -90,14 +98,14 @@ do_single() {
   stage
   say "mode single: world=1 on lefty (baseline; the network is never touched)"
   cleanup_ranks
-  start_rank lefty 0 1 "$HTTP0" /tmp/tp2_single.log
-  wait_listen lefty /tmp/tp2_single.log rank0 || { cleanup_ranks; exit 1; }
+  start_rank "$TS_L" 0 1 "$HTTP0" /tmp/tp2_single.log
+  wait_listen "$TS_L" /tmp/tp2_single.log rank0 || { cleanup_ranks; exit 1; }
   say "request: nlayers=$NLAY nsteps=$NSTEPS (this is the whole 45-layer pass)"
-  ssh -o ConnectTimeout=8 lefty "curl -s -m 2400 -X POST 'http://127.0.0.1:$HTTP0/v1/generate?ids=$IDS&nsteps=$NSTEPS' > /tmp/tp2_single_resp.json; echo \"   rc=\$? resp=\$(head -c 100 /tmp/tp2_single_resp.json)\""
-  ssh -o ConnectTimeout=8 lefty 'grep -E "^LOGITS |LOGITS_SUM|CHAIN_OK|CHAIN_FAIL|TP_RANK|TP_COMM" /tmp/tp2_single.log > /tmp/tp2_single_logits.txt; wc -l < /tmp/tp2_single_logits.txt'
-  scp -q lefty:/tmp/tp2_single_logits.txt "$OUT/single_logits.txt"
-  scp -q lefty:/tmp/tp2_single.log "$OUT/single.log"
-  scp -q lefty:/tmp/tp2_chain0.txt "$OUT/single_chain.txt" 2>/dev/null || echo "   (no chain file)"
+  ssh -o ConnectTimeout=8 "$TS_L" "curl -s -m 2400 -X POST 'http://127.0.0.1:$HTTP0/v1/generate?ids=$IDS&nsteps=$NSTEPS' > /tmp/tp2_single_resp.json; echo \"   rc=\$? resp=\$(head -c 100 /tmp/tp2_single_resp.json)\""
+  ssh -o ConnectTimeout=8 "$TS_L" 'grep -E "^LOGITS |LOGITS_SUM|CHAIN_OK|CHAIN_FAIL|TP_RANK|TP_COMM" /tmp/tp2_single.log > /tmp/tp2_single_logits.txt; wc -l < /tmp/tp2_single_logits.txt'
+  scp -q "$TS_L":/tmp/tp2_single_logits.txt "$OUT/single_logits.txt"
+  scp -q "$TS_L":/tmp/tp2_single.log "$OUT/single.log"
+  scp -q "$TS_L":/tmp/tp2_chain0.txt "$OUT/single_chain.txt" 2>/dev/null || echo "   (no chain file)"
   cleanup_ranks
   say "collected $OUT/single_logits.txt"
 }
@@ -108,21 +116,21 @@ do_pair() {
   say "mode pair: rank0 on lefty (http $HTTP0, experts [0,144)) + rank1 on righty (http $HTTP1, experts [144,288)), tp port $TPPORT"
   cleanup_ranks
   # rank 1 first: it connects to rank 0's rendezvous, so an early client cannot deadlock a later server
-  start_rank righty 1 2 "$HTTP1" /tmp/tp2_rank1.log
-  start_rank lefty  0 2 "$HTTP0" /tmp/tp2_rank0.log
-  wait_listen lefty  /tmp/tp2_rank0.log rank0 || true
-  wait_listen righty /tmp/tp2_rank1.log rank1 || true
+  start_rank "$TS_R" 1 2 "$HTTP1" /tmp/tp2_rank1.log
+  start_rank "$TS_L" 0 2 "$HTTP0" /tmp/tp2_rank0.log
+  wait_listen "$TS_L"  /tmp/tp2_rank0.log rank0 || true
+  wait_listen "$TS_R" /tmp/tp2_rank1.log rank1 || true
   say "curling ONLY rank 0 on lefty -- lefty is the endpoint; rank 0 pushes the request to rank 1 itself"
-  ssh -o ConnectTimeout=8 lefty "curl -s -m 2400 -X POST 'http://127.0.0.1:$HTTP0/v1/generate?ids=$IDS&nsteps=$NSTEPS' > /tmp/tp2_r0_resp.json; echo \"   rank0 rc=\$? resp=\$(head -c 100 /tmp/tp2_r0_resp.json)\""
-  for R in 0 1; do
-    H=lefty; [ "$R" = "1" ] && H=righty
-    ssh -o ConnectTimeout=8 "$H" "grep -E '^LOGITS |LOGITS_SUM|CHAIN_OK|CHAIN_FAIL|TP_RANK|TP_COMM|TP_PUSH' /tmp/tp2_rank$R.log > /tmp/tp2_r${R}_logits.txt 2>/dev/null; echo \"   rank$R logits lines: \$(wc -l < /tmp/tp2_r${R}_logits.txt)\""
-    scp -q "$H:/tmp/tp2_r${R}_logits.txt" "$OUT/rank${R}_logits.txt"
-    scp -q "$H:/tmp/tp2_rank$R.log" "$OUT/rank$R.log"
-    scp -q "$H:/tmp/tp2_chain$R.txt" "$OUT/rank${R}_chain.txt" 2>/dev/null || echo "   rank$R: no chain file"
-    echo "   rank$R tail:"; ssh -o ConnectTimeout=8 "$H" "tail -3 /tmp/tp2_rank$R.log" | sed 's/^/      /'
+  ssh -o ConnectTimeout=8 "$TS_L" "curl -s -m 2400 -X POST 'http://127.0.0.1:$HTTP0/v1/generate?ids=$IDS&nsteps=$NSTEPS' > /tmp/tp2_r0_resp.json; echo \"   rank0 rc=\$? resp=\$(head -c 100 /tmp/tp2_r0_resp.json)\""
+  for RK in 0 1; do
+    H="$TS_L"; [ "$RK" = "1" ] && H="$TS_R"
+    ssh -o ConnectTimeout=8 "$H" "grep -E '^LOGITS |LOGITS_SUM|CHAIN_OK|CHAIN_FAIL|TP_RANK|TP_COMM|TP_PUSH' /tmp/tp2_rank$RK.log > /tmp/tp2_r${RK}_logits.txt 2>/dev/null; echo \"   rank$RK logits lines: \$(wc -l < /tmp/tp2_r${RK}_logits.txt)\""
+    scp -q "$H:/tmp/tp2_r${RK}_logits.txt" "$OUT/rank${RK}_logits.txt"
+    scp -q "$H:/tmp/tp2_rank$RK.log" "$OUT/rank$RK.log"
+    scp -q "$H:/tmp/tp2_chain$RK.txt" "$OUT/rank${RK}_chain.txt" 2>/dev/null || echo "   rank$RK: no chain file"
+    echo "   rank$RK tail:"; ssh -o ConnectTimeout=8 "$H" "tail -3 /tmp/tp2_rank$RK.log" | sed 's/^/      /'
   done
-  ssh -o ConnectTimeout=8 lefty  'grep -c . /dev/null' >/dev/null 2>&1 || true
+  ssh -o ConnectTimeout=8 "$TS_L"  'grep -c . /dev/null' >/dev/null 2>&1 || true
   say "collected under $OUT"
   cleanup_ranks
 }
