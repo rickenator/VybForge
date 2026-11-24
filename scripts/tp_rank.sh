@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# tp_rank.sh -- start ONE glm_serve TP rank on the host it runs on.
+# Launched by scripts/tp_pair.sh over ssh so no long compound ssh command is ever composed.
+#
+# env in:  RANK (0 default)  WORLD (1 default)  NLAY (45)  NSTEPS (1)
+#          VYBFORGE_SERVE_PORT, VYBFORGE_TP_PORT, VYBFORGE_CHAIN_OUT (optional overrides)
+#          SKIP_MTP defaults to 1 (the MTP DEQFAIL rc=700 path kills startup otherwise)
+# Host-local resolution (the two Sparks do NOT share absolute paths):
+#   * model: /mnt/apex/... on lefty, /srv/models/glm53-checkpoint on righty
+#   * stdlib/bindings: lefty builds against ~/Projects/Vyb, righty against /tmp/nccltest
+#   * binary: ~/Projects/Vyb/build2/vyb on lefty, /srv/models/vybforge/vyb on righty
+set -u
+
+RANK="${RANK:-0}"
+WORLD="${WORLD:-1}"
+NLAY="${NLAY:-45}"
+PORT="${VYBFORGE_SERVE_PORT:-8091}"
+TPPORT="${VYBFORGE_TP_PORT:-18460}"
+CHAIN="${VYBFORGE_CHAIN_OUT:-/tmp/pair${RANK}_chain.txt}"
+PEER="${VYBFORGE_TP_PEER:-192.168.192.1}"
+# rank 0 is the ONLY endpoint; it pushes the request to rank 1 at this address:port (round 229).
+# Set on rank 0 only -- rank 1 never pushes.
+PUSH_PEER="${VYBFORGE_TP_HTTP_PEER:-}"
+PUSH_PORT="${VYBFORGE_TP_HTTP_PORT:-}"
+
+ENG=/srv/models/vybforge
+cd "$ENG" || exit 1
+
+# --- host-local path resolution ---
+if [ -x "$ENG/vyb" ]; then BIN="$ENG/vyb"; else BIN="$HOME/Projects/Vyb/build2/vyb"; fi
+if [ -d "$HOME/Projects/Vyb/stdlib/network" ]; then
+  NET="$HOME/Projects/Vyb/stdlib/network"; CUDA="$HOME/Projects/Vyb/bindings/cuda"; STD="$HOME/Projects/Vyb/stdlib"
+else
+  NET=/tmp/nccltest/stdlib/network; CUDA=/tmp/nccltest/bindings/cuda; STD=/tmp/nccltest/stdlib
+fi
+if [ -d /mnt/apex/rick/vybforge/glm53-checkpoint ]; then
+  GX=/mnt/apex/rick/vybforge/glm53-checkpoint
+else
+  GX=/srv/models/glm53-checkpoint
+fi
+
+rm -f "$CHAIN"
+
+env \
+  VYB_STDLIB="$STD" \
+  VYBFORGE_GX_DIR="$GX" \
+  VYBFORGE_SKIP_MTP="${SKIP_MTP:-1}" \
+  VYBFORGE_RANK="$RANK" \
+  VYBFORGE_WORLD="$WORLD" \
+  VYBFORGE_TP_PORT="$TPPORT" \
+  VYBFORGE_TP_PEER="$PEER" \
+  VYBFORGE_TP_HTTP_PEER="$PUSH_PEER" \
+  VYBFORGE_TP_HTTP_PORT="$PUSH_PORT" \
+  VYBFORGE_SERVE=1 \
+  VYBFORGE_SERVE_PORT="$PORT" \
+  VYBFORGE_NLAYERS="$NLAY" \
+  VYBFORGE_CHAIN_OUT="$CHAIN" \
+  P6_LOGITS="${P6_LOGITS:-1}" \
+  NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 \
+  NCCL_SOCKET_IFNAME=enp1s0f0np0 \
+  "$BIN" \
+    --module-path native/glm53 --module-path native/tensor --module-path native/json \
+    --module-path native/kernels --module-path native/torchload \
+    --module-path "$NET" --module-path "$CUDA" \
+    native/host/glm_serve.vyb

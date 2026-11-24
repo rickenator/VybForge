@@ -8566,3 +8566,57 @@ fixed) or on shell/ssh problems -- never on the TP code itself.
    already has; rank 1 is a pure compute donor (its output is redundant since attention and shared are
    identical and the experts are already combined by the all-reduce). Build that next; it removes the whole
    deadlock/mismatch failure class.
+=== ROUND 229: SINGLE FRONT-END LIVE, REDUCE BUG FIXED, GATE PASSES, NO SPEEDUP YET ===
+ARCHITECTURE AS RICK SPECIFIED IT, NOW IMPLEMENTED: lefty is THE endpoint. Rank 0 owns the HTTP listener
+and the response; rank 1 is a pure compute donor. Rank 0 pushes the identical request to rank 1 inside its
+TP branch -- AFTER its rendezvous listener is up, BEFORE the blocking accept:
+    listen -> push "GET /v1/generate?<same query>" to 192.168.192.2:18661 -> accept
+That ordering is load-bearing in both directions: push before listen and rank 1 can connect first and die on
+TP_FAIL; push after accept and rank 0 blocks forever because rank 1 has no entry into a forward except a
+request rank 0 sent. Rank 0 drains rank 1's response after CHAIN_OK (pfd) so rank 1 never writes into a
+socket we closed. Files: glm_serve.vyb (pfd decl, push in the tpRank==0 TP branch, drain after CHAIN_OK).
+Rank 1 still runs an HTTP listener, but only as rank 0's transport -- no client ever talks to righty.
+CODE BUG FOUND AND FIXED (this is why the first pair runs were quietly wrong): the all-reduce in
+moe_tail_step had been inserted INSIDE the `while (i < R*H)` combine loop, so it ran R*H = 4096 times per
+layer, re-summing accr with itself each pass until it saturated. Signature: the decode-chain dumps read
+abs=9223372036854775807 at the first MoE layer and 0 after it, while every dense layer and every prefill
+digest stayed exactly right -- so a digest-only comparison against world=1 looks plausible while the pair is
+garbage. The reduce now sits above the loop (glm_engine.vyb:4849-4875).
+GATE, 45 layers x 2 steps, world=1 (lefty alone) vs the pair (one curl on lefty only):
+  * P6_LOGITS at the prefill boundary: 20/20 rows, 0 argmax mismatches, rel delta 0.000e+00 on both ranks.
+    (Prefill is replicated, see below, so this is expected -- it is NOT evidence about the split.)
+  * decode-chain aggregates (the digest lines carry sum/abs/sq/max as well as the hash): dense layers
+    bit-identical; MoE layers worst relative deviation 2.46e-13 at l40s1; 40/90 rows bit-identical.
+  * rank0 == rank1 EXACTLY (md5 90600e82fd82c2964d843d86dc39baf0 both), i.e. the all-reduce is symmetric.
+  * world=1 anchor md5 7291d8a64ab3727ecc8ef1e777e24431 reproduced exactly, so nothing in these edits
+    changes the single-node path (the push is guarded by tpWorld>1 and the drain by pfd!=0).
+  * NLAY=6/NSTEPS=1 after the fix: all three chain files byte-identical (d954cb2a687f1aff98ff8012d010190d).
+PERFORMANCE: TP=2 DOES NOT PAY YET, and the split is not where the time is.
+  * decode step wall: pair 104.0 s + 84.0 s vs world=1 104.9 s + 86.0 s -- inside noise.
+  * SEC_MOE2 expert segment: 602 ms/layer at world=1 -> 229 ms (rank0) / 290 ms (rank1), so the split
+    itself works (~2-2.6x on the expert loop).
+  * SEC_MOE2 "shared" segment (which now also contains the reduce and therefore the barrier wait):
+    180 ms/layer at world=1 -> 1368 ms (rank0) / 663 ms (rank1). THE BARRIER EATS THE GAIN: the slower
+    rank sets the pace and one rank idles in the collective for ~1 s per MoE layer.
+PREFILL IS STILL NOT EXPERT-PARALLEL: tail_site (glm_engine.vyb:3575) walks all 288 experts with no
+expLo/expHi and no reduce; only moe_tail_step (decode) is split, and only the decode path calls it
+(glm_serve.vyb:2160/2166). That is why the prefill digests were bit-identical from the very first attempt.
+Prefill dominates the wall time, so this is where the next real win is.
+SCRIPTS (rewritten this round, all at repo root): scripts/tp_rank.sh (per-host rank runner: resolves the
+model dir, stdlib, and binary per host instead of hardcoding them), scripts/tp_pair.sh (single|pair|gate;
+ALIASES lefty/righty, NCCL_SOCKET_IFNAME pinned, /v1/generate NOT /v1/chat/completions, P6_LOGITS=1, fresh
+chain files, collects to artifacts/tp2/<stamp>/), scripts/tp_gate.py (logits tolerance + chain aggregates).
+OPERATIONAL TRAPS THIS ROUND:
+  * `ssh host 'setsid nohup X > log 2>&1 < /dev/null & echo started'` can hang the ORCHESTRATOR for as long
+    as the rank runs (seen: 11 min of a 35-min run). Wrap every launch in `timeout 25 ssh -n ...` and treat
+    the listener as the proof of launch, never the exit status.
+  * righty has no /srv/models/vybforge/scripts -- mkdir -p before scp, or the stage fails silently.
+  * Inside a double-quoted ssh command, `$R_logits` is expanded LOCALLY and `set -u` kills the script with
+    "unbound variable"; brace it: ${R}_logits.
+AFTER THIS RUN, IN ORDER:
+  1. Give tail_site the same expLo/expHi + one all-reduce so prefill is genuinely split (world=1 must stay
+     byte-identical to 7291d8a6; that is the regression check).
+  2. Attack the barrier: the ~1 s/layer wait is either hot-expert imbalance between the halves or lefty's
+     slower weight path (/mnt/apex NFS vs righty's local copy). Measure SEC_MOE2 experts on both ranks per
+     layer before assuming either.
+  3. Only then re-measure end-to-end; the honest current number is "TP=2 correct, zero speedup".

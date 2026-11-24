@@ -4848,12 +4848,14 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     }
 
     mlp<Vec<Float>> = Vec()
-    i = 0
-    while (i < R * H) {
-    # EXPERT-PARALLEL COMBINE (round 226): accr holds ONLY this rank's owned-expert contribution, while
-    # `shared` is duplicated on both ranks. So exactly one all-reduce over accr reassembles the full routed
-    # sum, and `shared` must be added AFTER it (adding before would double-count it).
-    # Payload is R*H f64 = 32 KB at R=1; measured at ~0.03 ms/layer on this pair.
+    # EXPERT-PARALLEL COMBINE (round 226, fixed round 229): accr holds ONLY this rank's owned-expert
+    # contribution, while `shared` is duplicated on both ranks. So exactly one all-reduce over accr
+    # reassembles the full routed sum, and `shared` must be added AFTER it (adding before would
+    # double-count it). Payload is R*H f64 = 32 KB at R=1; measured at ~0.03 ms/layer on this pair.
+    # THE REDUCE MUST SIT OUTSIDE THE COMBINE LOOP -- it was inside it, so it ran R*H times per layer,
+    # re-summing accr with itself each pass until it saturated to inf (the tell was the decode-chain
+    # dump reading abs=9223372036854775807 at the first MoE layer and 0 after that, while the dense
+    # layers and every prefill digest stayed correct).
     tw<Int> = 1
     if (tpc.len() >= 2) { tw = tpc.get(1) }
     if (tw > 1 && tpc.len() >= 2) {
@@ -4867,6 +4869,8 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             } else { println("TPRED htod failed") }
         }
     }
+    i = 0
+    while (i < R * H) {
         mlp.push(accr.get(i) + shared.get(i))
         i = i + 1
     }

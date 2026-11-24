@@ -651,6 +651,7 @@ main()<Int> -> {
                         if (ns.len() > 0) { nsteps = ns.to_int() }
                     }
 
+
                     # carried state, flat per layer slot:
                     #   KDA (34 slots): recurrence [64,128,128] + conv rings [3,8192] per tensor q/k/v
                     #   DSA (11 slots): ckv [sv_CAPT,512], indexer k [sv_CAPT,128], gsc [sv_CAPT,128]
@@ -692,6 +693,16 @@ main()<Int> -> {
     }
     println("TP_RANK rank=" + tpRank.to_string() + " world=" + tpWorld.to_string() + " experts=[" + expLo.to_string() + "," + expHi.to_string() + ")")
 
+    # ---- single front-end (round 229, Rick's architecture): lefty is THE endpoint. ----
+    # Rank 0 owns the HTTP listener and the response; rank 1 is a pure compute donor. Rank 0 pushes
+    # the SAME request to rank 1 over the RoCE rail BEFORE starting its own pass, so rank 1 has no
+    # control flow of its own: its only entry into a forward is a request rank 0 sent. That removes
+    # the two-independent-curls failure class (stagger to tune, token-count mismatch, a second user
+    # deadlocking one rank) -- there is exactly one control flow and it lives on rank 0.
+    # pfd is the retained peer socket: it is drained after CHAIN_OK so rank 1 never writes into a
+    # socket we closed (a closed peer would read as SIGPIPE on rank 1).
+    pfd<Int> = 0
+
     # ---- expert-parallel communicator (only at world>1; world==1 must NOT touch the network) ----
     # tpc layout: [0]=comm, [1]=world, [2]=device buffer for the per-layer reduce
     tpc<Vec<Int>> = Vec()
@@ -717,6 +728,20 @@ main()<Int> -> {
             okl<Bool> = socket_listen(fd, 4) else false
             if (!okl) { println("TP_FAIL listen"); return 93 }
             println("TP_LISTEN port=" + tpPort.to_string())
+            # rank 0 pushes the identical request to rank 1 (the single front-end): the listener is
+            # up, so rank 1's connect cannot race it, and rank 1 has no entry into a forward except
+            # a request rank 0 sent. rank 0 then blocks in accept until rank 1 arrives.
+            hpp<String> = env_get("VYBFORGE_TP_HTTP_PEER") else "192.168.192.2"
+            hpport<Int> = 18661
+            hppv<String> = env_get("VYBFORGE_TP_HTTP_PORT") else ""
+            if (hppv.len() > 0) { hpport = hppv.to_int() }
+            pfd = socket_open(2, 1, 0) else 0
+            if (pfd == 0) { println("TP_PUSH_FAIL socket_open"); return 92 }
+            pokc<Bool> = socket_connect(pfd, hpp, hpport) else false
+            if (!pokc) { println("TP_PUSH_FAIL connect " + hpp + ":" + hpport.to_string()); return 93 }
+            preq<String> = "GET /v1/generate?" + q + " HTTP/1.1\r\nHost: " + hpp + "\r\nConnection: close\r\n\r\n"
+            psen<Int> = socket_send(pfd, preq) else 0
+            println("TP_PUSH rank1 " + hpp + ":" + hpport.to_string() + " sent=" + psen.to_string() + " q=" + q)
             c<Int> = socket_accept(fd) else 0
             if (c == 0) { println("TP_FAIL accept"); return 94 }
             socket_send(c, uidS)
@@ -742,6 +767,12 @@ main()<Int> -> {
         tpc.set(2, tdbuf)
         println("TP_COMM ready rank=" + tpRank.to_string() + " comm=" + commh.to_string() + " dbuf=" + tdbuf.to_string() + " bytes=" + (sv_R * sv_H * 8).to_string())
     }
+    # ---- rank 0 pushes the request to rank 1 (the single front-end, round 229) ----
+    # The push lives INSIDE rank 0's TP branch, after its rendezvous listener is up and before the
+    # blocking accept: order matters. If the push came before the listener existed, rank 1 could
+    # connect first and die on TP_FAIL connect; if it came after the accept, rank 0 would block in
+    # accept forever because rank 1 only starts work on a request rank 0 sent. Rank 0: listen ->
+    # push -> accept. Rank 1: request arrives -> connect. Neither can deadlock on the other.
     # Expert residency cache (round 224): P6_ECACHE_GB>0 keeps routed-expert packed bytes in host RAM.
     # key = layer*2592 + expert*9 + slot; 0 disables and falls through to the disk path unchanged.
     echMax<Int> = 0
@@ -2293,6 +2324,16 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         ? -> { println("CHAIN_FAIL write"); return 26 }
                     }
                     println("CHAIN_OK 45 layers x 2 teacher-forced decode steps, all caches carried")
+                    # rank 0: collect rank 1's response (its output is redundant -- attention and the
+                    # shared expert are duplicated and the routed experts are already combined by the
+                    # per-layer all-reduce -- but draining it keeps rank 1's write from hitting a
+                    # socket we closed).
+                    if (pfd != 0) {
+                        pdres<String> = socket_recv(pfd, 4096) else ""
+                        socket_close(pfd)
+                        pfd = 0
+                        println("TP_PUSH rank1 done bytes=" + pdres.len().to_string())
+                    }
                                 resp = http_response(200, "{\"draft_token\": " + cbesti.to_string() + "}")
                                 http_send_all(conn.fd, resp)
                                 http_close(conn.fd)

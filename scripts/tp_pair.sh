@@ -1,81 +1,147 @@
 #!/usr/bin/env bash
-# tp_pair.sh -- run the TP=2 expert-parallel SERVE on lefty+righty, both ranks processing one request.
+# tp_pair.sh -- the TP=2 expert-parallel gate on lefty + righty.
 #
-# Why both must be curled at once: each rank enters the per-layer all-reduce only while running its OWN
-# forward pass. Curl one and leave the other idle and the first rank blocks forever in the collective.
+# TWO MODES, both 45 layers, both driven at /v1/generate?ids=..&nsteps=1 with P6_LOGITS=1:
+#   MODE=single  world=1 on lefty alone  -> the BASELINE logits (no network at all)
+#   MODE=pair    world=2 on both Sparks  -> rank0 [0,144) + rank1 [144,288), all-reduced per layer
+# Then: MODE=gate compares whatever is collected under artifacts/tp2/<stamp>/.
 #
-# Addresses that have bitten before:
-#   * orchestration ssh -> LAN (lefty 192.168.1.249, righty 192.168.1.250)
-#   * NCCL rendezvous -> lefty's RoCE address 192.168.192.1, reachable from righty but NOT from godzilla
-#   * righty has no /mnt/apex, so its checkpoint is a local copy at /srv/models/glm53-checkpoint
+# WHY rank 0 is the only curl: lefty is THE endpoint and rank 0 owns the control flow. It pushes the
+# identical request to rank 1 over the 192.168.192.x rail before starting its own pass, so rank 1 is a
+# pure compute donor with no HTTP client of its own. Both ranks then run the same forward and meet in
+# the per-layer all-reduce (each enters it only while running its own pass, which is why the push has to
+# exist at all -- an idle rank 1 would block rank 0 in the first collective forever).
 #
-# Usage: scripts/tp_pair.sh [NLAY] [NSTEPS]
+# Addresses that have bitten before: orchestration ssh uses the lefty/righty ALIASES (raw IPs skip
+# ~/.ssh/config's IdentityFile and fail intermittently with 255); the NCCL rendezvous is lefty's
+# RoCE address 192.168.192.1, reachable from righty and from nowhere else; NCCL needs BOTH
+# NCCL_IB_HCA and NCCL_SOCKET_IFNAME or the TCP bootstrap can pick righty's Wi-Fi and the ranks
+# never meet. Endpoint is /v1/generate -- /v1/chat/completions returns 404 WITHOUT running the
+# model, which once cost several rounds misdiagnosed as a network hang.
+#
+# Usage:  scripts/tp_pair.sh single|pair|gate [NLAY] [NSTEPS] [STAMP]
 set -u
 
-LEFTY=rick@192.168.1.249
-RIGHTY=rick@192.168.1.250
-LEFTY_ROCE=192.168.192.1
-NLAY="${1:-45}"
-NSTEPS="${2:-2}"
+MODE="${1:-pair}"
+NLAY="${2:-45}"
+NSTEPS="${3:-2}"
+STAMP="${4:-$(date +%Y%m%d-%H%M%S)}"
+IDS="785,1234,4321,111,222,333,444,555,666,777,888,999,1010,1111,1212,1313,1414,1515,1616,1717,1818,1919"
 HTTP0=18660
 HTTP1=18661
 TPPORT=18460
-MODEL_L="/mnt/apex/rick/vybforge/glm53-checkpoint"
-MODEL_R="/srv/models/glm53-checkpoint"
-HCA="NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0"
-L_VYB='$HOME/Projects/Vyb/build2/vyb'
-L_MODS='--module-path native/glm53 --module-path native/tensor --module-path native/json --module-path native/kernels --module-path native/torchload --module-path $HOME/Projects/Vyb/stdlib/network --module-path $HOME/Projects/Vyb/bindings/cuda'
-R_MODS='--module-path native/glm53 --module-path native/tensor --module-path native/json --module-path native/kernels --module-path native/torchload --module-path /tmp/nccltest/stdlib/network --module-path /tmp/nccltest/bindings/cuda'
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+OUT="$ROOT/artifacts/tp2/$STAMP"
 
-if [ "${SKIP_STAGE:-0}" = "0" ]; then
-echo "== staging engine tree on righty (modules + ptx; the model copy is separate)"
-ssh -o ConnectTimeout=8 "$RIGHTY" 'mkdir -p /srv/models/vybforge/native'
-for d in native/glm53 native/tensor native/json native/kernels native/torchload native/host native/build native/exl3 scripts; do
-  rsync -a "$d" "rick@$RIGHTY:/srv/models/vybforge/$(dirname $d)/" || echo "   STAGE FAILED: $d"
-done
-ssh -o ConnectTimeout=8 "$RIGHTY" 'ls /srv/models/vybforge/native/glm53/glm_engine.vyb >/dev/null 2>&1 && echo "   engine staged OK" || echo "   ENGINE STILL MISSING"'
-# righty runs ./vyb from its working dir
-ssh -o ConnectTimeout=8 "$RIGHTY" 'mkdir -p /srv/models/vybforge && cp /tmp/nccltest/vyb /srv/models/vybforge/vyb && chmod +x /srv/models/vybforge/vyb' && echo "   binary staged (from righty's own aarch64 build)" || echo "   BINARY STAGE FAILED"
-echo "   staged"
-else
-  echo "== staging skipped (SKIP_STAGE=1); verifying engine present"
-  ssh -o ConnectTimeout=8 "$RIGHTY" 'ls /srv/models/vybforge/native/glm53/glm_engine.vyb >/dev/null 2>&1 && echo "   engine present" || echo "   ENGINE MISSING"'
-fi
+say() { echo "== $*"; }
 
-echo "== starting rank 0 on lefty (http $HTTP0, tp $TPPORT, experts [0,144))"
-ssh -o ConnectTimeout=8 "$LEFTY" "cd /srv/models/vybforge && VYB_STDLIB=\$HOME/Projects/Vyb/stdlib VYBFORGE_GX_DIR=$MODEL_L VYBFORGE_SKIP_MTP=1 VYBFORGE_RANK=0 VYBFORGE_WORLD=2 VYBFORGE_TP_PORT=$TPPORT VYBFORGE_SERVE=1 VYBFORGE_SERVE_PORT=$HTTP0 VYBFORGE_NLAYERS=$NLAY VYBFORGE_CHAIN_OUT=native/out/pair0.txt $HCA nohup $L_VYB $L_MODS native/host/glm_serve.vyb > /tmp/pair0.log 2>&1 & echo started"
+cleanup_ranks() {   # kill by PID, never by pattern (a pattern matches the ssh command line itself)
+  for H in lefty righty; do
+    ssh -o ConnectTimeout=5 "$H" 'for p in $(ps -eo pid,cmd | grep "[g]lm_serve.vyb" | awk "{print \$1}"); do kill -9 $p 2>/dev/null; done' || true
+  done
+}
 
-echo "== starting rank 1 on righty (http $HTTP1, tp $TPPORT, experts [144,288))"
-ssh -o ConnectTimeout=8 "$RIGHTY" "cd /srv/models/vybforge && VYB_STDLIB=/tmp/nccltest/stdlib VYBFORGE_GX_DIR=$MODEL_R VYBFORGE_SKIP_MTP=1 VYBFORGE_RANK=1 VYBFORGE_WORLD=2 VYBFORGE_TP_PORT=$TPPORT VYBFORGE_TP_PEER=$LEFTY_ROCE VYBFORGE_SERVE=1 VYBFORGE_SERVE_PORT=$HTTP1 VYBFORGE_NLAYERS=$NLAY VYBFORGE_CHAIN_OUT=native/out/pair1.txt $HCA nohup ./vyb $R_MODS native/host/glm_serve.vyb > /tmp/pair1.log 2>&1 & echo started"
+stage() {
+  say "staging runner + engine check"
+  ssh -o ConnectTimeout=8 lefty  'mkdir -p /srv/models/vybforge/scripts'
+  ssh -o ConnectTimeout=8 righty 'mkdir -p /srv/models/vybforge/scripts'   # righty has no scripts/ dir staged
+  scp -q "$ROOT/scripts/tp_rank.sh" lefty:/srv/models/vybforge/scripts/tp_rank.sh || echo "   STAGE tp_rank lefty FAILED"
+  scp -q "$ROOT/scripts/tp_rank.sh" righty:/srv/models/vybforge/scripts/tp_rank.sh || echo "   STAGE tp_rank righty FAILED"
+  ssh -o ConnectTimeout=8 lefty  'chmod +x /srv/models/vybforge/scripts/tp_rank.sh'
+  ssh -o ConnectTimeout=8 righty 'chmod +x /srv/models/vybforge/scripts/tp_rank.sh'
+  say "staging glm_serve.vyb + glm53 modules to BOTH ranks (the engine must be the same binary on each)"
+  for d in native/host native/glm53; do
+    rsync -a "$ROOT/$d/" "lefty:/srv/models/vybforge/$d/" || echo "   STAGE lefty $d FAILED"
+    rsync -a "$ROOT/$d/" "righty:/srv/models/vybforge/$d/" || echo "   STAGE righty $d FAILED"
+  done
+  for H in lefty righty; do
+    ssh -o ConnectTimeout=8 "$H" 'md5sum /srv/models/vybforge/native/host/glm_serve.vyb' | sed "s|^|   $H |"
+  done
+  ssh -o ConnectTimeout=8 righty 'ls -d /srv/models/glm53-checkpoint >/dev/null 2>&1 && echo "   righty model present" || echo "   RIGHTY MODEL MISSING"'
+}
 
-# wait for BOTH to be listening (grep -q, never grep -c, so the count never leaks a newline into a test)
-for i in $(seq 1 120); do
-  a=0; b=0
-  ssh -o ConnectTimeout=5 "$LEFTY" 'grep -q "glm_serve listening" /tmp/pair0.log 2>/dev/null' && a=1
-  ssh -o ConnectTimeout=5 "$RIGHTY" 'grep -q "glm_serve listening" /tmp/pair1.log 2>/dev/null' && b=1
-  if [ "$a" = "1" ] && [ "$b" = "1" ]; then break; fi
-  sleep 2
-done
-echo "== listeners: $(ssh -o ConnectTimeout=5 "$LEFTY" 'grep -m1 -E "TP_COMM|TP_LISTEN|listening" /tmp/pair0.log' 2>/dev/null)"
-echo "   rank1: $(ssh -o ConnectTimeout=5 "$RIGHTY" 'grep -m1 -E "TP_COMM|TP_LISTEN|listening" /tmp/pair1.log' 2>/dev/null)"
+start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
+  # `timeout` because a detached launch can leave the ssh channel open after the remote shell
+  # has already exited (seen: ssh sat for 11 min while the rank ran fine and listened). The rank
+  # is verified by its listener, not by this call's exit status.
+  local H=$1 R=$2 W=$3 P=$4 LOG=$5
+  local PUSH=""
+  if [ "$R" = "0" ] && [ "$W" != "1" ]; then PUSH="VYBFORGE_TP_HTTP_PEER=192.168.192.2 VYBFORGE_TP_HTTP_PORT=$HTTP1"; fi
+  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/tp2_chain$R.txt $PUSH setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null & echo launched" >/dev/null 2>&1
+  echo "   rank $R ($H) launched, log $LOG"
+}
 
-echo "== curling BOTH ranks at once (each enters the collective during its own forward pass)"
-ssh -o ConnectTimeout=8 "$LEFTY" "curl -s -m 900 -X POST http://127.0.0.1:$HTTP0/v1/chat/completions -H 'Content-Type: application/json' -d '{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":$NSTEPS}' > /tmp/pair0_resp.json 2>&1; echo rank0_rc=\$?" &
-sleep 1
-ssh -o ConnectTimeout=8 "$RIGHTY" "curl -s -m 900 -X POST http://127.0.0.1:$HTTP1/v1/chat/completions -H 'Content-Type: application/json' -d '{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":$NSTEPS}' > /tmp/pair1_resp.json 2>&1; echo rank1_rc=\$?" &
-wait
+wait_listen() {  # $1=host $2=log $3=label
+  local H=$1 LOG=$2 LBL=$3 i
+  for i in $(seq 1 150); do
+    if ssh -o ConnectTimeout=5 "$H" "grep -q 'glm_serve listening' $LOG 2>/dev/null"; then
+      echo "   $LBL listening after ~$((i*2))s"; return 0
+    fi
+    if ssh -o ConnectTimeout=5 "$H" "grep -q 'CHAIN_FAIL\|TP_FAIL\|Segmentation' $LOG 2>/dev/null"; then
+      echo "   $LBL DIED: $(ssh -o ConnectTimeout=5 "$H" "tail -3 $LOG" | tr '\n' ' ')"; return 1
+    fi
+    sleep 2
+  done
+  echo "   $LBL NEVER LISTENED"; return 1
+}
 
-echo "== results"
-for H in "$LEFTY" "$RIGHTY"; do
-  echo "--- $H"
-  ssh -o ConnectTimeout=8 "$H" 'grep -E "TP_RANK|TP_COMM|TP_LISTEN|SEC STEP|Segmentation|TP_FAIL" /tmp/pair0.log /tmp/pair1.log 2>/dev/null | tail -6'
-done
-echo "== chain digests"
-ssh -o ConnectTimeout=8 "$LEFTY" 'md5sum /srv/models/vybforge/native/out/pair0.txt 2>/dev/null'
-ssh -o ConnectTimeout=8 "$RIGHTY" 'md5sum /srv/models/vybforge/native/out/pair1.txt 2>/dev/null'
+do_single() {
+  mkdir -p "$OUT"
+  stage
+  say "mode single: world=1 on lefty (baseline; the network is never touched)"
+  cleanup_ranks
+  start_rank lefty 0 1 "$HTTP0" /tmp/tp2_single.log
+  wait_listen lefty /tmp/tp2_single.log rank0 || { cleanup_ranks; exit 1; }
+  say "request: nlayers=$NLAY nsteps=$NSTEPS (this is the whole 45-layer pass)"
+  ssh -o ConnectTimeout=8 lefty "curl -s -m 2400 -X POST 'http://127.0.0.1:$HTTP0/v1/generate?ids=$IDS&nsteps=$NSTEPS' > /tmp/tp2_single_resp.json; echo \"   rc=\$? resp=\$(head -c 100 /tmp/tp2_single_resp.json)\""
+  ssh -o ConnectTimeout=8 lefty 'grep -E "^LOGITS |LOGITS_SUM|CHAIN_OK|CHAIN_FAIL|TP_RANK|TP_COMM" /tmp/tp2_single.log > /tmp/tp2_single_logits.txt; wc -l < /tmp/tp2_single_logits.txt'
+  scp -q lefty:/tmp/tp2_single_logits.txt "$OUT/single_logits.txt"
+  scp -q lefty:/tmp/tp2_single.log "$OUT/single.log"
+  scp -q lefty:/tmp/tp2_chain0.txt "$OUT/single_chain.txt" 2>/dev/null || echo "   (no chain file)"
+  cleanup_ranks
+  say "collected $OUT/single_logits.txt"
+}
 
-echo "== cleanup"
-for H in "$LEFTY" "$RIGHTY"; do
-  ssh -o ConnectTimeout=5 "$H" 'for p in $(ps -eo pid,cmd | grep "[g]lm_serve.vyb" | awk "{print \$1}"); do kill -9 $p 2>/dev/null; done' || true
-done
-echo done
+do_pair() {
+  mkdir -p "$OUT"
+  stage
+  say "mode pair: rank0 on lefty (http $HTTP0, experts [0,144)) + rank1 on righty (http $HTTP1, experts [144,288)), tp port $TPPORT"
+  cleanup_ranks
+  # rank 1 first: it connects to rank 0's rendezvous, so an early client cannot deadlock a later server
+  start_rank righty 1 2 "$HTTP1" /tmp/tp2_rank1.log
+  start_rank lefty  0 2 "$HTTP0" /tmp/tp2_rank0.log
+  wait_listen lefty  /tmp/tp2_rank0.log rank0 || true
+  wait_listen righty /tmp/tp2_rank1.log rank1 || true
+  say "curling ONLY rank 0 on lefty -- lefty is the endpoint; rank 0 pushes the request to rank 1 itself"
+  ssh -o ConnectTimeout=8 lefty "curl -s -m 2400 -X POST 'http://127.0.0.1:$HTTP0/v1/generate?ids=$IDS&nsteps=$NSTEPS' > /tmp/tp2_r0_resp.json; echo \"   rank0 rc=\$? resp=\$(head -c 100 /tmp/tp2_r0_resp.json)\""
+  for R in 0 1; do
+    H=lefty; [ "$R" = "1" ] && H=righty
+    ssh -o ConnectTimeout=8 "$H" "grep -E '^LOGITS |LOGITS_SUM|CHAIN_OK|CHAIN_FAIL|TP_RANK|TP_COMM|TP_PUSH' /tmp/tp2_rank$R.log > /tmp/tp2_r${R}_logits.txt 2>/dev/null; echo \"   rank$R logits lines: \$(wc -l < /tmp/tp2_r${R}_logits.txt)\""
+    scp -q "$H:/tmp/tp2_r${R}_logits.txt" "$OUT/rank${R}_logits.txt"
+    scp -q "$H:/tmp/tp2_rank$R.log" "$OUT/rank$R.log"
+    scp -q "$H:/tmp/tp2_chain$R.txt" "$OUT/rank${R}_chain.txt" 2>/dev/null || echo "   rank$R: no chain file"
+    echo "   rank$R tail:"; ssh -o ConnectTimeout=8 "$H" "tail -3 /tmp/tp2_rank$R.log" | sed 's/^/      /'
+  done
+  ssh -o ConnectTimeout=8 lefty  'grep -c . /dev/null' >/dev/null 2>&1 || true
+  say "collected under $OUT"
+  cleanup_ranks
+}
+
+do_gate() {
+  if [ ! -f "$OUT/single_logits.txt" ]; then
+    echo "GATE: no baseline at $OUT/single_logits.txt -- run MODE=single first (same STAMP)"; exit 1
+  fi
+  say "gate: pair logits vs world=1 baseline (rel tol ${TOL:-1e-6})"
+  python3 "$ROOT/scripts/tp_gate.py" "$OUT/single_logits.txt" "$OUT/rank0_logits.txt" "$OUT/rank1_logits.txt" --rel "${TOL:-1e-6}"
+  say "chain digests (hashes: exact match not expected across a split, recorded for the record)"
+  for f in single_chain rank0_chain rank1_chain; do
+    [ -f "$OUT/$f.txt" ] && echo "   $f: $(grep -c '^phase1 layer' "$OUT/$f.txt") layers, md5 $(md5sum "$OUT/$f.txt" | cut -d' ' -f1)"
+  done
+}
+
+case "$MODE" in
+  single) do_single ;;
+  pair)   do_pair ;;
+  gate)   do_gate ;;
+  *) echo "usage: $0 single|pair|gate [NLAY] [NSTEPS] [STAMP]"; exit 2 ;;
+esac
