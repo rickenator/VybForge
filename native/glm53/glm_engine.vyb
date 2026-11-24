@@ -4654,8 +4654,17 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     tkAcc<Int> = 0
     msT<Int> = time_mono_millis()
     # EXPERT-PARALLEL: this rank processes only the experts it owns. glm_serve passes [0,NE) for
-    # single-node (unchanged behaviour) and [rank*NE/2, (rank+1)*NE/2) at TP=2, so the two ranks'
-    # routed contributions are disjoint and one all-reduce per layer reassembles the full sum.
+    # single-node (unchanged behaviour) and [rank*NE/2, (rank+1)*NE/2) at TP=2.
+    # STRIDED OWNERSHIP (round 231): a CONTIGUOUS half is the worst partition for this model -- the
+    # routed tokens skew toward the high expert indices, so rank 1 measured 274 ms for its 144 experts
+    # while one node needed 271 ms for all 288, and rank 0 idled ~1.6 s/layer in the all-reduce. With
+    # stp = world the rank takes every world-th expert inside its window, which flattens the skew by
+    # construction (still a disjoint, complete partition). Set VYBFORGE_EP_CONTIG=1 to restore the old
+    # contiguous split for an A/B.
+    stp<Int> = 1
+    if (tpc.len() >= 4) {
+        if (tpc.get(3) == 1 && tpc.get(1) > 1) { stp = tpc.get(1) }
+    }
     e = expLo
     if (e < 0) { e = 0 }
     while (e < expHi) {
@@ -4803,7 +4812,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             }
             println("SEC moexpert ms=" + (time_mono_millis() - msA).to_string() + " e=" + e.to_string())
         }
-        e = e + 1
+        e = e + stp
     }
     println("SEC moestage loop=" + (time_mono_millis() - msT).to_string() + " pre=" + (msT - ms0).to_string())
     println("SEC moekern experts=" + nex.to_string() + " res=" + tkRes.to_string() + " read=" + tkRead.to_string()

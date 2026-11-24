@@ -8658,3 +8658,43 @@ NEXT, IN ORDER:
      then hand each rank a partition of equal total tokens.
   3. Only after the imbalance is gone does splitting tail_site (prefill = 90 s of the single-node wall)
      make sense to measure.
+=== ROUND 231: STRIDED EXPERT OWNERSHIP -- BALANCED, CORRECT, AND STILL 2.3x SLOWER THAN ONE NODE ===
+WHY: with the contiguous half, rank0 (experts [0,144)) took 64 ms/layer while rank1 ([144,288)) took 274 ms
+-- as much as ONE node needs for all 288 (271 ms). Routing skews to the high expert indices, so the
+contiguous partition put nearly all the work on rank1 and turned rank0's empty half into ~1.6 s/layer of
+all-reduce idle.
+IMPLEMENTATION: ownership is now {rank, rank+world, rank+2*world, ...} over the FULL [0,NE) range
+(expLo=rank, expHi=NE, stride=world; glm_serve's owner-partition block, with tpc[3] carrying the flag and
+moe_tail_step stepping e by that stride). VYBFORGE_EP_CONTIG=1 restores the contiguous half for A/B.
+THE TRAP, recorded because it passed the gate: applying the stride INSIDE each contiguous WINDOW
+(e = expLo; e += world; e < expHi) is NOT a partition. Both window starts (0 and 144) are even, so both
+ranks computed only even experts and all 288 odd-indexed experts were skipped. The prefill-only LOGITS
+check printed PASS on it; what caught it was the numeric aggregates on the decode-chain digest lines:
+worst relative deviation 1.62 (a correct split is 1e-13), 8/90 rows bit-identical. tp_gate.py now
+hard-fails on those aggregates (CHAIN_TOL=1e-9), and re-running it on the bad artifacts prints
+"CHAIN FAIL: worst deviation 1.62e+00 exceeds 1e-09".
+RESULT after the fix, 45 layers x 2 steps, artifacts/tp2/stride2:
+  gate PASS. world=1 anchor 7291d8a64ab3727ecc8ef1e777e24431 reproduced; rank0 == rank1 exactly
+  (52c820524b33d05db95c9ad5dad93b95); decode aggregates worst 5.54e-13, 35/90 rows bit-identical.
+  Ownership as printed: rank0 "experts=[0,288) stride=2", rank1 "experts=[1,288) stride=2".
+  Expert loop is BALANCED now: 227 ms (rank0) vs 266 ms (rank1), against 64/274 contiguous.
+  But the wall time did not improve: decode step 81.0 s / 81.0 s (pair) vs 35.0 s (one node).
+WHERE THE PAIR'S TIME GOES (steady state, per step, from the SEC timers):
+                    step   layerbody   of which MOE2   non-MoE
+  world=1 (lefty)   35.0 s    17.0 s        6.4 s        10.6 s   (+ ~18 s in attention/head outside layerbody)
+  rank0 (lefty)     81.0 s    37.2 s       22.5 s        14.7 s
+  rank1 (righty)    81.0 s    30.7 s       12.3 s        18.4 s
+  So MoE costs ~10 s more on the FASTER rank than on the slower one -- that is the barrier, not arithmetic --
+  and the remaining ~30 s of the gap is in the NON-EXPERT work (attention, dense layers, shared expert),
+  which expert-parallel duplicates on both nodes by construction.
+CONCLUSION TO CARRY FORWARD: for ONE request, expert-parallel across these two Sparks is CORRECT but
+SLOWER (2.3x) than a single node. The expert FFN is simply not a large enough fraction of the layer
+(~6.4 s of a 35 s step) for a per-layer barrier to pay. What TP=2 buys here is RESIDENCY, not speed --
+which is exactly the framing the standing goal uses. To make it pay for speed you would need to overlap
+the reduce with the shared-expert computation, and/or split attention as well (classic TP), not just the
+experts.
+NEXT, IN ORDER:
+  1. Overlap: issue the all-reduce, compute the shared expert while it is in flight, then add. Kills most
+     of the ~10 s/step barrier cost without changing ownership.
+  2. Split attention/dense as well if the goal is speed; expert-only was never going to reach parity.
+  3. Split tail_site (prefill) only if prefill becomes the measured bottleneck for a real workload.

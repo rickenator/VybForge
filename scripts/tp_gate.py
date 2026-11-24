@@ -97,6 +97,9 @@ def chain_report(base_path, pair_paths):
     return worst
 
 
+CHAIN_TOL = 1e-9
+
+
 def main(argv):
     tol = 1e-6
     paths = []
@@ -153,7 +156,18 @@ def main(argv):
 
     chain_base = paths[0].replace("_logits.txt", "_chain.txt")
     chain_pairs = [p.replace("_logits.txt", "_chain.txt") for p in paths[1:]]
-    chain_report(chain_base, chain_pairs)
+    worst = chain_report(chain_base, chain_pairs)
+    # The chain aggregates are the ONLY numeric check on the decode path (the digests are hashes, and
+    # the LOGITS rows are computed at the prefilled boundary). A correct split is ~1e-13 off; a broken
+    # owner partition shows up here as O(1) -- which is exactly how the "stride inside a window" bug
+    # (dropped every expert whose parity differed from its window's start) was caught after the
+    # prefill-only check had already passed.
+    if worst is not None:
+        if worst > CHAIN_TOL:
+            print("   CHAIN FAIL: worst deviation %.2e exceeds %.0e" % (worst, CHAIN_TOL))
+            ok = False
+        else:
+            print("   CHAIN OK: worst deviation %.2e within %.0e" % (worst, CHAIN_TOL))
 
     print("\nTP_PAIR_GATE: %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1

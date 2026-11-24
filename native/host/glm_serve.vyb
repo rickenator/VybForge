@@ -685,13 +685,30 @@ main()<Int> -> {
     if (twv.len() > 0) { tpWorld = twv.to_int() }
     expLo<Int> = 0
     expHi<Int> = sv_NE
+    # Owner partition (round 231). STRIDED is the default at world>1: the rank takes experts
+    # {rank, rank+world, rank+2*world, ...} over the FULL [0,NE) range, so the union is complete and the
+    # halves are balanced against a routing distribution that skews toward high expert indices.
+    # A stride applied INSIDE a contiguous window is NOT a partition -- it silently drops every expert
+    # whose index parity differs from its window's start (that bug wrote a 1.6-relative-error decode
+    # chain while the prefill-only LOGITS gate still passed). VYBFORGE_EP_CONTIG=1 restores the old
+    # contiguous half for an A/B.
+    epStride<Int> = 1
+    epc<String> = env_get("VYBFORGE_EP_CONTIG") else ""
+    if (epc == "1") { epStride = 0 }
     if (tpWorld > 1) {
-        per<Int> = sv_NE / tpWorld
-        expLo = tpRank * per
-        expHi = expLo + per
-        if (tpRank == tpWorld - 1) { expHi = sv_NE }
+        if (epStride == 1) {
+            expLo = tpRank
+            expHi = sv_NE
+        } else {
+            per<Int> = sv_NE / tpWorld
+            expLo = tpRank * per
+            expHi = expLo + per
+            if (tpRank == tpWorld - 1) { expHi = sv_NE }
+        }
     }
-    println("TP_RANK rank=" + tpRank.to_string() + " world=" + tpWorld.to_string() + " experts=[" + expLo.to_string() + "," + expHi.to_string() + ")")
+    part<String> = " contiguous"
+    if (epStride == 1) { part = " stride=" + tpWorld.to_string() }
+    println("TP_RANK rank=" + tpRank.to_string() + " world=" + tpWorld.to_string() + " experts=[" + expLo.to_string() + "," + expHi.to_string() + ")" + part)
 
     # ---- single front-end (round 229, Rick's architecture): lefty is THE endpoint. ----
     # Rank 0 owns the HTTP listener and the response; rank 1 is a pure compute donor. Rank 0 pushes
@@ -709,6 +726,8 @@ main()<Int> -> {
     tpc.push(0)
     tpc.push(tpWorld)
     tpc.push(0)
+    # [3] = strided expert ownership (round 231) -- computed above with the owner partition.
+    tpc.push(epStride)
     if (tpWorld > 1) {
         tpPort<Int> = 18450
         tpv<String> = env_get("VYBFORGE_TP_PORT") else ""
