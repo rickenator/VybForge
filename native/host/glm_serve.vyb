@@ -501,6 +501,21 @@ main()<Int> -> {
     d_flat2 = 0
     d_mv2 = 0
     d_scr2 = 0
+    # ---- stageS flat host caches (ROUND 242's design, landed) ----
+    # The KDA site reads 7 immutable weight vectors back to host on EVERY token (in_ln, post_ln3,
+    # convq/convk/convv, onorm = 420 KB/layer) and pays 7 deq calls + 6 bulk_dtoh + frees for them.
+    # Measured: 236 ms/layer = call overhead, not bytes. So: one FLAT Vec per tensor class across all
+    # 34 KDA slots, indexed by kslot*stride, filled on a slot's first use and read by offset after.
+    # NEVER a Vec<Vec<Float>>: a nested container crossing a call boundary deep-copies AND leaks (the
+    # 83 GB HashMap OOM). Main-local, not module-scope: module-scope Vec member calls hit the codegen
+    # gap and .push silently no-ops (probe10a), which is why every engine cache lives here.
+    sv_hcOK<Vec<Int>> = Vec()      # NSLOT ready flags: 0 = slot not filled yet
+    sv_hcLn<Vec<Float>> = Vec()    # NSLOT*H            input_layernorm
+    sv_hcLn3<Vec<Float>> = Vec()   # NSLOT*H            post_attention_layernorm
+    sv_hcCq<Vec<Float>> = Vec()    # NSLOT*HEADS*KD*CONV_K  conv q
+    sv_hcCk<Vec<Float>> = Vec()    #                       conv k
+    sv_hcCv<Vec<Float>> = Vec()    #                       conv v
+    sv_hcOn<Vec<Float>> = Vec()    # NSLOT*KD           gated-norm weight
     d_x = 0
     lg = GxLoc { found = Vec(), shard = Vec(), tix = Vec(), off = Vec(), nbytes = Vec(),
                         dts = Vec(), paths = Vec() }
@@ -714,6 +729,13 @@ main()<Int> -> {
                     bfOn<Int> = 0
                     bfv<String> = env_get("P6_BF16_ATTN") else ""
                     if (bfv == "1") { bfOn = 1 }
+                    # VYBFORGE_BF16_CHECK=1: also run the f64 deq + mm_host path for f_a/g_a/f_b/g_b and
+                    # print the max-abs delta of the bf16 result against it (one line per layer per step).
+                    # Verification mode only -- it pays the deq calls the cache exists to remove, so the
+                    # timings it prints are NOT the serving timings (same rule as P6_FUSED_GATE).
+                    bfChk<Int> = 0
+                    bfcv<String> = env_get("VYBFORGE_BF16_CHECK") else ""
+                    if (bfcv == "1") { bfChk = 1 }
                     bfMax<Int> = 0
                     bfg<String> = env_get("P6_BFCACHE_GB") else ""
                     if (bfg.len() > 0) { bfMax = bfg.to_int() * 1073741824 }
@@ -1157,6 +1179,24 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         dci = dci + 1
                     }
                     println("DCACHE sized=" + dcacheOK.len().to_string())
+
+                    # ---- stageS flat host caches: SIZE THEM BEFORE USE ----
+                    # Same trap the dcache block above documents: an unsized Vec reads as a MISS forever.
+                    # 34 slots x (H + H + 3*HEADS*KD*CONV_K + KD) f64 = 29 MB, paid once per process and
+                    # kept for the life of the process (the weights are immutable).
+                    var<Int> sv_hci = 0
+                    while (sv_hci < sv_NSLOT) { sv_hcOK.push(0); sv_hci = sv_hci + 1 }
+                    sv_hci = 0
+                    while (sv_hci < sv_NSLOT * sv_H) { sv_hcLn.push(0.0); sv_hcLn3.push(0.0); sv_hci = sv_hci + 1 }
+                    sv_hci = 0
+                    while (sv_hci < sv_NSLOT * sv_HEADS * sv_KD * sv_CONV_K) {
+                        sv_hcCq.push(0.0); sv_hcCk.push(0.0); sv_hcCv.push(0.0)
+                        sv_hci = sv_hci + 1
+                    }
+                    sv_hci = 0
+                    while (sv_hci < sv_NSLOT * sv_KD) { sv_hcOn.push(0.0); sv_hci = sv_hci + 1 }
+                    println("HCACHE sized=" + sv_hcOK.len().to_string() + " ln=" + sv_hcLn.len().to_string() +
+                            " conv=" + sv_hcCq.len().to_string() + " on=" + sv_hcOn.len().to_string())
 
                     t = 0
                     while (t < nsteps) {
@@ -1990,74 +2030,188 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     vk = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 1, lg, 1)
                                     vv = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 2, lg, 2)
                                 }
-                                g_lg_0 = res_get_host(borrow(hch), borrow(hst), n * 48 + 0, lg, 0)
+                                # The res_get_host reads live INSIDE the fallback branches: with
+                                # P6_HCACHE_GB=0 that call is the 67 MB DISK READ of the tensor, and
+                                # paying it for a weight already resident as bf16 on the device was
+                                # what kept stageS at ~240 ms/layer at 45 layers even after the deq
+                                # work was gone. Read only what you are actually going to deq.
                                 d_q = 0
-                                if (vq == 0) { d_q = deq_bf16(fbf, g_lg_0, sv_H * sv_HEADS * sv_KD, sv_H) }
-                                g_lg_1 = res_get_host(borrow(hch), borrow(hst), n * 48 + 1, lg, 1)
+                                if (vq == 0) {
+                                    g_lg_0 = res_get_host(borrow(hch), borrow(hst), n * 48 + 0, lg, 0)
+                                    d_q = deq_bf16(fbf, g_lg_0, sv_H * sv_HEADS * sv_KD, sv_H)
+                                }
                                 d_k = 0
-                                if (vk == 0) { d_k = deq_bf16(fbf, g_lg_1, sv_H * sv_HEADS * sv_KD, sv_H) }
-                                g_lg_2 = res_get_host(borrow(hch), borrow(hst), n * 48 + 2, lg, 2)
+                                if (vk == 0) {
+                                    g_lg_1 = res_get_host(borrow(hch), borrow(hst), n * 48 + 1, lg, 1)
+                                    d_k = deq_bf16(fbf, g_lg_1, sv_H * sv_HEADS * sv_KD, sv_H)
+                                }
                                 d_v = 0
-                                if (vv == 0) { d_v = deq_bf16(fbf, g_lg_2, sv_H * sv_HEADS * sv_KD, sv_H) }
-                                g_lg_3 = res_get_host(borrow(hch), borrow(hst), n * 48 + 3, lg, 3)
+                                if (vv == 0) {
+                                    g_lg_2 = res_get_host(borrow(hch), borrow(hst), n * 48 + 2, lg, 2)
+                                    d_v = deq_bf16(fbf, g_lg_2, sv_H * sv_HEADS * sv_KD, sv_H)
+                                }
                                 vo<Int> = 0
                                 if (bfOn == 1) {
                                     vo = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 3, lg, 3)
                                 }
                                 d_o = 0
-                                if (vo == 0) { d_o = deq_bf16(fbf, g_lg_3, sv_HEADS * sv_KD * sv_H, sv_HEADS * sv_KD) }
+                                if (vo == 0) {
+                                    g_lg_3 = res_get_host(borrow(hch), borrow(hst), n * 48 + 3, lg, 3)
+                                    d_o = deq_bf16(fbf, g_lg_3, sv_HEADS * sv_KD * sv_H, sv_HEADS * sv_KD)
+                                }
                                 g_lg_4 = res_get_host(borrow(hch), borrow(hst), n * 48 + 4, lg, 4)
                                 d_b = deq_bf16(fbf, g_lg_4, sv_H * sv_HEADS, sv_H)
-                                g_lg_5 = res_get_host(borrow(hch), borrow(hst), n * 48 + 5, lg, 5)
-                                d_fa = deq_bf16(fbf, g_lg_5, sv_H * 128, sv_H)
-                                g_lg_6 = res_get_host(borrow(hch), borrow(hst), n * 48 + 6, lg, 6)
-                                d_fb = deq_bf16(fbf, g_lg_6, 128 * sv_HEADS * sv_KD, 128)
-                                g_lg_7 = res_get_host(borrow(hch), borrow(hst), n * 48 + 7, lg, 7)
-                                d_ga = deq_bf16(fbf, g_lg_7, sv_H * 128, sv_H)
-                                g_lg_8 = res_get_host(borrow(hch), borrow(hst), n * 48 + 8, lg, 8)
-                                d_gb = deq_bf16(fbf, g_lg_8, 128 * sv_HEADS * sv_KD, 128)
-                                if (n < 3) {
-                                    g_lg_15 = res_get_host(borrow(hch), borrow(hst), n * 48 + 15, lg, 15)
-                                    d_ln = deq_bf16(fbf, g_lg_15, sv_H, 0)
-                                    g_lg_16 = res_get_host(borrow(hch), borrow(hst), n * 48 + 16, lg, 16)
-                                    d_ln2 = deq_bf16(fbf, g_lg_16, sv_H, 0)
-                                    g_lg_24 = res_get_host(borrow(hch), borrow(hst), n * 48 + 24, lg, 24)
-                                    d_cq = deq_bf16(fbf, g_lg_24, sv_HEADS * sv_KD * sv_CONV_K, 0)
-                                    g_lg_25 = res_get_host(borrow(hch), borrow(hst), n * 48 + 25, lg, 25)
-                                    d_ck = deq_bf16(fbf, g_lg_25, sv_HEADS * sv_KD * sv_CONV_K, 0)
-                                    g_lg_26 = res_get_host(borrow(hch), borrow(hst), n * 48 + 26, lg, 26)
-                                    d_cv = deq_bf16(fbf, g_lg_26, sv_HEADS * sv_KD * sv_CONV_K, 0)
-                                } else {
-                                    g_lg_12 = res_get_host(borrow(hch), borrow(hst), n * 48 + 12, lg, 12)
-                                    d_ln = deq_bf16(fbf, g_lg_12, sv_H, 0)
-                                    g_lg_13 = res_get_host(borrow(hch), borrow(hst), n * 48 + 13, lg, 13)
-                                    d_ln2 = deq_bf16(fbf, g_lg_13, sv_H, 0)
-                                    g_lg_20 = res_get_host(borrow(hch), borrow(hst), n * 48 + 20, lg, 20)
-                                    d_cq = deq_bf16(fbf, g_lg_20, sv_HEADS * sv_KD * sv_CONV_K, 0)
-                                    g_lg_21 = res_get_host(borrow(hch), borrow(hst), n * 48 + 21, lg, 21)
-                                    d_ck = deq_bf16(fbf, g_lg_21, sv_HEADS * sv_KD * sv_CONV_K, 0)
-                                    g_lg_22 = res_get_host(borrow(hch), borrow(hst), n * 48 + 22, lg, 22)
-                                    d_cv = deq_bf16(fbf, g_lg_22, sv_HEADS * sv_KD * sv_CONV_K, 0)
+                                # M1b: the four small KDA GEMM inputs are bf16 weights as well, so they
+                                # get the same treatment as q/k/v/o -- resident bf16 + mm_bf16 (the f64
+                                # mm_host twin), with the deq path as the budget-exhausted fallback.
+                                # The res_get_host read lives INSIDE the fallback: with P6_HCACHE_GB=0
+                                # that call is a DISK READ, and paying it for a tensor already resident
+                                # as bf16 on the device was the most expensive thing stageS still did.
+                                vfa<Int> = 0
+                                if (bfOn == 1) { vfa = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 5, lg, 5) }
+                                d_fa = 0
+                                if (vfa == 0 || bfChk == 1) {
+                                    g_lg_5 = res_get_host(borrow(hch), borrow(hst), n * 48 + 5, lg, 5)
+                                    d_fa = deq_bf16(fbf, g_lg_5, sv_H * 128, sv_H)
                                 }
-                                if ((d_q == 0 && vq == 0) || (d_k == 0 && vk == 0) || (d_v == 0 && vv == 0) || (d_o == 0 && vo == 0) || d_b == 0 || d_fa == 0 || d_fb == 0 ||
-                                    d_ga == 0 || d_gb == 0 || d_ln == 0 || d_ln2 == 0 || d_cq == 0 || d_ck == 0 || d_cv == 0) {
+                                vfb<Int> = 0
+                                if (bfOn == 1) { vfb = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 6, lg, 6) }
+                                d_fb = 0
+                                if (vfb == 0 || bfChk == 1) {
+                                    g_lg_6 = res_get_host(borrow(hch), borrow(hst), n * 48 + 6, lg, 6)
+                                    d_fb = deq_bf16(fbf, g_lg_6, 128 * sv_HEADS * sv_KD, 128)
+                                }
+                                vga<Int> = 0
+                                if (bfOn == 1) { vga = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 7, lg, 7) }
+                                d_ga = 0
+                                if (vga == 0 || bfChk == 1) {
+                                    g_lg_7 = res_get_host(borrow(hch), borrow(hst), n * 48 + 7, lg, 7)
+                                    d_ga = deq_bf16(fbf, g_lg_7, sv_H * 128, sv_H)
+                                }
+                                vgb<Int> = 0
+                                if (bfOn == 1) { vgb = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 8, lg, 8) }
+                                d_gb = 0
+                                if (vgb == 0 || bfChk == 1) {
+                                    g_lg_8 = res_get_host(borrow(hch), borrow(hst), n * 48 + 8, lg, 8)
+                                    d_gb = deq_bf16(fbf, g_lg_8, 128 * sv_HEADS * sv_KD, 128)
+                                }
+
+                                # ---- stageS: fill THIS slot's flat host cache, once per process ----
+                                # 12-14 deq calls per layer on ~5 MB of tensors measured as CALL overhead
+                                # (~17 ms each: alloc + launch + sync + DtoH), not bytes. These six vectors
+                                # are immutable weights, so the deq + DtoH happens on the slot's first use
+                                # and every later token reads the flat cache by offset. The frees that were
+                                # MISSING here (d_ln/d_ln2 were never freed: 64 KB/layer/token) ride along.
+                                if (sv_hcOK.get(kslot) == 0) {
+                                    if (n < 3) {
+                                        g_lg_15 = res_get_host(borrow(hch), borrow(hst), n * 48 + 15, lg, 15)
+                                        d_ln = deq_bf16(fbf, g_lg_15, sv_H, 0)
+                                        g_lg_16 = res_get_host(borrow(hch), borrow(hst), n * 48 + 16, lg, 16)
+                                        d_ln2 = deq_bf16(fbf, g_lg_16, sv_H, 0)
+                                        g_lg_24 = res_get_host(borrow(hch), borrow(hst), n * 48 + 24, lg, 24)
+                                        d_cq = deq_bf16(fbf, g_lg_24, sv_HEADS * sv_KD * sv_CONV_K, 0)
+                                        g_lg_25 = res_get_host(borrow(hch), borrow(hst), n * 48 + 25, lg, 25)
+                                        d_ck = deq_bf16(fbf, g_lg_25, sv_HEADS * sv_KD * sv_CONV_K, 0)
+                                        g_lg_26 = res_get_host(borrow(hch), borrow(hst), n * 48 + 26, lg, 26)
+                                        d_cv = deq_bf16(fbf, g_lg_26, sv_HEADS * sv_KD * sv_CONV_K, 0)
+                                    } else {
+                                        g_lg_12 = res_get_host(borrow(hch), borrow(hst), n * 48 + 12, lg, 12)
+                                        d_ln = deq_bf16(fbf, g_lg_12, sv_H, 0)
+                                        g_lg_13 = res_get_host(borrow(hch), borrow(hst), n * 48 + 13, lg, 13)
+                                        d_ln2 = deq_bf16(fbf, g_lg_13, sv_H, 0)
+                                        g_lg_20 = res_get_host(borrow(hch), borrow(hst), n * 48 + 20, lg, 20)
+                                        d_cq = deq_bf16(fbf, g_lg_20, sv_HEADS * sv_KD * sv_CONV_K, 0)
+                                        g_lg_21 = res_get_host(borrow(hch), borrow(hst), n * 48 + 21, lg, 21)
+                                        d_ck = deq_bf16(fbf, g_lg_21, sv_HEADS * sv_KD * sv_CONV_K, 0)
+                                        g_lg_22 = res_get_host(borrow(hch), borrow(hst), n * 48 + 22, lg, 22)
+                                        d_cv = deq_bf16(fbf, g_lg_22, sv_HEADS * sv_KD * sv_CONV_K, 0)
+                                    }
+                                    if (d_ln == 0 || d_ln2 == 0 || d_cq == 0 || d_ck == 0 || d_cv == 0) {
+                                        println("CHAIN_FAIL weight deq kda " + n.to_string())
+                                        return 15
+                                    }
+                                    hct<Vec<Float>> = bulk_dtoh(d_ln, sv_H)
+                                    i = 0
+                                    while (i < sv_H) { sv_hcLn.set(kslot * sv_H + i, hct.get(i)); i = i + 1 }
+                                    hct = bulk_dtoh(d_ln2, sv_H)
+                                    i = 0
+                                    while (i < sv_H) { sv_hcLn3.set(kslot * sv_H + i, hct.get(i)); i = i + 1 }
+                                    hct = bulk_dtoh(d_cq, sv_HEADS * sv_KD * sv_CONV_K)
+                                    i = 0
+                                    while (i < sv_HEADS * sv_KD * sv_CONV_K) {
+                                        sv_hcCq.set(kslot * (sv_HEADS * sv_KD * sv_CONV_K) + i, hct.get(i))
+                                        i = i + 1
+                                    }
+                                    hct = bulk_dtoh(d_ck, sv_HEADS * sv_KD * sv_CONV_K)
+                                    i = 0
+                                    while (i < sv_HEADS * sv_KD * sv_CONV_K) {
+                                        sv_hcCk.set(kslot * (sv_HEADS * sv_KD * sv_CONV_K) + i, hct.get(i))
+                                        i = i + 1
+                                    }
+                                    hct = bulk_dtoh(d_cv, sv_HEADS * sv_KD * sv_CONV_K)
+                                    i = 0
+                                    while (i < sv_HEADS * sv_KD * sv_CONV_K) {
+                                        sv_hcCv.set(kslot * (sv_HEADS * sv_KD * sv_CONV_K) + i, hct.get(i))
+                                        i = i + 1
+                                    }
+                                    g_lg_9 = res_get_host(borrow(hch), borrow(hst), n * 48 + 9, lg, 9)
+                                    d_onorm = deq_bf16(fbf, g_lg_9, sv_KD, 0)
+                                    if (d_onorm == 0) { return 16 }
+                                    hct = bulk_dtoh(d_onorm, sv_KD)
+                                    i = 0
+                                    while (i < sv_KD) { sv_hcOn.set(kslot * sv_KD + i, hct.get(i)); i = i + 1 }
+                                    free_dev(d_onorm)
+                                    free_dev(d_ln)
+                                    free_dev(d_ln2)
+                                    free_dev(d_cq)
+                                    free_dev(d_ck)
+                                    free_dev(d_cv)
+                                    d_onorm = 0
+                                    d_ln = 0
+                                    d_ln2 = 0
+                                    d_cq = 0
+                                    d_ck = 0
+                                    d_cv = 0
+                                    sv_hcOK.set(kslot, 1)
+                                    println("HCACHE fill kslot=" + kslot.to_string() + " layer=" + n.to_string() +
+                                            " ms=" + (now_ms() - secT).to_string())
+                                }
+                                if ((d_q == 0 && vq == 0) || (d_k == 0 && vk == 0) || (d_v == 0 && vv == 0) || (d_o == 0 && vo == 0) ||
+                                    d_b == 0 || (d_fa == 0 && vfa == 0) || (d_fb == 0 && vfb == 0) ||
+                                    (d_ga == 0 && vga == 0) || (d_gb == 0 && vgb == 0)) {
                                     println("CHAIN_FAIL weight deq kda " + n.to_string())
                                     return 15
                                 }
-                                in_ln<Vec<Float>> = bulk_dtoh(d_ln, sv_H)
-                                post_ln3<Vec<Float>> = bulk_dtoh(d_ln2, sv_H)
-                                convq<Vec<Float>> = bulk_dtoh(d_cq, sv_HEADS * sv_KD * sv_CONV_K)
-                                convk<Vec<Float>> = bulk_dtoh(d_ck, sv_HEADS * sv_KD * sv_CONV_K)
-                                convv<Vec<Float>> = bulk_dtoh(d_cv, sv_HEADS * sv_KD * sv_CONV_K)
-                                free_dev(d_cq)
-                                free_dev(d_ck)
-                                free_dev(d_cv)
-
-                                g_lg_9 = res_get_host(borrow(hch), borrow(hst), n * 48 + 9, lg, 9)
-                                d_onorm = deq_bf16(fbf, g_lg_9, sv_KD, 0)
-                                if (d_onorm == 0) { return 16 }
-                                onorm<Vec<Float>> = bulk_dtoh(d_onorm, sv_KD)
-                                free_dev(d_onorm)
+                                # the per-layer vectors come out of the flat cache: host copies only, no
+                                # device call per token (the callees take Vec<Float> by value and copy
+                                # anyway, so this adds no copy the old path did not already pay).
+                                in_ln<Vec<Float>> = Vec()
+                                i = 0
+                                while (i < sv_H) { in_ln.push(sv_hcLn.get(kslot * sv_H + i)); i = i + 1 }
+                                post_ln3<Vec<Float>> = Vec()
+                                i = 0
+                                while (i < sv_H) { post_ln3.push(sv_hcLn3.get(kslot * sv_H + i)); i = i + 1 }
+                                convq<Vec<Float>> = Vec()
+                                i = 0
+                                while (i < sv_HEADS * sv_KD * sv_CONV_K) {
+                                    convq.push(sv_hcCq.get(kslot * (sv_HEADS * sv_KD * sv_CONV_K) + i))
+                                    i = i + 1
+                                }
+                                convk<Vec<Float>> = Vec()
+                                i = 0
+                                while (i < sv_HEADS * sv_KD * sv_CONV_K) {
+                                    convk.push(sv_hcCk.get(kslot * (sv_HEADS * sv_KD * sv_CONV_K) + i))
+                                    i = i + 1
+                                }
+                                convv<Vec<Float>> = Vec()
+                                i = 0
+                                while (i < sv_HEADS * sv_KD * sv_CONV_K) {
+                                    convv.push(sv_hcCv.get(kslot * (sv_HEADS * sv_KD * sv_CONV_K) + i))
+                                    i = i + 1
+                                }
+                                onorm<Vec<Float>> = Vec()
+                                i = 0
+                                while (i < sv_KD) { onorm.push(sv_hcOn.get(kslot * sv_KD + i)); i = i + 1 }
 
                                 g_lg_10 = res_get_host(borrow(hch), borrow(hst), n * 48 + 10, lg, 10)
                                 println("SEC stageS " + (now_ms() - secT).to_string())
@@ -2164,10 +2318,53 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     bet.set(i, sigmoid(bet.get(i)))
                                     i = i + 1
                                 }
-                                fa<Vec<Float>> = mm_host(h_a, sv_R, sv_H, d_fa, 128, fgemm)
-                                fraw<Vec<Float>> = mm_host(fa, sv_R, 128, d_fb, sv_HEADS * sv_KD, fgemm)
-                                ga<Vec<Float>> = mm_host(h_a, sv_R, sv_H, d_ga, 128, fgemm)
-                                zraw<Vec<Float>> = mm_host(ga, sv_R, 128, d_gb, sv_HEADS * sv_KD, fgemm)
+                                fa<Vec<Float>> = Vec()
+                                if (vfa != 0) { fa = mm_bf16(h_a, sv_R, sv_H, vfa, 128, fcast32, fbpp, fgr) }
+                                if (fa.len() == 0) { fa = mm_host(h_a, sv_R, sv_H, d_fa, 128, fgemm) }
+                                fraw<Vec<Float>> = Vec()
+                                if (vfb != 0) { fraw = mm_bf16(fa, sv_R, 128, vfb, sv_HEADS * sv_KD, fcast32, fbpp, fgr) }
+                                if (fraw.len() == 0) { fraw = mm_host(fa, sv_R, 128, d_fb, sv_HEADS * sv_KD, fgemm) }
+                                ga<Vec<Float>> = Vec()
+                                if (vga != 0) { ga = mm_bf16(h_a, sv_R, sv_H, vga, 128, fcast32, fbpp, fgr) }
+                                if (ga.len() == 0) { ga = mm_host(h_a, sv_R, sv_H, d_ga, 128, fgemm) }
+                                zraw<Vec<Float>> = Vec()
+                                if (vgb != 0) { zraw = mm_bf16(ga, sv_R, 128, vgb, sv_HEADS * sv_KD, fcast32, fbpp, fgr) }
+                                if (zraw.len() == 0) { zraw = mm_host(ga, sv_R, 128, d_gb, sv_HEADS * sv_KD, fgemm) }
+                                # ref vs A vs B (the deq-bf16 trap): in check mode the f64 reference is
+                                # computed from the same h_a and the bf16 result is what the step uses.
+                                if (bfChk == 1 && vfa != 0) {
+                                    rfa<Vec<Float>> = mm_host(h_a, sv_R, sv_H, d_fa, 128, fgemm)
+                                    rfr<Vec<Float>> = mm_host(rfa, sv_R, 128, d_fb, sv_HEADS * sv_KD, fgemm)
+                                    rga<Vec<Float>> = mm_host(h_a, sv_R, sv_H, d_ga, 128, fgemm)
+                                    rzr<Vec<Float>> = mm_host(rga, sv_R, 128, d_gb, sv_HEADS * sv_KD, fgemm)
+                                    var<Float> mxfa = 0.0
+                                    var<Float> mxfr = 0.0
+                                    var<Float> mxga = 0.0
+                                    var<Float> mxzr = 0.0
+                                    var<Int> ck = 0
+                                    while (ck < rfa.len()) {
+                                        dv1<Float> = fa.get(ck) - rfa.get(ck)
+                                        if (dv1 < 0.0) { dv1 = 0.0 - dv1 }
+                                        if (dv1 > mxfa) { mxfa = dv1 }
+                                        dv1 = ga.get(ck) - rga.get(ck)
+                                        if (dv1 < 0.0) { dv1 = 0.0 - dv1 }
+                                        if (dv1 > mxga) { mxga = dv1 }
+                                        ck = ck + 1
+                                    }
+                                    ck = 0
+                                    while (ck < rfr.len()) {
+                                        dv1<Float> = fraw.get(ck) - rfr.get(ck)
+                                        if (dv1 < 0.0) { dv1 = 0.0 - dv1 }
+                                        if (dv1 > mxfr) { mxfr = dv1 }
+                                        dv1 = zraw.get(ck) - rzr.get(ck)
+                                        if (dv1 < 0.0) { dv1 = 0.0 - dv1 }
+                                        if (dv1 > mxzr) { mxzr = dv1 }
+                                        ck = ck + 1
+                                    }
+                                    println("BF16_CHECK n=" + n.to_string() + " fa=" + mxfa.to_string_precise() +
+                                            " fb=" + mxfr.to_string_precise() + " ga=" + mxga.to_string_precise() +
+                                            " gb=" + mxzr.to_string_precise())
+                                }
 
                                 gdec<Vec<Float>> = log_decay(borrow(fraw), dt, alog)
 

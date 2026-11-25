@@ -9523,3 +9523,135 @@ THE ONE-PARAGRAPH VERSION: residency works, bf16 attention works and is on by de
 4e-14 and 1.85x faster than its baseline, and what remains is three known terms (attention call overhead, host
 Vec math, the expert gather kernel) plus a memory budget that only attention quantisation can relieve. The next
 change is small, well-specified, and gated on a segment rather than the step.
+
+=== ROUND 243: THE stageS RESIDUAL IS GONE -- FLAT HOST CACHES + "READ ONLY WHAT YOU DEQ" (8009 -> 963 ms) ===
+IMPLEMENTED the round-242 design, and the design was HALF the fix: what moved stageS was not caching the
+six small vectors but moving the READS behind the resident-weight test.
+  * Flat host caches (main-local, one Vec per tensor class across the 34 KDA slots, indexed by
+    kslot*stride; NEVER Vec<Vec<Float>>): sv_hcLn / sv_hcLn3 (H each), sv_hcCq/Ck/Cv (HEADS*KD*CONV_K
+    each), sv_hcOn (KD), + sv_hcOK ready flags. Sized ONCE at setup (the dcache lesson: an unsized Vec
+    reads as a MISS forever), filled on a slot's first use, read by offset after. 29 MB total.
+    This also fixed a leak: d_ln/d_ln2 were deq'd per layer per token and NEVER freed (64 KB/layer).
+  * f_a/g_a/f_b/g_b now use bf16_dev + mm_bf16 (bfOn), deq+mm_host as the budget-exhausted fallback.
+  * THE MEASURED FIX: g_lg_N = res_get_host(...) used to run BEFORE the `if (vN == 0) deq` test. With
+    P6_HCACHE_GB=0 that call is a DISK READ of the tensor, so q/k/v/o (268 MB/layer) were read from
+    disk on EVERY token even though they were already resident bf16 on the device. Moving each
+    res_get_host INSIDE its fallback branch is what took stageS from 8009 to 963 ms.
+  * VYBFORGE_BF16_CHECK=1: ref-vs-A-vs-B for the four new bf16 GEMM inputs (the deq trap's discipline:
+    print the reference beside the new path); prints the f64 reference's max-abs delta per layer.
+    Verification mode only.
+  * native/host/logits_diff.vyb: the A/B logits comparator, in Vyb (TOL, per-row rel, argmax, PASS/FAIL).
+  * scripts/tp_rank.sh: the `#` comment block was LIVE INSIDE the backslash-continued `env` list again
+    (see the trap in the previous START HERE) -- `env` ran with no command, printed the environment,
+    and every assignment after the comment was dropped, so VYBFORGE_SKIP_MTP never reached the engine
+    and startup died in the MTP deq rc=700 path. All launch-env comments moved ABOVE the command;
+    VYBFORGE_BF16_CHECK added to the list and to the TP_RANK_ENV echo. Verified with bash -x and a
+    stub-$BIN run that prints what the engine actually sees.
+MEASURED (45 layers, 2 steps, P6_BF16_ATTN=1, P6_BFCACHE_GB=12, everything else at its default):
+    single  step 35.9 s -> 30.1 s          stageS 8009 -> 963 ms  (33 layers counted; mean 29 ms/layer)
+    pair    step 43.1 s -> 27.0 s          stageS 8530 -> 963 ms   (1.60x on this round, 2.9x on the
+                                           77-82 s baseline); pair is now FASTER than single
+    honest tok/s on the pair 0.023 -> 0.037
+    GATE pair vs single: chain worst 1.61e-13 (was 4.43e-14; same order, reduction noise), logits
+    bit-identical, rank0 == rank1 exactly. TP_PAIR_GATE PASS. artifacts/tp2/m3c_hcache45
+    CORRECTNESS OF THE bf16 SWITCH: BF16_CHECK max |A - f64 ref| over 5 layers = fa 5.7e-07,
+    fb 4.8e-07, ga 2.1e-06, gb 1.2e-06 on the raw GEMM outputs; chain aggregates move ~5e-6 relative,
+    10x smaller than the bf16-attention change that was accepted. artifacts/tp2/m3s_hcache_chk
+    NLAY=6 smoke: pair gate PASS, logits + all 12 aggregates bit-identical, step 2036/2024 ms
+    (unchanged) -- at 6 layers there was nothing to win (weights fit the page cache).
+WHAT IS LEFT IN stageS (29 ms/layer, ~1 s/step): d_fnA (one deq of 24*HC*H per layer per token, 786 KB
+  read + 3.1 MB DtoH) and d_b (H*HEADS), plus the dt/alog host slices and the six materialisation copies.
+  d_fnA cannot use mm_bf16 at the current mb16_setup(8192, 8*8192): K = HC*H = 16384 > capK. Either raise
+  capK to 16384 (gbA64/gbA grow by 128 KB/64 KB -- trivial) and use N=24, or cache its f64 device pointer
+  per layer (34 x 3.1 MB = 107 MB device, which may not fit: VRAM is already ~88 GB of 88 allocatable).
+  Do NOT cache it into device memory without checking the allocator first; the deq path returns 0 and the
+  call site has no fallback (CHAIN_FAIL weight deq kda).
+TRAPS PAID FOR THIS ROUND:
+  * `git diff` on a 2691-line file after a scripted edit: an index-splicing edit silently deleted 700
+    lines. The recovery that worked was scp'ing the md5-identical copy that had just been staged to
+    lefty (the runs leave the last-good source on both Sparks). Prefer several small patches.
+  * The `#`-inside-`env`-continuation trap is not historical: it was present in the tree at HEAD and it
+    killed the first run of this round. grep for `^ *#` between `env \` and the binary line after ANY
+    edit to a launch script.
+  * The 6-layer configuration is BLIND to the stageS fix (page cache hides the reads) AND its LOGITS
+    lines are identical across bf16 on/off while the chain digests differ at 5e-6 -- the 6-layer LOGITS
+    print is not a fine instrument. Use the chain digests for numerics and 45 layers for stageS.
+
+=== START HERE — NEW CONTEXT (state after round 243) ===
+################################################################################
+READ THIS BLOCK FIRST; it supersedes every earlier "START HERE" and everything after them.
+GOAL (Rick, standing): full VRAM residency AND better-than-vLLM performance on the dual Sparks, which are
+ONE TP=2 UNIT. vLLM does ~45 tok/s for this model on this pair. The bar's definition is still OPEN (D1).
+WHERE WE ACTUALLY ARE, measured, gated, with artifacts:
+    pair, 45 layers, 2 steps : 27.0 s/token  (was 43.1 s in round 242, 77-82 s before it)
+                               chain gate vs single 1.61e-13, logits bit-identical, rank0 == rank1
+                               artifacts/tp2/m3c_hcache45
+    single node, 45 layers   : 30.1 s/token (stageS 963 ms, was 8009)
+    single node, 6 layers    : step 2036 ms (unchanged; 6 layers is blind to I/O fixes)
+    honest tok/s on the pair : 0.037 (the bar is still ~1200x away, in FOUR measured terms)
+WHAT LANDED IN ROUND 243 (do not redo): the stageS flat host caches (sv_hcLn/Ln3/Cq/Ck/Cv/On, 29 MB,
+  filled once per slot, main-local, never nested), f_a/g_a/f_b/g_b on bf16_dev + mm_bf16, every
+  res_get_host moved INSIDE its deq fallback branch, VYBFORGE_BF16_CHECK, native/host/logits_diff.vyb,
+  and the tp_rank.sh env-continuation fix (again).
+NEXT STEP, IN ORDER (each with the gate that decides it):
+  1. parseA -- 8.8 s of the step, the HC glue and attention math on f64 host Vecs. This needs the
+     device-resident decode graph, not more caching. Gate: the parseA window per layer, with the pair
+     chain still at ~1e-13.
+  2. lm_head -- 941 ms/token reading 1.27 GB FROM THE FILE in 19 chunks of 8192 rows every token
+     (glm_serve.vyb:2391-2432 before this round's line shifts; grep "crows = 8192"). Upload once with
+     res_upload, then each chunk is pointer arithmetic into the resident buffer; mm_bf16 already fits
+     cn=8192. 50-90x on that term.
+  3. The MoE expert segment -- 18.2 s (405 ms/layer), the GATHER KERNEL at 52x off bandwidth.
+     Residency fixed the I/O, not the kernel. The repack design is still OPEN (w16 expansion is 702 GB
+     and impossible; a sequential reorder of the same 4 bits is the candidate).
+  4. The last 29 ms/layer of stageS (d_fnA, d_b) -- cheapest, smallest; see the note above about capK
+     and about NOT taking 107 MB of device memory without checking the allocator.
+  Only after 1-3: re-measure the pair at 45 layers against the 27.0 s in this block.
+SETTLED, DO NOT RE-LITIGATE: the tab cache and local-disk weights; the transports (ssh by Tailscale name,
+  data on the 192.168.192.x rail); strided expert ownership; the slab + DtoD-copy mechanism; the fused-gate
+  and digest knobs costing ~1 s; the world=1 anchor path; P6_FPROJ_NOSYNC stays 0 (unsafe at world>1 and
+  its 1.46x was an outlier); P6_ECACHE_GB stays 0 for the pair (it corrupted whole layers and was slower);
+  bf16-resident attention AND the four small KDA GEMM inputs agree with the f64 path to <=2.1e-06.
+TRAPS PAID FOR WITH RUNS (each cost a session hour or more):
+  * A `#` comment INSIDE a backslash-continued `env A=1 \` list TERMINATES the command. It was live in
+    scripts/tp_rank.sh at HEAD and killed a run this round. Always `bash -x` a launch script after
+    editing its env block, and read TP_RANK_ENV (which now echoes bfchk) in the log.
+  * PAIR AND SINGLE REFERENCES MUST RUN WITH THE SAME KNOBS, especially P6_BF16_ATTN and P6_BFCACHE_GB:
+    tp_pair.sh defaults them to 0/0 while tp_rank.sh defaults to 1/12, so pass them EXPLICITLY on both
+    modes or the gate measures configuration drift as a numerical failure.
+  * res_get_host with P6_HCACHE_GB=0 is a DISK READ of the whole tensor. Never call it for a weight you
+    are not going to deq -- that single ordering cost 7 s of every 45-layer step.
+  * deq_bf16's LAST ARGUMENT IS THE ROW WIDTH (z=K), not a flag. A probe that passes z=0 makes the
+    REFERENCE path wrong and looks like the new path failing. Print ref vs A vs B.
+  * A hot-path guard must be a mutable-flag compare, not env_get (which allocates and compares a String).
+  * NLAY=6 timings split bimodally (2.05 s vs 3.0 s) from PAGE CACHE on the per-token weights, and they
+    are blind to I/O fixes; NLAY=6 LOGITS lines are too coarse to gate a numeric change (identical across
+    bf16 on/off while the chain digests differ at 5e-6). Gate numerics on the chain digests, timings at 45.
+  * A single-node 45-layer step is I/O-bound and is not a kernel yardstick.
+  * `tp_pair.sh` prints "Killed" for its own PID teardown -- not a failure; check CHAIN_OK in the logs.
+  * A scripted index-splicing edit on a 2691-line source silently deleted 700 lines; recover by scp'ing
+    the staged copy from lefty (/srv/models/vybforge/native/host/), which is what the last run executed.
+OPEN DECISIONS FOR RICK (they change the PASS LINE, not the next task):
+  D1 Is 45 tok/s SINGLE-STREAM the criterion? The ledger says a TP=2 token costs ~10.9 GB/rank and the
+     floor is 235-240 GB/s (46 ms -> 21.7 tok/s), so single-stream 45 needs traffic cut to ~5.2 GB/rank:
+     4-bit attention (6.18 -> 1.55) plus 4-bit shared expert. If yes, that work is critical path from now.
+  D2 Requantising the 12.36 GB bf16 attention set to 4 bits -- authorised? Needed for both speed and the
+     memory budget (87.8 GB/rank of weights against 88 allocatable leaves no room for KV).
+  D3 Fixing the Vyb String-lifetime bug that forces P1b's per-token re-read (~1 s/token), or keep working
+     around it. A proper fix means ~/Projects/Vyb is in scope.
+MACHINE STATE (re-check; the LAN/DHCP moves, the Tailscale names do not):
+  lefty  gx10-037e  ROCE 192.168.192.1  model /srv/models/glm53-checkpoint (164 GB, local), engine
+         /srv/models/vybforge, binary ~/Projects/Vyb/build2/vyb (Vyb 0.7.7), S0cache warm
+  righty gx10-12c9  ROCE 192.168.192.2  same model dir + staged engine, binary /srv/models/vybforge/vyb
+  Both: 121 GB RAM, ~4 GB used at rest, page cache holds 30-60 GB of the checkpoint. 48 SMs/node.
+  Ports: HTTP rank0 18660 / rank1 18661; TP rendezvous 18460.
+  Compile-check WITHOUT a GPU box: ~/Projects/Vyb/build-new/vyb --semantic-only (build/ and
+  build-release/ predate to_string_precise and cannot compile this tree).
+  Stage from this repo with `scripts/tp_pair.sh single|pair|gate [NLAY] [NSTEPS] [STAMP]`; artifacts land
+  in artifacts/tp2/<STAMP>/{rank0,rank1,single}.log + _logits.txt + _chain.txt. Run single and pair with
+  the SAME STAMP (the gate reads single_logits.txt from the pair's directory).
+THE ONE-PARAGRAPH VERSION: residency works, bf16 attention works, the stageS call-overhead residual is
+gone (the fix was moving the reads behind the resident test, not the caching itself), the pair is correct
+at 1.6e-13 and now runs a 45-layer token in 27.0 s -- 2.9x the 77-82 s baseline and faster than the single
+node. What remains is parseA (8.8 s of host f64 math), lm_head (941 ms of per-token file reads), the MoE
+expert gather (18.2 s at 52x off bandwidth) and a memory budget only attention quantisation can relieve.

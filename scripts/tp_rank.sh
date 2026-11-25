@@ -62,8 +62,23 @@ rm -f "$CHAIN"
 #   VYBFORGE_SKIP_MTP must be 1 or startup dies in the known MTP stage rc=700 path.
 #   VYBFORGE_VRAM_GB > 0 keeps this rank's owned expert trellises in a device slab.
 #   The effective values are echoed below so a future truncation of this list is visible.
-echo "TP_RANK_ENV rank=$RANK world=$WORLD nlay=$NLAY skip_mtp=${SKIP_MTP:-1} vram_gb=${VYBFORGE_VRAM_GB:-0} fused_gate=${P6_FUSED_GATE:-0} nosync=${P6_FPROJ_NOSYNC:-0} bf16=${P6_BF16_ATTN:-1} bfgb=${P6_BFCACHE_GB:-12} ep_contig=${EP_CONTIG:-0} ecache_gb=${P6_ECACHE_GB:-0} nccl_if=${NCCL_SOCKET_IFNAME:-unset}"
+echo "TP_RANK_ENV rank=$RANK world=$WORLD nlay=$NLAY skip_mtp=${SKIP_MTP:-1} vram_gb=${VYBFORGE_VRAM_GB:-0} fused_gate=${P6_FUSED_GATE:-0} nosync=${P6_FPROJ_NOSYNC:-0} bf16=${P6_BF16_ATTN:-1} bfgb=${P6_BFCACHE_GB:-12} ep_contig=${EP_CONTIG:-0} ecache_gb=${P6_ECACHE_GB:-0} nccl_if=${NCCL_SOCKET_IFNAME:-unset} bfchk=${VYBFORGE_BF16_CHECK:-0}"
 
+# EVERY comment about the launch env lives HERE, above the command, and NOTHING comments the
+# continuation below. A `#` word inside the backslash-continued `env A=1 \` list terminates the
+# command: `env` then runs with only the assignments above it (printing the bare environment) and
+# every assignment after the comment becomes part of the NEXT command word-list. That is how
+# VYBFORGE_SKIP_MTP / VYBFORGE_VRAM_GB / P6_FUSED_GATE / both NCCL pins were silently dropped, and
+# it is live again in this file's history -- verify with `bash -x scripts/tp_rank.sh` after ANY edit.
+#
+#   P6_BF16_ATTN: BF16-RESIDENT ATTENTION IS DEFAULT ON. Validated at both shapes, gated both times:
+#     single NLAY=6  worst 4.26e-05, step 2973 -> 2028 ms
+#     pair   NLAY=6  worst 4.26e-05, rank0 == rank1, step 2985 -> 2029 ms
+#     pair   NLAY=45 worst 4.43e-14 vs single (90/90 rows within 1e-6), step 43.1 s vs a 77-82 s
+#   The budget sizes the resident q/k/v/o set + the four small KDA GEMM inputs: 34 KDA layers x
+#   4 projections x 64 MB = 8.7 GB plus ~0.2 GB, so 12 GB covers every KDA layer with headroom.
+#   Set P6_BF16_ATTN=0 to get the f64 dequant path back.
+#   VYBFORGE_BF16_CHECK=1 is the ref-vs-A-vs-B mode for f_a/g_a/f_b/g_b (verification only).
 env \
   VYB_STDLIB="$STD" \
   VYBFORGE_GX_DIR="$GX" \
@@ -83,14 +98,9 @@ env \
   P6_ECACHE_GB="${P6_ECACHE_GB:-0}" \
   P6_FUSED_GATE="${P6_FUSED_GATE:-0}" \
   P6_FPROJ_NOSYNC="${P6_FPROJ_NOSYNC:-0}" \
-  # BF16-RESIDENT ATTENTION IS NOW DEFAULT ON. Validated at both shapes, gated both times:
-  #   single NLAY=6  worst 4.26e-05, step 2973 -> 2028 ms
-  #   pair   NLAY=6  worst 4.26e-05, rank0 == rank1, step 2985 -> 2029 ms
-  #   pair   NLAY=45 worst 4.43e-14 vs single (90/90 rows within 1e-6), step 43.1 s vs a 77-82 s baseline
-  # The budget sizes the resident q/k/v/o set: 34 KDA layers x 4 projections x 64 MB = 8.7 GB, so 12 GB
-  # covers every KDA layer with headroom. Set P6_BF16_ATTN=0 to get the f64 dequant path back.
   P6_BF16_ATTN="${P6_BF16_ATTN:-1}" \
   P6_BFCACHE_GB="${P6_BFCACHE_GB:-12}" \
+  VYBFORGE_BF16_CHECK="${VYBFORGE_BF16_CHECK:-0}" \
   VYBFORGE_VRAM_GB="${VYBFORGE_VRAM_GB:-0}" \
   P6_HCACHE_GB="${P6_HCACHE_GB:-0}" \
   NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 \

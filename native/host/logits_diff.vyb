@@ -1,0 +1,135 @@
+# logits_diff.vyb -- A/B compare two P6_LOGITS dumps (the engine's `LOGITS tok=..` lines).
+#
+# The gate that decides a NUMERICAL change (mm_host -> mm_bf16, a new cache path, a requantisation)
+# is not "it still runs": it is pair-vs-single AND new-vs-previous-on-the-same-configuration.
+# scripts/tp_gate.py answers the first; this answers the second, in Vyb (the repo rule: diagnostics
+# are Vyb too; Python is only the gold oracle).
+#
+# Run:
+#   VYB_STDLIB=$VYBDIR/stdlib $VYB --module-path native/json --module-path native/glm53 \
+#     native/host/logits_diff.vyb
+# with  A_LOGITS=<file>  B_LOGITS=<file>  [TOL=1e-6]  [LABEL_A=a LABEL_B=b]
+# Exit 0 = every row within TOL and no argmax mismatch, 1 = drift, 2/3 = usage/IO.
+import io::{open_read, read_all, close}
+import env::{env_get}
+
+envd(n<String>, d<String>)<String> -> {
+    return env_get(n) else d
+}
+
+# pull one field's text out of a LOGITS line: field -> substring up to the next space
+getf(line<String>, key<String>)<String> -> {
+    p<Int> = line.index_of(key)
+    if (p < 0) { return "" }
+    rest<String> = line.substring(p + key.len(), line.len())
+    k<Int> = rest.index_of(" ")
+    if (k < 0) { return rest }
+    return rest.substring(0, k)
+}
+
+main()<Int> -> {
+    pa<String> = envd("A_LOGITS", "")
+    pb<String> = envd("B_LOGITS", "")
+    if (pa.len() == 0 || pb.len() == 0) {
+        println("LOGITS_DIFF usage: A_LOGITS=<file> B_LOGITS=<file> [TOL=1e-6]")
+        return 2
+    }
+    tolS<String> = envd("TOL", "1e-6")
+    tol<Float> = tolS.to_float()
+    la<String> = envd("LABEL_A", "A")
+    lb<String> = envd("LABEL_B", "B")
+
+    ta<String> = ""
+    match (open_read(pa)) {
+        f -> { match (read_all(f)) { s -> { ta = s } ? -> { return 3 } } close(f) }
+        ? -> { println("LOGITS_DIFF cannot open " + pa); return 3 }
+    }
+    tb<String> = ""
+    match (open_read(pb)) {
+        f -> { match (read_all(f)) { s -> { tb = s } ? -> { return 3 } } close(f) }
+        ? -> { println("LOGITS_DIFF cannot open " + pb); return 3 }
+    }
+
+    aTok<Vec<Int>> = Vec()
+    aT1<Vec<Float>> = Vec()
+    aT2<Vec<Float>> = Vec()
+    bTok<Vec<Int>> = Vec()
+    bT1<Vec<Float>> = Vec()
+    bT2<Vec<Float>> = Vec()
+
+    # A pass: walk the string line by line (no line splitter in the stdlib), collect the LOGITS rows.
+    pos<Int> = 0
+    while (pos < ta.len()) {
+        rest<String> = ta.substring(pos, ta.len())
+        k<Int> = rest.index_of("\n")
+        var<String> line = ""
+        if (k < 0) { line = rest; pos = ta.len() } else { line = rest.substring(0, k); pos = pos + k + 1 }
+        if (line.starts_with("LOGITS tok=")) {
+            aTok.push(getf(line, "tok=").to_int())
+            aT1.push(getf(line, "top1=").to_float())
+            aT2.push(getf(line, "top2=").to_float())
+        }
+    }
+    pos = 0
+    while (pos < tb.len()) {
+        rest<String> = tb.substring(pos, tb.len())
+        k<Int> = rest.index_of("\n")
+        var<String> line = ""
+        if (k < 0) { line = rest; pos = tb.len() } else { line = rest.substring(0, k); pos = pos + k + 1 }
+        if (line.starts_with("LOGITS tok=")) {
+            bTok.push(getf(line, "tok=").to_int())
+            bT1.push(getf(line, "top1=").to_float())
+            bT2.push(getf(line, "top2=").to_float())
+        }
+    }
+
+    if (aTok.len() != bTok.len() || aTok.len() == 0) {
+        println("LOGITS_DIFF rowcount " + la + "=" + aTok.len().to_string() + " " + lb + "=" + bTok.len().to_string())
+        return 1
+    }
+
+    var<Int> ammis = 0
+    var<Float> mxrel1 = 0.0
+    var<Float> mxabs1 = 0.0
+    var<Float> mxrel2 = 0.0
+    var<Float> mxabs2 = 0.0
+    var<Int> fails = 0
+    var<Int> i = 0
+    while (i < aTok.len()) {
+        d1<Float> = aT1.get(i) - bT1.get(i)
+        if (d1 < 0.0) { d1 = 0.0 - d1 }
+        d2<Float> = aT2.get(i) - bT2.get(i)
+        if (d2 < 0.0) { d2 = 0.0 - d2 }
+        r1<Float> = 0.0
+        den<Float> = aT1.get(i)
+        if (den < 0.0) { den = 0.0 - den }
+        if (den > 1e-12) { r1 = d1 / den }
+        var<Int> bad = 0
+        if (r1 > tol) { bad = 1 }
+        if (d1 > mxabs1) { mxabs1 = d1 }
+        if (d2 > mxabs2) { mxabs2 = d2 }
+        if (r1 > mxrel1) { mxrel1 = r1 }
+        if (aT1.get(i) != 0.0) {
+            var<Float> dd = bT1.get(i)
+            if (dd < 0.0) { dd = 0.0 - dd }
+            if (dd > 1e-12) {
+                var<Float> rr = d1 / dd
+                if (rr > mxrel2) { mxrel2 = rr }
+            }
+        }
+        var<String> mark = "ok"
+        if (bad == 1) { mark = "OVER" }
+        println("TOK " + aTok.get(i).to_string() + " " + la + "=" + aT1.get(i).to_string_precise() +
+                " " + lb + "=" + bT1.get(i).to_string_precise() +
+                " abs=" + d1.to_string_precise() + " rel=" + r1.to_string_precise() + " " + mark)
+        if (bad == 1) { fails = fails + 1 }
+        i = i + 1
+    }
+    println("LOGITS_DIFF rows=" + aTok.len().to_string() + " over_tol=" + fails.to_string() +
+            " max_rel=" + mxrel1.to_string_precise() + " max_rel_rev=" + mxrel2.to_string_precise() +
+            " max_abs_top1=" + mxabs1.to_string_precise() + " max_abs_top2=" + mxabs2.to_string_precise() +
+            " tol=" + tol.to_string_precise())
+    if (fails == 0) { println("LOGITS_DIFF PASS"); return 0 }
+    println("LOGITS_DIFF FAIL")
+    return 1
+}
