@@ -9293,3 +9293,27 @@ P6_BF16_ATTN=0, P6_FPROJ_NOSYNC=0 -- i.e. exactly the configuration that gated a
 for the harness fixes. If that is bit-identical to single, the bf16 attention path is implicated; if it also
 shows ~1e-2, then something in the harness or the slab path (not the bf16 work) is the cause and the model
 code is exonerated.
+--- ROUND 240 continued: THE PAIR FAILURE IS NOT MY BF16 WORK, AND MY COMPARISON HAD A CONFOUND ---
+Control (pair, NLAY=6, VRAM_GB=24, BF16_ATTN=0, NOSYNC=0 -> artifacts/tp2/m2c_pair6_nobf16):
+    worst 1.00e+00 at l5s1, 9/12 rows within 1e-6, rank0 == rank1 exactly (8d6ee77b...)
+So the failure REPRODUCES WITH BF16 OFF. The bf16 attention path is exonerated for it; the same corruption is
+there in the configuration that round 233 gated at 5.07e-14.
+THE BAD ROWS ARE EXACTLY ZERO, not noisy:
+    l4s0  single n=16384 sum=-2622445710378 ...   pair n=16384 sum=0 abs=0 sq=0 max=0
+    l5s0  single ... sum=-2447755978326           pair all zero
+    l5s1  single ... sum=4986002611846            pair all zero
+    l4s1  identical in both
+A buffer of the right length whose every aggregate is 0.0 is an EMPTY/WRITTEN-LATE buffer, not a wrong
+computation. Two facts point the same way: the prefill LOGITS match exactly (0 argmax mismatches), and the
+zeroed rows are scattered (l4s0, l5s0, l5s1) rather than starting at a layer and staying broken.
+MY COMPARISON HAD A CONFOUND, and this is the real finding so far: tp_pair.sh sets
+    P6_ECACHE_GB=0 for world=1 and P6_ECACHE_GB=82 (HOST-RAM expert cache) for world>1.
+Every pair-vs-single gate in this round therefore compared two DIFFERENT expert-cache paths: the single
+reference reads experts from disk/slab, the pair additionally goes through an 82 GB host-RAM cache that the
+single run never exercises. Any bug in res_get_host's budget accounting would show up only on the pair side
+and would look exactly like this -- a subset of layers whose MoE contribution never lands.
+Next run: pair at NLAY=6 with ECACHE_GB=0, everything else identical to the control. If that is bit-identical
+to single, the host-RAM expert cache is the culprit and this whole round's pair failures were a pre-existing
+harness-default bug, not a regression from the bf16 work; if it still fails, the slab+pair path is next.
+NOTE FOR EVERY FUTURE GATE: the pair and the single reference must be run with the SAME ECACHE_GB, or the
+comparison is measuring a configuration difference rather than a correctness question.
