@@ -8782,3 +8782,28 @@ TODO (next session, in order):
   3. The real target: 45 layers with VYBFORGE_VRAM_GB=80 per rank (each rank owns 144 experts ~82 GB packed).
      Expect the slab to fill to the budget and the decode expert path to stop touching disk; measure with the
      existing SEC_MOE2 experts= segment before/after, and gate on the same 1e-9 chain tolerance.
+--- ROUND 234 FINAL: RESIDENCY AT 45 LAYERS / 45 GB IS WRONG AND SLOWER ---
+vram45 (single 45 layers streaming, then pair with VYBFORGE_VRAM_GB=45):
+  gate FAIL: worst aggregate deviation 1.00e+00 at l9s1 (8/90 rows bit-identical) on both ranks equally
+  prefill : single 55.0 s | rank0 79.1 s | rank1 112.9 s   (prefill has no VRAM path -- unchanged by design)
+  decode  : single 30.0 / 36.0 s | rank0 65.0 / 85.0 s | rank1 66.0 / 85.0 s   <- SLOWER than streaming
+  experts : single 146 ms/layer | rank0 178 | rank1 213   <- also worse, not better
+So the resident path that was bit-exact at NLAY=6 / 5 GB is neither correct nor faster once the slab is large.
+Two independent problems, both real:
+  1. CORRECTNESS: full divergence (1.00e+00) from layer 9 onward. It is not a rounding question -- the numbers
+     are wrong. The NLAY=6 success means the upload/pointer mechanism works at small sizes, so the size-
+     dependent faults are the candidates: the 45 GB cuMemAlloc, a table index that is correct only while
+     nlay*NE*3 is small, or memory pressure breaking a later allocation (see the 8 GB case, same signature).
+  2. SPEED: it is SLOWER, which is the more damning result. If it were simply reading from the slab it could
+     not be slower than reading from disk unless the slab contents force a slow path (e.g. the kernel is
+     re-reading operands) or the machine is under memory pressure throughout.
+CONCLUSION: VRAM residency is NOT working at scale and must stay behind VYBFORGE_VRAM_GB=0 (its default). Do
+not quote the NLAY=6 pass as evidence it is close -- it is a small-case result that does not survive.
+NEXT SESSION, in order:
+  1. Make every dev_alloc failure loud (print + abort). A failed allocation that continues silently is the
+     prime suspect for both the 8 GB and the 45-layer failures, and it costs a one-line change to rule out.
+  2. Verify the slab contents at scale: read back one resident trellis at layer 9 and compare to gx_read
+     (round 216's byte-exact method). If the bytes differ, the upload path breaks with size/offsets; if they
+     match, mvn_run is not consuming an externally-owned trellis correctly and the fix is in the kernel call.
+  3. Only after both: re-measure. The expected win is the experts= segment dropping to memory bandwidth --
+     anything that instead makes it slower means the residency is fighting the engine, not helping it.
