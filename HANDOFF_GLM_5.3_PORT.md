@@ -9025,3 +9025,35 @@ CAUTION before defaulting it on: glm_serve.vyb:1050-1054 documents that an async
 per-token sync produced a STICKY CUDA_ERROR_ILLEGAL_ADDRESS rc=700 race. The per-token sync is still
 there; this change only removes intra-projection syncs, and NLAY=6 is not the whole model. Keep
 P6_FPROJ_NOSYNC default 0 until the 45-layer gate and the pair both pass with it on.
+=== ROUND 238: M1 PRE-FLIGHT — bf16-DIRECT ATTENTION IS 27x PER PROJECTION AND AGREES TO 5e-6 ===
+native/host/m1_bf16attn.vyb on a REAL layer-0 KDA q_proj [8192, 4096] BF16 (64 MB), M=1 (decode), lefty:
+    path A, what the engine does per token : deq_bf16(z=K) -> f64 weights -> mm_host f64 GEMM
+                                             20.4 ms per projection  (3.4 GB/s of source bf16)
+    path B, proposed                      : bf16 uploaded once, cast32 activation,
+                                             bfgemm_p(TRANSP=1) KSP=1 + gemm32_r
+                                             0.75 ms per projection  (85 GB/s of source bf16)
+    agreement vs a host dot over the SAME f64 decode: max_abs 3.35e-08, max_rel 5.05e-06, 0/64 over
+    1e-3 relative. B is only 5e-6 from A because it keeps the weights in bf16 -- inside the 2e-4 L3
+    convention by two orders of magnitude.
+SPEEDUP 27x PER PROJECTION, and the mechanism is exactly what M0 predicted: A materialises 268 MB of
+f64 to multiply 4096 numbers, B reads the checkpoint's own bytes.
+TWO TRAPS FOUND WHILE BUILDING THE PROBE (both cost a run, both worth keeping):
+ 1. deq_bf16's LAST ARGUMENT IS THE ROW WIDTH, NOT A FLAG. The production call sites pass z = K
+    (deq_bf16(fbf, raw, H*HEADS*KD, H)), because the kernel writes the TRANSPOSED [K][N] layout that
+    the f64 GEMM reads coalesced. A probe that passes z=0 gets a row-major [N][K] buffer, and mm_host
+    then computes with the wrong stride -- my first run read as "path B is 300x faster and 21x wrong",
+    which was really "path A was fed the wrong layout". The host reference built from the SAME z=0
+    decode matched B to 1e-8, which is how the real culprit was identified: NEVER judge a GEMM change
+    against an untrusted A. Print ref vs A vs B.
+ 2. KSP was irrelevant to the disagreement (identical B0 at KSP=1/2/8), so split-K was never the issue;
+    the probe's M1_KSP knob stays, and KSP=8 gives only 0.75 -> 0.59 ms of the total.
+CAVEAT AND NEXT (both measured, not assumed): 85 GB/s is still 2.8x off the 235 GB/s floor because
+TRANSP=1 reads [N][K] uncoalesced across threads (the kernel's own header says production should
+transpose once at load). Transposing attention weights once into [K][N] bf16 at startup should land near
+0.3 ms/projection. Memory for that: attention is 12.36 GB of bf16, so a transposed resident copy is
++12.36 GB → 6.2 GB/rank at TP=2 (fits beside 87.8 GB of experts only if the slab budget accounts for it;
+shard by heads first, which TP does anyway).
+WHAT THIS MAKES POSSIBLE (ledger arithmetic): attention per token goes from 58 GB of traffic (12.4 read
++ 46 written as f64) to 11.7 GB read, i.e. from ~6.8 s to 50-140 ms at TP=1 depending on coalescing,
+and half that on the pair. That is the single biggest term in the plan and it is now a wiring job on a
+validated primitive, not a kernel research project.

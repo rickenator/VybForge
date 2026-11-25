@@ -1,0 +1,226 @@
+// m1_bf16attn.vyb — M1 pre-flight: is bf16-direct attention worth wiring in?
+//
+// The M0 decomposition says the decode step is dominated by the KDA attention site
+// dequantising q/k/v/o into F64 buffers on EVERY token (glm_serve.vyb:1929-1990): 268 MB
+// of bf16 per layer becomes 1.07 GB of f64, 34 layers, every token -- 9.1 GB read + 36.5 GB
+// written per token at a measured 8.8 GB/s. The claim to test is that the SAME arithmetic
+// can read the checkpoint's bf16 weights in place (bfgemm_p, already validated for
+// addressing/accumulation at 2.4e-11 in round 78) and skip the f64 materialisation.
+//
+// This probe, on ONE real layer-0 KDA q_proj [8192, 4096] bf16:
+//   A (current)  deq_bf16 -> f64 weights -> mm_host (f64 GEMM), timed per rep
+//   B (proposed) bf16 uploaded once, cast32 activation, bfgemm_p KSP=8 + gemm32_r, timed
+// and compares A against B on the first rows. If B agrees within bf16 noise and is much
+// faster, M1's first change is a wiring job on a validated primitive.
+//
+// Env: P6_DIR (checkpoint dir), M1_REPS (default 3).
+import io::{open_read, read_all, close}
+import env::{env_get}
+import tensor::{tensor_init, dev_alloc, dev_free, bulk_htod, bulk_dtoh, sync}
+import gx::{gx_read}
+import glm_engine::{load_fn, gx_resolve_tab, launch_kernel, wr_pdev, deq_bf16, mm_host}
+
+extern "C" {
+    clock_gettime(clk<CInt>, tp<loc<CVoid>>)<CInt>
+    cuMemFree_v2(dptr<Int>)<CInt>
+    cuMemcpyHtoD_v2(dstDevice<Int>, srcHost<loc<CVoid>>, ByteCount<Int>)<CInt>
+}
+
+clock_ns()<Int> -> {
+    ts<Vec<Int>> = Vec()
+    ts.push(0)
+    ts.push(0)
+    freedom {
+        hdr<loc<Int>> = from<loc<Int>>(addr(ts))
+        dp<Int> = at(hdr)
+        if (dp != 0) { clock_gettime(1, from<loc<CVoid>>(dp)) }
+    }
+    return ts.get(0) * 1000000000 + ts.get(1)
+}
+
+find_from(s<String>, needle<String>, start<Int>)<Int> -> {
+    n<Int> = s.len()
+    m<Int> = needle.len()
+    var<Int> i = start
+    while (i <= n - m) {
+        var<Int> ok = 1
+        var<Int> j = 0
+        while (j < m) {
+            if (s.char_at(i + j) != needle.char_at(j)) { ok = 0 ; j = m }
+            j = j + 1
+        }
+        if (ok == 1) { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+main()<Int> -> {
+    dir<String> = env_get("P6_DIR") else "/srv/models/glm53-checkpoint"
+    if (tensor_init() != 0) { println("M1B_FAIL cuda"); return 1 }
+
+    fbpp<Int> = load_fn("native/build/bfgemm.ptx", "bfgemm_p")
+    fr<Int> = load_fn("native/build/layer.ptx", "gemm32_r")
+    fcast<Int> = load_fn("native/build/layer.ptx", "cast32")
+    fbf<Int> = load_fn("native/build/bf16.ptx", "bf16deq")
+    fgemm<Int> = load_fn("native/build/gemm.ptx", "gemm")
+    if (fbpp == 0 || fr == 0 || fcast == 0 || fbf == 0 || fgemm == 0) {
+        println("M1B_FAIL kernels p=" + fbpp.to_string() + " r=" + fr.to_string() +
+                " cast=" + fcast.to_string() + " bf=" + fbf.to_string() + " gemm=" + fgemm.to_string())
+        return 2
+    }
+
+    # ---- layer 0's tab, from the cache the engine wrote ----
+    cs<String> = ""
+    match (open_read("native/out/gx_tabs.cache")) {
+        f -> { match (read_all(f)) { s -> { cs = s } ? -> { return 3 } } close(f) }
+        ? -> { println("M1B_FAIL tabcache"); return 3 }
+    }
+    nl0<Int> = find_from(cs, "\n", 0)
+    pos<Int> = nl0 + 1
+    tab0<String> = ""
+    var<Int> ti = 0
+    while (ti < 45) {
+        nl<Int> = find_from(cs, "\n", pos)
+        if (nl < 0) { println("M1B_FAIL trunc"); return 3 }
+        plen<Int> = cs.substring(pos, nl).to_int()
+        if (ti == 0) { tab0 = cs.substring(nl + 1, nl + 1 + plen) }
+        pos = nl + 1 + plen
+        ti = ti + 1
+    }
+    if (tab0.len() == 0) { println("M1B_FAIL tab0 empty"); return 3 }
+
+    want<Vec<String>> = Vec()
+    want.push("model.language_model.layers.0.self_attn.q_proj.weight")
+    g<GxLoc> = gx_resolve_tab(tab0, dir, 83, want)
+    if (g.found.get(0) != 1) { println("M1B_FAIL resolve q_proj"); return 4 }
+    g0<String> = gx_read(g, 0)          # ONE read per GxLoc
+    K<Int> = 4096
+    N<Int> = g0.len() / 2 / K
+    println("M1B tensor q_proj bytes=" + g0.len().to_string() + " N=" + N.to_string() + " K=" + K.to_string())
+    if (N * K * 2 != g0.len()) { println("M1B_FAIL shape"); return 4 }
+
+    # ---- activation (one row: this is DECODE) ----
+    xv<Vec<Float>> = Vec()
+    var<Int> i = 0
+    while (i < K) { xv.push(((i % 13) as Float) * 0.03125 - 0.1875) ; i = i + 1 }
+
+    # ---- path A: what the engine does per token (deq to f64 + f64 gemm) ----
+    reps<Int> = 3
+    var<Int> bestA = 0
+    var<Int> t0 = 0
+    var<Int> ns1 = 0
+    outA<Vec<Float>> = Vec()
+    var<Int> r = 0
+    while (r < reps) {
+        t0 = clock_ns()
+        dW<Int> = deq_bf16(fbf, g0, N * K, K)
+        if (dW == 0) { println("M1B_FAIL deq"); return 5 }
+        outA = mm_host(xv, 1, K, dW, N, fgemm)
+        ns1 = clock_ns() - t0
+        if (bestA == 0 || ns1 < bestA) { bestA = ns1 }
+        freedom { cuMemFree_v2(dW) }
+        r = r + 1
+    }
+    println("M1B pathA_deq_f64 ns=" + bestA.to_string() + " mb_per_s=" + ((N * K * 2 * 10) / (bestA / 1000000)).to_string())
+    if (outA.len() != N) { println("M1B_FAIL outA len=" + outA.len().to_string()); return 5 }
+
+    # ---- path B: bf16 resident, f32 activation, split-K bfgemm + gemm32_r ----
+    dB<Int> = dev_alloc(N * K * 2)
+    if (dB == 0) { println("M1B_FAIL alloc dB"); return 6 }
+    freedom { cuMemcpyHtoD_v2(dB, g0, g0.len()) }
+    dA64<Int> = dev_alloc(K * 8)
+    bulk_htod(dA64, view(xv))
+    dA<Int> = dev_alloc(K * 4)
+    pbc<Int> = dev_alloc(32)
+    wr_pdev(pbc, 0, dA64)
+    wr_pdev(pbc, 8, dA)
+    wr_pdev(pbc, 16, K)
+    launch_kernel(fcast, (K + 255) / 256, pbc)
+    sync()
+
+    ksps<String> = env_get("M1_KSP") else "8"
+    KSP<Int> = 8
+    if (ksps == "1") { KSP = 1 }
+    if (ksps == "2") { KSP = 2 }
+    if (ksps == "4") { KSP = 4 }
+    dS<Int> = dev_alloc(KSP * N * 4)
+    dO<Int> = dev_alloc(N * 8)
+    pbg<Int> = dev_alloc(96)
+    pbr<Int> = dev_alloc(64)
+    wr_pdev(pbg, 0, dA)
+    wr_pdev(pbg, 8, dB)
+    wr_pdev(pbg, 16, dS)
+    wr_pdev(pbg, 24, 1)
+    wr_pdev(pbg, 32, N)
+    wr_pdev(pbg, 40, K)
+    wr_pdev(pbg, 56, KSP)
+    wr_pdev(pbg, 64, 1)          # TRANSP: the checkpoint stores [N][K]
+    wr_pdev(pbr, 0, dS)
+    wr_pdev(pbr, 8, dO)
+    wr_pdev(pbr, 16, 1)
+    wr_pdev(pbr, 24, N)
+    wr_pdev(pbr, 48, KSP)
+    nblk<Int> = ((1 + 3) / 4 * N + 255) / 256
+    var<Int> bestB = 0
+    r = 0
+    while (r < reps) {
+        t0 = clock_ns()
+        launch_kernel(fbpp, nblk * KSP, pbg)
+        launch_kernel(fr, (N + 255) / 256, pbr)
+        sync()
+        ns1 = clock_ns() - t0
+        if (bestB == 0 || ns1 < bestB) { bestB = ns1 }
+        r = r + 1
+    }
+    outB<Vec<Float>> = bulk_dtoh(dO, N)
+    println("M1B pathB_bfgemm ksp=" + KSP.to_string() + " ns=" + bestB.to_string() + " mb_per_s=" + ((N * K * 2 * 10) / (bestB / 1000000)).to_string())
+
+    # ---- agreement: bf16 weights x f32 activation vs f64 deq x f64 gemm ----
+    var<Int> nbad = 0
+    var<Float> mx = 0.0
+    var<Float> mrel = 0.0
+    var<Int> k = 0
+    while (k < 64) {
+        dv<Float> = outB.get(k) - outA.get(k)
+        av<Float> = dv
+        if (av < 0.0) { av = 0.0 - av }
+        base<Float> = outA.get(k)
+        if (base < 0.0) { base = 0.0 - base }
+        rel<Float> = 0.0
+        if (base > 1e-6) { rel = av / base }
+        if (av > mx) { mx = av }
+        if (rel > mrel) { mrel = rel }
+        if (rel > 1e-3) { nbad = nbad + 1 }
+        k = k + 1
+    }
+    # ---- host reference on the first 8 outputs, from the f64 decode itself ----
+    # This is the convention p6r12 validated bfgemm_p against: ref = sum_k x[k] * W[n][k].
+    # Printing A vs ref vs B says WHICH side is wrong instead of only that they differ.
+    dWr<Int> = deq_bf16(fbf, g0, N * K, 0)
+    Wr<Vec<Float>> = bulk_dtoh(dWr, 8 * K)
+    freedom { cuMemFree_v2(dWr) }
+    var<Int> nn = 0
+    while (nn < 8) {
+        var<Float> sref = 0.0
+        var<Int> kk = 0
+        while (kk < K) {
+            sref = sref + xv.get(kk) * Wr.get(nn * K + kk)
+            kk = kk + 1
+        }
+        println("M1B_REF n=" + nn.to_string() + " ref=" + sref.to_string_precise() +
+                " A=" + outA.get(nn).to_string_precise() + " B=" + outB.get(nn).to_string_precise())
+        nn = nn + 1
+    }
+    println("M1B_GATE n=64 over_1e-3_rel=" + nbad.to_string() + " max_abs=" + mx.to_string_precise() +
+            " max_rel=" + mrel.to_string_precise())
+    println("M1B_SPEEDUP_x10=" + ((bestA * 10) / bestB).to_string())
+    println("M1B A0=" + outA.get(0).to_string_precise() + " B0=" + outB.get(0).to_string_precise())
+    dev_free(dA64)
+    dev_free(dA)
+    dev_free(dS)
+    dev_free(dO)
+    dev_free(dB)
+    println("M1B_DONE")
+    return 0
+}
