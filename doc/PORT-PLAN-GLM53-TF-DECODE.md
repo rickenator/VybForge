@@ -124,6 +124,24 @@ any maths -- with 8 routed experts x 11 DSA layers that is ~800 resolver calls p
 cost the suh/svh work removed from the KDA path. It should be converted to the resident map for the same
 reason, and it is where the DSA layer's FFN time goes.
 
+### Round 255: STAGE B IS A DEAD END HERE; THE FUSED DECODE MATVEC IS WIRED TO THE WRONG PATH
+
+Measured, not argued. The device-resident chain (mm_bf16_d + rmsnorm_blk, P6_DEVRMS) is
+BYTE-IDENTICAL to the host path (chain file 935093 bytes, diff clean, 37 digest rows) and 1035 ms
+against a 1033 ms baseline -- no win. Arithmetic: a 16384-wide f64 row is 128 KB, ~80 us to DtoH at
+1.6 GB/s, ~3 crossings/layer x 45 = ~10 ms of a 20 s step (0.05%). On a unified-memory GB10 with the
+row already in host RAM, an explicit activation copy is cheap. **Do not spend more effort removing
+activation round trips at M=1.** The kernels stay (they cost nothing and clean up the dataflow), but
+the plan's "A -> B is where the physics is" claim is retracted for this hardware.
+
+WHERE THE DECODE-SIDE PORT ACTUALLY IS: `tail_site` carries the fused EXL3 decode matvec --
+`mvn_run` over `mvnodB`/`mvnodB_det`/`mvnodR` with `xhatB`/`yhatB`/`f16lut`, the decode kernel set TF
+built the port around -- and `tail_site` has exactly ONE caller: the PREFILL (glm_serve:1058). The
+decode path calls `moe_tail_step` (glm_serve:2030/2595/2604), which uses `fused_proj` =
+dequantise-then-GEMM. So the single biggest decode optimisation in this project is already written,
+proven, and attached to the wrong phase. Moving it into the decode expert path is the next real unit
+of work, and it is a port rather than an experiment.
+
 ### Round 254: THE MYSTERY WAS LEFTY'S DISK -- 1050 ms on righty, 5990 ms on lefty
 
 The cross-machine test settled it. Same binary, same NLAY=6/NSTEPS=2/`P6_BF16_ATTN=1`/`P6_BFCACHE_GB=16`,
