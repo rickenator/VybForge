@@ -1450,6 +1450,13 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             # proj+rec+out must equal SEC LAYER's attn.
                             secA1<Int> = secT2
                             secA2<Int> = secT2
+                            # `proj` was 85% of the attention window, so it gets its own three-way split:
+                            #   mix  = layer start -> the normalised layer input (rms of the residual,
+                            #          the fnA mix, hc_glue, then the weighted norm) = the host f64 part
+                            #   qkv  = the latent q/k/v projections
+                            #   tail = conv1_step x3, l2_rows x2, the beta GEMM + sigmoid, and fa/fb
+                            secP1<Int> = secT2
+                            secP2<Int> = secT2
                             if (is_dsa == 1) {
                                 # ------------------------------------------------ DSA layer step
                                 # (glm_decode_l3.vyb's step body; caches ride in ckvAll/ikAll/gscAll)
@@ -2367,6 +2374,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 i = 0
                                 while (i < sv_R * sv_HC * sv_HC) { combA.push(res.get(sv_R * sv_H + sv_R * sv_HC + i)); i = i + 1 }
                                 h_a<Vec<Float>> = rms_rows(borrow(collapsed), sv_R, sv_H, in_ln)
+                                secP1 = now_ms()
 
                                 println("SEC parseA " + (now_ms() - secT).to_string())
                                 secT = now_ms()
@@ -2379,6 +2387,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 vp<Vec<Float>> = Vec()
                                 if (vv != 0) { vp = mm_bf16(h_a, sv_R, sv_H, vv, sv_HEADS * sv_KD, fcast32, fbpp, fgr) }
                                 if (vp.len() == 0) { vp = mm_host(h_a, sv_R, sv_H, d_v, sv_HEADS * sv_KD, fgemm) }
+                                secP2 = now_ms()
 
                                 # conv step against this layer's carried ring (copy in, rotate, copy out)
                                 ringq<Vec<Float>> = Vec()
@@ -2521,7 +2530,10 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 secFF = now_ms()
                                 println("SEC ATTN2 kda=1 proj=" + (secA1 - secT2).to_string() +
                                         " rec=" + (secA2 - secA1).to_string() +
-                                        " out=" + (secFF - secA2).to_string())
+                                        " out=" + (secFF - secA2).to_string() +
+                                        " mix=" + (secP1 - secT2).to_string() +
+                                        " qkv=" + (secP2 - secP1).to_string() +
+                                        " tail=" + (secA1 - secP2).to_string())
 
                                 println("SEC attnC n=" + n.to_string() + " " + (now_ms() - secT).to_string())
                                 secT = now_ms()
