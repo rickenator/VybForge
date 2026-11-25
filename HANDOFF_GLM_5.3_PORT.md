@@ -9399,3 +9399,22 @@ means these do not sum to the step). THE NEXT THREE, BY MEASURED MASS:
      and the part of M1 that genuinely needs the device-resident decode graph rather than more caching.
   3. MoE expert segment, 18.2 s: the gather kernel, 52x off bandwidth (round 64's 13x gather divisor).
      Unchanged in this round by design -- residency fixed the I/O, not the kernel.
+--- ROUND 242 continued: THE stageS RESIDUAL — MECHANISM DESIGNED, NOT GUESSED ---
+The 8.0 s (236 ms/layer, 34 KDA layers) is 12-14 deq calls per layer on tensors that total ~5 MB. It is not
+bytes; it is per-call cost (alloc + launch + cuCtxSynchronize + a DtoH readback). Two different fixes, because
+the tensors are used two different ways:
+ (a) PURE-VECTOR tensors consumed in HOST math -- ln, ln2, onorm, dt, alog, cq/ck/cv, b_proj. These are
+     immutable weights read once per token and thrown away. Cache the DEQUANTISED HOST values flat, one
+     Vec<Float> per tensor class across all layers (like the existing dense dcacheF/G/U/D tables):
+     kdc_ln[n*H ..], kdc_dt[n*HEADS*KD ..], etc. NOT a Vec<Vec<Float>>: the project's own rule is that
+     nested containers crossing a call boundary deep-copy and leak (the 83 GB HashMap OOM), and flat-by-offset
+     is the pattern every existing cache in this file already uses. After the first token these become array
+     reads and ~9 calls per layer disappear.
+ (b) THE FOUR SMALL GEMM INPUTS -- f_a, g_a, f_b, g_b (0.5-2 MB each). These are bf16 in the checkpoint, so
+     they need NO new machinery: bf16_dev + mm_bf16, exactly like q/k/v/o. ~4 MB x 34 layers = 136 MB of
+     resident device memory, trivial against a 66 GB slab.
+EXPECTED: ~9 of the 12-14 calls removed outright and the other 4 moved to the resident path, so stageS should
+fall from 236 ms/layer to the cost of the 2-3 remaining small deqs plus array reads. Gate on the stageS
+SEGMENT (not the step total, which is 60% attention math and 35% MoE): 8.0 s -> target <=1.5 s.
+NOTE ALSO: native/glm53/deq_cache.vyb exists but is a DISK cache of dequantised DEVICE tensors across process
+runs (VYBFORGE_DEQ_CACHE). It does not address this -- do not confuse the two.
