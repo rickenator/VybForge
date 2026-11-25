@@ -2037,16 +2037,42 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 }
 
                                 shrT<Int> = now_ms()
-                                g_lg_24 = gx_read(lg, 24)
-                                d_sg = deq_bf16(fbf, g_lg_24, sv_EINTER * sv_H, sv_H)
-                                g_lg_25 = gx_read(lg, 25)
-                                d_su = deq_bf16(fbf, g_lg_25, sv_EINTER * sv_H, sv_H)
-                                g_lg_26 = gx_read(lg, 26)
-                                d_sd = deq_bf16(fbf, g_lg_26, sv_H * sv_EINTER, sv_EINTER)
-                                if (d_sg == 0 || d_su == 0 || d_sd == 0) { return 25 }
+                                # STAGE A (port plan): the shared expert's three matrices are BF16-NATIVE in
+                                # this checkpoint (only the routed experts are 4bpw), so bf16_dev keeps them
+                                # resident in their native form -- no widening, no duplication -- and
+                                # mm_bf16 is the f64 mm_host twin. gx_read here was 100 MB per layer per
+                                # token, i.e. 4.2 GB/token of page-cache-dependent reads across 42 layers.
+                                vshg<Int> = 0
+                                vshu<Int> = 0
+                                vshd<Int> = 0
+                                if (bfOn == 1) {
+                                    vshg = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 40, lg, 24)
+                                    vshu = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 41, lg, 25)
+                                    vshd = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 42, lg, 26)
+                                }
+                                d_sg = 0
+                                if (vshg == 0) {
+                                    g_lg_24 = gx_read(lg, 24)
+                                    d_sg = deq_bf16(fbf, g_lg_24, sv_EINTER * sv_H, sv_H)
+                                }
+                                d_su = 0
+                                if (vshu == 0) {
+                                    g_lg_25 = gx_read(lg, 25)
+                                    d_su = deq_bf16(fbf, g_lg_25, sv_EINTER * sv_H, sv_H)
+                                }
+                                d_sd = 0
+                                if (vshd == 0) {
+                                    g_lg_26 = gx_read(lg, 26)
+                                    d_sd = deq_bf16(fbf, g_lg_26, sv_H * sv_EINTER, sv_EINTER)
+                                }
+                                if ((d_sg == 0 && vshg == 0) || (d_su == 0 && vshu == 0) || (d_sd == 0 && vshd == 0)) { return 25 }
                                 shrA<Int> = now_ms()
-                                sgate<Vec<Float>> = mm_host(h2, sv_R, sv_H, d_sg, sv_EINTER, fgemm)
-                                sup<Vec<Float>> = mm_host(h2, sv_R, sv_H, d_su, sv_EINTER, fgemm)
+                                sgate<Vec<Float>> = Vec()
+                                if (vshg != 0) { sgate = mm_bf16(h2, sv_R, sv_H, vshg, sv_EINTER, fcast32, fbpp, fgr) }
+                                if (sgate.len() == 0) { sgate = mm_host(h2, sv_R, sv_H, d_sg, sv_EINTER, fgemm) }
+                                sup<Vec<Float>> = Vec()
+                                if (vshu != 0) { sup = mm_bf16(h2, sv_R, sv_H, vshu, sv_EINTER, fcast32, fbpp, fgr) }
+                                if (sup.len() == 0) { sup = mm_host(h2, sv_R, sv_H, d_su, sv_EINTER, fgemm) }
                                 sact<Vec<Float>> = Vec()
                                 i = 0
                                 while (i < sgate.len()) {
@@ -2059,11 +2085,13 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     i = i + 1
                                 }
                                 shrB<Int> = now_ms()
-                                shared<Vec<Float>> = mm_host(sact, sv_R, sv_EINTER, d_sd, sv_H, fgemm)
+                                shared<Vec<Float>> = Vec()
+                                if (vshd != 0) { shared = mm_bf16(sact, sv_R, sv_EINTER, vshd, sv_H, fcast32, fbpp, fgr) }
+                                if (shared.len() == 0) { shared = mm_host(sact, sv_R, sv_EINTER, d_sd, sv_H, fgemm) }
                                 shrC<Int> = now_ms()
-                                # the shared expert's three 50 MB bf16 matrices are deq'd to f64 + gx_read
-                                # from disk on EVERY token: 3 x 67 MB alloc + DtoH + 3 f64 GEMMs per layer,
-                                # for 42 MoE layers. This probe measures it before anything is converted.
+                                # probe history: this block measured 37 ms TOTAL (0.9 ms/layer) while the
+                                # page cache held it -- and 100 MB/layer/token of reads once residency
+                                # fills the device and evicts that cache. That is why it is now resident.
                                 println("SEC shared n=" + n.to_string() + " deq=" + (shrA - shrT).to_string() +
                                         " gu=" + (shrB - shrA).to_string() + " dn=" + (shrC - shrB).to_string())
                                 free_dev(d_sg)
