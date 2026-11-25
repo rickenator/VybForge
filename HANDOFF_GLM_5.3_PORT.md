@@ -9317,3 +9317,21 @@ to single, the host-RAM expert cache is the culprit and this whole round's pair 
 harness-default bug, not a regression from the bf16 work; if it still fails, the slab+pair path is next.
 NOTE FOR EVERY FUTURE GATE: the pair and the single reference must be run with the SAME ECACHE_GB, or the
 comparison is measuring a configuration difference rather than a correctness question.
+--- ROUND 240 RESOLVED: THE PAIR BUG WAS P6_ECACHE_GB=82, A HARNESS DEFAULT — NOT BF16, NOT THE SPLIT ---
+    pair, NLAY=6, ECACHE_GB=82, bf16 off : worst 1.00e+00, l4s0/l5s0/l5s1 EXACTLY ZERO
+    pair, NLAY=6, ECACHE_GB=82, bf16 on  : worst 3.30e-02 (l5s0)
+    pair, NLAY=6, ECACHE_GB=0,  bf16 off : worst 0.00e+00, 12/12 rows BIT-IDENTICAL to single,
+                                            rank0 == rank1 (6f1ca36c...)
+    pair step time ECACHE=82: 3999 / 3075 ms   ECACHE=0: 3054 / 2985 ms
+So the host-RAM expert cache, which tp_pair.sh enabled by default at 82 GB for world>1 only, both CORRUPTS
+a subset of layers (whole MoE contributions never landing -> n=16384 buffers with every aggregate 0.0) and
+makes the pair SLOWER. It was never in the round-233 5.07e-14 gate because that run's knob plumbing differed,
+and it is exactly the kind of defect the fixed env plumbing exposed.
+FIXED: tp_pair.sh now defaults P6_ECACHE_GB=0 on BOTH sides, with the evidence path in the comment.
+CONSEQUENCES TO CARRY:
+  * Round 240's 45-layer pair number (66 s/token) and its chain FAIL were both taken with ECACHE=82, so
+    BOTH need re-measuring: the failure may be entirely this bug, and 66 s/token is a corrupted run's timing.
+  * The bf16 knob's pair validation is still outstanding; the run in flight now is pair + bf16 + ECACHE=0,
+    gated against m2d_pair6_ec0 (the same pair with bf16 off), which is a clean isolation of the knob.
+  * Never again: pair and single references must share ECACHE_GB. A knob that changes the expert weight path
+    must be identical on both sides of a correctness gate or the gate is measuring configuration drift.

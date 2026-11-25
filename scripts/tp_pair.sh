@@ -87,7 +87,14 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   # per (layer, expert, slot). It defaults OFF in the engine, which is why every step in rounds 226-231
   # re-read its experts from disk -- the 88/87 GB per-node budget exists precisely to hold each rank's
   # half (~82 GB) and was never being used. Set ECACHE_GB=0 to reproduce the streaming numbers.
-  if [ "$W" = "1" ]; then EC="P6_ECACHE_GB=${ECACHE_GB:-0}"; else EC="P6_ECACHE_GB=${ECACHE_GB:-82}"; fi
+  # P6_ECACHE_GB=82 (host-RAM expert cache) USED TO BE THE PAIR DEFAULT AND IT IS WRONG: at NLAY=6 the
+  # pair returned EXACTLY-ZERO aggregates for l4s0/l5s0/l5s1 while single was fine, and with
+  # ECACHE_GB=0 the pair is BIT-IDENTICAL to single on all 12 rows (worst 0.00e+00) and FASTER
+  # (2985 vs 3075 ms). A host-RAM cache that both corrupts a subset of layers and slows them down has
+  # no defence. Default 0 on BOTH sides from now on -- and always run the single reference with the
+  # same ECACHE_GB, or the gate measures a configuration difference. Evidence:
+  # artifacts/tp2/m2c_pair6_nobf16 (82) vs m2d_pair6_ec0 (0).
+  if [ "$W" = "1" ]; then EC="P6_ECACHE_GB=${ECACHE_GB:-0}"; else EC="P6_ECACHE_GB=${ECACHE_GB:-0}"; fi
   # Owner layout must reach the ENGINE: tp_rank.sh only sees what this launch line forwards.
   local CT="VYBFORGE_EP_CONTIG=${EP_CONTIG:-0}"
   # VRAM residency of the owned expert trellises (round 234); 0 = streaming path.
