@@ -9418,3 +9418,108 @@ fall from 236 ms/layer to the cost of the 2-3 remaining small deqs plus array re
 SEGMENT (not the step total, which is 60% attention math and 35% MoE): 8.0 s -> target <=1.5 s.
 NOTE ALSO: native/glm53/deq_cache.vyb exists but is a DISK cache of dequantised DEVICE tensors across process
 runs (VYBFORGE_DEQ_CACHE). It does not address this -- do not confuse the two.
+
+################################################################################
+=== START HERE — NEW CONTEXT (state at commit f4c9f18, tree clean, 2026-11-25) ===
+################################################################################
+READ THIS BLOCK FIRST; it supersedes every earlier "START HERE" and everything after them. The rounds above
+are history -- they contain THREE CLAIMS THAT WERE LATER RETRACTED (search "RETRACT"), and this block is the
+only state you should trust without re-measuring.
+GOAL (Rick, standing): full VRAM residency AND better-than-vLLM performance on the dual Sparks, which are ONE
+TP=2 UNIT. vLLM does ~45 tok/s for this model on this pair. The bar's definition is still OPEN (D1 below).
+WHERE WE ACTUALLY ARE, measured, all gated, all with artifacts:
+    pair, 45 layers, 2 steps : 43.1 s/token  (rank0 35.9/43.1 s, rank1 36.0/44.0 s)
+                               vs the recorded 77-82 s/token baseline = 1.85x
+                               chain gate vs single node: 4.43e-14, 90/90 rows within 1e-6
+                               artifacts/tp2/m3a_pair45_clean
+    single node, 6 layers    : step 2028 ms (was 2973 before this session's work)
+    read floor               : 235-240 GB/s sustained, 48 SMs, 24 MB L2, 116 GiB allocatable-touchable
+                                (artifacts from `make -f native/Makefile m0floor` on lefty)
+    honest tok/s now         : 0.023 on the pair. The bar is ~2000x away, and the distance is THREE measured
+                               terms, listed at "NEXT STEP" below.
+WHAT LANDED THIS SESSION (do not redo):
+  * native/host/m0_floor.vyb + native/kernels/bwprobe.vyb -- the floor probe. Verified reads, ns clock,
+    allocator ceiling by TOUCHING chunks. `make -f native/Makefile m0floor`.
+  * native/host/m1_bf16attn.vyb -- the bf16-vs-f64 pre-flight on a real q_proj: 20.4 ms vs 0.75 ms (27x),
+    agreeing with a host dot to 5.05e-06.
+  * glm_engine.vyb: mm_bf16 + mb16_setup -- BF16-weight twin of mm_host (cast32 -> bfgemm_p KSP=8 TRANSP=1 ->
+    gemm32_r -> one DtoH). Scratch allocated ONCE as module globals; refuses shapes past capacity.
+  * glm_serve.vyb: bf16_dev -- resident bf16 weight per (layer, slot), device budget, per-tensor fallback;
+    wired to the KDA q/k/v/o projections. Prints BF16_ATTN on ... and BF16_USED at CHAIN_OK.
+  * glm_engine.vyb: vram_slab_layer prints VRAM_LAY seen/full/copied per layer (it settled a false alarm).
+  * native/tensor/tensor.vyb: the bulk_dtoh BDPROBE println is now behind a module flag (TPRB, off by
+    default; tensor_probe_on()). It had been printing 2004 lines per decode step in the ONE module every
+    driver uses.
+  * scripts/tp_gate.py: --chain-rel (default 1e-9 unchanged) so a PRECISION change can be gated honestly.
+  * scripts/tp_rank.sh + scripts/tp_pair.sh: the env-continuation bug fixed; BF16_ATTN=1 / BFCACHE_GB=12 /
+    ECACHE_GB=0 / FPROJ_NOSYNC=0 are the defaults; TP_RANK_ENV echoes the effective knobs at launch.
+THREE RETRACTIONS YOU MUST NOT REPEAT:
+  1. "P6_FPROJ_NOSYNC gives 1.46x" -- WAS AN OUTLIER (four identical runs: 3019/2971, 3039/2985, 2988/2040,
+     3039/2978). It is also UNSAFE at world>1. The knob stays 0. If you want that time back, get it from
+     call-count reductions, not from removing syncs.
+  2. "The pair fails because of the bf16 attention work" -- IT WAS P6_ECACHE_GB=82, a tp_pair.sh default for
+     world>1 that returned EXACTLY-ZERO aggregates for whole layers (n=16384 buffers, every aggregate 0.0) and
+     was also SLOWER. With ECACHE_GB=0 the pair is bit-identical to single. bf16 is exonerated.
+  3. "The VRAM slab only covers 46%" -- WRONG ARITHMETIC. Layers 0-2 are DENSE and own no experts; the slab
+     fills everything it owns (VRAM_LAY: full=0 for l0-2, full=288 copied=864 for l3-5).
+SETTLED, DO NOT RE-LITIGATE: the tab cache and local-disk weights; the transports (ssh by Tailscale name,
+data on the 192.168.192.x rail); strided expert ownership; the slab + DtoD-copy mechanism; the fused-gate and
+digest knobs costing ~1 s; the world=1 anchor path.
+TRAPS PAID FOR WITH RUNS (each one cost a session hour or more):
+  * A `#` comment INSIDE a backslash-continued `env A=1 \` list TERMINATES the command. `env` then runs with
+    only the vars above the comment and everything after becomes an unexported shell variable. This silently
+    dropped VYBFORGE_SKIP_MTP (MTP rc=700 startup death), VYBFORGE_VRAM_GB, P6_FUSED_GATE and BOTH NCCL pins
+    for an unknown number of rounds. Always `bash -x` a launch script after editing its env block, and read
+    the TP_RANK_ENV line in the log.
+  * PAIR AND SINGLE REFERENCES MUST RUN WITH THE SAME ECACHE_GB, and more generally with the same value of
+    any knob that changes the weight path. Otherwise the gate measures configuration drift and reports it as
+    a numerical failure -- that mistake cost four pair runs this session.
+  * deq_bf16's LAST ARGUMENT IS THE ROW WIDTH (z=K), not a flag. It emits the TRANSPOSED [K][N] layout the
+    f64 GEMM needs. A probe that passes z=0 makes the REFERENCE path wrong and looks like the new path
+    failing. Never judge a GEMM change against an unverified A: print ref vs A vs B.
+  * A hot-path guard must be a mutable-flag compare, not env_get. env_get allocates and compares a String;
+    in a function called thousands of times per step that is worse than the println it guarded.
+  * NLAY=6 timings split bimodally (2.05 s vs 3.0 s) because of PAGE CACHE on the weights that are still read
+    per token, not because of the slab. Multi-run medians or a covering configuration, or the A/B is noise.
+  * A single-node 45-layer STREAMING step is I/O-bound (read=262-303 ms/layer of a 415-454 ms expert segment)
+    and is NOT a kernel yardstick. Three separate rounds have now learned this.
+  * `tp_pair.sh` prints "Killed" for its own PID teardown -- it is not a failure; check CHAIN_OK in the logs.
+NEXT STEP, IN ORDER (each with the gate that decides it):
+  1. THE stageS RESIDUAL -- 8.0 s of the 35.9 s single step, i.e. 236 ms/layer across 34 KDA layers. It is
+     12-14 deq calls per layer on ~5 MB of tensors, so it is CALL OVERHEAD (~17 ms each: alloc + launch +
+     sync + DtoH), not bytes. Design is committed (search ROUND 242 "MECHANISM DESIGNED"):
+       (a) in_ln, post_ln3, convq/convk/convv, onorm are immutable weights read back to host every token
+           (853 KB/layer, 29 MB for 34 layers) -> FLAT by-offset host caches, one Vec<Float> per class across
+           layers, NEVER a Vec<Vec<Float>> (nested containers crossing a call boundary deep-copy and leak --
+           the 83 GB HashMap OOM). Call sites: glm_serve.vyb ~2010-2060, validity check ~2042.
+       (b) f_a, g_a, f_b, g_b (0.5-2 MB each) are bf16 GEMM inputs -> bf16_dev + mm_bf16, no new machinery.
+     GATE ON THE SEGMENT: stageS 8.0 s -> <=1.5 s, with the pair chain still at ~1e-13 vs single.
+  2. parseA -- 8.8 s, the HC glue and attention math on f64 host Vecs. This is the part that needs the
+     device-resident decode graph, not more caching.
+  3. lm_head -- 941 ms/token, reads 1.27 GB FROM THE FILE in 19 chunks of 8192 rows every token
+     (glm_serve.vyb:2391-2432). Upload once with res_upload, then each chunk is pointer arithmetic into the
+     resident buffer; mm_bf16 already fits cn=8192 at the current mb16_setup. 50-90x on that term.
+  4. The MoE expert segment -- 18.2 s (405 ms/layer), the GATHER KERNEL at 52x off bandwidth. Residency
+     fixed the I/O, not the kernel. Round 64 measured the gather at 13x; the repack design is still OPEN
+     (w16 expansion is 702 GB and impossible; a sequential reorder of the same 4 bits is the candidate).
+  Only after 1-3: re-measure the pair at 45 layers and compare against the 43.1 s in this block.
+OPEN DECISIONS FOR RICK (they change the PASS LINE, not the next task):
+  D1 Is 45 tok/s SINGLE-STREAM the criterion? The ledger says a TP=2 token costs ~10.9 GB/rank and the floor
+     is 235-240 GB/s (46 ms -> 21.7 tok/s), so single-stream 45 needs traffic cut to ~5.2 GB/rank: 4-bit
+     attention (6.18 -> 1.55) plus 4-bit shared expert. If yes, that work is critical path from the start.
+  D2 Requantising the 12.36 GB bf16 attention set to 4 bits -- authorised? Needed for both speed and the
+     memory budget (87.8 GB/rank of weights against 88 allocatable leaves no room for KV).
+  D3 Fixing the Vyb String-lifetime bug that forces P1b's per-token re-read (~1 s/token), or keep working
+     around it. A proper fix means ~/Projects/Vyb is in scope.
+MACHINE STATE (re-check; the LAN/DHCP moves, the Tailscale names do not):
+  lefty  gx10-037e  ROCE 192.168.192.1  model /srv/models/glm53-checkpoint (164 GB, local), engine
+         /srv/models/vybforge, binary ~/Projects/Vyb/build2/vyb (Vyb 0.7.7), S0cache warm
+  righty gx10-12c9  ROCE 192.168.192.2  same model dir + staged engine, binary /srv/models/vybforge/vyb
+  Both: 121 GB RAM, ~4 GB used at rest, page cache holds 30-60 GB of the checkpoint. 48 SMs/node.
+  Ports: HTTP rank0 18660 / rank1 18661; TP rendezvous 18460.
+  Stage from this repo with `scripts/tp_pair.sh single|pair|gate [NLAY] [NSTEPS] [STAMP]`; artifacts land in
+  artifacts/tp2/<STAMP>/{rank0,rank1,single}.log + _logits.txt + _chain.txt.
+THE ONE-PARAGRAPH VERSION: residency works, bf16 attention works and is on by default, the pair is correct at
+4e-14 and 1.85x faster than its baseline, and what remains is three known terms (attention call overhead, host
+Vec math, the expert gather kernel) plus a memory budget that only attention quantisation can relieve. The next
+change is small, well-specified, and gated on a segment rather than the step.
