@@ -9149,3 +9149,26 @@ seen/full/copied experts per layer and prints VRAM_LAY, so the cause is one run 
 NEXT, IN ORDER: (1) run the VRAM_LAY diagnostic and fix coverage -- it is a free ~1.45x at NLAY=6 and more
 at 45; (2) wire o_proj into mm_bf16 (the other ~1 s of stageS); (3) attack P1b's per-token re-read (~1 s
 per token, and it is a workaround for a String-lifetime bug -- see D3).
+--- ROUND 239 continued: THE SLAB IS NOT UNDER-COVERING — I WAS WRONG, AND THE NUMBERS SAY WHY ---
+VRAM_LAY (artifacts/tp2/m1c_cov, NLAY=6, VRAM_GB=24):
+    l=0 seen=288 full=0   copied=0   used_gb=0
+    l=1 seen=288 full=0   copied=0   used_gb=0
+    l=2 seen=288 full=0   copied=0   used_gb=0
+    l=3 seen=288 full=288 copied=864 used_gb=3
+    l=4 seen=288 full=288 copied=864 used_gb=6
+    l=5 seen=288 full=288 copied=864 used_gb=10
+Layers 0-2 are the DENSE layers (mlp_layer_types = dense, dense, dense, then sparse): they have no routed
+experts, so full=0 is correct, not a failure. Layers 3-5 resolve all 288 experts and copy all 864 trellises
+(288 x 3), 3.4 GB each, 10.2 GB total -- COMPLETE coverage of what exists for six layers. My "22.3 GB
+possible / 46% covered" claim assumed all six layers were sparse and was simply wrong. The same arithmetic
+error explains the 45-layer "37-45 GB of 81 GB": 45 layers are 42 sparse + 3 dense, and the slab has always
+been filling everything it owns. The counters stay in place: they turn this class of question into one run.
+SO THE NLAY=6 BIMODALITY IS NOT SLAB COVERAGE. What is left, and it fits every observation: the NON-RESIDENT
+weights -- the indexer projections, the norms, the convs, the shared expert, lm_head -- are read per token
+through gx_read, which for a tensor that is not in page cache is a DISK read. Page cache is 56-61 GB against
+a 164 GB checkpoint, so whether a given layer's tensors are hot is luck, and the step time splits bimodally
+exactly as observed (two runs ~2.05 s, five runs ~2.95-3.04 s).
+CONSEQUENCE: the 1.45x "free win" I expected from fixing coverage does not exist. The real win is making
+those tensors resident -- the same bf16_dev cache now used for q/k/v, extended to the shared expert, the
+indexer and lm_head -- so the step stops depending on the page-cache state. That is the next change, and it
+is measured the same way: VRAM_/BF cache totals printed at setup, step time compared across runs.
