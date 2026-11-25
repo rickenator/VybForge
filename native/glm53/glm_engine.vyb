@@ -48,6 +48,9 @@ import cuda_binding::{cuMemFree_v2, cuMemAlloc_v2, cuMemcpyHtoD_v2, cuCtxSynchro
 
 extern "C" {
     cuMemGetInfo_v2(free<loc<Int>>, total<loc<Int>>)<CInt>
+    # VRAM residency (round 235): copy the resident packed trellis into the caller's dQ working buffer on
+    # the DEVICE, so the matvec always owns its operand exactly as the streaming path guarantees.
+    cuMemcpyDtoD_v2(dstDevice<Int>, srcDevice<Int>, ByteCount<Int>)<CInt>
     vyb_str_stats()<CInt>
     cuda_launch4i(f<loc<CVoid>>, gridX<CUInt>, gridY<CUInt>, gridZ<CUInt>,
                   blockX<CUInt>, blockY<CUInt>, blockZ<CUInt>,
@@ -4462,7 +4465,8 @@ share(all)
 #   [1] = bytes written
 #   [2] = layers
 #   [3] = experts per layer (NE)
-#   [4 + (layer*NE + e)*3 + k] = ABSOLUTE device pointer for projection k (0=gate 1=up 2=down), 0 = not resident
+#   [4 + (layer*NE + e)*6 + k*2]     = ABSOLUTE device pointer for projection k (0=gate 1=up 2=down), 0 = not resident
+#   [4 + (layer*NE + e)*6 + k*2 + 1] = its byte length
 vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int>, expHi<Int>, stp<Int>, budget<Int>, tbl<their<Vec<Int>>>) -> {
     if (tbl.len() < 4 || budget <= 0) { return }
     base<Int> = tbl.get(0)
@@ -4498,7 +4502,8 @@ vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int
                 if (raw.len() > 0 && pad + raw.len() <= budget) {
                     used = pad
                     cuMemcpyHtoD_v2(base + used, raw, raw.len())
-                    tbl.set(4 + ((l * ne + e) * 3 + k), base + used)
+                    tbl.set(4 + ((l * ne + e) * 6 + k * 2), base + used)
+                    tbl.set(5 + ((l * ne + e) * 6 + k * 2), raw.len())
                     used = used + raw.len()
                 }
                 k = k + 1
@@ -4812,11 +4817,18 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             vqg<Int> = 0
             vqu<Int> = 0
             vqd<Int> = 0
+            vlg<Int> = 0
+            vlu<Int> = 0
+            vld<Int> = 0
             if (vram.len() >= 4) {
-                vix<Int> = 4 + (ekey / 9 + e) * 3
+                # stride 6: (ptr, len) per projection, gate/up/down in that order
+                vix<Int> = 4 + (ekey / 9 + e) * 6
                 vqg = vram.get(vix)
-                vqu = vram.get(vix + 1)
-                vqd = vram.get(vix + 2)
+                vlg = vram.get(vix + 1)
+                vqu = vram.get(vix + 2)
+                vlu = vram.get(vix + 3)
+                vqd = vram.get(vix + 4)
+                vld = vram.get(vix + 5)
             }
             g_ge_2 = res_get_host(ech, est, ekey + e * 9 + 2, ge, 2)
             g_ge_1 = res_get_host(ech, est, ekey + e * 9 + 1, ge, 1)
@@ -4866,18 +4878,30 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             msKsub<Int> = time_mono_millis()
             gv<Vec<Float>> = Vec()
             if (fdecOn == 1) {
+                qmg<Int> = 0
+                if (vqg != 0 && vlg > 0) {
+                    # resident: move the packed trellis VRAM->VRAM into the caller's working buffer, so the
+                    # matvec owns its operand exactly as the streaming path guarantees (no disk, no HtoD).
+                    freedom { cuMemcpyDtoD_v2(dQd, vqg, vlg) }
+                    qmg = 1
+                }
                 gv = fused_proj(fxbd, fybd, fmbDd, fmbRd, fmbAd, fltd, fcast32, hdg32, mapdev, invbase,
                                 dxfd, dxhd, dyrd, dypd, dsub64d, dsud, dsvd, dQd, dLUTd, pPd,
-                                g_ge_0, g_ge_1, g_ge_2, sub, nt, H, EINTER, EINTER, pb32, vqg, vqg != 0)
+                                g_ge_0, g_ge_1, g_ge_2, sub, nt, H, EINTER, EINTER, pb32, dQd, qmg)
                 if (gv.len() == 0) { println("FDEC_FAIL gate"); fdec_free(dQd, dLUTd, dsud, dsvd, dsub64d, dxfd, dxhd, dyrd, dypd, pPd) ; return nonev }
             } else {
                 gv = mm_host(sub, nt, H, dWg, EINTER, fgemm)
             }
             uv<Vec<Float>> = Vec()
             if (fdecOn == 1) {
+                qmu<Int> = 0
+                if (vqu != 0 && vlu > 0) {
+                    freedom { cuMemcpyDtoD_v2(dQd, vqu, vlu) }
+                    qmu = 1
+                }
                 uv = fused_proj(fxbd, fybd, fmbDd, fmbRd, fmbAd, fltd, fcast32, hdg32, mapdev, invbase,
                                 dxfd, dxhd, dyrd, dypd, dsub64d, dsud, dsvd, dQd, dLUTd, pPd,
-                                g_ge_3, g_ge_4, g_ge_5, sub, nt, H, EINTER, EINTER, pb32, vqu, vqu != 0)
+                                g_ge_3, g_ge_4, g_ge_5, sub, nt, H, EINTER, EINTER, pb32, dQd, qmu)
                 if (uv.len() == 0) { println("FDEC_FAIL up"); fdec_free(dQd, dLUTd, dsud, dsvd, dsub64d, dxfd, dxhd, dyrd, dypd, pPd) ; return nonev }
             } else {
                 uv = mm_host(sub, nt, H, dWu, EINTER, fgemm)
@@ -4895,9 +4919,14 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             }
             yv<Vec<Float>> = Vec()
             if (fdecOn == 1) {
+                qmd<Int> = 0
+                if (vqd != 0 && vld > 0) {
+                    freedom { cuMemcpyDtoD_v2(dQd, vqd, vld) }
+                    qmd = 1
+                }
                 yv = fused_proj(fxbd, fybd, fmbDd, fmbRd, fmbAd, fltd, fcast32, hdg32, mapdev, invbase,
                                 dxfd, dxhd, dyrd, dypd, dsub64d, dsud, dsvd, dQd, dLUTd, pPd,
-                                g_ge_6, g_ge_7, g_ge_8, act, nt, EINTER, H, H, pb32, vqd, vqd != 0)
+                                g_ge_6, g_ge_7, g_ge_8, act, nt, EINTER, H, H, pb32, dQd, qmd)
                 if (yv.len() == 0) { println("FDEC_FAIL down"); fdec_free(dQd, dLUTd, dsud, dsvd, dsub64d, dxfd, dxhd, dyrd, dypd, pPd) ; return nonev }
             } else {
                 yv = mm_host(act, nt, EINTER, dWd, H, fgemm)

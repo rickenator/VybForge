@@ -8807,3 +8807,25 @@ NEXT SESSION, in order:
      match, mvn_run is not consuming an externally-owned trellis correctly and the fix is in the kernel call.
   3. Only after both: re-measure. The expected win is the experts= segment dropping to memory bandwidth --
      anything that instead makes it slower means the residency is fighting the engine, not helping it.
+=== ROUND 235: VRAM RESIDENCY IS CORRECT AT FULL SCALE -- AND THE TOK/S GAP IS NOT RESIDENCY ===
+THE FIX: fused_proj must OWN its dQ operand. Handing it a pointer into the shared slab meant any scratch use of
+that buffer corrupted the resident weights -- divergence that grew with usage (l5 at NLAY=6, l9 at NLAY=45) and
+never appeared at small scale only because the small case touched few tensors. Residency now copies the packed
+trellis VRAM->VRAM (cuMemcpyDtoD_v2) into the caller's working buffer per use: no disk, no HtoD, and the matvec
+sees exactly the buffer it has always seen.
+VERIFIED: NLAY=6/8 GB -> gate PASS, worst 0.00e+00, all 6 rows BIT-IDENTICAL, decode step 4.0-4.9 s (vs ~20 s
+with the direct-pointer path). NLAY=45/45 GB -> gate PASS, worst 5.07e-14, 42/90 rows bit-identical, both ranks
+equal. Slab fills to the 45 GB budget in 48-68 s per process (37-45 GB of expert trellises per rank).
+THE EXPERT PATH IS NOW CHEAP: SEC_MOE2 experts= 330 ms/layer (single node, streaming, all 288 experts)
+-> 140 ms (rank0) / 190 ms (rank1) with residency + the split. Residency does what it was supposed to do.
+BUT THE DECODE STEP IS STILL 77-82 s in the pair and 30-37 s on one node -- i.e. ~0.012-0.033 tok/s.
+For Rick's target (vLLM does ~45 tok/s = 22 ms/token on this model at 4 bpw) the expert segment is only
+~4-6 s of an 82 s step. The other ~75 s is attention, the dense layers, the shared expert, the per-layer
+digest/dump string work, and one collective per layer -- and on one node the same non-expert work is ~30 s.
+So VRAM residency is now DONE and CORRECT, but it cannot close a 1000x gap. Closing it is a decode-execution
+rewrite, not a residency project: no per-layer digest/dumps in the serving path, no host-side per-tensor
+dequant at use, batched on-device GEMMs instead of per-expert matvecs, and (for the pair) attention split so
+both nodes are not doing identical work.
+MEASURED TODAY, for the record: single node 45 layers x 2 steps, decode 30-37 s/token and 81 s cold;
+prefill 45-55 s for 20 tokens; pair (TP=2, residency on) 77-82 s/token. Gate on every configuration above
+passes at <=5.1e-14 against the 7291d8a6 anchor.
