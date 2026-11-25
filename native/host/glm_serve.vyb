@@ -144,6 +144,13 @@ main()<Int> -> {
     digOn<Int> = 1
     dgv<String> = env_get("VYBFORGE_DIGEST") else "1"
     if (dgv == "0") { digOn = 0 }
+    # VYBFORGE_IDX_REFRESH=0 skips the per-token model.safetensors.index.json re-read (15.6 MB/token,
+    # ~4-5 s of the prologue) whose value is never used. It exists as a KNOB, read ONCE here, so the
+    # present/absent A/B runs as interleaved pairs against ONE binary -- the machine's own variance is 5x
+    # on identical source, so a rebuild-between-legs comparison proves nothing. Default 1.
+    idxOn<Int> = 1
+    ixv<String> = env_get("VYBFORGE_IDX_REFRESH") else "1"
+    if (ixv == "0") { idxOn = 0 }
     dsFlag = env_get("VYBFORGE_SERVE_DUMP") else ""
     srv = env_get("VYBFORGE_SERVE") else ""
     if (srv == "1" && dsFlag != "1") { dump_on = 0 }
@@ -1101,7 +1108,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             ? -> { return 5 }
                         }
                         mapbody = mapd.substring(16, mapd.len())
-                        idxtext = gx_read_index(dir)
+                        if (idxOn == 1) { idxtext = gx_read_index(dir) }
                         r = 0
                         while (r < sv_R) {
                             tvec = vecf()
@@ -1245,16 +1252,15 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             ? -> { return 5 }
                         }
                         mapbody = mapd.substring(16, mapd.len())
-                        # `idxtext` is never READ (four assignments, zero uses) and gx_read_index is a
-                        # pure read, so this line looks like 15.6 MB of dead I/O per token -- and the
-                        # per-token prologue it sits in measures 4-5 s of a 20 s step.
-                        # Removing it is numerically INVISIBLE (all 31 chain rows bit-identical), and one
-                        # 45-layer pair run without it was catastrophic (392 s/step) -- BUT the machine's
-                        # own variance on identical source is 5x (6-layer step 1028 vs 5033 ms for the
-                        # same build), so neither result attributes to this line. UNRESOLVED: settle it
-                        # with INTERLEAVED runs (line present / absent, back to back), the way the slab
-                        # A/B settled residency. Kept as-is until then.
-                        idxtext = gx_read_index(dir)
+                        # `idxtext` is never READ (four assignments, zero uses) and gx_read_index is a pure
+                        # read, so this line looks like dead I/O. VYBFORGE_IDX_REFRESH=0 skips it, and the
+                        # INTERLEAVED A/B (scripts/ab_idx_read.sh, one binary, 3 pairs, 6 layers) says:
+                        #   prologue 1046 ms with the read, 1044 ms without -- FREE when the weights are
+                        #   not competing for page cache. It was never the 4-5 s; the 45-layer prologue is
+                        #   the slab evicting the cache (round 245's effect), so the cost only appears
+                        #   WITH the slab (scripts/ab_idx_read45.sh tests exactly that).
+                        # Numerically identical either way (31/31 chain rows bit-identical).
+                        if (idxOn == 1) { idxtext = gx_read_index(dir) }
                         tid = ids.get(20 + t)
                         i = 0
                         while (i < sv_CAPT * sv_KV_LORA) { p1ckv.set(i, ckvAll.get(i)); p1ik.set(i, ikAll.get(i)); p1gsc.set(i, gscAll.get(i)); i = i + 1 }
