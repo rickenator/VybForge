@@ -9010,3 +9010,18 @@ CONSEQUENCE FOR THE MILESTONE ORDER (still inside M1/M2, one piece of machinery)
 map must cover attention and lm_head first (they are ~94% of the step and their fix is bf16-direct),
 with the expert trellis gather (52x off bandwidth, 3% of this step but 4.33 GB/token of the ledger)
 and the per-token setup work after. The MoE residency work already landed and stays.
+--- ROUND 237 continued: THE FIVE SYNCS INSIDE A PROJECTION COST ~1.5x OF THE STEP (bit-identical) ---
+A/B, same resident config (VRAM_GB=8, NLAY=6, NSTEPS=2), only P6_FPROJ_NOSYNC toggled
+(artifacts/tp2/m0c_sync, m0c_nosync). The knob drops fused_proj's five blocking syncs; every operation
+is on the legacy default stream, so ordering is preserved and only the final DtoH blocks.
+    sync   : SEC STEP t=0 3039 ms, t=1 2985 ms ; moekern proj 17/23/25 ms
+    nosync : SEC STEP t=0 2988 ms, t=1 2040 ms ; moekern proj 16/26/24 ms
+    chain md5 IDENTICAL in both runs (366d995b8399c9cf47f188cd88eb19f4)
+So the steady-state step is 1.46x faster with the syncs gone, while the per-projection timer is
+unchanged: the win is not less time per projection, it is that the deq kernels, the Hadamard passes and
+the matvec of consecutive projections now pipeline instead of draining the GPU four times each. The
+step-0 number is flat because the first step pays cold costs.
+CAUTION before defaulting it on: glm_serve.vyb:1050-1054 documents that an async phase with no
+per-token sync produced a STICKY CUDA_ERROR_ILLEGAL_ADDRESS rc=700 race. The per-token sync is still
+there; this change only removes intra-projection syncs, and NLAY=6 is not the whole model. Keep
+P6_FPROJ_NOSYNC default 0 until the 45-layer gate and the pair both pass with it on.
