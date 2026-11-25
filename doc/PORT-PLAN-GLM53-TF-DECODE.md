@@ -124,23 +124,33 @@ any maths -- with 8 routed experts x 11 DSA layers that is ~800 resolver calls p
 cost the suh/svh work removed from the KDA path. It should be converted to the resident map for the same
 reason, and it is where the DSA layer's FFN time goes.
 
-### Round 255: STAGE B IS A DEAD END HERE; THE FUSED DECODE MATVEC IS WIRED TO THE WRONG PATH
+### Round 255: STAGE B IS A DEAD END HERE -- AND A CORRECTION: THE FUSED MATVEC IS ALREADY IN DECODE
 
-Measured, not argued. The device-resident chain (mm_bf16_d + rmsnorm_blk, P6_DEVRMS) is
-BYTE-IDENTICAL to the host path (chain file 935093 bytes, diff clean, 37 digest rows) and 1035 ms
-against a 1033 ms baseline -- no win. Arithmetic: a 16384-wide f64 row is 128 KB, ~80 us to DtoH at
-1.6 GB/s, ~3 crossings/layer x 45 = ~10 ms of a 20 s step (0.05%). On a unified-memory GB10 with the
-row already in host RAM, an explicit activation copy is cheap. **Do not spend more effort removing
-activation round trips at M=1.** The kernels stay (they cost nothing and clean up the dataflow), but
-the plan's "A -> B is where the physics is" claim is retracted for this hardware.
+**CORRECTION FIRST.** I claimed the fused EXL3 decode matvec was wired only into the prefill. That was
+wrong, and the way it was wrong is worth remembering: I saw `tail_site` launch `mvn_run` and concluded
+from the absence of that name in `moe_tail_step`'s body that decode did not use it. It does -- through a
+callee. `fused_proj` (glm_engine:4462) launches `fxb` -> `mvn_run` -> `fyb` (4517/4520/4528), and
+`moe_tail_step` calls `fused_proj` for gate/up/down (5143/5163/5194) with the resident slab pointers
+(`qss=1`). **The decode path already runs TF's fused matvec.** The lesson: follow the call graph
+(grep the callee, then its callers), never conclude "unused" from a name's absence in one function body.
 
-WHERE THE DECODE-SIDE PORT ACTUALLY IS: `tail_site` carries the fused EXL3 decode matvec --
-`mvn_run` over `mvnodB`/`mvnodB_det`/`mvnodR` with `xhatB`/`yhatB`/`f16lut`, the decode kernel set TF
-built the port around -- and `tail_site` has exactly ONE caller: the PREFILL (glm_serve:1058). The
-decode path calls `moe_tail_step` (glm_serve:2030/2595/2604), which uses `fused_proj` =
-dequantise-then-GEMM. So the single biggest decode optimisation in this project is already written,
-proven, and attached to the wrong phase. Moving it into the decode expert path is the next real unit
-of work, and it is a port rather than an experiment.
+STAGE B, measured: the device-resident chain (mm_bf16_d + rmsnorm_blk behind P6_DEVRMS) is
+BYTE-IDENTICAL to the host path (chain 935093 bytes, diff clean, 37 digest rows) and 1035 ms against a
+1033 ms baseline -- no win. Arithmetic: a 16384-wide f64 row is 128 KB, ~80 us to DtoH at 1.6 GB/s, ~3
+crossings/layer x 45 = ~10 ms of a 20 s step (0.05%). On a unified-memory GB10 with the row already in
+host RAM an explicit activation copy is cheap. **Retract "A -> B is where the physics is" for this
+hardware.** The kernels stay (correct, and the dataflow is cleaner) but they are not the lever.
+
+WHAT IS ACTUALLY LEFT TO PORT, from the measured budget (healthy machine, 20.05 s step: attention 8.7 s,
+FFN 5.2 s, prologue 5.1 s, tail 1.1 s) and from the storage finding:
+  1. the step is STORAGE-LATENCY bound (lefty vs righty: 6.1 vs 0.93 ms per 4K read -> 5990 vs 1035 ms
+     at 6 layers). Anything that removes a per-token weight read is worth more than anything that
+     removes arithmetic.
+  2. attention sites 8.7 s have never been split top-down.
+  3. the prologue's 4-5 s is NOT the index read (measured free, twice) -- it still needs its own
+     dissection.
+  4. `delta_rule_step`, `hc_glue`, `rms_rows` remain host f64 loops; rmsnorm_blk now gives the device
+     form for the norm half of that.
 
 ### Round 254: THE MYSTERY WAS LEFTY'S DISK -- 1050 ms on righty, 5990 ms on lefty
 
