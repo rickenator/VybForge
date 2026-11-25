@@ -124,6 +124,31 @@ any maths -- with 8 routed experts x 11 DSA layers that is ~800 resolver calls p
 cost the suh/svh work removed from the KDA path. It should be converted to the resident map for the same
 reason, and it is where the DSA layer's FFN time goes.
 
+### Round 253: THE INDEX READ IS FREE (A/B SETTLED) -- AND THE MACHINE FELL OFF A CLIFF
+
+The question round 252 left open ("is the 15.6 MB per-token index re-read the 4-5 s prologue?") is
+answered with interleaved A/B runs against ONE binary (`VYBFORGE_IDX_REFRESH`, read once at startup and
+compared as a flag; `scripts/ab_idx_read.sh`, `scripts/ab_idx_read45.sh`):
+    6 layers, 3 interleaved pairs, prologue:  1046/1050/1049 ms with the read vs 1963*/1044/1071 without
+    45 layers, pair + slab, 2 legs:          1999/13982 ms with  vs 2019/14020 ms without   (<0.3%)
+Both drift-free on the chain rows (31/31 bit-identical). **The read costs nothing in either state**, so
+round 252's 4-5 s attribution was wrong, there is no free 20%, and the line stays. Critically, the 400 s
+catastrophe **reproduces with the read present**, so the deletion is exonerated rather than blamed.
+
+What the 400 s is NOT (each tested, not assumed): the filesystem (both nodes carry a full LOCAL copy at
+/srv/models/glm53-checkpoint -- md5-matched -- while the engine default points at /mnt/apex, an NFS4 export
+at 45 MB/s; `GX_DIR` now passes through and changes nothing); stale processes (righty had a leftover rank
+holding device memory; killing it changed nothing); hardware (no throttle events, NVMe 1.6 GB/s, 20 cores
+at "performance", no swap, memory pressure avg10=0.00).
+
+What it IS: during a grinding step the CPU is 95% idle and the GPU 0% at 10.85 W -- the process is
+BLOCKED, not computing. Layer windows show 3-17 ms of real work in step 1 with a ~340 ms/layer gap the
+windows still do not cover. Three consecutive 6-layer runs: 5997/5066/5972 ms where the same source
+measured 1047/1028 ms in round 251; interleaved local-vs-NFS at 6 layers: 5994/6010/5962/5023 ms.
+
+**Therefore every timing from roughly m4o onward is invalid for comparison with the round-251 numbers.**
+Reboot both Sparks, then re-baseline NLAY=6 (expect ~1030 ms) before believing any further measurement.
+
 ### Round 252: THE STEP FINALLY TILES -- AND 25% OF A TOKEN IS SPENT BEFORE THE FIRST LAYER
 
 Three earlier attempts at a step budget used windows that do not tile (every SEC marker is a SUB-window of
