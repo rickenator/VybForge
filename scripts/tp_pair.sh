@@ -51,8 +51,16 @@ cleanup_ranks() {   # kill by PID, never by pattern (a pattern matches the ssh c
 
 stage() {
   say "staging runner + engine check"
-  ssh -o ConnectTimeout=8 "$TS_L"  'mkdir -p /srv/models/vybforge/scripts'
-  ssh -o ConnectTimeout=8 "$TS_R" 'mkdir -p /srv/models/vybforge/scripts'   # righty has no scripts/ dir staged
+  ssh -o ConnectTimeout=8 "$TS_L"  'mkdir -p /srv/models/vybforge/scripts /srv/models/vybforge/native/out'
+  # native/out MATTERS: it holds gx_tabs.cache (the 83-shard index tabs). Without the directory the engine
+  # cannot save the cache, silently re-walks the index on EVERY process, and that one omission measured as a
+  # 5.5x slower node -- prefill ffn 166 s vs 28 s, decode step 86 s vs 29 s (round 233).
+  ssh -o ConnectTimeout=8 "$TS_R" 'mkdir -p /srv/models/vybforge/scripts /srv/models/vybforge/native/out'
+  # Seed the tab cache from the peer if it is absent: the cache stamp embeds the checkpoint dir, and both
+  # nodes now read /srv/models/glm53-checkpoint, so the cache is portable between them.
+  if ! ssh -o ConnectTimeout=8 "$TS_R" 'test -s /srv/models/vybforge/native/out/gx_tabs.cache'; then
+    ssh -o ConnectTimeout=10 "$TS_L" 'test -s /srv/models/vybforge/native/out/gx_tabs.cache' &&       scp -q "$TS_L":/srv/models/vybforge/native/out/gx_tabs.cache "$TS_R":/srv/models/vybforge/native/out/gx_tabs.cache &&       echo "   seeded righty tab cache from lefty"
+  fi
   scp -q "$ROOT/scripts/tp_rank.sh" "$TS_L":/srv/models/vybforge/scripts/tp_rank.sh || echo "   STAGE tp_rank lefty FAILED"
   scp -q "$ROOT/scripts/tp_rank.sh" "$TS_R":/srv/models/vybforge/scripts/tp_rank.sh || echo "   STAGE tp_rank righty FAILED"
   ssh -o ConnectTimeout=8 "$TS_L"  'chmod +x /srv/models/vybforge/scripts/tp_rank.sh'
@@ -73,9 +81,16 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   # has already exited (seen: ssh sat for 11 min while the rank ran fine and listened). The rank
   # is verified by its listener, not by this call's exit status.
   local H=$1 R=$2 W=$3 P=$4 LOG=$5
-  local PUSH=""
+  local PUSH="" EC=""
   if [ "$R" = "0" ] && [ "$W" != "1" ]; then PUSH="VYBFORGE_TP_HTTP_PEER=$TS_R_ROCE VYBFORGE_TP_HTTP_PORT=$HTTP1"; fi
-  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/tp2_chain$R.txt $PUSH setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null & echo launched" >/dev/null 2>&1
+  # Expert residency (round 232): P6_ECACHE_GB keeps the routed-expert packed bytes in HOST RAM, keyed
+  # per (layer, expert, slot). It defaults OFF in the engine, which is why every step in rounds 226-231
+  # re-read its experts from disk -- the 88/87 GB per-node budget exists precisely to hold each rank's
+  # half (~82 GB) and was never being used. Set ECACHE_GB=0 to reproduce the streaming numbers.
+  if [ "$W" = "1" ]; then EC="P6_ECACHE_GB=${ECACHE_GB:-0}"; else EC="P6_ECACHE_GB=${ECACHE_GB:-82}"; fi
+  # Owner layout must reach the ENGINE: tp_rank.sh only sees what this launch line forwards.
+  local CT="VYBFORGE_EP_CONTIG=${EP_CONTIG:-0}"
+  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/tp2_chain$R.txt $PUSH $EC $CT setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null & echo launched" >/dev/null 2>&1
   echo "   rank $R ($H) launched, log $LOG"
 }
 

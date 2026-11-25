@@ -8698,3 +8698,44 @@ NEXT, IN ORDER:
      of the ~10 s/step barrier cost without changing ownership.
   2. Split attention/dense as well if the goal is speed; expert-only was never going to reach parity.
   3. Split tail_site (prefill) only if prefill becomes the measured bottleneck for a real workload.
+=== ROUND 233: THE PAIR WAS MEASURING A BROKEN NODE (missing tab cache), AND WITH THAT FIXED THE SPLIT STILL DOES NOT PAY ===
+THE BIG ONE, and it was a staging bug, not hardware. Righty was 5.5x slower than lefty on IDENTICAL work at
+world=1: prefill ffn 166.2 s vs 30.1 s, attention 31.8 vs 16.9 s, decode step 86.9 vs 26-35 s. Ruled out by
+measurement: CPU (1 GB SHA-256 0.63 vs 0.59 s), the binary (md5 6c181dac... identical), raw disk (20 random
+4K O_DIRECT reads 38 ms lefty vs 14 ms righty -- righty FASTER), GPU clocks (righty 2405-2424 MHz / 10-17 W /
+0-21% util; lefty 2437-2496 MHz / 19-20 W -- neither throttled), PTX JIT cache (406 vs 408 MB).
+LOCALISED by the T_MOE sub-timers: resolve 20.0 s vs 0.7 s (29x), deq 37.3 vs 6.9 (5.4x), mm 26.9 vs 15.7 (1.7x).
+CAUSE: /srv/models/vybforge/native/out/ did not exist on righty (staging copies native/host, native/glm53 and
+scripts only), so gx_tabs.cache could never be written. The engine prints "SETUP S0cache saved" whether or not
+the write lands, so every process re-walked the 83-shard index. Seeding the 13 MB cache from lefty took righty
+to prefill 204.1 -> 47.9 s and decode 86.9 -> 29.0 s, i.e. level with lefty. EVERY pair number in rounds
+226-232 was measuring a crippled righty and is discarded.
+FIXES SHIPPED: scripts/tp_pair.sh creates native/out on both hosts and seeds gx_tabs.cache from the peer when
+absent; it also forwards VYBFORGE_EP_CONTIG (it was silently not reaching the engine, which invalidated a first
+contiguous-vs-strided A/B) and sets P6_ECACHE_GB per mode. Engine: prefill (tail_site) is now expert-parallel
+too -- same strided owner rule, one all-reduce per layer, timer printed as SEC_TPRED_P -- and its expert reads
+go through res_get_host so a device/RAM residency path can be wired later. STILL TO DO in the engine: print an
+error when the tab-cache save fails; a silent failure cost hours.
+STRIDED vs CONTIGUOUS (both measured, engine flag verified by its TP_RANK line):
+  strided prefill 233/234 s, contiguous 179/181 s, one node 48.1 s -> striding costs ~30% through scattered
+  reads, so contiguous is the better default whenever the split is used. Neither is close to one node because
+  the barrier charged the early rank 3.4 s/layer, which was righty's tab-cache lag (now fixed).
+HEALTHY PAIR, stamp artifacts/tp2/healthy (45 layers, 2 steps, both nodes equal, tab cache present):
+  gate PASS; world=1 anchor 7291d8a64ab3727ecc8ef1e777e24431 reproduced; rank0 == rank1 exactly
+  (e1e0c6a69f07385d2cd549b1ebd045d0); worst aggregate deviation 5.07e-14, 42/90 rows bit-identical.
+  prefill : single 48.9 s   rank0 48.9 s   rank1 47.1 s   -> PARITY, no gain
+  decode  : single 36.0 / 76.0 s   rank0 50.1 / 80.0 s   rank1 52.0 / 80.9 s   -> the pair is slower
+  WHY prefill does not halve: the ffn segment is mostly the SHARED expert, the router and the dense layers,
+  all replicated. Splitting the routed experts only touches a slice of it (single ffn 34.7 s vs rank1 32.0 s
+  for half the experts).
+CONCLUSION, unchanged but now measured on sound hardware: expert-parallel TP=2 across these two Sparks is
+correct to 5e-14 and worth it for RESIDENCY (a model that does not fit one node), not for speed. Wall time is
+governed by work both ranks duplicate -- attention, shared expert, dense -- plus one collective per layer.
+NEXT, IN ORDER:
+  1. VRAM residency (Rick's call): allocate a device slab per rank for its owned experts and keep the packed
+     bytes there, so the expert path stops touching disk. p_ep_shard2.vyb already produces the coalesced
+     range -> device offset mapping (round 216, 1.7 GB/s, byte-verified); the dequant call sites need a
+     device-pointer variant, which is the actual work.
+  2. If speed is the goal rather than residency, the win is in splitting attention/shared too -- expert-only
+     cannot reach parity while the majority of the layer is duplicated.
+  3. Keep contiguous ownership as the default when splitting (striding costs ~30% in scattered reads).

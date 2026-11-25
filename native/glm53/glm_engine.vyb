@@ -3310,7 +3310,7 @@ ffn_dense_site(streams1<Vec<Float>>, tab<String>, dir<String>, total<Int>, lpre<
     return streams2
 }
 share(all)
-tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>, fdeq<Int>, fhgen<Int>, fhad1<Int>, fhad2<Int>, mapbody<String>, hdg<Int>, fdeq32<Int>, fdqs<Int>, fdqs4<Int>, fhad132<Int>, fhad232<Int>, fcvt32<Int>, hdg32<Int>, arA<Int>, arB<Int>, arC<Int>, arD<Int>, arG<Int>, arH<Int>, arI<Int>, mapdev<Int>, invbase<Int>, fcast32<Int>, fgp<Int>, fgr<Int>, pb32<Int>)<Vec<Float>> -> {
+tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>, fdeq<Int>, fhgen<Int>, fhad1<Int>, fhad2<Int>, mapbody<String>, hdg<Int>, fdeq32<Int>, fdqs<Int>, fdqs4<Int>, fhad132<Int>, fhad232<Int>, fcvt32<Int>, hdg32<Int>, arA<Int>, arB<Int>, arC<Int>, arD<Int>, arG<Int>, arH<Int>, arI<Int>, mapdev<Int>, invbase<Int>, fcast32<Int>, fgp<Int>, fgr<Int>, pb32<Int>, expLo<Int>, expHi<Int>, tpc<their<Vec<Int>>>, ech<their<Vec<String>>>, est<their<Vec<Int>>>, ekey<Int>)<Vec<Float>> -> {
     nonev<Vec<Float>> = Vec()
     best<Int> = 0
     bestv<Float> = 0.0
@@ -3640,8 +3640,15 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
     # (the fast-path map is built here, at LAYER scope: one build per layer, not per expert)
     ixL<StIndex> = st_open("")
     shL<Int> = 0
-    e = 0
-    while (e < NE) {
+    # EXPERT-PARALLEL PREFILL (round 232): same owner rule as moe_tail_step -- strided over the full
+    # [0,NE) range at world>1, everything on one node at world=1. Prefill used to walk all 288 experts on
+    # BOTH ranks, which duplicated the dominant cost of a request.
+    pstp<Int> = 1
+    if (tpc.len() >= 4) {
+        if (tpc.get(3) == 1 && tpc.get(1) > 1) { pstp = tpc.get(1) }
+    }
+    e = expLo
+    while (e < expHi) {
         # collect this expert's (token, lane) pairs
         toks<Vec<Int>> = Vec()
         lanes<Vec<Int>> = Vec()
@@ -3729,9 +3736,9 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
             }
 
             tA = time_mono_millis()
-            g_ge_2 = gx_read(ge, 2)
-            g_ge_1 = gx_read(ge, 1)
-            g_ge_0 = gx_read(ge, 0)
+            g_ge_2 = res_get_host(ech, est, ekey + e * 9 + 2, ge, 2)
+            g_ge_1 = res_get_host(ech, est, ekey + e * 9 + 1, ge, 1)
+            g_ge_0 = res_get_host(ech, est, ekey + e * 9 + 0, ge, 0)
             # P6_FUSED_ONLY skips the f32 dequantisation entirely: the fused chain reads the packed
             # weights directly, so dWg (and its ~4 ms deq) is not needed at all. DEFAULT 1: the fast
             # path is the production path.
@@ -3751,17 +3758,17 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
                 dWg = exl3_deq32f(fdeq32, fdqs, fdqs4, fhad132, fhad232, g_ge_0, g_ge_1,
                                   g_ge_2, body, EINTER, 32768, hdg32, arA, arB, arC, arD, arG, arH, arI, mapdev, invbase)
             }
-            g_ge_5 = gx_read(ge, 5)
-            g_ge_4 = gx_read(ge, 4)
-            g_ge_3 = gx_read(ge, 3)
+            g_ge_5 = res_get_host(ech, est, ekey + e * 9 + 5, ge, 5)
+            g_ge_4 = res_get_host(ech, est, ekey + e * 9 + 4, ge, 4)
+            g_ge_3 = res_get_host(ech, est, ekey + e * 9 + 3, ge, 3)
             var<Int> dWu = 0
             if (fOnlyG == "0") {
                 dWu = exl3_deq32f(fdeq32, fdqs, fdqs4, fhad132, fhad232, g_ge_3, g_ge_4,
                                   g_ge_5, body, EINTER, 32768, hdg32, arA, arB, arC, arD, arG, arH, arI, mapdev, invbase)
             }
-            g_ge_8 = gx_read(ge, 8)
-            g_ge_7 = gx_read(ge, 7)
-            g_ge_6 = gx_read(ge, 6)
+            g_ge_8 = res_get_host(ech, est, ekey + e * 9 + 8, ge, 8)
+            g_ge_7 = res_get_host(ech, est, ekey + e * 9 + 7, ge, 7)
+            g_ge_6 = res_get_host(ech, est, ekey + e * 9 + 6, ge, 6)
             var<Int> dWd = 0
             if (fOnlyG == "0") {
                 dWd = exl3_deq32f(fdeq32, fdqs, fdqs4, fhad132, fhad232, g_ge_6, g_ge_7,
@@ -4122,7 +4129,7 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
                 println("  experts done " + nex.to_string() + " (last id " + e.to_string() + ")")
             }
         }
-        e = e + 1
+        e = e + pstp
     }
     mE<Int> = time_mono_millis()      # end of the routed-expert loop
     println("routed experts used: " + nex.to_string())
@@ -4168,6 +4175,30 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
     }
 
     mS<Int> = time_mono_millis()      # end of the shared expert
+    # EXPERT-PARALLEL COMBINE: accr holds only this rank's owned experts; `shared` is duplicated on both
+    # ranks, so exactly one all-reduce over accr reassembles the routed sum and shared is added after it.
+    # One call per layer, OUTSIDE any loop (the decode-path version was once inside the combine loop and
+    # re-summed the buffer 4096 times until it saturated -- see moe_tail_step).
+    ptw<Int> = 1
+    if (tpc.len() >= 2) { ptw = tpc.get(1) }
+    if (ptw > 1 && tpc.len() >= 3) {
+        ptc<Int> = tpc.get(0)
+        ptdb<Int> = tpc.get(2)
+        if (ptc != 0 && ptdb != 0 && accr.len() > 0) {
+            pR0<Int> = time_mono_millis()
+            if (bulk_htod(ptdb, view(accr)) == 0) {
+                pR1<Int> = time_mono_millis()
+                freedom { ncclAllReduce(ptdb, ptdb, accr.len(), 8, 0, ptc, 0) }
+                sync()
+                pR2<Int> = time_mono_millis()
+                accr = bulk_dtoh(ptdb, accr.len())
+                pR3<Int> = time_mono_millis()
+                println("SEC_TPRED_P htod=" + (pR1 - pR0).to_string() + " ar=" + (pR2 - pR1).to_string() +
+                        " dtoh=" + (pR3 - pR2).to_string() + " tot=" + (pR3 - pR0).to_string() +
+                        " n=" + accr.len().to_string())
+            } else { println("TPRED_P htod failed") }
+        }
+    }
     mlp<Vec<Float>> = Vec()
     i = 0
     while (i < R * H) {
@@ -4821,6 +4852,10 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         + " loop=" + (time_mono_millis() - msT).to_string())
     msS<Int> = time_mono_millis()
     println("  routed experts used: " + nex.to_string())
+    # ECACHE instrumentation: est=[budget, used]. If used grows across layers the shared reference works;
+    # if it resets every call the Vec was deep-copied at the call boundary (the documented Vyb trait for
+    # containers crossing a call) and the cache is a no-op.
+    if (est.len() >= 2) { println("RES_ECACHE_IN used_mb=" + (est.get(1) / 1048576).to_string() + " budget_mb=" + (est.get(0) / 1048576).to_string()) }
 
     mE2<Int> = time_mono_millis()      # end of the expert loop
     # ---- shared expert ----
@@ -4871,10 +4906,20 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         tc<Int> = tpc.get(0)
         tdb<Int> = tpc.get(2)
         if (tc != 0 && tdb != 0 && accr.len() > 0) {
+            # Timers, because "the reduce is a barrier" was an assumption: the per-layer cost of this block
+            # has three parts (H2D of the partial sum, the collective + sync, D2H of the result) plus an
+            # unknown server-side wait. Print them instead of attributing the wait from the outside.
+            tR0<Int> = time_mono_millis()
             if (bulk_htod(tdb, view(accr)) == 0) {
+                tR1<Int> = time_mono_millis()
                 freedom { ncclAllReduce(tdb, tdb, accr.len(), 8, 0, tc, 0) }
                 sync()
+                tR2<Int> = time_mono_millis()
                 accr = bulk_dtoh(tdb, accr.len())
+                tR3<Int> = time_mono_millis()
+                println("SEC_TPRED htod=" + (tR1 - tR0).to_string() + " ar=" + (tR2 - tR1).to_string() +
+                        " dtoh=" + (tR3 - tR2).to_string() + " tot=" + (tR3 - tR0).to_string() +
+                        " n=" + accr.len().to_string())
             } else { println("TPRED htod failed") }
         }
     }
