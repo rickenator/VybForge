@@ -763,10 +763,12 @@ main()<Int> -> {
                     fbpp<Int> = 0
                     if (bfOn == 1) {
                         fbpp = load_fn("native/build/bfgemm.ptx", "bfgemm_p")
-                        # capK = 16384, not 8192: the hc-mix projection (24 x HC*H) has K = 16384, and
-                        # mm_bf16 refuses a shape past capacity (falling back to the f64 deq path). The
-                        # extra capacity costs gbA64 128 KB + gbA 64 KB of device memory.
-                        mbrc<Int> = mb16_setup(16384, 8 * 8192)
+                        # capK = 16384: the hc-mix projection (24 x HC*H) has K = 16384. capN = 8*16384:
+                        # the DSA q_b projection has N = HEADS*NOPE = 16384, which needs KSP*N = 131072
+                        # floats of partials. mm_bf16 refuses a shape past capacity and the caller falls
+                        # back to the f64 deq path, so both must be sized for the largest shape in use.
+                        # Cost: gbA64 128 KB + gbA 64 KB + gbS 512 KB + gbO 128 KB of device memory.
+                        mbrc<Int> = mb16_setup(16384, 8 * 16384)
                         if (fbpp == 0 || mbrc != 0) {
                             println("BF16_ATTN disabled: fp=" + fbpp.to_string() + " setup=" + mbrc.to_string())
                             bfOn = 0
@@ -1387,9 +1389,14 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 # ------------------------------------------------ DSA layer step
                                 # (glm_decode_l3.vyb's step body; caches ride in ckvAll/ikAll/gscAll)
                                 dslot = (n - 3) / 4
-                                g_lg_0 = res_get_host(borrow(hch), borrow(hst), n * 48 + 0, lg, 0)
-                                d_fnA = deq_bf16(fbf, g_lg_0, 24 * sv_HC * sv_H, sv_HC * sv_H)
-                                if (d_fnA == 0) { return 11 }
+                                vfnA<Int> = 0
+                                if (bfOn == 1) { vfnA = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 0, lg, 0) }
+                                d_fnA = 0
+                                if (vfnA == 0) {
+                                    g_lg_0 = res_get_host(borrow(hch), borrow(hst), n * 48 + 0, lg, 0)
+                                    d_fnA = deq_bf16(fbf, g_lg_0, 24 * sv_HC * sv_H, sv_HC * sv_H)
+                                }
+                                if (d_fnA == 0 && vfnA == 0) { return 11 }
                                 baseA<Vec<Float>> = Vec()
                                 g_lg_1 = res_get_host(borrow(hch), borrow(hst), n * 48 + 1, lg, 1)
                                 raw_baseA<String> = g_lg_1
@@ -1402,27 +1409,43 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 while (j < 3) { scaleA.push(f32_at(raw_scaleA, j)); j = j + 1 }
                                 # slot 3 (input_layernorm) is filled with the other five DSA vectors below.
 
-                                g_lg_4 = res_get_host(borrow(hch), borrow(hst), n * 48 + 4, lg, 4)
-                                d_qa = deq_bf16(fbf, g_lg_4, sv_Q_LORA * sv_H, sv_H)
-                                if (dsaCacheOn == 0 || dsaOK.get(n) == 0) {
+                                vqa<Int> = 0
+                                if (bfOn == 1) { vqa = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 4, lg, 4) }
+                                d_qa = 0
+                                if (vqa == 0) {
+                                    g_lg_4 = res_get_host(borrow(hch), borrow(hst), n * 48 + 4, lg, 4)
+                                    d_qa = deq_bf16(fbf, g_lg_4, sv_Q_LORA * sv_H, sv_H)
+                                }
+                                vqb<Int> = 0
+                                if (bfOn == 1) { vqb = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 6, lg, 6) }
+                                d_qb = 0
+                                if (vqb == 0 && (dsaCacheOn == 0 || dsaOK.get(n) == 0)) {
                                     g_lg_6 = res_get_host(borrow(hch), borrow(hst), n * 48 + 6, lg, 6)
                                     d_qb = deq_bf16(fbf, g_lg_6, sv_HEADS * sv_NOPE * sv_Q_LORA, sv_Q_LORA)
                                 } else {
-                                    d_qb = dsaQB.get(n)
+                                    if (vqb == 0) { d_qb = dsaQB.get(n) }
                                 }
-                                g_lg_7 = res_get_host(borrow(hch), borrow(hst), n * 48 + 7, lg, 7)
-                                d_kva = deq_bf16(fbf, g_lg_7, sv_KV_LORA * sv_H, sv_H)
+                                vkva<Int> = 0
+                                if (bfOn == 1) { vkva = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 7, lg, 7) }
+                                d_kva = 0
+                                if (vkva == 0) {
+                                    g_lg_7 = res_get_host(borrow(hch), borrow(hst), n * 48 + 7, lg, 7)
+                                    d_kva = deq_bf16(fbf, g_lg_7, sv_KV_LORA * sv_H, sv_H)
+                                }
                                 if (dsaCacheOn == 0 || dsaOK.get(n) == 0) {
                                     g_lg_9 = res_get_host(borrow(hch), borrow(hst), n * 48 + 9, lg, 9)
                                     d_kvb = deq_bf16(fbf, g_lg_9, sv_HEADS * (sv_NOPE + sv_VDIM) * sv_KV_LORA, 0)
                                 } else {
                                     d_kvb = dsaKVB.get(n)
                                 }
-                                if (dsaCacheOn == 0 || dsaOK.get(n) == 0) {
+                                vdo<Int> = 0
+                                if (bfOn == 1) { vdo = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 10, lg, 10) }
+                                d_o = 0
+                                if (vdo == 0 && (dsaCacheOn == 0 || dsaOK.get(n) == 0)) {
                                     g_lg_10 = res_get_host(borrow(hch), borrow(hst), n * 48 + 10, lg, 10)
                                     d_o = deq_bf16(fbf, g_lg_10, sv_HEADS * sv_VDIM * sv_H, sv_HEADS * sv_VDIM)
                                 } else {
-                                    d_o = dsaO.get(n)
+                                    if (vdo == 0) { d_o = dsaO.get(n) }
                                 }
                                 if (dsaCacheOn == 1 && dsaOK.get(n) == 0) {
                                     dsaQB.set(n, d_qb)
@@ -1430,18 +1453,45 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     dsaO.set(n, d_o)
                                     dsaOK.set(n, 1)
                                 }
-                                g_lg_11 = res_get_host(borrow(hch), borrow(hst), n * 48 + 11, lg, 11)
-                                d_wqb = deq_bf16(fbf, g_lg_11, sv_Q_LORA * sv_IHEADS * sv_IDIM, sv_Q_LORA)
-                                g_lg_12 = res_get_host(borrow(hch), borrow(hst), n * 48 + 12, lg, 12)
-                                d_wk = deq_bf16(fbf, g_lg_12, sv_H * sv_IDIM, sv_H)
-                                g_lg_15 = res_get_host(borrow(hch), borrow(hst), n * 48 + 15, lg, 15)
-                                d_wproj = deq_bf16(fbf, g_lg_15, sv_H * sv_IHEADS, sv_H)
-                                g_lg_17 = res_get_host(borrow(hch), borrow(hst), n * 48 + 17, lg, 17)
-                                d_gatei = deq_bf16(fbf, g_lg_17, sv_H * sv_IDIM, sv_H)
-                                g_lg_22 = res_get_host(borrow(hch), borrow(hst), n * 48 + 22, lg, 22)
-                                d_gw = deq_bf16(fbf, g_lg_22, sv_NE * sv_H, sv_H)
-                                if (d_qa == 0 || d_qb == 0 || d_kva == 0 || d_kvb == 0 || d_o == 0 ||
-                                    d_wqb == 0 || d_wk == 0 || d_wproj == 0 || d_gatei == 0 || d_gw == 0) {
+                                vwqb<Int> = 0
+                                if (bfOn == 1) { vwqb = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 11, lg, 11) }
+                                d_wqb = 0
+                                if (vwqb == 0) {
+                                    g_lg_11 = res_get_host(borrow(hch), borrow(hst), n * 48 + 11, lg, 11)
+                                    d_wqb = deq_bf16(fbf, g_lg_11, sv_Q_LORA * sv_IHEADS * sv_IDIM, sv_Q_LORA)
+                                }
+                                vwk<Int> = 0
+                                if (bfOn == 1) { vwk = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 12, lg, 12) }
+                                d_wk = 0
+                                if (vwk == 0) {
+                                    g_lg_12 = res_get_host(borrow(hch), borrow(hst), n * 48 + 12, lg, 12)
+                                    d_wk = deq_bf16(fbf, g_lg_12, sv_H * sv_IDIM, sv_H)
+                                }
+                                vwproj<Int> = 0
+                                if (bfOn == 1) { vwproj = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 15, lg, 15) }
+                                d_wproj = 0
+                                if (vwproj == 0) {
+                                    g_lg_15 = res_get_host(borrow(hch), borrow(hst), n * 48 + 15, lg, 15)
+                                    d_wproj = deq_bf16(fbf, g_lg_15, sv_H * sv_IHEADS, sv_H)
+                                }
+                                vga<Int> = 0
+                                if (bfOn == 1) { vga = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 17, lg, 17) }
+                                d_gatei = 0
+                                if (vga == 0) {
+                                    g_lg_17 = res_get_host(borrow(hch), borrow(hst), n * 48 + 17, lg, 17)
+                                    d_gatei = deq_bf16(fbf, g_lg_17, sv_H * sv_IDIM, sv_H)
+                                }
+                                vgw<Int> = 0
+                                if (bfOn == 1) { vgw = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 22, lg, 22) }
+                                d_gw = 0
+                                if (vgw == 0) {
+                                    g_lg_22 = res_get_host(borrow(hch), borrow(hst), n * 48 + 22, lg, 22)
+                                    d_gw = deq_bf16(fbf, g_lg_22, sv_NE * sv_H, sv_H)
+                                }
+                                if ((d_qa == 0 && vqa == 0) || (d_qb == 0 && vqb == 0) || (d_kva == 0 && vkva == 0) ||
+                                    d_kvb == 0 || (d_o == 0 && vdo == 0) || (d_wqb == 0 && vwqb == 0) ||
+                                    (d_wk == 0 && vwk == 0) || (d_wproj == 0 && vwproj == 0) ||
+                                    (d_gatei == 0 && vga == 0) || (d_gw == 0 && vgw == 0)) {
                                     println("CHAIN_FAIL weight deq dsa " + n.to_string())
                                     return 13
                                 }
@@ -1575,17 +1625,26 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 secM = now_ms()
                                 # ---- hc_attn mix -> input_layernorm -> h_a
                                 flat<Vec<Float>> = rms_rows(borrow(streams), sv_R, sv_HC * sv_H, Vec())
-                                d_flat = alloc_dev(sv_R * sv_HC * sv_H * 8)
-                                d_mv = alloc_dev(sv_R * 24 * 8)
-                                d_scr = alloc_dev(64)
-                                if (d_flat == 0 || d_mv == 0 || d_scr == 0) { println("CHAIN_FAIL alloc"); return 14 }
-                                bulk_htod(d_flat, view(flat))
-                                if (gemm(fgemm, d_scr, d_flat, d_fnA, d_mv, sv_R, 24, sv_HC * sv_H, 1.0, 0.0) != 0) { return 14 }
-                                sync()
-                                mv<Vec<Float>> = bulk_dtoh(d_mv, sv_R * 24)
-                                free_dev(d_flat)
-                                free_dev(d_mv)
-                                free_dev(d_scr)
+                                # the DSA hc-mix weight is resident bf16 when the map holds it (mm_bf16 needs
+                                # capK >= HC*H = 16384, which round 244 set for the KDA path); the f64 deq +
+                                # gemm block stays as the fallback and is skipped entirely when resident.
+                                mv<Vec<Float>> = Vec()
+                                if (vfnA != 0) {
+                                    mv = mm_bf16(flat, sv_R, sv_HC * sv_H, vfnA, 24, fcast32, fbpp, fgr)
+                                }
+                                if (mv.len() == 0) {
+                                    d_flat = alloc_dev(sv_R * sv_HC * sv_H * 8)
+                                    d_mv = alloc_dev(sv_R * 24 * 8)
+                                    d_scr = alloc_dev(64)
+                                    if (d_flat == 0 || d_mv == 0 || d_scr == 0) { println("CHAIN_FAIL alloc"); return 14 }
+                                    bulk_htod(d_flat, view(flat))
+                                    if (gemm(fgemm, d_scr, d_flat, d_fnA, d_mv, sv_R, 24, sv_HC * sv_H, 1.0, 0.0) != 0) { return 14 }
+                                    sync()
+                                    mv = bulk_dtoh(d_mv, sv_R * 24)
+                                    free_dev(d_flat)
+                                    free_dev(d_mv)
+                                    free_dev(d_scr)
+                                }
                                 free_dev(d_fnA)
 
                                 res<Vec<Float>> = hc_glue(mv, baseA, scaleA, streams)
@@ -1603,10 +1662,16 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 println("SEC p2dsa ph=lat ms=" + (now_ms() - secM).to_string())
                                 secM = now_ms()
                                 # ---- latent projections; append the new cache rows
-                                qres<Vec<Float>> = mm_host(h_a, sv_R, sv_H, d_qa, sv_Q_LORA, fgemm)
+                                qres<Vec<Float>> = Vec()
+                                if (vqa != 0) { qres = mm_bf16(h_a, sv_R, sv_H, vqa, sv_Q_LORA, fcast32, fbpp, fgr) }
+                                if (qres.len() == 0) { qres = mm_host(h_a, sv_R, sv_H, d_qa, sv_Q_LORA, fgemm) }
                                 qa_ln<Vec<Float>> = rms_rows(borrow(qres), sv_R, sv_Q_LORA, qaln_w)
-                                qfull<Vec<Float>> = mm_host(qa_ln, sv_R, sv_Q_LORA, d_qb, sv_HEADS * sv_NOPE, fgemm)
-                                ckraw<Vec<Float>> = mm_host(h_a, sv_R, sv_H, d_kva, sv_KV_LORA, fgemm)
+                                qfull<Vec<Float>> = Vec()
+                                if (vqb != 0) { qfull = mm_bf16(qa_ln, sv_R, sv_Q_LORA, vqb, sv_HEADS * sv_NOPE, fcast32, fbpp, fgr) }
+                                if (qfull.len() == 0) { qfull = mm_host(qa_ln, sv_R, sv_Q_LORA, d_qb, sv_HEADS * sv_NOPE, fgemm) }
+                                ckraw<Vec<Float>> = Vec()
+                                if (vkva != 0) { ckraw = mm_bf16(h_a, sv_R, sv_H, vkva, sv_KV_LORA, fcast32, fbpp, fgr) }
+                                if (ckraw.len() == 0) { ckraw = mm_host(h_a, sv_R, sv_H, d_kva, sv_KV_LORA, fgemm) }
                                 ckv_new<Vec<Float>> = rms_rows(borrow(ckraw), sv_R, sv_KV_LORA, kvaln_w)
                                 nckv = 20 + t                       # rows already in this layer's cache
                                 i = 0
@@ -1614,21 +1679,29 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     ckvAll.set(dslot * sv_CAPT * sv_KV_LORA + nckv * sv_KV_LORA + i, ckv_new.get(i))
                                     i = i + 1
                                 }
-                                qidx<Vec<Float>> = mm_host(qres, sv_R, sv_Q_LORA, d_wqb, sv_IHEADS * sv_IDIM, fgemm)
-                                kraw<Vec<Float>> = mm_host(h_a, sv_R, sv_H, d_wk, sv_IDIM, fgemm)
+                                qidx<Vec<Float>> = Vec()
+                                if (vwqb != 0) { qidx = mm_bf16(qres, sv_R, sv_Q_LORA, vwqb, sv_IHEADS * sv_IDIM, fcast32, fbpp, fgr) }
+                                if (qidx.len() == 0) { qidx = mm_host(qres, sv_R, sv_Q_LORA, d_wqb, sv_IHEADS * sv_IDIM, fgemm) }
+                                kraw<Vec<Float>> = Vec()
+                                if (vwk != 0) { kraw = mm_bf16(h_a, sv_R, sv_H, vwk, sv_IDIM, fcast32, fbpp, fgr) }
+                                if (kraw.len() == 0) { kraw = mm_host(h_a, sv_R, sv_H, d_wk, sv_IDIM, fgemm) }
                                 k_new<Vec<Float>> = ln_rows(borrow(kraw), sv_R, sv_IDIM, knw, knb)
                                 i = 0
                                 while (i < sv_R * sv_IDIM) {
                                     ikAll.set(dslot * sv_CAPT * sv_IDIM + nckv * sv_IDIM + i, k_new.get(i))
                                     i = i + 1
                                 }
-                                gsc_new<Vec<Float>> = mm_host(h_a, sv_R, sv_H, d_gatei, sv_IDIM, fgemm)
+                                gsc_new<Vec<Float>> = Vec()
+                                if (vga != 0) { gsc_new = mm_bf16(h_a, sv_R, sv_H, vga, sv_IDIM, fcast32, fbpp, fgr) }
+                                if (gsc_new.len() == 0) { gsc_new = mm_host(h_a, sv_R, sv_H, d_gatei, sv_IDIM, fgemm) }
                                 i = 0
                                 while (i < sv_R * sv_IDIM) {
                                     gscAll.set(dslot * sv_CAPT * sv_IDIM + nckv * sv_IDIM + i, gsc_new.get(i))
                                     i = i + 1
                                 }
-                                wproj<Vec<Float>> = mm_host(h_a, sv_R, sv_H, d_wproj, sv_IHEADS, fgemm)
+                                wproj<Vec<Float>> = Vec()
+                                if (vwproj != 0) { wproj = mm_bf16(h_a, sv_R, sv_H, vwproj, sv_IHEADS, fcast32, fbpp, fgr) }
+                                if (wproj.len() == 0) { wproj = mm_host(h_a, sv_R, sv_H, d_wproj, sv_IHEADS, fgemm) }
                                 i = 0
                                 while (i < wproj.len()) {
                                     wproj.set(i, wproj.get(i) * wscale)
@@ -1833,7 +1906,9 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     }
                                     hh = hh + 1
                                 }
-                                attn = mm_host(ao, sv_R, sv_HEADS * sv_VDIM, d_o, sv_H, fgemm)
+                                attn = vecf()
+                                if (vdo != 0) { attn = mm_bf16(ao, sv_R, sv_HEADS * sv_VDIM, vdo, sv_H, fcast32, fbpp, fgr) }
+                                if (attn.len() == 0) { attn = mm_host(ao, sv_R, sv_HEADS * sv_VDIM, d_o, sv_H, fgemm) }
                                 free_dev(d_ukm)
                                 free_dev(d_uvm)
                                 free_dev(d_qa)
@@ -1876,7 +1951,13 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 h2<Vec<Float>> = rms_rows(borrow(collapsed2), sv_R, sv_H, post_ln2)
 
                                 # router: sigmoid + noaux_tc bias + top-8 + renorm * 2.5
-                                logits<Vec<Float>> = mm_host(h2, sv_R, sv_H, d_gw, sv_NE, fgemm)
+                                # the indexer gate is the last DSA GEMM consumer: when its weight is resident
+                                # it MUST go through mm_bf16, because d_gw is 0 in that case -- passing a
+                                # null B to the f64 GEMM faults the context (MMSYNC rc=700 M=1 N=288 K=4096)
+                                # and the three fdalloc failures that follow are just a dead context.
+                                logits<Vec<Float>> = Vec()
+                                if (vgw != 0) { logits = mm_bf16(h2, sv_R, sv_H, vgw, sv_NE, fcast32, fbpp, fgr) }
+                                if (logits.len() == 0) { logits = mm_host(h2, sv_R, sv_H, d_gw, sv_NE, fgemm) }
                                 freedom {
                                     cuMemFree_v2(d_gw)
                                 }
