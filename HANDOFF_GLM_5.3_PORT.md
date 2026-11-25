@@ -9655,3 +9655,125 @@ gone (the fix was moving the reads behind the resident test, not the caching its
 at 1.6e-13 and now runs a 45-layer token in 27.0 s -- 2.9x the 77-82 s baseline and faster than the single
 node. What remains is parseA (8.8 s of host f64 math), lm_head (941 ms of per-token file reads), the MoE
 expert gather (18.2 s at 52x off bandwidth) and a memory budget only attention quantisation can relieve.
+
+=== ROUND 244: dt/alog WERE 7.8 s OF THE STEP, AND THE hc-MIX WEIGHT WAS THE LAST PER-TOKEN DEQ ===
+The round-243 block listed "parseA 8.8 s" and "lm_head 941 ms" as the next targets. BOTH WERE WRONG as
+stated, and the step decomposition was re-measured from the SEC windows before touching anything:
+  * the 941 ms lm_head is in the MTP head path (glm_serve.vyb, `while (cbase < 154880)`), which ONLY runs
+    when VYBFORGE_SKIP_MTP != "1". Every gate in this handoff runs with SKIP_MTP=1, so that cost is NOT in
+    the measured step. The prefill head (P6_LOGITS) dequantises only sv_NE=288 rows, once.
+  * the real per-layer cost was INSIDE `SEC p2kda`: a new `SEC dtal` probe (now permanent) showed
+    dt (HEADS*KD = 8192 floats per layer) + alog were parsed with f32_at straight out of the raw String
+    on EVERY token, and f32_at is O(n) per element -- 236 ms/layer, 7774 ms of a 31 s step. The weights
+    are immutable, so both are now parsed ONCE per slot into the same flat host cache (sv_hcDt/sv_hcAl).
+  * the hc-mix weight (24 x HC*H, keys n*48+17 for n<3 else n*48+14) was the last per-token deq in a KDA
+    layer: 57 ms/layer. It is now bf16_dev + mm_bf16 like the four small GEMM inputs, which needs
+    mb16_setup(16384, 8*8192) -- capK was 8192 and K is HC*H = 16384, so mm_bf16 refused and fell back
+    silently. The f64 deq + gemm path stays as the fallback.
+MEASURED (45 layers, 2 steps, P6_BF16_ATTN=1, P6_BFCACHE_GB=12):
+    single  step 30.1 -> 21.0 s      (35.9 s at the start of round 243; 1.71x over two rounds)
+    pair    step 43.1 -> 23.0/29.0 s across two samples (see the variance note)
+    dtal    7774 -> 2 ms             stageS 968 -> 39 ms     p2kda 5922 -> 79 ms
+    layerbody 15.1-19.8 s -- now 72-86 % of what is left, and it is the MoE expert path
+    GATE pair vs single, 45 layers: chain worst 4.43e-14, rank0 == rank1, 41/90 aggregates bit-identical.
+    artifacts/tp2/m3g_fnA45 (single+pair+gate), artifacts/tp2/m3e_dt45, m3d_probe45, m3h_fnA45b.
+NUMERICS: the dt/alog cache is BIT-IDENTICAL (chain md5 equal to the pre-change run) because it is the
+  same parse, moved. The bf16 hc-mix is the one real numerical change: 4.2e-05 (n<3) to 2.6e-04 (n>=4)
+  max-abs on mv, and 5.98e-05 worst relative deviation of the 6-layer chain aggregates -- the same order as
+  the accepted bf16-attention change (4.26e-05). Its cause is the f32 partial accumulation of KSP=8
+  partials over K=16384, not the weights (deq_bf16 and mm_bf16 read the same bf16 bytes).
+  P6_BF16_ATTN=0 still restores the entire f64 path.
+PAIR TIMING VARIANCE IS AN INSTRUMENT PROBLEM, NOT A REGRESSION: same code, same knobs, two consecutive
+  pair runs gave 28.98 s and 23.01 s. The difference is layerbody (406 vs 439 ms/layer) and ioF1
+  (2747 vs 25 ms) -- i.e. the per-token expert READS with P6_ECACHE_GB=0, which page-cache luck decides.
+  Until the MoE segment stops re-reading per token, report the pair as a range and quote the single-node
+  number for A/B decisions; segment windows (stageS, dtal, p2kda) are per-layer and stay comparable.
+NEXT: the MoE expert segment is now the whole game (15-20 s = 72-86 % of the step). The repack design is
+  still OPEN (w16 expansion is 702 GB and impossible; a sequential reorder of the same 4 bits is the
+  candidate). Second: the DSA path still deq's its own hc-mix weight per token (11 layers, ~0.55 s) --
+  same three-line treatment as the KDA one, deliberately NOT done in this round to keep the numerics
+  budget from growing before the MoE decision.
+
+=== START HERE — NEW CONTEXT (state after round 244) ===
+################################################################################
+READ THIS BLOCK FIRST; it supersedes every earlier "START HERE" and everything after them.
+GOAL (Rick, standing): full VRAM residency AND better-than-vLLM performance on the dual Sparks, which are
+ONE TP=2 UNIT. vLLM does ~45 tok/s for this model on this pair. The bar's definition is still OPEN (D1).
+WHERE WE ACTUALLY ARE, measured, gated, with artifacts:
+    single, 45 layers, 2 steps : 21.0 s/token  (35.9 at the start of round 243 -- 1.71x)
+    pair,   45 layers, 2 steps : 23.0-29.0 s/token across samples (43.1 at the start of round 243)
+                                 chain gate vs single 4.43e-14, rank0 == rank1
+                                 artifacts/tp2/m3g_fnA45
+    single, 6 layers           : step 2036 ms (unchanged; 6 layers cannot see I/O fixes)
+    step composition, 45 layers: layerbody (MoE) 15-20 s | p2dsa 4.1 s | ioF1 digests 0.03-2.7 s |
+                                 preS ~1 s | stageS 39-968 ms | dtal ~0 | p2kda 0.08-1.9 s
+    honest tok/s on the pair   : ~0.04
+WHAT LANDED (do not redo): round 243 -- stageS flat host caches (sv_hcLn/Ln3/Cq/Ck/Cv/On) and "read only
+  what you deq" (res_get_host inside the fallback branch); f_a/g_a/f_b/g_b on bf16_dev + mm_bf16.
+  round 244 -- dt/alog parsed once per slot (sv_hcDt/sv_hcAl), the hc-mix weight on bf16_dev + mm_bf16
+  with capK raised to 16384, the permanent SEC dtal probe, and VYBFORGE_BF16_CHECK now covering the hc mix.
+NEXT STEP, IN ORDER (each with the gate that decides it):
+  1. THE MoE EXPERT SEGMENT -- 15-20 s of a 21-29 s step, 72-86 %. The gather kernel measured 52x off
+     bandwidth (13x in round 64); residency fixed the I/O, not the kernel, and with P6_ECACHE_GB=0 the
+     per-token expert reads are also what makes the pair timing swing 6 s run to run. The repack design is
+     OPEN: w16 expansion is 702 GB (impossible); a sequential reorder of the same 4 bits is the candidate.
+     Gate: the MoE segment per layer, with the pair chain still at ~1e-14, and TWO pair samples reported.
+  2. The DSA path's own hc-mix deq (11 layers, ~0.55 s) -- the same three-line bf16 treatment as the KDA
+     one, or a one-time f64 pointer cache. Cheap; it was deferred only to keep the numerics budget flat.
+  3. Re-check the pair at 45 layers against 23.0 s after whatever lands; report a RANGE, never one sample.
+SETTLED, DO NOT RE-LITIGATE: the tab cache and local-disk weights; the transports (ssh by Tailscale name,
+  data on the 192.168.192.x rail); strided expert ownership; the slab + DtoD-copy mechanism; the fused-gate
+  and digest knobs costing ~1 s; the world=1 anchor path; P6_FPROJ_NOSYNC stays 0 (unsafe at world>1 and
+  its 1.46x was an outlier); P6_ECACHE_GB stays 0 for the pair (it corrupted whole layers and was slower);
+  bf16-resident attention, the four small KDA GEMM inputs and the hc mix agree with the f64 path.
+TRAPS PAID FOR WITH RUNS (each cost a session hour or more):
+  * A `#` comment INSIDE a backslash-continued `env A=1 \` list TERMINATES the command (it was live in
+    scripts/tp_rank.sh and killed a run in round 243). Keep comments ABOVE `env \`; verify with bash -x or
+    a stub $BIN that echoes what the engine sees; read TP_RANK_ENV in the log.
+  * PASS P6_BF16_ATTN=1 P6_BFCACHE_GB=12 EXPLICITLY on BOTH pair and single: tp_pair.sh defaults them to
+    0/0 while tp_rank.sh defaults to 1/12, so a missing pair of knobs turns the gate into a configuration
+    diff.
+  * res_get_host with P6_HCACHE_GB=0 is a DISK READ of the whole tensor -- never call it for a weight you
+    are not going to deq. That single ordering cost 7 s of every 45-layer step.
+  * f32_at on a raw String is O(n) PER ELEMENT: any immutable f32 vector read that way per token is
+    quadratic. Parse once into a flat cache.
+  * mm_bf16 SILENTLY REFUSES a shape past mb16_setup's capacity and the caller falls back to the f64 path
+    -- a "win" that never happened looks like a fast path. Check the shape against capK (rows*K) and capN
+    (KSP*rows*N), and prefer a ref-vs-A-vs-B print (VYBFORGE_BF16_CHECK=1) over a belief.
+  * A hot-path guard must be a mutable-flag compare, not env_get (which allocates and compares a String).
+  * deq_bf16's LAST ARGUMENT IS THE ROW WIDTH (z=K), not a flag; z=0 on a GEMM input makes the REFERENCE
+    wrong and makes the new path look broken.
+  * NLAY=6 is blind to I/O fixes and its LOGITS rows are too coarse to gate a numeric change (identical
+    across bf16 on/off while the chain digests differ at 5e-6). Gate numerics on the chain digests, timings
+    at 45 layers, and pair timings as a RANGE (page cache decides 6 s of it).
+  * tp_pair.sh prints "Killed" for its own PID teardown -- not a failure; check CHAIN_OK in the logs.
+  * Do not script index-splicing edits on a 2700-line source (one silently deleted 700 lines); recover by
+    scp'ing the staged copy from lefty, which is what the last run executed.
+OPEN DECISIONS FOR RICK (they change the PASS LINE, not the next task):
+  D1 Is 45 tok/s SINGLE-STREAM the criterion? The ledger says a TP=2 token costs ~10.9 GB/rank and the
+     floor is 235-240 GB/s (46 ms -> 21.7 tok/s), so single-stream 45 needs traffic cut to ~5.2 GB/rank:
+     4-bit attention (6.18 -> 1.55) plus 4-bit shared expert. If yes, that work is critical path from now.
+  D2 Requantising the 12.36 GB bf16 attention set to 4 bits -- authorised? Needed for both speed and the
+     memory budget (87.8 GB/rank of weights against 88 allocatable leaves no room for KV).
+  D3 Fixing the Vyb String-lifetime bug that forces P1b's per-token re-read (~1 s/token), or keep working
+     around it. A proper fix means ~/Projects/Vyb is in scope.
+  D4 Does the bf16 norm hold? The hc mix now runs through mm_bf16 (chain drift 5.98e-05 at 6 layers, same
+     order as the accepted bf16 attention). If a drift budget exists, state it, because the next two
+     targets (4-bit attention, 4-bit shared expert) are far larger moves than this one.
+MACHINE STATE (re-check; the LAN/DHCP moves, the Tailscale names do not):
+  lefty  gx10-037e  ROCE 192.168.192.1  model /srv/models/glm53-checkpoint (164 GB, local), engine
+         /srv/models/vybforge, binary ~/Projects/Vyb/build2/vyb (Vyb 0.7.7), S0cache warm
+  righty gx10-12c9  ROCE 192.168.192.2  same model dir + staged engine, binary /srv/models/vybforge/vyb
+  Both: 121 GB RAM, ~4 GB used at rest, page cache holds 30-60 GB of the checkpoint. 48 SMs/node.
+  Ports: HTTP rank0 18660 / rank1 18661; TP rendezvous 18460.
+  Compile-check WITHOUT a GPU box: ~/Projects/Vyb/build-new/vyb --semantic-only (build/ and
+  build-release/ predate to_string_precise and cannot compile this tree).
+  Stage with `scripts/tp_pair.sh single|pair|gate [NLAY] [NSTEPS] [STAMP]`; artifacts land in
+  artifacts/tp2/<STAMP>/{rank0,rank1,single}.log + _logits.txt + _chain.txt. Run single and pair with the
+  SAME STAMP (the gate reads single_logits.txt from the pair's directory).
+THE ONE-PARAGRAPH VERSION: the pair runs a 45-layer token in 23-29 s and the single node in 21.0 s, from
+43.1 / 35.9 s two rounds ago. Everything that was per-token fixed cost in a layer's setup is gone (stageS
+caches, the reads behind the resident test, the dt/alog parse, the hc-mix deq). What is left is ONE term:
+the MoE expert segment at 15-20 s, whose gather kernel is 52x off bandwidth and whose per-token reads are
+also what makes the pair timing swing. That design is the open question; everything else on the list is
+small change.

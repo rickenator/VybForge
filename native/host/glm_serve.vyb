@@ -516,6 +516,11 @@ main()<Int> -> {
     sv_hcCk<Vec<Float>> = Vec()    #                       conv k
     sv_hcCv<Vec<Float>> = Vec()    #                       conv v
     sv_hcOn<Vec<Float>> = Vec()    # NSLOT*KD           gated-norm weight
+    # dt (HEADS*KD) and alog (HEADS) are immutable too, but they are read as f32 out of a raw
+    # String, and f32_at on a 32 KB payload is O(n) per element -- 8192 calls per layer, per token,
+    # measured at 236 ms/layer at 45 layers (7774 ms of a 31 s step). Cache the PARSED vectors.
+    sv_hcDt<Vec<Float>> = Vec()    # NSLOT*HEADS*KD    decay dt
+    sv_hcAl<Vec<Float>> = Vec()    # NSLOT*HEADS       decay alog
     d_x = 0
     lg = GxLoc { found = Vec(), shard = Vec(), tix = Vec(), off = Vec(), nbytes = Vec(),
                         dts = Vec(), paths = Vec() }
@@ -750,7 +755,10 @@ main()<Int> -> {
                     fbpp<Int> = 0
                     if (bfOn == 1) {
                         fbpp = load_fn("native/build/bfgemm.ptx", "bfgemm_p")
-                        mbrc<Int> = mb16_setup(8192, 8 * 8192)
+                        # capK = 16384, not 8192: the hc-mix projection (24 x HC*H) has K = 16384, and
+                        # mm_bf16 refuses a shape past capacity (falling back to the f64 deq path). The
+                        # extra capacity costs gbA64 128 KB + gbA 64 KB of device memory.
+                        mbrc<Int> = mb16_setup(16384, 8 * 8192)
                         if (fbpp == 0 || mbrc != 0) {
                             println("BF16_ATTN disabled: fp=" + fbpp.to_string() + " setup=" + mbrc.to_string())
                             bfOn = 0
@@ -1195,8 +1203,13 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     }
                     sv_hci = 0
                     while (sv_hci < sv_NSLOT * sv_KD) { sv_hcOn.push(0.0); sv_hci = sv_hci + 1 }
+                    sv_hci = 0
+                    while (sv_hci < sv_NSLOT * sv_HEADS * sv_KD) { sv_hcDt.push(0.0); sv_hci = sv_hci + 1 }
+                    sv_hci = 0
+                    while (sv_hci < sv_NSLOT * sv_HEADS) { sv_hcAl.push(0.0); sv_hci = sv_hci + 1 }
                     println("HCACHE sized=" + sv_hcOK.len().to_string() + " ln=" + sv_hcLn.len().to_string() +
-                            " conv=" + sv_hcCq.len().to_string() + " on=" + sv_hcOn.len().to_string())
+                            " conv=" + sv_hcCq.len().to_string() + " on=" + sv_hcOn.len().to_string() +
+                            " dt=" + sv_hcDt.len().to_string())
 
                     t = 0
                     while (t < nsteps) {
@@ -1995,14 +2008,25 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             } else {
                                 # ------------------------------------------------ KDA layer step
                                 kslot = n - ((n + 1) / 4)
-                                if (n < 3) {
-                                    g_lg_17 = res_get_host(borrow(hch), borrow(hst), n * 48 + 17, lg, 17)
-                                    d_fnA = deq_bf16(fbf, g_lg_17, 24 * sv_HC * sv_H, sv_HC * sv_H)
-                                } else {
-                                    g_lg_14 = res_get_host(borrow(hch), borrow(hst), n * 48 + 14, lg, 14)
-                                    d_fnA = deq_bf16(fbf, g_lg_14, 24 * sv_HC * sv_H, sv_HC * sv_H)
+                                # the hc-mix weight (24 x HC*H) is immutable like everything else: keep it
+                                # resident bf16 and run it through mm_bf16, with the f64 deq + gemm as the
+                                # fallback. Needs capK >= HC*H = 16384 in mb16_setup.
+                                vfnA<Int> = 0
+                                if (bfOn == 1) {
+                                    if (n < 3) { vfnA = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 17, lg, 17) }
+                                    else { vfnA = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 14, lg, 14) }
                                 }
-                                if (d_fnA == 0) { return 11 }
+                                d_fnA = 0
+                                if (vfnA == 0 || bfChk == 1) {
+                                    if (n < 3) {
+                                        g_lg_17 = res_get_host(borrow(hch), borrow(hst), n * 48 + 17, lg, 17)
+                                        d_fnA = deq_bf16(fbf, g_lg_17, 24 * sv_HC * sv_H, sv_HC * sv_H)
+                                    } else {
+                                        g_lg_14 = res_get_host(borrow(hch), borrow(hst), n * 48 + 14, lg, 14)
+                                        d_fnA = deq_bf16(fbf, g_lg_14, 24 * sv_HC * sv_H, sv_HC * sv_H)
+                                    }
+                                    if (d_fnA == 0) { return 11 }
+                                }
                                 base<Vec<Float>> = Vec()
                                 raw_base<String> = ""
                                 g_lg_15 = res_get_host(borrow(hch), borrow(hst), n * 48 + 15, lg, 15)
@@ -2172,6 +2196,21 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     d_cq = 0
                                     d_ck = 0
                                     d_cv = 0
+                                    hdt<Vec<Float>> = Vec()
+                                    g_lg_10 = res_get_host(borrow(hch), borrow(hst), n * 48 + 10, lg, 10)
+                                    i = 0
+                                    while (i < sv_HEADS * sv_KD) { hdt.push(f32_at(g_lg_10, i)); i = i + 1 }
+                                    i = 0
+                                    while (i < sv_HEADS * sv_KD) {
+                                        sv_hcDt.set(kslot * (sv_HEADS * sv_KD) + i, hdt.get(i))
+                                        i = i + 1
+                                    }
+                                    g_lg_11 = res_get_host(borrow(hch), borrow(hst), n * 48 + 11, lg, 11)
+                                    i = 0
+                                    while (i < sv_HEADS) {
+                                        sv_hcAl.set(kslot * sv_HEADS + i, f32_at(g_lg_11, i))
+                                        i = i + 1
+                                    }
                                     sv_hcOK.set(kslot, 1)
                                     println("HCACHE fill kslot=" + kslot.to_string() + " layer=" + n.to_string() +
                                             " ms=" + (now_ms() - secT).to_string())
@@ -2213,34 +2252,66 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 i = 0
                                 while (i < sv_KD) { onorm.push(sv_hcOn.get(kslot * sv_KD + i)); i = i + 1 }
 
-                                g_lg_10 = res_get_host(borrow(hch), borrow(hst), n * 48 + 10, lg, 10)
                                 println("SEC stageS " + (now_ms() - secT).to_string())
                                 secT = now_ms()
-                                raw_dt<String> = g_lg_10
                                 dt<Vec<Float>> = Vec()
                                 i = 0
-                                while (i < sv_HEADS * sv_KD) { dt.push(f32_at(raw_dt, i)); i = i + 1 }
-                                g_lg_11 = res_get_host(borrow(hch), borrow(hst), n * 48 + 11, lg, 11)
-                                raw_alog<String> = g_lg_11
+                                while (i < sv_HEADS * sv_KD) { dt.push(sv_hcDt.get(kslot * (sv_HEADS * sv_KD) + i)); i = i + 1 }
                                 alog<Vec<Float>> = Vec()
                                 i = 0
-                                while (i < sv_HEADS) { alog.push(f32_at(raw_alog, i)); i = i + 1 }
+                                while (i < sv_HEADS) { alog.push(sv_hcAl.get(kslot * sv_HEADS + i)); i = i + 1 }
+                                # attribution probe: p2kda (layer start -> here) minus preS+stageS+dtal is
+                                # the d_fnA deq + base/scale slices. These two are the only unexplained
+                                # ~150 ms/layer left in a KDA layer at 45 layers.
+                                println("SEC dtal " + (now_ms() - secT).to_string())
 
                                 println("SEC p2kda ph=pre ms=" + (now_ms() - secT2).to_string())
                                 secM = now_ms()
                                 # ---- attn site: hc mix -> input_layernorm -> KDA -> o_proj -> hc apply
                                 flat<Vec<Float>> = rms_rows(borrow(streams), sv_R, sv_HC * sv_H, Vec())
-                                d_flat = alloc_dev(sv_R * sv_HC * sv_H * 8)
-                                d_mv = alloc_dev(sv_R * 24 * 8)
-                                d_scr = alloc_dev(64)
-                                if (d_flat == 0 || d_mv == 0 || d_scr == 0) { println("CHAIN_FAIL alloc"); return 17 }
-                                bulk_htod(d_flat, view(flat))
-                                if (gemm(fgemm, d_scr, d_flat, d_fnA, d_mv, sv_R, 24, sv_HC * sv_H, 1.0, 0.0) != 0) { return 17 }
-                                sync()
-                                mv<Vec<Float>> = bulk_dtoh(d_mv, sv_R * 24)
-                                free_dev(d_flat)
-                                free_dev(d_mv)
-                                free_dev(d_scr)
+                                mv<Vec<Float>> = Vec()
+                                if (vfnA != 0) {
+                                    mv = mm_bf16(flat, sv_R, sv_HC * sv_H, vfnA, 24, fcast32, fbpp, fgr)
+                                }
+                                rmv<Vec<Float>> = Vec()
+                                if (mv.len() > 0 && bfChk == 1) {
+                                    rflat<Vec<Float>> = flat
+                                    rd_flat<Int> = alloc_dev(sv_R * sv_HC * sv_H * 8)
+                                    rd_mv<Int> = alloc_dev(sv_R * 24 * 8)
+                                    rd_scr<Int> = alloc_dev(64)
+                                    if (rd_flat != 0 && rd_mv != 0 && rd_scr != 0) {
+                                        bulk_htod(rd_flat, view(rflat))
+                                        if (gemm(fgemm, rd_scr, rd_flat, d_fnA, rd_mv, sv_R, 24, sv_HC * sv_H, 1.0, 0.0) == 0) {
+                                            sync()
+                                            rmv = bulk_dtoh(rd_mv, sv_R * 24)
+                                        }
+                                    }
+                                    free_dev(rd_flat)
+                                    free_dev(rd_mv)
+                                    free_dev(rd_scr)
+                                    var<Float> mxf = 0.0
+                                    var<Int> jf = 0
+                                    while (jf < rmv.len()) {
+                                        dvf<Float> = mv.get(jf) - rmv.get(jf)
+                                        if (dvf < 0.0) { dvf = 0.0 - dvf }
+                                        if (dvf > mxf) { mxf = dvf }
+                                        jf = jf + 1
+                                    }
+                                    println("BF16_CHECK n=" + n.to_string() + " hcmix=" + mxf.to_string_precise())
+                                }
+                                if (mv.len() == 0) {
+                                    d_flat = alloc_dev(sv_R * sv_HC * sv_H * 8)
+                                    d_mv = alloc_dev(sv_R * 24 * 8)
+                                    d_scr = alloc_dev(64)
+                                    if (d_flat == 0 || d_mv == 0 || d_scr == 0) { println("CHAIN_FAIL alloc"); return 17 }
+                                    bulk_htod(d_flat, view(flat))
+                                    if (gemm(fgemm, d_scr, d_flat, d_fnA, d_mv, sv_R, 24, sv_HC * sv_H, 1.0, 0.0) != 0) { return 17 }
+                                    sync()
+                                    mv = bulk_dtoh(d_mv, sv_R * 24)
+                                    free_dev(d_flat)
+                                    free_dev(d_mv)
+                                    free_dev(d_scr)
+                                }
                                 free_dev(d_fnA)
 
                                 res<Vec<Float>> = hc_glue(mv, base, scale, streams)
