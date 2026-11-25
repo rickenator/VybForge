@@ -9247,3 +9247,29 @@ The change, sized:
     941 ms -- 50-90x on that term, and it is the same primitive that gates at 4.26e-05.
 NOT DONE HERE because the pair validation run is in flight and the tree is green at HEAD; this is the next
 change to write and gate.
+=== ROUND 240: THE PAIR COMPLETES FASTER AND FAILS THE CHAIN GATE — A REAL REGRESSION, WITH A SIGNATURE ===
+PAIR RUN, 45 layers x 2 steps, both ranks (artifacts/tp2/m2a_pair_bf16):
+    VRAM_GB=70 per rank (86% of the 81 GB each rank owns) + P6_BFCACHE_GB=8 bf16 attention + BF16_ATTN=1
+    TP_COMM ready on both ; VRAM_READY gb=70 ; rank0 experts=[0,288) stride=2 ; rank1 [1,288) stride=2
+    SEC STEP t=0 65,937 / t=1 65,986 ms -- BOTH RANKS -- against the recorded pair baseline 77-82 s/token
+    (the "Killed" line in tp_rank.sh's output is the harness's own PID teardown, not a failure)
+    LOGITS: 20/20 rows, 0 argmax mismatches, 0.000e+00 relative  -> prefill is clean on the pair
+    CHAIN: worst 1.07e+00 at l15s0, 9/90 rows bit-identical      -> FAILS, and it is CORRECTNESS not precision
+    rank0 chain md5 == rank1 chain md5 (6a7450bb...)             -> the all-reduce is symmetric; the corruption
+                                                                   is common-mode, not one rank diverging
+THE SIGNATURE IS THE DIAGNOSTIC, and it is worth remembering: compared with the single-node bf16 run, the
+`sum` aggregate is BIT-IDENTICAL in every one of the 90 rows (0.0e+00) while abs/sq/max deviate by
+0.6-16x. Same total, redistributed magnitudes -> a partial contribution landed in the wrong place, or a
+stale partial was added. Precision loss (bf16 vs f64) moves all four aggregates together at ~1e-5, which is
+what the single-node runs show; this does not look like precision at all.
+PRIME SUSPECT: P6_FPROJ_NOSYNC=1, which was only ever validated at world=1, where there is NO collective.
+At world=2 moe_tail_step issues the per-layer all-reduce between the expert loop and the shared add; without
+the intra-projection syncs, an mvn launch can still be in flight when the reduce reads accr -- exactly a
+"partial in the wrong place" with a preserved total. Note this knob was ALREADY retracted as a speed win at
+NLAY=6 (round 238), so it has no defence: if it is the cause it gets dropped, not tuned.
+SECOND SUSPECT, kept because it is cheap to rule out: P6_BFCACHE_GB=8 covers only ~70% of the 11.5 GB a rank
+needs for 45 layers of q/k/v/o, so part of each rank's attention runs on the bf16 path and part on the f64
+path. That would be consistent across ranks and would show as ~1e-5, not 1.07 -- but it must be excluded
+before the knob is called safe, because a fallback boundary inside a layer is precisely the kind of thing
+that can split a tensor's treatment.
+BISECT IN FLIGHT: pair at NLAY=6 with P6_FPROJ_NOSYNC=0, everything else identical.
