@@ -1245,6 +1245,15 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             ? -> { return 5 }
                         }
                         mapbody = mapd.substring(16, mapd.len())
+                        # `idxtext` is never READ (four assignments, zero uses) and gx_read_index is a
+                        # pure read, so this line looks like 15.6 MB of dead I/O per token -- and the
+                        # per-token prologue it sits in measures 4-5 s of a 20 s step.
+                        # Removing it is numerically INVISIBLE (all 31 chain rows bit-identical), and one
+                        # 45-layer pair run without it was catastrophic (392 s/step) -- BUT the machine's
+                        # own variance on identical source is 5x (6-layer step 1028 vs 5033 ms for the
+                        # same build), so neither result attributes to this line. UNRESOLVED: settle it
+                        # with INTERLEAVED runs (line present / absent, back to back), the way the slab
+                        # A/B settled residency. Kept as-is until then.
                         idxtext = gx_read_index(dir)
                         tid = ids.get(20 + t)
                         i = 0
@@ -1278,6 +1287,10 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             hh = hh + 1
                         }
 
+                        # STEP PROLOGUE END: everything between stT and here is per-token setup that is not
+                        # a layer -- the resident-cache bookkeeping and the long-lived String refresh. It
+                        # measured as a large share of the step, so it is timed rather than assumed cheap.
+                        println("SEC steppre " + (now_ms() - stT).to_string())
                         n = 0
                         println("SEC P1b " + (now_ms() - secT).to_string())
                         secT = now_ms()
@@ -1385,6 +1398,11 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
 
                             secT2<Int> = now_ms()
                             secM<Int> = now_ms()
+                            # layer-level time budget: attn = layer start -> end of the attention site,
+                            # ffn = the rest. Those two must sum to SEC STEP minus the per-layer tail
+                            # (digests/io), which is what makes the step's cost attributable at all --
+                            # every other SEC window is a SUB-window and summing them double-counts.
+                            secFF<Int> = secT2
                             if (is_dsa == 1) {
                                 # ------------------------------------------------ DSA layer step
                                 # (glm_decode_l3.vyb's step body; caches ride in ckvAll/ikAll/gscAll)
@@ -1922,6 +1940,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
 
                                 streams1 = hc_apply(streams, attn, postA, combA)
                                 println("SEC p2attn n=" + n.to_string() + " dsa=" + (now_ms() - secM).to_string())
+                                secFF = now_ms()
 
                                 # ---- ffn site: the SAME verified tail the KDA path uses, with the DSA
                                 # layer's own slot map. The two layer types number their tensors
@@ -2413,6 +2432,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
 
                                 streams1 = hc_apply(streams, attn, postA, combA)
                                 println("SEC p2attn n=" + n.to_string() + " kda=" + (now_ms() - secM).to_string())
+                                secFF = now_ms()
 
                                 println("SEC attnC n=" + n.to_string() + " " + (now_ms() - secT).to_string())
                                 secT = now_ms()
@@ -2521,6 +2541,8 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 }
                             }
 
+                            println("SEC LAYER n=" + n.to_string() + " attn=" + (secFF - secT2).to_string() +
+                                    " ffn=" + (now_ms() - secFF).to_string())
                             println("step" + t.to_string() + " layer " + n.to_string() + " done")
                             # NOT "mlpmoe": this window is the whole FFN branch (dense for n<3, MoE
                             # otherwise) plus its wrappers. moe_tail_step's own cost is SEC_MOE2, which
@@ -2661,6 +2683,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 println("MTP draft token: " + cbesti.to_string() + " (logit " + cbestv.to_string() + ")")
                             }
                         }
+                        println("SEC steplayers " + (now_ms() - stT).to_string())
                         println("SEC STEP t=" + t.to_string() + " ms=" + (now_ms() - stT).to_string())
                         if (hchMax > 0) {
                             println("RES_HOST_STATS used_mb=" + (hst.get(1) / 1048576).to_string() + " budget_mb=" + (hchMax / 1048576).to_string())

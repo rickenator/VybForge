@@ -111,7 +111,11 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   # Ref-vs-A-vs-B mode for the four small KDA GEMM inputs (VYBFORGE_BF16_CHECK=1). Verification only:
   # it pays the f64 deq calls the flat cache removes, so its timings are NOT serving timings.
   local BC="VYBFORGE_BF16_CHECK=${BF16_CHECK:-0}"
-  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/tp2_chain$R.txt $PUSH $EC $CT $VR $NS $BF $BC setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null & echo launched" >/dev/null 2>&1
+  # Serving-mode knobs: VYBFORGE_SERVE_DUMP=0 drops the per-step d-dump strings and VYBFORGE_DIGEST=0 drops the
+  # per-layer digests. BOTH are gate artifacts, not product -- but the chain gate needs them, so a timing run
+  # with them off is not gateable and must be reported as a serving-mode number only.
+  local DO="VYBFORGE_SERVE_DUMP=${SERVE_DUMP:-1} VYBFORGE_DIGEST=${DIGEST:-1}"
+  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/tp2_chain$R.txt $PUSH $EC $CT $VR $NS $BF $BC $DO setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null & echo launched" >/dev/null 2>&1
   echo "   rank $R ($H) launched, log $LOG"
 }
 
