@@ -9822,3 +9822,29 @@ THE REFERENCE POINT (Rick's steer; it reframes D1/D2): TensorFold is the engine 
 NEXT: D5 (below) -- port TensorFold's decode model into Vyb (packed residency + device dequant into device
   GEMMs + captured decode rounds + speculative drafts), or treat TensorFold as the serving path and keep
   the Vyb engine as a research track. Shaving per-token deqs off a host-f64 path cannot close 2000x.
+
+=== ROUND 246: PLAN WRITTEN, AND FULL-SHARE TP=2 RESIDENCY MEASURED (POLICY CORRECT, MECHANISM IS THE TAX) ===
+Rick's call: 4 -> 2 -> 1. Both of the first two are done.
+4. doc/PORT-PLAN-GLM53-TF-DECODE.md -- the reference architecture read out of the 32 patches on lefty
+   (/srv/models/mia-tf/patches: exl3 device dequant, qmm/fp8 dense, kda_CHUNKED with a triangular inverse,
+   hcsplit with paired send/recv, a custom RoCE all-gather captured into the graph, decode ROUNDS with
+   verify windows of 1-8 rows, DFlash2 + copy drafts, a shared multi-stream pool), the measured gap, what
+   this engine ALREADY has (res_upload/deq_bf16_res, gemm32/bfgemm device entry points, exl3 kernels, and a
+   working CUDA-graph-capture pattern in native/host/ridge_decode.vyb), and stages A-F with a numerical
+   gate per stage. Read that file, not this paragraph, before starting any of it.
+2. the FULL-SHARE TP=2 residency measurement (the one round 245 could not make):
+     interleaved pair A/B, 45 layers x 2 steps, identical code, both ranks holding their whole share
+       VRAM_GB=66: step 25.1 s | moekern read=1165 loop=2275 | layerbody 19891 | p2dsa 4254
+       VRAM_GB=0 : step 38.0 s | moekern read=4183 loop=6764 | layerbody 28641 | p2dsa 8820
+       VRAM_GB=0, good machine state (m3n_dsa45): step 23.0 s | layerbody 16217 | p2dsa 4108
+     NUMERICALLY THE SLAB IS TRANSPARENT: tp_gate on (m3n single, m3o rank0, m3o rank1) = PASS,
+     chain worst 4.43e-14, 41/90 rows bit-identical, logits PASS, rank0 == rank1.
+   READ IT CORRECTLY: the slab cuts the reads 3.6x and the MoE loop 3x, yet layerbody is 3.7 s WORSE than
+   the good-state no-slab run -- the VRAM->VRAM copy the slab makes per USE (round 235's correctness fix)
+   plus the device-memory pressure is the tax, and the 38.0 s control is an unlucky sample (its p2dsa is
+   2.1x the good-state value and p2dsa cannot see the slab at all). So residency's POLICY is right and its
+   MECHANISM is wrong: the fix is dequantising straight out of the resident buffer into a device GEMM
+   (`deq_bf16_res` already does exactly that) with no working copy -- Stage A+B of the plan, which cannot
+   be separated. Gate: digests bit-identical AND layerbody below 16.2 s.
+   artifacts/tp2/m3o_pair_vram66 (slab), m3p_pair_vram0 (control), m3n_dsa45 (good-state reference).
+1. the port itself -- Stage A first, per the plan.

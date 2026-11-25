@@ -72,25 +72,46 @@ Decode path, `tensorfold/families/glm5_next/cuda/`:
 
 ### Stage A -- packed full-share residency, dequantised on the device
 
-Today the engine re-reads most weights per token: `res_get_host` (a disk read when
-`P6_HCACHE_GB=0`) and `gx_read` for the expert path, then dequantises into f64 and copies to host.
+STATUS: the POLICY is built and verified; the MECHANISM is wrong. Round 235 already put each rank's
+packed expert trellises in a device slab (`VYBFORGE_VRAM_GB`, 45 GB at NLAY=45), gated it at 5.07e-14 with
+both ranks equal, and took the expert path from 330 to 140/190 ms/layer. What round 245/246 add is the
+reason it does not show up in the step:
 
-Build:
+  full-share TP=2 A/B, 45 layers x 2 steps, interleaved, identical code
+    VRAM_GB=66: step 25.1 s | moekern read=1165 loop=2275 | layerbody 19891 | p2dsa 4254
+    VRAM_GB=0 : step 38.0 s | moekern read=4183 loop=6764 | layerbody 28641 | p2dsa 8820
+    VRAM_GB=0, same code, good machine state (m3n_dsa45): step 23.0 s | layerbody 16217 | p2dsa 4108
+
+  The slab does what it says on the reads (3.6x cheaper reads, 3x cheaper MoE loop) and yet `layerbody`
+  is 3.7 s WORSE than the good-state no-slab run, and the 38.0 s control is an unlucky sample (its p2dsa
+  is 2.1x the good-state value while p2dsa cannot see the expert slab at all -- the machine state, not the
+  knob). The tax is mechanical: the slab copies each trellis VRAM->VRAM into the caller's working buffer
+  ON EVERY USE (round 235's correctness fix), and that copy plus the device-memory pressure costs more
+  than the reads it saves.
+
+So Stage A is: dequantise STRAIGHT OUT OF the resident buffer into a device GEMM, with no working copy --
+`deq_bf16_res(faddr, qdev, n, z)` already does exactly this (device-resident packed input, verified
+bit-identical to `deq_bf16`), and the exl3 device deq kernels take a device pointer too. The work is:
+
 1. A resident loader per rank: resolve the layer's tensors, sort by `(shard, offset)`, merge runs closer
    than 64 KB, ONE read + ONE upload per merged range, and address tensors as `base + (off - range_off)`.
    Verify a sample byte-for-byte against individual reads (the reference's rule -- a wrong delta feeds
    wrong weights and still looks fine).
-2. Hold PACKED bytes resident for the rank's whole share (experts by ownership, ~88 GB/rank at TP=2 for
+2. Hold PACKED bytes resident for the rank's whole share (experts by ownership; ~88 GB/rank at TP=2 for
    the 4bpw checkpoint). Do NOT convert to a wider dtype for residency: bf16 residency is ~4x the packed
-   size and can never fit 121 GB. The bf16-resident attention added in rounds 239-242 is a transitional
-   measure and is expected to be replaced by this (keep the knob so it can be A/B'd).
-3. Route every per-token deq to `deq_bf16_res` / the exl3 device deq against the resident pointer.
+   size and can never fit 121 GB. The bf16-resident attention from rounds 239-242 is a transitional
+   measure; keep the knob so it can be A/B'd, but the end state is packed residency for everything.
+3. Route every per-token deq to the device-pointer form and DELETE the per-use DtoD copy: deq output stays
+   on the device and feeds `gemm32_r` / `bfgemm_p` / the exl3 matvec directly (that is Stage B's work, and
+   the two cannot be separated -- see the ordering note).
 
-Gate A: per-layer chain digests BIT-IDENTICAL to the current path (same dtype, same maths -- only where
-the bytes come from changes), and the MoE segment's `read=` timer in `SEC moekern` going to ~0 on step 1.
-Then and only then is the residency question answered -- and it must be answered at TP=2 with the FULL
-share held in-process, never with a partial single-node cache (round 245's two negative results are
-exactly that invalid configuration; see the handoff correction).
+Gate A: the MoE segment (`SEC moekern` read+loop AND `SEC layerbody`) must DROP together, not just the
+reads; per-layer chain digests BIT-IDENTICAL (same dtype, same maths -- only where the bytes come from
+changes). If layerbody does not fall, the copy is still there or the memory budget is squeezing something
+else: measure, do not proceed to C on it.
+
+In 2026-11-25 terms: `VRAM_GB=66` with digests identical and `layerbody` below 16.2 s (the good-state
+no-slab value) would be the first real residency win in this engine.
 
 ### Stage B -- keep the GEMMs on the device
 
