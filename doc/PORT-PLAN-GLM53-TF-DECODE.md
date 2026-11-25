@@ -77,6 +77,35 @@ packed expert trellises in a device slab (`VYBFORGE_VRAM_GB`, 45 GB at NLAY=45),
 both ranks equal, and took the expert path from 330 to 140/190 ms/layer. What round 245/246 add is the
 reason it does not show up in the step:
 
+### Round 248: DSA attention residency works (619 -> 41 ms/layer) but the DSA FFN is a SECOND, INLINE
+### expert loop in glm_serve that OOMs the device -- reverted until that is understood
+
+Attempted: the DSA site's nine GEMM weights (fnA, qa, qb, kva, wqb, wk, wproj, gatei, gw) on bf16_dev +
+mm_bf16 with mb16_setup(16384, 8*16384) (q_b needs N = HEADS*NOPE = 16384 -> KSP*N = 131072 floats of
+partials; the old capN was 8*8192 and mm_bf16 refused the shape, silently falling back).
+
+WHAT WORKED, measured at NLAY=6 (single): the DSA mix phase -- which is where those nine deqs live --
+dropped from **619 ms/layer to 41 ms/layer**. That is the largest single-window win of the whole port so
+far, and it is the part to re-land first.
+
+WHAT BLOCKED IT: the run then dies in the DSA layer's FFN with
+    MMSYNC rc=700 M=1 N=288 K=4096      (the CUDA context faults first)
+    EXL3FAIL32 fdalloc  x3
+    CHAIN_FAIL deq expert 19
+    DEVMEM expert N used=45.7 GB and climbing ~20 MB per expert
+Two facts follow, and they are the next investigation:
+  1. **The decode path's DSA layer does NOT use `moe_tail_step`.** `tail_site` has exactly one caller
+     (line ~1019, the prefill), so the DSA layer's MoE runs an INLINE expert loop inside glm_serve with
+     its own f32 deq (`exl3_deq32f`) and its own memory handling -- that is why no `FDEC on/off` line
+     appears in those runs and why the suh/svh work in `moe_tail_step` does not apply to 11 of the 45
+     layers. This loop grows the device by ~20 MB per expert and takes the process to ~46 GB at NLAY=6,
+     where it faults.
+  2. The first fault surfaces as rc=700 at M=1 N=288 K=4096 -- i.e. on the indexer gate (d_gw), the one
+     DSA GEMM that was NOT converted. Whether that is the cause or the first visible symptom of the
+     memory exhaustion is not yet established; do not assume.
+REVERTED to 83df44e (the verified suh/svh state); the DSA-attention residency is preserved as the diff to
+re-apply once the inline loop is fixed. Evidence: artifacts/tp2/m3y_dsa6{,b,c,d}.
+
   full-share TP=2 A/B, 45 layers x 2 steps, interleaved, identical code
     VRAM_GB=66: step 25.1 s | moekern read=1165 loop=2275 | layerbody 19891 | p2dsa 4254
     VRAM_GB=0 : step 38.0 s | moekern read=4183 loop=6764 | layerbody 28641 | p2dsa 8820
