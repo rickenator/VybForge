@@ -9094,3 +9094,10 @@ CONCLUSION FOR M1 (unchanged, and now better supported): the win is bf16-direct 
 projection, gated 5e-6), because it removes a 268 MB f64 materialisation per layer per token, not because
 of launch plumbing. Judge every change on the PAIR with a covering slab, or at NLAY=6 with a slab >= the
 experts it owns; do not quote NLAY=6 A/Bs under 2x as real.
+--- ROUND 238 continued: HOT-PATH GUARD RULE (Rick) ---
+A debug guard in a hot path must be a mutable-flag compare, not env_get: env_get allocates and compares a
+String per call, which in a function called thousands of times per step is worse than the println it guards.
+And an `if` is only free when the compiler can prove it impossible -- a flag that a setter can change is not
+provable, so it costs one predictable branch per call, which is the correct price. Idiom to copy:
+`share(all) TPRB<Int> = 0` + `share(all) tensor_probe_on()<Int> -> { TPRB = 1 ; return 0 }` (the same shape
+as glm_engine's set_engine_R), checked as `if (TPRB == 1)`. tensor.vyb now uses it.
