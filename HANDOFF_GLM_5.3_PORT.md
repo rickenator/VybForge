@@ -9172,3 +9172,23 @@ CONSEQUENCE: the 1.45x "free win" I expected from fixing coverage does not exist
 those tensors resident -- the same bf16_dev cache now used for q/k/v, extended to the shared expert, the
 indexer and lm_head -- so the step stops depending on the page-cache state. That is the next change, and it
 is measured the same way: VRAM_/BF cache totals printed at setup, step time compared across runs.
+--- ROUND 239 FINAL: q/k/v/o ON THE RESIDENT BF16 PATH — DEQUANT SEGMENT 37.8x, STEP 1.47x, GATE PASS ---
+A/B at NLAY=6, VRAM_GB=24, NOSYNC=1 (artifacts/tp2/m1a_off, m1b_on, m1d_qkvo), same binary, only the
+P6_BF16_ATTN/P6_BFCACHE_GB knobs changing:
+    knob            stageS (per-token attention dequant)    SEC STEP t=0 / t=1
+    off             1888 ms                                 3034 / 2973 ms
+    q/k/v           962 ms                                 3051 / 2952 ms
+    q/k/v/o         50 ms                                  3038 / 2028 ms
+  chain aggregates vs off: q/k/v worst 4.03e-05, q/k/v/o worst 4.26e-05, both within 1e-4; LOGITS identical
+  (0 argmax mismatches, 0.000e+00 relative). TP_PAIR_GATE: PASS in both.
+The step total is now mechanically accounted for, not luck: with the 1888 ms dequant stage reduced to 50 ms,
+~960 ms of per-token setup (P1b) and ~1000 ms of layerbody/attention/head remain, which is 2028 ms. The
+earlier "no movement" run (m1b_on, 2952 ms) had 962 ms of stageS still in it -- q and o are the same size,
+so replacing three of four projections removed only three quarters of the stage.
+WHAT IS STILL DEQUANTISED PER TOKEN in that 50 ms: the indexer (f_a/f_b/g_a/g_b), the norms, and the conv
+weights -- all small (<1 MB), which is why the stage is now 50 ms and not 0.
+WHAT IS NOT YET DONE FOR SPEED, in the order the step now shows it: P1b ~960 ms (the per-token map/index
+re-read, a String-lifetime workaround -- D3), the shared expert + lm_head (still gx_read per token, and
+lm_head alone was 941 ms at full depth), and the MoE gather kernel (52x off bandwidth).
+KNOB POLICY: P6_BF16_ATTN stays DEFAULT-OFF until the pair and 45 layers pass with it on. It has earned that
+validation run: 1.47x on the steady-state step at NLAY=6, gated.
