@@ -8973,3 +8973,40 @@ read if the kernel ever reaches bandwidth.
 WHAT M0 CHANGES IN THE PLAN: M1 and M2 are the same machinery and the measured priority is attention
 (deq-per-use at ~1.7 GB/s) and lm_head, not the MoE; the MoE's remaining gap is the gather kernel. The
 resident slab mechanism is sound and bit-transparent and is the thing to generalise to every tensor.
+--- ROUND 237 continued: THE DECODE STEP DECOMPOSED, AND THE MOE IS NOT WHERE THE TIME IS ---
+Summed the SEC timers over one full decode step of the resident NLAY=6 run (artifacts/tp2/m0b_vram,
+SEC STEP t=0 ms=3019; nested timers counted once, so the totals below are the honest split):
+    P1b     953 ms  (32%)  per-token SETUP inside the step loop: re-read native/exl3/map.bin, re-read
+                           the whole shard index (gx_read_index), three cache dumps to text, the
+                           embedding row read from disk, its deq, and the f64 streams build
+    stageS 1884 ms  (62%)  KDA attention weight dequant: 14 deq_bf16 calls per layer per token;
+                           one 64 MB tensor alone took 902 ms (SEC_DEQ SLOW ... launchsync=901),
+                           i.e. 0.37 GB/s on a single deq
+    layerbody 93 ms, moekern 91 ms (3%), p2dsa 38, p2attn 25, ioF3 16, qkvB 13, attnC 8
+So at this shape the MoE is 3% of the step and the attention/dense deq path plus per-token setup is 94%.
+WHY stageS IS SO EXPENSIVE (measured arithmetic, not a guess): the KDA decode site (glm_serve.vyb
+1929-1990) calls deq_bf16 for q/k/v/o plus the indexer and norms -- 14 tensors per layer per token.
+q/k/v/o are 134.2M params = 268 MB of bf16, and deq_bf16 returns an F64 buffer (n*8 bytes), so one
+layer's attention weights become 1.07 GB of f64 EVERY TOKEN, written and then thrown away:
+    34 KDA layers: 9.1 GB bf16 read + 36.5 GB f64 write per token
+    11 DSA layers: 2.6 GB read + 10.3 GB f64 write (DSA does have caches: dsaQB/dsaKVB/dsaO)
+    ~58 GB of traffic per token just to materialise attention weights, at a measured 8.8 GB/s
+There is NO KDA weight cache: dcacheF/G/U/D cover only the three dense layers, and the DSA buffers
+cover only DSA. Every KDA layer re-dequantises its whole attention block on every token.
+THE FIX AND WHY IT IS CHEAP (this is M1's first target, ahead of the expert gather): consume bf16
+directly. native/kernels/bfgemm.ptx already exists (bfgemm8/widen32/b2d) and p6r17_batched.vyb already
+ran it against real kv_a weights at batched M, so this is a wiring job, not kernel research. Traffic
+becomes the 9.1 GB/token of bf16 reads with no f64 copy: 39 ms/token at the 235 GB/s floor on one node,
+19 ms on the pair -- against ~6.8 s today. If bf16-direct is rejected on quality grounds, the fallback
+is a persistent per-(layer, slot) f64 dequant cache in the arena (36 GB at TP=1, 18 GB/rank at TP=2,
+which does not fit beside 87.8 GB of weights), which is why bf16-direct is the right first move.
+P1b'S RE-READ IS A DELIBERATE WORKAROUND, not an oversight: phase 2 re-reads map.bin and the index
+per step because "phase 1's 45 layers of String churn corrupt a buffer held across it" (documented at
+glm_serve.vyb:1100-1108, first seen as every EXL3 dequant in phase 2 reading the same wrong map). It
+costs ~1 s per token. Two exits: fix the String lifetime in Vyb (D3 territory), or hold the bytes in a
+Vec<Int> and rebuild the String per token (no disk, no long-lived String). Do not simply hoist it --
+that reintroduces the corruption.
+CONSEQUENCE FOR THE MILESTONE ORDER (still inside M1/M2, one piece of machinery): the resident weight
+map must cover attention and lm_head first (they are ~94% of the step and their fix is bf16-direct),
+with the expert trellis gather (52x off bandwidth, 3% of this step but 4.33 GB/token of the ledger)
+and the per-token setup work after. The MoE residency work already landed and stays.
