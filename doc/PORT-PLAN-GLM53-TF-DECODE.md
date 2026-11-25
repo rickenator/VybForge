@@ -102,6 +102,20 @@ So Stage A is: make the resident map COMPLETE per rank (every tensor the decode 
 per-token reads go to zero and the page cache stops mattering. `deq_bf16_res(faddr, qdev, n, z)` and the
 exl3 device deq already dequantise from a device pointer, so the work is the MAP, not new kernels:
 
+  and the completeness rule is now measured, not asserted (round 247, second sweep): every residency
+  configuration that is INCOMPLETE makes the run slower, because the fill evicts the page cache the
+  remaining stream was using --
+    pair VRAM_GB=78 + cache 16: slab 70 GB (all owned experts resident), bf16 map only 9 of the ~12.2 GB
+    it needs -> read=2436 ms of su/sv operand fetches, layerbody 26045, step 35.9 s
+    pair VRAM_GB=82: same shape, step 37.0 s
+  With the experts resident, the MoE's `read=` timer is no longer expert trellises at all: it is the su/sv
+  side vectors, which are NOT in the slab, and which are cold the moment the slab is filled.
+
+  CONSEQUENCE FOR THE ORDER: Stage B is a PREREQUISITE for completing Stage A, not a follow-up. The
+  complete map needs ~85 GB/rank, and the engine's transient f64 allocations (67 MB device buffers per
+  projection, host round trips per layer) are what squeeze it out. Kill the transients first, then the map
+  fits, then the reads go to zero and layerbody finally falls. Doing A before B cannot work on this box.
+
 1. A resident loader per rank: resolve the layer's tensors, sort by `(shard, offset)`, merge runs closer
    than 64 KB, ONE read + ONE upload per merged range, and address tensors as `base + (off - range_off)`.
    Verify a sample byte-for-byte against individual reads (the reference's rule -- a wrong delta feeds
