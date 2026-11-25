@@ -45,6 +45,25 @@ fi
 
 rm -f "$CHAIN"
 
+# THE COMMENTS MUST STAY OUT OF THE CONTINUATION. A `#` line inside a backslash-continued
+# `env A=1 \` list TERMINATES the command: `env` runs with only the vars above it (that is the
+# bare environment dump that appeared at the top of every rank log), and every assignment after
+# the comment becomes an unexported shell variable, so the engine never sees it. Silently
+# dropped: VYBFORGE_SKIP_MTP (rank dies in the MTP DEQFAIL rc=700 path), VYBFORGE_VRAM_GB (no
+# residency), P6_FUSED_GATE (2nd computation of every projection), NCCL_IB_HCA and
+# NCCL_SOCKET_IFNAME (the pair can pick different interfaces and never meet). Found by
+# `bash -x scripts/tp_rank.sh`: the trace showed `+ env ... P6_ECACHE_GB=0`, then
+# `+ VYBFORGE_VRAM_GB=0`, then the binary as a SEPARATE command.
+#
+# Env notes, kept above the command on purpose:
+#   P6_FUSED_GATE defaults to 1 in the engine, which computes EVERY expert projection a second
+#   time (the dequant reference) and prints FGATE lines -- per expert, per layer, per token. It
+#   is a verification mode, not a serving mode.
+#   VYBFORGE_SKIP_MTP must be 1 or startup dies in the known MTP stage rc=700 path.
+#   VYBFORGE_VRAM_GB > 0 keeps this rank's owned expert trellises in a device slab.
+#   The effective values are echoed below so a future truncation of this list is visible.
+echo "TP_RANK_ENV rank=$RANK world=$WORLD nlay=$NLAY skip_mtp=${SKIP_MTP:-1} vram_gb=${VYBFORGE_VRAM_GB:-0} fused_gate=${P6_FUSED_GATE:-0} nosync=${P6_FPROJ_NOSYNC:-0} ep_contig=${EP_CONTIG:-0} ecache_gb=${P6_ECACHE_GB:-0} nccl_if=${NCCL_SOCKET_IFNAME:-unset}"
+
 env \
   VYB_STDLIB="$STD" \
   VYBFORGE_GX_DIR="$GX" \
@@ -59,12 +78,11 @@ env \
   VYBFORGE_SERVE_PORT="$PORT" \
   VYBFORGE_NLAYERS="$NLAY" \
   VYBFORGE_CHAIN_OUT="$CHAIN" \
+  VYBFORGE_EP_CONTIG="${EP_CONTIG:-${VYBFORGE_EP_CONTIG:-0}}" \
   P6_LOGITS="${P6_LOGITS:-1}" \
   P6_ECACHE_GB="${P6_ECACHE_GB:-0}" \
-  # P6_FUSED_GATE defaults to 1 in the engine, which computes EVERY expert projection a second time
-  # (the dequant reference) and prints FGATE lines -- per expert, per layer, per token. It is a
-  # verification mode, not a serving mode, and it was inflating every timing taken through this harness.
   P6_FUSED_GATE="${P6_FUSED_GATE:-0}" \
+  P6_FPROJ_NOSYNC="${P6_FPROJ_NOSYNC:-0}" \
   VYBFORGE_VRAM_GB="${VYBFORGE_VRAM_GB:-0}" \
   P6_HCACHE_GB="${P6_HCACHE_GB:-0}" \
   NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 \

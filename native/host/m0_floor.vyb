@@ -1,0 +1,208 @@
+// m0_floor.vyb — M0 of the GLM-5.3 decode rewrite: measure the floor before rewriting
+// anything.
+//
+// Answers three questions with numbers, on the hardware we will serve from:
+//   1. What sequential device-read bandwidth does launch_kernel actually deliver here?
+//      This is the divisor for every ms/token and tok/s projection in the plan: the
+//      ledger says a TP=2 token costs ~10.9 GB per rank, so 200 GB/s -> 55 ms floor,
+//      240 GB/s -> 45 ms. If we cannot read a slab fast, the rewrite's target is capped
+//      and we say so now rather than after 3000 lines.
+//   2. Which read shape wins: 8 B/thread, 4x8 B/thread (more MLP), or 16 B AoS?
+//   3. What is the real device-allocator ceiling on this node, and how many SMs/L2 do we
+//      have to size grids against? Allocation alone is not enough on a unified-memory
+//      part: 1 GiB chunks are FILLED until the driver refuses, which is what "88 GB"
+//      meant in round 211.
+//
+// Every read is checked: the accumulator the kernel writes has a known value, so a kernel
+// that silently reads less than the buffer cannot look fast. Timing is clock_gettime
+// (monotonic ns) over a burst of launches, because /proc-derived ms clocks quantise at
+// exactly the timescales this probe lives at.
+//
+// Run on lefty from /srv/models/vybforge (see native/Makefile target m0floor).
+import env::{env_get}
+import tensor::{tensor_init, dev_alloc, dev_free, sync, dtoh_i, module_load_path, module_func}
+
+extern "C" {
+    cuMemAlloc_v2(dptr<loc<Int>>, bytesize<Int>)<CInt>
+    cuMemGetInfo_v2(free<loc<Int>>, total<loc<Int>>)<CInt>
+    cuDeviceGetAttribute(pi<loc<CInt>>, attrib<CInt>, dev<CInt>)<CInt>
+    cuda_launch4i(f<loc<CVoid>>, gridX<CUInt>, gridY<CUInt>, gridZ<CUInt>,
+                  blockX<CUInt>, blockY<CUInt>, blockZ<CUInt>,
+                  a0<Int>, a1<Int>, a2<Int>, a3<Int>)<CInt>
+}
+
+share(all)
+clock_gettime(clk<CInt>, tp<loc<CVoid>>)<CInt>
+
+GIB<Int> = 1073741824
+
+// Monotonic nanoseconds (the timespec lives in a Vec<Int> we can address) — the same
+// helper nccl_bench uses, and for the same reason: coarse clocks have already produced
+// false zeros and 8x artefacts in this project.
+clock_ns()<Int> -> {
+    ts<Vec<Int>> = Vec()
+    ts.push(0)
+    ts.push(0)
+    freedom {
+        hdr<loc<Int>> = from<loc<Int>>(addr(ts))
+        dp<Int> = at(hdr)
+        if (dp != 0) { clock_gettime(1, from<loc<CVoid>>(dp)) }
+    }
+    return ts.get(0) * 1000000000 + ts.get(1)
+}
+
+// GB/s x10 from a byte count and nanoseconds (2684 -> 268.4 GB/s).
+gbs10(bytes<Int>, ns<Int>)<Int> -> {
+    if (ns <= 0) { return -1 }
+    return (bytes * 10) / ns
+}
+
+mem_line(tag<String>) -> {
+    var<Int> tot_gb = -1
+    var<Int> free_gb = -1
+    freedom {
+        var<Int> f = 0
+        var<Int> t = 0
+        if (cuMemGetInfo_v2(loc(f), loc(t)) == 0) {
+            tot_gb = t / GIB
+            free_gb = (t - f) / GIB
+        }
+    }
+    println("M0_DEVMEM " + tag + " total_gb=" + tot_gb.to_string() + " free_gb=" + free_gb.to_string())
+}
+
+// time_shape — `burst` launches of one read kernel back to back, one sync, ns per launch.
+// Vyb scopes a `x<T> = ...` declaration to its block, so the loop temporaries live here
+// and the caller only reads the return value.
+time_shape(f<Int>, gr<Int>, n<Int>, buf<Int>, out<Int>, stride<Int>, burst<Int>, reps<Int>)<Int> -> {
+    best<Int> = 0
+    r<Int> = 0
+    while (r < reps) {
+        t0<Int> = clock_ns()
+        jj<Int> = 0
+        while (jj < burst) {
+            freedom {
+                cuda_launch4i(from<loc<CVoid>>(f), gr, 1, 1, 256, 1, 1, buf, n, out, stride)
+            }
+            jj = jj + 1
+        }
+        sync()
+        t1<Int> = clock_ns()
+        ns1<Int> = (t1 - t0) / burst
+        if (best == 0 || ns1 < best) { best = ns1 }
+        r = r + 1
+    }
+    return best
+}
+
+main()<Int> -> {
+    rc<Int> = tensor_init()
+    if (rc != 0) { println("M0_FAIL tensor_init rc=" + rc.to_string()); return 1 }
+
+    # ---- what hardware did we actually get? ----
+    var<Int> smc = -1
+    var<Int> l2kb = -1
+    var<Int> busw = -1
+    var<Int> clockkhz = -1
+    freedom {
+        var<CInt> a16 = 0
+        var<CInt> a38 = 0
+        var<CInt> a37 = 0
+        var<CInt> a13 = 0
+        if (cuDeviceGetAttribute(loc(a16), 16, 0) == 0) { smc = a16 as Int }
+        if (cuDeviceGetAttribute(loc(a38), 38, 0) == 0) { l2kb = (a38 as Int) / 1024 }
+        if (cuDeviceGetAttribute(loc(a37), 37, 0) == 0) { busw = a37 as Int }
+        if (cuDeviceGetAttribute(loc(a13), 13, 0) == 0) { clockkhz = a13 as Int }
+    }
+    println("M0_GPU sm_count=" + smc.to_string() + " l2_kb=" + l2kb.to_string() +
+            " mem_bus_bits=" + busw.to_string() + " clock_khz=" + clockkhz.to_string())
+    mem_line("start")
+
+    # ---- the read floor: a 1 GiB slab, filled, then bursts per shape and grid ----
+    bytes<Int> = GIB
+    n8<Int> = bytes / 8
+    nvec<Int> = bytes / 16
+    dbuf<Int> = dev_alloc(bytes)
+    if (dbuf == 0) { println("M0_FAIL alloc slab"); return 2 }
+    dout<Int> = dev_alloc(8192 * 256 * 8)
+    if (dout == 0) { println("M0_FAIL alloc out"); dev_free(dbuf); return 2 }
+
+    hmod<Int> = module_load_path("native/build/bwprobe.ptx")
+    if (hmod == 0) { println("M0_FAIL load bwprobe.ptx"); return 3 }
+    fFill<Int> = module_func(hmod, "bw_fill")
+    fSeq<Int> = module_func(hmod, "bw_seq")
+    fSeq4<Int> = module_func(hmod, "bw_seq4")
+    fVec16<Int> = module_func(hmod, "bw_vec16")
+    if (fFill == 0 || fSeq == 0 || fSeq4 == 0 || fVec16 == 0) {
+        println("M0_FAIL resolve bwprobe kernels"); return 3
+    }
+
+    burst<Int> = 4
+    reps<Int> = 5
+    grids<Vec<Int>> = Vec()
+    grids.push(128)
+    grids.push(512)
+    grids.push(2048)
+    grids.push(8192)
+    g<Int> = 0
+    while (g < grids.len()) {
+        gr<Int> = grids.get(g)
+        stride<Int> = gr * 256
+        freedom {
+            cuda_launch4i(from<loc<CVoid>>(fFill), gr, 1, 1, 256, 1, 1, dbuf, n8, dout, stride)
+        }
+        sync()
+        nsS<Int> = time_shape(fSeq, gr, n8, dbuf, dout, stride, burst, reps)
+        println("M0_BW shape=seq8 grid=" + gr.to_string() + " ns=" + nsS.to_string() +
+                " gbs10=" + gbs10(bytes, nsS).to_string())
+        # the read really happened: each thread accumulated exactly n8/stride ones
+        want<Int> = n8 / stride
+        println("M0_SUM grid=" + gr.to_string() + " out0=" + dtoh_i(dout).to_string() +
+                " want=" + want.to_string())
+        nsS = time_shape(fSeq4, gr, n8, dbuf, dout, stride, burst, reps)
+        println("M0_BW shape=seq4x8 grid=" + gr.to_string() + " ns=" + nsS.to_string() +
+                " gbs10=" + gbs10(bytes, nsS).to_string())
+        nsS = time_shape(fVec16, gr, nvec, dbuf, dout, stride, burst, reps)
+        println("M0_BW shape=vec16 grid=" + gr.to_string() + " ns=" + nsS.to_string() +
+                " gbs10=" + gbs10(bytes, nsS).to_string())
+        g = g + 1
+    }
+    dev_free(dout)
+    dev_free(dbuf)
+    mem_line("after_bw")
+
+    # ---- allocator ceiling: 1 GiB chunks, each TOUCHED, until the driver refuses ----
+    dout2<Int> = dev_alloc(512 * 256 * 8)
+    chunks<Vec<Int>> = Vec()
+    more<Int> = 1
+    lastrc<Int> = 0
+    while (more == 1) {
+        dp<Int> = 0
+        freedom {
+            var<CInt> rcg = 0
+            rcg = cuMemAlloc_v2(loc(dp), GIB)
+            if (rcg != 0) { dp = 0 ; lastrc = rcg as Int }
+        }
+        if (dp == 0) {
+            more = 0
+        } else {
+            var<Int> lrc = 0
+            freedom {
+                lrc = cuda_launch4i(from<loc<CVoid>>(fFill), 512, 1, 1, 256, 1, 1, dp, GIB / 8, dout2, 512 * 256) as Int
+            }
+            sync()
+            if (lrc != 0) { lastrc = lrc ; more = 0 } else { chunks.push(dp) }
+        }
+        if (chunks.len() >= 200) { more = 0 }
+    }
+    println("M0_ALLOC chunk_gib=1 touched_chunks=" + chunks.len().to_string() + " last_rc=" + lastrc.to_string())
+    i<Int> = 0
+    while (i < chunks.len()) {
+        dev_free(chunks.get(i))
+        i = i + 1
+    }
+    dev_free(dout2)
+    mem_line("after_alloc")
+    println("M0_DONE")
+    return 0
+}

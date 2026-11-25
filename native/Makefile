@@ -725,3 +725,13 @@ bf16: $(ROOT)/native/build/bf16.ptx
 	./native/legit/run_bf16_gate.sh
 
 
+
+# ---------------------------------------------------------------------------
+# M0 of the decode rewrite: the floor. Sequential device-read bandwidth through
+# launch_kernel at several grids and thread shapes, then the real allocator
+# ceiling. No weights, no engine code — this is the divisor for every tok/s
+# projection in HANDOFF_GLM_5.3_PORT.md (START HERE, M0).
+#   make -f native/Makefile m0floor
+# and the driver runs on the Sparks (lefty), never on the 3090 reference box.
+m0floor: $(ROOT)/native/build/bwprobe.ptx
+	cd $(ROOT) && VYB_STDLIB=$(VYBDIR)/stdlib $(VYB) --module-path native/kernels --module-path native/tensor --module-path $(VYBDIR)/bindings/cuda --module-path $(VYBDIR)/stdlib/collections native/host/m0_floor.vyb

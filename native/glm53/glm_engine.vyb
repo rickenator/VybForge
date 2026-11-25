@@ -4286,9 +4286,16 @@ fused_proj(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, fmb<Int>, flt<Int>,
         return nonev
     }
     # ---- ship the operands to the device ----
+    # P6_FPROJ_NOSYNC=1 (M0 experiment): the five blocking syncs inside one projection cost
+    # launch-return latency and an idle GPU between dependent kernels. Every operation here is on
+    # the legacy default stream, so it is already ordered; only the final DtoH needs to block.
+    # Default 0 keeps the long-standing behaviour byte-for-byte.
+    nsy<String> = env_get("P6_FPROJ_NOSYNC") else "0"
+    nsyc<Int> = 0
+    if (nsy == "1") { nsyc = 1 }
     wr_pdev(pb, 0, dLUT)
     launch_kernel(flt, 256, pb)
-    sync()
+    if (nsyc == 0) { sync() }
     cuMemcpyHtoD_v2(dsu, g_su, g_su.len())
     cuMemcpyHtoD_v2(dsv, g_sv, g_sv.len())
     # VRAM RESIDENCY (round 234): qmode==1 means the packed trellis is ALREADY a device pointer
@@ -4300,13 +4307,13 @@ fused_proj(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, fmb<Int>, flt<Int>,
         cuMemcpyHtoD_v2(dQ, g_trellis, g_trellis.len())
     }
     bulk_htod(dsub64, view(sub))
-    sync()
+    if (nsyc == 0) { sync() }
     # f64 activations -> f32
     wr_pdev(pb, 0, dsub64)
     wr_pdev(pb, 8, dxf)
     wr_pdev(pb, 16, nt * nin)
     launch_kernel(fcast32, (nt * nin + 255) / 256, pb)
-    sync()
+    if (nsyc == 0) { sync() }
     # xhat: +0 x, +8 out, +16 H(hadamard), +24 su, +32 nin, +40 B
     wr_pdev(pb, 0, dxf)
     wr_pdev(pb, 8, dxh)
@@ -4315,7 +4322,7 @@ fused_proj(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, fmb<Int>, flt<Int>,
     wr_pdev(pb, 32, nin)
     wr_pdev(pb, 40, nt)
     launch_kernel(fxb, nt * (nin / 128), pb)
-    sync()
+    if (nsyc == 0) { sync() }
     # the matvec itself (deterministic: per-split partials + fixed-order reduce)
     mvn_run(fmbDet, fmbRed, fmb, (nin / 64) * (cw / 128) * 8, dyr, dxh, cw, dqh, mapdev, invbase, dLUT, nt, nin, pb, pP)
     # yhat: +0 YR, +8 Y, +16 H, +24 cw, +32 SV, +40 B
@@ -4326,7 +4333,7 @@ fused_proj(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, fmb<Int>, flt<Int>,
     wr_pdev(pb, 32, dsv)
     wr_pdev(pb, 40, nt)
     launch_kernel(fyb, nt * (cw / 128), pb)
-    sync()
+    if (nsyc == 0) { sync() }
     return bulk_dtoh(dyp, nt * nout)
 }
 

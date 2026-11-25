@@ -1,0 +1,77 @@
+// bwprobe — M0 read-floor probes for the GLM-5.3 decode rewrite.
+//
+// PURPOSE: the whole rewrite is bandwidth-bound, so the first number that matters is
+// what this hardware actually delivers for a sequential device read through
+// launch_kernel. Everything downstream (ms/token, tok/s, whether 45 tok/s is even
+// reachable) is divided by this number. Measure it before believing any projection.
+//
+// All four args are Int (i64), the cuda_launch4i convention used by exl3deq32 etc.
+//   buf    device buffer
+//   n8     number of 8-byte words in the buffer
+//   out    device buffer, >= stride*256*8 bytes (one accumulator per thread)
+//   stride gridX * blockX (passed in: kernels cannot read gridDim through this compiler)
+//
+// The accumulators are written once per thread so no load can be eliminated.
+
+// bw_fill — write 1 to every word. Warms the allocation (first touch on a unified-memory
+// part faults and migrates; timing reads on a cold buffer measures the kernel, not DRAM).
+bw_fill(buf<Int>, n8<Int>, out<Int>, stride<Int>) -> {
+    gid<Int> = blk_x() * dim_x() + tid_x()
+    i<Int> = gid
+    while (i < n8) {
+        st_i64(buf + i * 8, 1)
+        i = i + stride
+    }
+}
+
+// bw_seq — one 8-byte load per thread per step, grid-stride. Each warp's 32 threads
+// touch 256 consecutive bytes per instruction, which is the widest coalescing this
+// compiler emits for a scalar load.
+bw_seq(buf<Int>, n8<Int>, out<Int>, stride<Int>) -> {
+    gid<Int> = blk_x() * dim_x() + tid_x()
+    acc<Int> = 0
+    i<Int> = gid
+    while (i < n8) {
+        acc = acc + ld_i64(buf + i * 8)
+        i = i + stride
+    }
+    st_i64(out + gid * 8, acc)
+}
+
+// bw_seq4 — four independent loads per step (32 B per thread per iteration), which is
+// how you raise memory-level parallelism without more blocks. The four addresses are
+// one stride apart, so every individual load is still fully coalesced across the warp.
+// Requires n8 to be a multiple of 4*stride (the caller uses a 1 GiB power-of-two buffer
+// and power-of-two grids, so this always holds).
+bw_seq4(buf<Int>, n8<Int>, out<Int>, stride<Int>) -> {
+    gid<Int> = blk_x() * dim_x() + tid_x()
+    acc<Int> = 0
+    base<Int> = gid
+    step<Int> = stride * 4
+    while (base + stride * 3 < n8) {
+        acc = acc + ld_i64(buf + base * 8)
+        acc = acc + ld_i64(buf + (base + stride) * 8)
+        acc = acc + ld_i64(buf + (base + stride * 2) * 8)
+        acc = acc + ld_i64(buf + (base + stride * 3) * 8)
+        base = base + step
+    }
+    st_i64(out + gid * 8, acc)
+}
+
+// bw_vec16 — four 4-byte lanes of one 16-byte vector per thread per step (the compiler's
+// ld_v4_* takes a lane index, so this is the natural 16-B-per-thread idiom). Each lane
+// instruction reads a 16-byte-strided address; four interleaved streams cover the sectors.
+// If this is materially faster than bw_seq4, the rewrite's kernels should be shaped as AoS
+// 16-byte reads.
+bw_vec16(buf<Int>, nvec<Int>, out<Int>, stride<Int>) -> {
+    gid<Int> = blk_x() * dim_x() + tid_x()
+    acc<Int> = 0
+    i<Int> = gid
+    while (i < nvec) {
+        a<Int> = buf + i * 16
+        acc = acc + (ld_v4_u32(a, 0) as Int) + (ld_v4_u32(a, 1) as Int)
+        acc = acc + (ld_v4_u32(a, 2) as Int) + (ld_v4_u32(a, 3) as Int)
+        i = i + stride
+    }
+    st_i64(out + gid * 8, acc)
+}

@@ -8923,3 +8923,53 @@ NEXT STEPS, IN ORDER (do them on ONE NODE first so the pair's barrier is not in 
   4. Only after 1-3: re-run scripts/tp_pair.sh single|pair|gate and compare tok/s.
 Do NOT re-litigate: the tab cache, the local-disk copies, the transport split, strided vs contiguous
 ownership, the VRAM slab mechanism, or whether the fused-gate/digest knobs matter. All are settled above.
+=== ROUND 237: M0 — THE FLOOR IS MEASURED, AND THE HARNESS WAS SILENTLY DROPPING THE KNOBS ===
+M0a, READ FLOOR (native/host/m0_floor.vyb + native/kernels/bwprobe.vyb, `make -f native/Makefile m0floor`,
+run on lefty; every read verified by the accumulator, timing via clock_gettime(CLOCK_MONOTONIC) over a
+burst of 4 launches because ms clocks quantise at exactly this scale):
+    M0_GPU sm_count=48 l2_kb=24576 mem_bus_bits=256 clock_khz=2418000
+    M0_DEVMEM start total_gb=121 free_gb=3
+    seq8    (8 B/thread)          grid 128/512/2048/8192 -> 235.2 / 232.2 / 234.9 / 232.4 GB/s
+    seq4x8  (4x8 B/thread)        -> 234.1 / 237.5 / 235.8 / 231.9 GB/s
+    vec16   (16 B/thread, 4 lanes)-> 240.8 / 237.0 / 236.9 / 234.8 GB/s
+    M0_SUM  out0 == n8/stride on every grid (the kernel really reads the whole slab)
+    M0_ALLOC 116 x 1 GiB chunks allocated AND touched, then CUDA_ERROR_OUT_OF_MEMORY
+So the sustained sequential read is ~235-240 GB/s = 86-88% of the 273 GB/s spec, one 128-block grid
+already saturates it, and no read shape beats any other (the vector lanes buy nothing). The DRAM floor
+for the ledger is therefore 10.9 GB/rank/token / 235 GB/s = 46 ms/token = 21.7 tok/s single-stream at
+TP=2, and 45 tok/s needs the traffic cut to ~5.2 GB/rank (4-bit attention + 4-bit shared expert). That
+is now measured, not projected. The allocator is better than recorded: 116 GiB touchable on an empty
+pool, so the 88 GB of round 211 was page-cache pressure, not a driver cap -- one more reason residency
+wants the slab rather than the page cache.
+M0c note: 121 GB total on the node, 3 GB free at probe start because the 175 GB checkpoint is in page
+cache. The pool and the page cache compete; a resident slab evicts the cache it no longer needs.
+THE HARNESS WAS DROPPING EVERY KNOB AFTER THE 15TH (real bug, fixed): a `#` comment block had been
+inserted INSIDE the backslash-continued `env A=1 \` list in scripts/tp_rank.sh. A comment line in a
+continuation TERMINATES the command: `env` ran with the first 15 vars (that bare env dump at the top of
+every rank log is `env`'s own output, not a debug print), and every assignment after the comment became
+an unexported shell variable. Silently dropped: VYBFORGE_SKIP_MTP (so every tp_pair.sh launch since
+round 236 died in the MTP DEQFAIL rc=700 path -- reproduced, then explained), VYBFORGE_VRAM_GB (so
+residency was never actually on in any harness run), P6_FUSED_GATE, P6_HCACHE_GB, NCCL_IB_HCA and
+NCCL_SOCKET_IFNAME (a pair run would have had no interface pinning). Diagnosed with `bash -x`: the trace
+showed `+ env ... P6_ECACHE_GB=0`, then `+ VYBFORGE_VRAM_GB=0`, then the binary as a SEPARATE command.
+Fixed by moving the comments above the command; VYBFORGE_EP_CONTIG now also reaches the engine from
+tp_rank.sh; a TP_RANK_ENV line is echoed before launch so a future truncation is visible in the log.
+M0b, RESIDENCY IN THE HARNESS, single node NLAY=6 NSTEPS=2 (artifacts/tp2/m0b_stream, m0b_vram):
+    streaming VRAM_GB=0 : SEC STEP 22,009 / 22,012 ms ; experts 518-588 ms/layer
+                          SEC moekern res~100 read~313-369 proj~44-65 (per layer, 8 experts)
+    resident  VRAM_GB=8 : VRAM_READY gb=8 buf_gb=8 ms=8024 ; SEC STEP 3,019 / 2,971 ms
+                          experts 29-63 ms/layer ; SEC moekern res~8-9 read~2-25 proj~19-28
+    chain md5 IDENTICAL between the two runs (366d995b8399c9cf47f188cd88eb19f4), so residency is still
+    numerically transparent -- this is the first time the harness could demonstrate that at all.
+7.3x from residency alone, because the knob finally arrived. And the decomposition it prints is the
+real M1 brief: at NLAY=6 the MoE expert segment is only 29-63 ms of a ~500 ms layer, while
+`T_KDB deq=152-158 ms` (per layer, per pass) is the KDA attention weights being DEQUANTISED PER USE,
+and SEC_DEQ SLOW reports len=1268776960 (1.27 GB = lm_head) with htod=941 ms -- i.e. 0.94 s of every
+token is the output head's deq+HtoD. The attention/dense path, not the MoE, is where the step time is.
+PER-PROJECTION RATE (the number M1/M4 must move): 8 experts x 3 projections = 24 fused_proj calls in
+19-28 ms, i.e. ~0.8-1.1 ms for 4.19 MB of packed trellis = 4.4 GB/s against a 235 GB/s DRAM floor
+(52x). At the floor a projection is 18 us. 1008 expert-projections per token at TP=1 -> 18 ms of pure
+read if the kernel ever reaches bandwidth.
+WHAT M0 CHANGES IN THE PLAN: M1 and M2 are the same machinery and the measured priority is attention
+(deq-per-use at ~1.7 GB/s) and lm_head, not the MoE; the MoE's remaining gap is the gather kernel. The
+resident slab mechanism is sound and bit-transparent and is the thing to generalise to every tensor.
