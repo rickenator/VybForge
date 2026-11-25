@@ -8739,3 +8739,29 @@ NEXT, IN ORDER:
   2. If speed is the goal rather than residency, the win is in splitting attention/shared too -- expert-only
      cannot reach parity while the majority of the layer is duplicated.
   3. Keep contiguous ownership as the default when splitting (striding costs ~30% in scattered reads).
+=== ROUND 234: VRAM RESIDENCY -- BUILT AND RUNNABLE, NUMERICALLY WRONG IN THE DECODE PATH (OFF BY DEFAULT) ===
+Rick's target for residency is VRAM (device), not host RAM and not page cache -- on GB10 the memory is unified
+but a cuMemAlloc'd slab is a different object from a page-cached file.
+WHAT EXISTS NOW (all behind VYBFORGE_VRAM_GB, default 0 = the streaming path exactly as before):
+  * fused_proj(..., dqres<Int>, qmode<Int>): qmode==1 means the packed trellis is ALREADY a device pointer, so
+    the per-use HtoD is skipped entirely.
+  * vram_slab_layer(dir, tab, total, l, ne, expLo, expHi, stp, budget, tbl): uploads ONE layer's owned
+    expert trellises (gate/up/down; su/sv stay on the string path) into one device slab, 256-byte aligned
+    per tensor, and records ABSOLUTE device pointers in a flat table indexed
+    [4 + (layer*NE + expert)*3 + k], 0 = not resident -> streaming fallback.
+  * moe_tail_step: looks the pointer up per expert and, when resident, neither reads nor uploads the trellis.
+  * glm_serve: builds the table right after the TP handshake so both ranks fill their slabs in parallel;
+    prints VRAM_READY gb= buf_gb= base= ms=.
+  * tp_pair.sh / tp_rank.sh: VRAM_GB=... forwarded.
+MEASURED (NLAY=6, VRAM_GB=8, artifacts/tp2/vram2): slab fills 5 GB into an 8 GB buffer in 1.0-1.9 s per rank;
+prefill LOGITS unchanged (rel 1.8e-15, PASS); both ranks agree with each other -- and the DECODE chain is
+wrong: worst aggregate deviation 5.18e-01 at l5s0, 4/6 rows bit-identical, while the same run with residency
+off is 5e-14. The error is deterministic and identical on both ranks, so it is systematic, not a race.
+RULED OUT: alignment (256-byte padding per tensor changed nothing, same 5.18e-01); index mapping
+(layer/expert/projection all verified against the 9-name want list); the su/sv path (untouched); a length
+dependency in fused_proj (it uses g_trellis.len() only in the guard).
+NEXT STEP, precisely: byte-verify the slab. Read one resident trellis back with cuMemcpyDtoH and compare it to
+`gx_read` for the same tensor (this is what round 216 did for the shard walk, and that mapping WAS byte-exact).
+If the bytes match, the fault is in how mvn_run consumes an externally-owned trellis buffer (e.g. the kernel
+touching dQ beyond the tensor, which the streaming path hides because it re-uploads every use); if they do not
+match, the upload path is wrong. Until that is settled VYBFORGE_VRAM_GB stays 0 by default.

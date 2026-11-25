@@ -786,6 +786,34 @@ main()<Int> -> {
         tpc.set(2, tdbuf)
         println("TP_COMM ready rank=" + tpRank.to_string() + " comm=" + commh.to_string() + " dbuf=" + tdbuf.to_string() + " bytes=" + (sv_R * sv_H * 8).to_string())
     }
+    # ---- VRAM residency of the owned expert trellises (round 234) ----
+    # One device slab per rank, filled ONCE per process, then the expert path reads packed weights from it
+    # instead of the checkpoint (no read, no per-use HtoD). VYBFORGE_VRAM_GB=0 disables it and restores the
+    # streaming path exactly. Sits after the TP handshake so both ranks fill their slabs concurrently.
+    vramT<Vec<Int>> = Vec()
+    vramB<Int> = 0
+    vgb<String> = env_get("VYBFORGE_VRAM_GB") else "0"
+    if (vgb.len() > 0) { vramB = vgb.to_int() * 1073741824 }
+    vramT.push(0)
+    vramT.push(0)
+    vramT.push(nlay)
+    vramT.push(sv_NE)
+    i = 0
+    while (i < nlay * sv_NE * 3) { vramT.push(0); i = i + 1 }
+    if (vramB > 0) {
+        vrT0<Int> = now_ms()
+        stpV<Int> = 1
+        if (epStride == 1 && tpWorld > 1) { stpV = tpWorld }
+        vrl<Int> = 0
+        while (vrl < nlay) {
+            vram_slab_layer(dir, tabs.get(vrl), total, vrl, sv_NE, expLo, expHi, stpV, vramB, borrow(vramT))
+            vrl = vrl + 1
+        }
+        sync()
+        println("VRAM_READY gb=" + (vramT.get(1) / 1073741824).to_string() + " buf_gb=" + (vramB / 1073741824).to_string() +
+                " base=" + vramT.get(0).to_string() + " ms=" + (now_ms() - vrT0).to_string())
+    }
+
     # ---- rank 0 pushes the request to rank 1 (the single front-end, round 229) ----
     # The push lives INSIDE rank 0's TP branch, after its rendezvous listener is up and before the
     # blocking accept: order matters. If the push came before the listener existed, rank 1 could
@@ -2179,14 +2207,14 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     streams2 = moe_tail_step(streams1, lpre, tab, dir, total, mapbody, lg,
                                                              fgemm, fbf, fdeq32, fdqs, fhad132, fhad232, fcvt32, hdg32,
                                                              arA, arB, arC, arD, arG, arH, arI, mapdev, invbase,
-                                                             fcast32, fgp, fgr, pb32, borrow(ech), borrow(est), n * 2592, expLo, expHi, borrow(tpc))
+                                                             fcast32, fgp, fgr, pb32, borrow(ech), borrow(est), n * 2592, expLo, expHi, borrow(tpc), borrow(vramT))
                                     if (bN > 1) {
                                         var<Int> bRep = 1
                                         while (bRep < bN) {
                                             streams2 = moe_tail_step(streams1, lpre, tab, dir, total, mapbody, lg,
                                                                      fgemm, fbf, fdeq32, fdqs, fhad132, fhad232, fcvt32, hdg32,
                                                                      arA, arB, arC, arD, arG, arH, arI, mapdev, invbase,
-                                                                     fcast32, fgp, fgr, pb32, borrow(ech), borrow(est), n * 2592, expLo, expHi, borrow(tpc))
+                                                                     fcast32, fgp, fgr, pb32, borrow(ech), borrow(est), n * 2592, expLo, expHi, borrow(tpc), borrow(vramT))
                                             bRep = bRep + 1
                                         }
                                     }

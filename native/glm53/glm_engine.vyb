@@ -4272,13 +4272,13 @@ fused_proj(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, fmb<Int>, flt<Int>,
            fcast32<Int>, hdg32<Int>, mapdev<Int>, invbase<Int>,
            dxf<Int>, dxh<Int>, dyr<Int>, dyp<Int>, dsub64<Int>, dsu<Int>, dsv<Int>, dQ<Int>,
            dLUT<Int>, pP<Int>, g_trellis<String>, g_su<String>, g_sv<String>, sub<Vec<Float>>,
-           nt<Int>, nin<Int>, cw<Int>, nout<Int>, pb<Int>)<Vec<Float>> -> {
+           nt<Int>, nin<Int>, cw<Int>, nout<Int>, pb<Int>, dqres<Int>, qmode<Int>)<Vec<Float>> -> {
     nonev<Vec<Float>> = Vec()
     if (fxb == 0 || fyb == 0 || fmbDet == 0 || fmbRed == 0 || fmb == 0 || flt == 0) { return nonev }
     if (nt <= 0) { return nonev }
     # the caller allocates dsu/dsv/dQ at fixed sizes; refuse rather than overflow (an overflow here
     # silently corrupts the projection and shows up as a huge digest delta, not as a crash)
-    if (g_su.len() > 262144 || g_sv.len() > 262144 || g_trellis.len() > 20971520) {
+    if (g_su.len() > 262144 || g_sv.len() > 262144 || (qmode == 0 && g_trellis.len() > 20971520)) {
         println("FDEC_FAIL operand " + g_su.len().to_string() + "/" + g_sv.len().to_string() + "/" + g_trellis.len().to_string())
         return nonev
     }
@@ -4288,7 +4288,14 @@ fused_proj(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, fmb<Int>, flt<Int>,
     sync()
     cuMemcpyHtoD_v2(dsu, g_su, g_su.len())
     cuMemcpyHtoD_v2(dsv, g_sv, g_sv.len())
-    cuMemcpyHtoD_v2(dQ, g_trellis, g_trellis.len())
+    # VRAM RESIDENCY (round 234): qmode==1 means the packed trellis is ALREADY a device pointer
+    # (dqres), uploaded once by vram_slab_build; skip the per-use HtoD entirely.
+    dqh<Int> = dQ
+    if (qmode == 1) {
+        dqh = dqres
+    } else {
+        cuMemcpyHtoD_v2(dQ, g_trellis, g_trellis.len())
+    }
     bulk_htod(dsub64, view(sub))
     sync()
     # f64 activations -> f32
@@ -4307,7 +4314,7 @@ fused_proj(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, fmb<Int>, flt<Int>,
     launch_kernel(fxb, nt * (nin / 128), pb)
     sync()
     # the matvec itself (deterministic: per-split partials + fixed-order reduce)
-    mvn_run(fmbDet, fmbRed, fmb, (nin / 64) * (cw / 128) * 8, dyr, dxh, cw, dQ, mapdev, invbase, dLUT, nt, nin, pb, pP)
+    mvn_run(fmbDet, fmbRed, fmb, (nin / 64) * (cw / 128) * 8, dyr, dxh, cw, dqh, mapdev, invbase, dLUT, nt, nin, pb, pP)
     # yhat: +0 YR, +8 Y, +16 H, +24 cw, +32 SV, +40 B
     wr_pdev(pb, 0, dyr)
     wr_pdev(pb, 8, dyp)
@@ -4441,12 +4448,74 @@ delta_rule_step(q<Vec<Float>>, k<Vec<Float>>, v<Vec<Float>>, g<Vec<Float>>,
 # GxLoc, KDA-MoE want-list order), the router and shared expert by their own small
 # resolves, and each USED expert lazily by 9 names (the drift-safe per-expert form).
 share(all)
+# ============================================================ VRAM residency (round 234)
+# vram_slab_layer -- upload ONE layer's owned expert weight trellises into a device slab, once, so the
+# per-use expert path stops touching the checkpoint. Called per layer by glm_serve so no container crosses
+# a call boundary; the slab and its byte count live in the table's own header.
+#
+# Only the three trellis tensors per expert are resident (gate/up/down); their su/sv scale vectors are a few
+# KB each and stay on the string path. Anything that does not fit inside `budget` keeps the streaming path,
+# so a too-small budget degrades instead of failing.
+#
+# Table (flat Vec<Int>), owned by the caller:
+#   [0] = slab device pointer (0 = nothing allocated yet)
+#   [1] = bytes written
+#   [2] = layers
+#   [3] = experts per layer (NE)
+#   [4 + (layer*NE + e)*3 + k] = ABSOLUTE device pointer for projection k (0=gate 1=up 2=down), 0 = not resident
+vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int>, expHi<Int>, stp<Int>, budget<Int>, tbl<their<Vec<Int>>>) -> {
+    if (tbl.len() < 4 || budget <= 0) { return }
+    base<Int> = tbl.get(0)
+    if (base == 0) {
+        var<Int> b2 = 0
+        var<Int> arc = 1
+        freedom { arc = cuMemAlloc_v2(loc(b2), budget) as Int }
+        if (arc != 0) { println("VRAM_FAIL alloc " + budget.to_string()); return }
+        base = b2
+        tbl.set(0, base)
+    }
+    used<Int> = tbl.get(1)
+    lpre<String> = "model.language_model.layers." + l.to_string() + "."
+    e = expLo
+    if (e < 0) { e = 0 }
+    while (e < expHi) {
+        epre<String> = lpre + "mlp.experts." + e.to_string() + "."
+        w<Vec<String>> = Vec()
+        w.push(epre + "gate_proj.trellis")
+        w.push(epre + "up_proj.trellis")
+        w.push(epre + "down_proj.trellis")
+        ge<GxLoc> = gx_resolve_tab(tab, dir, total, w)
+        nf<Int> = 0
+        j<Int> = 0
+        while (j < 3) { if (ge.found.get(j) == 1) { nf = nf + 1 }; j = j + 1 }
+        if (nf == 3) {
+            k<Int> = 0
+            while (k < 3) {
+                raw<String> = gx_read(ge, k)
+                if (raw.len() > 0 && used + raw.len() <= budget) {
+                    # 256-byte align every tensor: the matvec kernel uses vector loads and an unaligned
+                    # trellis base silently mis-reads (a 0.5-relative error in the decode chain, which is
+                    # how this was found). Packing must never place a tensor at an odd offset.
+                    used = ((used + 255) / 256) * 256
+                    cuMemcpyHtoD_v2(base + used, raw, raw.len())
+                    tbl.set(4 + ((l * ne + e) * 3 + k), base + used)
+                    used = used + raw.len()
+                }
+                k = k + 1
+            }
+        }
+        e = e + stp
+    }
+    tbl.set(1, used)
+}
+share(vram_slab_layer)
+
 moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, total<Int>, mapbody<String>,
               gt<GxLoc>, fgemm<Int>, fbf<Int>, fdeq32<Int>, fdqs<Int>, fhad132<Int>, fhad232<Int>, fcvt32<Int>, hdg32<Int>,
               arA<Int>, arB<Int>, arC<Int>, arD<Int>, arG<Int>, arH<Int>, arI<Int>, mapdev<Int>, invbase<Int>,
               fcast32<Int>, fgp<Int>, fgr<Int>, pb32<Int>,
               ech<their<Vec<String>>>, est<their<Vec<Int>>>, ekey<Int>, expLo<Int>, expHi<Int>,
-              tpc<their<Vec<Int>>>)<Vec<Float>> -> {
+              tpc<their<Vec<Int>>>, vram<their<Vec<Int>>>)<Vec<Float>> -> {
     ms0<Int> = time_mono_millis()
     nonev<Vec<Float>> = Vec()
     best<Int> = 0
@@ -4738,9 +4807,21 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             if (nfound != w2.len()) { println("CHAIN_FAIL resolve expert " + e.to_string()); return nonev }
 
             msKres<Int> = time_mono_millis()
+            # VRAM residency (round 234): when this (layer, expert) trellis lives in the slab the packed
+            # weights never leave the device -- no read and no HtoD. su/sv stay on the string path.
+            vqg<Int> = 0
+            vqu<Int> = 0
+            vqd<Int> = 0
+            if (vram.len() >= 4) {
+                vix<Int> = 4 + (ekey / 9 + e) * 3
+                vqg = vram.get(vix)
+                vqu = vram.get(vix + 1)
+                vqd = vram.get(vix + 2)
+            }
             g_ge_2 = res_get_host(ech, est, ekey + e * 9 + 2, ge, 2)
             g_ge_1 = res_get_host(ech, est, ekey + e * 9 + 1, ge, 1)
-            g_ge_0 = res_get_host(ech, est, ekey + e * 9 + 0, ge, 0)
+            g_ge_0 = ""
+            if (vqg == 0) { g_ge_0 = res_get_host(ech, est, ekey + e * 9 + 0, ge, 0) }
             dWg<Int> = 0
             if (fdecOn == 0) {
                 dWg = exl3_deq32(fdeq32, fdqs, fhad132, fhad232, fcvt32, g_ge_0, g_ge_1,
@@ -4748,7 +4829,8 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             }
             g_ge_5 = res_get_host(ech, est, ekey + e * 9 + 5, ge, 5)
             g_ge_4 = res_get_host(ech, est, ekey + e * 9 + 4, ge, 4)
-            g_ge_3 = res_get_host(ech, est, ekey + e * 9 + 3, ge, 3)
+            g_ge_3 = ""
+            if (vqu == 0) { g_ge_3 = res_get_host(ech, est, ekey + e * 9 + 3, ge, 3) }
             dWu<Int> = 0
             if (fdecOn == 0) {
                 dWu = exl3_deq32(fdeq32, fdqs, fhad132, fhad232, fcvt32, g_ge_3, g_ge_4,
@@ -4756,7 +4838,8 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             }
             g_ge_8 = res_get_host(ech, est, ekey + e * 9 + 8, ge, 8)
             g_ge_7 = res_get_host(ech, est, ekey + e * 9 + 7, ge, 7)
-            g_ge_6 = res_get_host(ech, est, ekey + e * 9 + 6, ge, 6)
+            g_ge_6 = ""
+            if (vqd == 0) { g_ge_6 = res_get_host(ech, est, ekey + e * 9 + 6, ge, 6) }
             dWd<Int> = 0
             if (fdecOn == 0) {
                 dWd = exl3_deq32(fdeq32, fdqs, fhad132, fhad232, fcvt32, g_ge_6, g_ge_7,
@@ -4785,7 +4868,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             if (fdecOn == 1) {
                 gv = fused_proj(fxbd, fybd, fmbDd, fmbRd, fmbAd, fltd, fcast32, hdg32, mapdev, invbase,
                                 dxfd, dxhd, dyrd, dypd, dsub64d, dsud, dsvd, dQd, dLUTd, pPd,
-                                g_ge_0, g_ge_1, g_ge_2, sub, nt, H, EINTER, EINTER, pb32)
+                                g_ge_0, g_ge_1, g_ge_2, sub, nt, H, EINTER, EINTER, pb32, vqg, vqg != 0)
                 if (gv.len() == 0) { println("FDEC_FAIL gate"); fdec_free(dQd, dLUTd, dsud, dsvd, dsub64d, dxfd, dxhd, dyrd, dypd, pPd) ; return nonev }
             } else {
                 gv = mm_host(sub, nt, H, dWg, EINTER, fgemm)
@@ -4794,7 +4877,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             if (fdecOn == 1) {
                 uv = fused_proj(fxbd, fybd, fmbDd, fmbRd, fmbAd, fltd, fcast32, hdg32, mapdev, invbase,
                                 dxfd, dxhd, dyrd, dypd, dsub64d, dsud, dsvd, dQd, dLUTd, pPd,
-                                g_ge_3, g_ge_4, g_ge_5, sub, nt, H, EINTER, EINTER, pb32)
+                                g_ge_3, g_ge_4, g_ge_5, sub, nt, H, EINTER, EINTER, pb32, vqu, vqu != 0)
                 if (uv.len() == 0) { println("FDEC_FAIL up"); fdec_free(dQd, dLUTd, dsud, dsvd, dsub64d, dxfd, dxhd, dyrd, dypd, pPd) ; return nonev }
             } else {
                 uv = mm_host(sub, nt, H, dWu, EINTER, fgemm)
@@ -4814,7 +4897,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             if (fdecOn == 1) {
                 yv = fused_proj(fxbd, fybd, fmbDd, fmbRd, fmbAd, fltd, fcast32, hdg32, mapdev, invbase,
                                 dxfd, dxhd, dyrd, dypd, dsub64d, dsud, dsvd, dQd, dLUTd, pPd,
-                                g_ge_6, g_ge_7, g_ge_8, act, nt, EINTER, H, H, pb32)
+                                g_ge_6, g_ge_7, g_ge_8, act, nt, EINTER, H, H, pb32, vqd, vqd != 0)
                 if (yv.len() == 0) { println("FDEC_FAIL down"); fdec_free(dQd, dLUTd, dsud, dsvd, dsub64d, dxfd, dxhd, dyrd, dypd, pPd) ; return nonev }
             } else {
                 yv = mm_host(act, nt, EINTER, dWd, H, fgemm)

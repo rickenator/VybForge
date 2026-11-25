@@ -90,7 +90,9 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   if [ "$W" = "1" ]; then EC="P6_ECACHE_GB=${ECACHE_GB:-0}"; else EC="P6_ECACHE_GB=${ECACHE_GB:-82}"; fi
   # Owner layout must reach the ENGINE: tp_rank.sh only sees what this launch line forwards.
   local CT="VYBFORGE_EP_CONTIG=${EP_CONTIG:-0}"
-  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/tp2_chain$R.txt $PUSH $EC $CT setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null & echo launched" >/dev/null 2>&1
+  # VRAM residency of the owned expert trellises (round 234); 0 = streaming path.
+  local VR="VYBFORGE_VRAM_GB=${VRAM_GB:-0}"
+  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/tp2_chain$R.txt $PUSH $EC $CT $VR setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null & echo launched" >/dev/null 2>&1
   echo "   rank $R ($H) launched, log $LOG"
 }
 
