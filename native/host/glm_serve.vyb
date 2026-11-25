@@ -38,6 +38,7 @@ import time::{time_mono_millis}
 import json_parse
 import deq_cache::{cache_save, cache_load, deq_cache_dir}
 import glm_engine
+import glm_engine::{mb16_setup, mm_bf16, res_upload}
 import cuda_binding::{cuMemFree_v2, cuMemAlloc_v2, cuMemcpyHtoD_v2, cuMemcpyDtoH_v2, cuCtxSynchronize, cuModuleLoadData, cuModuleGetFunction}
 
 
@@ -102,6 +103,31 @@ find_from(s<String>, needle<String>, start<Int>)<Int> -> {
         i = i + 1
     }
     return -1
+}
+
+// bf16_dev -- device-resident BF16 weight for (layer, slot), uploaded ONCE per process.
+//
+// This is M1's resident weight map in its smallest useful form: the KDA decode site needs
+// q/k/v/o as bf16 every token, and m1_bf16attn.vyb measured that reading them in place beats
+// dequantising them into f64 by 27x per projection. `ch` is [.., 0,0, ptr per key], `st` is
+// [budgetBytes, usedBytes]; a tensor that does not fit the budget returns 0 and the caller
+// falls back to the existing deq path, so the knob can never over-commit memory.
+share(all)
+bf16_dev(ch<their<Vec<Int>>>, st<their<Vec<Int>>>, key<Int>, lg<GxLoc>, slot<Int>)<Int> -> {
+    if (ch.len() < 3 || st.len() < 2 || key < 0 || key + 2 >= ch.len()) { return 0 }
+    have<Int> = ch.get(2 + key)
+    if (have != 0) { return have }
+    maxB<Int> = st.get(0)
+    if (maxB <= 0) { return 0 }
+    raw<String> = gx_read(lg, slot)
+    if (raw.len() == 0) { return 0 }
+    used<Int> = st.get(1)
+    if (used + raw.len() > maxB) { return 0 }
+    qp<Int> = res_upload(raw)
+    if (qp == 0) { return 0 }
+    ch.set(2 + key, qp)
+    st.set(1, used + raw.len())
+    return qp
 }
 
 main()<Int> -> {
@@ -682,6 +708,34 @@ main()<Int> -> {
                     hst<Vec<Int>> = Vec()
                     hst.push(hchMax)
                     hst.push(0)
+                    # BF16-resident attention weights (M1). P6_BF16_ATTN=1 turns the KDA q/k/v
+                    # projections into mm_bf16 over the checkpoint's own bytes; P6_BFCACHE_GB is
+                    # the device budget for those resident weights (0 = the knob is inert).
+                    bfOn<Int> = 0
+                    bfv<String> = env_get("P6_BF16_ATTN") else ""
+                    if (bfv == "1") { bfOn = 1 }
+                    bfMax<Int> = 0
+                    bfg<String> = env_get("P6_BFCACHE_GB") else ""
+                    if (bfg.len() > 0) { bfMax = bfg.to_int() * 1073741824 }
+                    bfch<Vec<Int>> = Vec()
+                    bfch.push(0)
+                    bfch.push(0)
+                    bfi<Int> = 0
+                    while (bfi < nlay * 48) { bfch.push(0) ; bfi = bfi + 1 }
+                    bfst<Vec<Int>> = Vec()
+                    bfst.push(bfMax)
+                    bfst.push(0)
+                    fbpp<Int> = 0
+                    if (bfOn == 1) {
+                        fbpp = load_fn("native/build/bfgemm.ptx", "bfgemm_p")
+                        mbrc<Int> = mb16_setup(8192, 8 * 8192)
+                        if (fbpp == 0 || mbrc != 0) {
+                            println("BF16_ATTN disabled: fp=" + fbpp.to_string() + " setup=" + mbrc.to_string())
+                            bfOn = 0
+                        } else {
+                            println("BF16_ATTN on: budget_gb=" + (bfMax / 1073741824).to_string() + " ksp=8")
+                        }
+                    }
     # ---- expert-parallel rank (round 225): VYBFORGE_WORLD=2 splits the routed experts across the pair ----
     tpRank<Int> = 0
     trv<String> = env_get("VYBFORGE_RANK") else ""
@@ -1926,12 +1980,25 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
 
                                 println("SEC preS " + (now_ms() - secT).to_string())
                                 secT = now_ms()
+                                # M1: prefer the resident bf16 weights; fall back to deq when the
+                                # budget does not cover this layer (bf16_dev returns 0).
+                                vq<Int> = 0
+                                vk<Int> = 0
+                                vv<Int> = 0
+                                if (bfOn == 1) {
+                                    vq = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 0, lg, 0)
+                                    vk = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 1, lg, 1)
+                                    vv = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 2, lg, 2)
+                                }
                                 g_lg_0 = res_get_host(borrow(hch), borrow(hst), n * 48 + 0, lg, 0)
-                                d_q = deq_bf16(fbf, g_lg_0, sv_H * sv_HEADS * sv_KD, sv_H)
+                                d_q = 0
+                                if (vq == 0) { d_q = deq_bf16(fbf, g_lg_0, sv_H * sv_HEADS * sv_KD, sv_H) }
                                 g_lg_1 = res_get_host(borrow(hch), borrow(hst), n * 48 + 1, lg, 1)
-                                d_k = deq_bf16(fbf, g_lg_1, sv_H * sv_HEADS * sv_KD, sv_H)
+                                d_k = 0
+                                if (vk == 0) { d_k = deq_bf16(fbf, g_lg_1, sv_H * sv_HEADS * sv_KD, sv_H) }
                                 g_lg_2 = res_get_host(borrow(hch), borrow(hst), n * 48 + 2, lg, 2)
-                                d_v = deq_bf16(fbf, g_lg_2, sv_H * sv_HEADS * sv_KD, sv_H)
+                                d_v = 0
+                                if (vv == 0) { d_v = deq_bf16(fbf, g_lg_2, sv_H * sv_HEADS * sv_KD, sv_H) }
                                 g_lg_3 = res_get_host(borrow(hch), borrow(hst), n * 48 + 3, lg, 3)
                                 d_o = deq_bf16(fbf, g_lg_3, sv_HEADS * sv_KD * sv_H, sv_HEADS * sv_KD)
                                 g_lg_4 = res_get_host(borrow(hch), borrow(hst), n * 48 + 4, lg, 4)
@@ -1967,7 +2034,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     g_lg_22 = res_get_host(borrow(hch), borrow(hst), n * 48 + 22, lg, 22)
                                     d_cv = deq_bf16(fbf, g_lg_22, sv_HEADS * sv_KD * sv_CONV_K, 0)
                                 }
-                                if (d_q == 0 || d_k == 0 || d_v == 0 || d_o == 0 || d_b == 0 || d_fa == 0 || d_fb == 0 ||
+                                if ((d_q == 0 && vq == 0) || (d_k == 0 && vk == 0) || (d_v == 0 && vv == 0) || d_o == 0 || d_b == 0 || d_fa == 0 || d_fb == 0 ||
                                     d_ga == 0 || d_gb == 0 || d_ln == 0 || d_ln2 == 0 || d_cq == 0 || d_ck == 0 || d_cv == 0) {
                                     println("CHAIN_FAIL weight deq kda " + n.to_string())
                                     return 15
@@ -2031,9 +2098,15 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
 
                                 println("SEC parseA " + (now_ms() - secT).to_string())
                                 secT = now_ms()
-                                qp<Vec<Float>> = mm_host(h_a, sv_R, sv_H, d_q, sv_HEADS * sv_KD, fgemm)
-                                kp<Vec<Float>> = mm_host(h_a, sv_R, sv_H, d_k, sv_HEADS * sv_KD, fgemm)
-                                vp<Vec<Float>> = mm_host(h_a, sv_R, sv_H, d_v, sv_HEADS * sv_KD, fgemm)
+                                qp<Vec<Float>> = Vec()
+                                if (vq != 0) { qp = mm_bf16(h_a, sv_R, sv_H, vq, sv_HEADS * sv_KD, fcast32, fbpp, fgr) }
+                                if (qp.len() == 0) { qp = mm_host(h_a, sv_R, sv_H, d_q, sv_HEADS * sv_KD, fgemm) }
+                                kp<Vec<Float>> = Vec()
+                                if (vk != 0) { kp = mm_bf16(h_a, sv_R, sv_H, vk, sv_HEADS * sv_KD, fcast32, fbpp, fgr) }
+                                if (kp.len() == 0) { kp = mm_host(h_a, sv_R, sv_H, d_k, sv_HEADS * sv_KD, fgemm) }
+                                vp<Vec<Float>> = Vec()
+                                if (vv != 0) { vp = mm_bf16(h_a, sv_R, sv_H, vv, sv_HEADS * sv_KD, fcast32, fbpp, fgr) }
+                                if (vp.len() == 0) { vp = mm_host(h_a, sv_R, sv_H, d_v, sv_HEADS * sv_KD, fgemm) }
 
                                 # conv step against this layer's carried ring (copy in, rotate, copy out)
                                 ringq<Vec<Float>> = Vec()

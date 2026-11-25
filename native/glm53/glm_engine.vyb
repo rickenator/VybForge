@@ -701,6 +701,89 @@ mm_host(x<Vec<Float>>, rows<Int>, K<Int>, B<Int>, N<Int>, faddr<Int>)<Vec<Float>
     return out
 }
 
+// ============================================================ BF16-weight GEMM (M1)
+// mm_bf16 — the BF16-weight twin of mm_host: same call shape, same host Vec<Float> result,
+// but the weight matrix is read AS BF16 from a device-resident buffer, with NO dequantisation
+// step and no f64 copy of the weights.
+//
+// Why it exists (measured, round 238): the KDA decode site dequantises q/k/v/o into F64 every
+// token -- 268 MB of bf16 becomes 1.07 GB of f64 per layer -- which at 34 layers is 9.1 GB read
+// + 36.5 GB written per token. m1_bf16attn.vyb measured 20.4 ms per projection on the f64 path
+// against 0.75 ms on this one, agreeing with a host dot over the same f64 decode to max_rel
+// 5.05e-06 (0/64 over 1e-3). That is 27x on the largest single term in the decode step.
+//
+// Scratch is allocated ONCE (module globals, like R) and reused: the per-call alloc/free in
+// mm_host is one of the things the decode rewrite removes. Call mb16_setup before first use.
+// Shapes: A is f32 [rows][K] built from the caller's f64 activations, B is bf16 [N][K] exactly
+// as the checkpoint stores it (TRANSP=1), partials are [KSP][rows][N] f32, out is f64.
+share(all)
+GBKSP<Int> = 8
+share(all)
+GBK<Int> = 0
+share(all)
+GBN<Int> = 0
+share(all)
+gbA64<Int> = 0
+share(all)
+gbA<Int> = 0
+share(all)
+gbS<Int> = 0
+share(all)
+gbO<Int> = 0
+share(all)
+gbPB<Int> = 0
+
+// mb16_setup(capK, capN): capK = max rows*K, capN = max KSP*rows*N. Returns 0 on success.
+share(all)
+mb16_setup(capK<Int>, capN<Int>)<Int> -> {
+    if (gbA64 != 0) { return 0 }
+    if (capK <= 0 || capN <= 0) { return 1 }
+    gbA64 = alloc_dev(capK * 8)
+    gbA = alloc_dev(capK * 4)
+    gbS = alloc_dev(capN * 4)
+    gbO = alloc_dev((capN / GBKSP) * 8)
+    gbPB = alloc_dev(128)
+    if (gbA64 == 0 || gbA == 0 || gbS == 0 || gbO == 0 || gbPB == 0) { return 2 }
+    GBK = capK
+    GBN = capN
+    return 0
+}
+
+// mm_bf16 — returns the host f64 result, or an empty Vec on any refusal (caller falls back).
+share(all)
+mm_bf16(x<Vec<Float>>, rows<Int>, K<Int>, dB<Int>, N<Int>, fcast32<Int>, fbpp<Int>, fr<Int>)<Vec<Float>> -> {
+    nonev<Vec<Float>> = Vec()
+    if (gbA64 == 0 || gbPB == 0 || GBK == 0 || GBN == 0) { return nonev }
+    if (rows <= 0 || K <= 0 || N <= 0 || dB == 0) { return nonev }
+    if (rows * K > GBK || GBKSP * rows * N > GBN) { return nonev }
+    if (x.len() < rows * K) { return nonev }
+    bulk_htod(gbA64, view(x))
+    # f64 activations -> f32 (params: +0 src, +8 dst, +16 n)
+    wr_pdev(gbPB, 0, gbA64)
+    wr_pdev(gbPB, 8, gbA)
+    wr_pdev(gbPB, 16, rows * K)
+    launch_kernel(fcast32, (rows * K + 255) / 256, gbPB)
+    # bfgemm_p: +0 A, +8 B, +16 SK, +24 M, +32 N, +40 K, +56 KSP, +64 TRANSP
+    wr_pdev(gbPB, 0, gbA)
+    wr_pdev(gbPB, 8, dB)
+    wr_pdev(gbPB, 16, gbS)
+    wr_pdev(gbPB, 24, rows)
+    wr_pdev(gbPB, 32, N)
+    wr_pdev(gbPB, 40, K)
+    wr_pdev(gbPB, 56, GBKSP)
+    wr_pdev(gbPB, 64, 1)
+    nblk<Int> = (((rows + 3) / 4) * N + 255) / 256
+    launch_kernel(fbpp, nblk * GBKSP, gbPB)
+    # gemm32_r: +0 SK, +8 SCR(f64), +16 M, +24 N, +48 KSP
+    wr_pdev(gbPB, 0, gbS)
+    wr_pdev(gbPB, 8, gbO)
+    wr_pdev(gbPB, 16, rows)
+    wr_pdev(gbPB, 24, N)
+    wr_pdev(gbPB, 48, GBKSP)
+    launch_kernel(fr, (rows * N + 255) / 256, gbPB)
+    return bulk_dtoh(gbO, rows * N)
+}
+
 // wr_pdev — write one Int into a device params buffer (the loc(v) traffic is
 // freedom-only, so this is a fn not an inline).
 share(all)
@@ -4486,6 +4569,13 @@ vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int
         tbl.set(0, base)
     }
     used<Int> = tbl.get(1)
+    # COVERAGE COUNTERS (M1): "VRAM_READY gb=10" at NLAY=6 with a 24 GB budget means only ~46% of the
+    # 6 x 288 x 12.6 MB that residency could hold was actually uploaded, and the same ~50% appeared at
+    # 45 layers (37-45 GB of an 81 GB need). Guess-free diagnosis: count experts seen, experts with all
+    # three trellises resolved, and tensors actually copied.
+    seenE<Int> = 0
+    fullE<Int> = 0
+    ncopy<Int> = 0
     lpre<String> = "model.language_model.layers." + l.to_string() + "."
     e = expLo
     if (e < 0) { e = 0 }
@@ -4499,7 +4589,9 @@ vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int
         nf<Int> = 0
         j<Int> = 0
         while (j < 3) { if (ge.found.get(j) == 1) { nf = nf + 1 }; j = j + 1 }
+        seenE = seenE + 1
         if (nf == 3) {
+            fullE = fullE + 1
             k<Int> = 0
             while (k < 3) {
                 raw<String> = gx_read(ge, k)
@@ -4511,6 +4603,7 @@ vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int
                     cuMemcpyHtoD_v2(base + used, raw, raw.len())
                     tbl.set(4 + ((l * ne + e) * 6 + k * 2), base + used)
                     tbl.set(5 + ((l * ne + e) * 6 + k * 2), raw.len())
+                    ncopy = ncopy + 1
                     used = used + raw.len()
                 }
                 k = k + 1
@@ -4518,6 +4611,8 @@ vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int
         }
         e = e + stp
     }
+    println("VRAM_LAY l=" + l.to_string() + " seen=" + seenE.to_string() + " full=" + fullE.to_string() +
+            " copied=" + ncopy.to_string() + " used_gb=" + (used / 1073741824).to_string())
     tbl.set(1, used)
 }
 share(vram_slab_layer)

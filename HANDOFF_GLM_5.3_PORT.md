@@ -9116,3 +9116,36 @@ covered 2.06 s = 10.7x, and PARTIAL coverage costs 1.45x of that. Corollary for 
 size the slab to the whole expert set of the layers under test (VRAM_READY gb= must reach ~6 x 3.7 = 22 GB
 for 6 layers at world=1; gb=10 here means it still is not covering everything), or the measurement is
 reporting the page cache rather than the change under test.
+=== ROUND 239: M1 WIRED — BF16-RESIDENT Q/K/V GATES AND HALVES THE DEQ SEGMENT; THE STEP ITSELF DID NOT MOVE ===
+WHAT SHIPPED (all behind knobs, defaults unchanged):
+  glm_engine.vyb  mm_bf16 + mb16_setup -- the BF16-weight twin of mm_host. f64 activation -> cast32 ->
+                  bfgemm_p(TRANSP=1, KSP=8) over the checkpoint's own bytes -> gemm32_r -> one DtoH.
+                  Scratch is allocated ONCE as module globals (the set_engine_R idiom): no per-call
+                  alloc/free, and it refuses a shape past its capacity instead of overflowing.
+  glm_serve.vyb   bf16_dev -- resident BF16 weight per (layer, slot), uploaded once, bounded by a device
+                  budget, returning 0 when the budget cannot cover the tensor so the caller falls back
+                  per tensor. Wired the three KDA q/k/v projections behind P6_BF16_ATTN=1 +
+                  P6_BFCACHE_GB; the deq is skipped when resident and the validity check accepts it.
+                  o_proj, the indexer and the norms stay on the deq path for this increment.
+  scripts/tp_gate.py  --chain-rel (default 1e-9 unchanged). A precision change cannot meet 1e-9 by
+                  construction, so the tolerance is stated per run instead of quietly loosening a constant.
+GATE (NLAY=6, VRAM_GB=24, NOSYNC=1, artifacts/tp2/m1a_off vs m1b_on):
+    LOGITS rows 20/20, argmax mismatches 0, max rel 0.000e+00  -- prefill is untouched, as designed
+    chain aggregates: worst 4.03e-05 at l1s0, 0/12 rows bit-identical, within the 1e-4 bf16 tolerance
+    TP_PAIR_GATE: PASS
+SEGMENT EFFECT, and it is real: stageS (the attention weight dequant stage) 1888 -> 962 ms, 1.96x, which is
+what replacing 3 of the 4 big projections should give. The remaining 962 ms is o_proj + the indexer + the
+norms, all still dequantised per token.
+BUT SEC STEP DID NOT MOVE: 3034/2973 ms off vs 3051/2952 ms on, inside the +-30% noise established in
+round 238. So the freed ~0.9 s went somewhere the step total does not show, and at NLAY=6 the step is
+bound by terms outside stageS: P1b (the per-token map/index re-read) is 952-962 ms, and roughly 1.0 s of
+each step sits in layerbody/attention/head/DSA. Per the standing rule, the knob STAYS DEFAULT-OFF: it is
+correct and it halves a segment, but it has not yet moved tok/s.
+OPEN DEFECT FOUND WHILE EXPLAINING THE VARIANCE: the slab does not cover what it could. VRAM_READY reports
+gb=10 at NLAY=6 with a 12 GB budget AND with a 24 GB budget, while 6 layers x 288 experts x 12.6 MB is
+22.3 GB; at 45 layers it was 37-45 GB of an 81 GB need. ~46% coverage in both cases, which is exactly the
+2.05 s vs 3.0 s split in round 238. native/glm53/glm_engine.vyb's vram_slab_layer now counts
+seen/full/copied experts per layer and prints VRAM_LAY, so the cause is one run away rather than a guess.
+NEXT, IN ORDER: (1) run the VRAM_LAY diagnostic and fix coverage -- it is a free ~1.45x at NLAY=6 and more
+at 45; (2) wire o_proj into mm_bf16 (the other ~1 s of stageS); (3) attack P1b's per-token re-read (~1 s
+per token, and it is a workaround for a String-lifetime bug -- see D3).

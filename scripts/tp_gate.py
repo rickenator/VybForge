@@ -97,16 +97,25 @@ def chain_report(base_path, pair_paths):
     return worst
 
 
+# Chain-aggregate tolerance. 1e-9 is the right default for SPLITS of the same arithmetic
+# (expert ownership, all-reduce ordering). A change of PRECISION -- e.g. reading bf16 weights in
+# place instead of dequantising them to f64 -- cannot meet 1e-9 by construction: m1_bf16attn.vyb
+# measured 5e-6 per projection. Pass --chain-rel for those, and state the number with the result.
 CHAIN_TOL = 1e-9
 
 
 def main(argv):
+    global CHAIN_TOL
     tol = 1e-6
     paths = []
     i = 0
     while i < len(argv):
         if argv[i] == "--rel":
             tol = float(argv[i + 1])
+            i += 2
+            continue
+        if argv[i] == "--chain-rel":
+            CHAIN_TOL = float(argv[i + 1])
             i += 2
             continue
         paths.append(argv[i])
