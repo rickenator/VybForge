@@ -61,6 +61,10 @@ env \
   VYBFORGE_CHAIN_OUT="$CHAIN" \
   P6_LOGITS="${P6_LOGITS:-1}" \
   P6_ECACHE_GB="${P6_ECACHE_GB:-0}" \
+  # P6_FUSED_GATE defaults to 1 in the engine, which computes EVERY expert projection a second time
+  # (the dequant reference) and prints FGATE lines -- per expert, per layer, per token. It is a
+  # verification mode, not a serving mode, and it was inflating every timing taken through this harness.
+  P6_FUSED_GATE="${P6_FUSED_GATE:-0}" \
   VYBFORGE_VRAM_GB="${VYBFORGE_VRAM_GB:-0}" \
   P6_HCACHE_GB="${P6_HCACHE_GB:-0}" \
   NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 \

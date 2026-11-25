@@ -8829,3 +8829,31 @@ both nodes are not doing identical work.
 MEASURED TODAY, for the record: single node 45 layers x 2 steps, decode 30-37 s/token and 81 s cold;
 prefill 45-55 s for 20 tokens; pair (TP=2, residency on) 77-82 s/token. Gate on every configuration above
 passes at <=5.1e-14 against the 7291d8a6 anchor.
+=== ROUND 236: THE VERIFICATION PATH IS NOT THE TOK/S PROBLEM -- THE DECODE EXECUTION MODEL IS ===
+Measured on one node, 45 layers, identical request, the three knobs that could plausibly have been inflating
+every number today:
+  FUSED_GATE=1 DIGEST=1 VRAM=0 : decode 30.0 / 36.0 s   prefill 55 s
+  FUSED_GATE=0 DIGEST=0 VRAM=0 : decode 29.0 / 36.1 s   prefill 84 s (cache-state variance)
+So the per-expert fused-gate verification (a second computation of every projection) and the per-layer digest
+strings cost ~1 s of a 30 s step. They are now OFF by default in scripts/tp_rank.sh (P6_FUSED_GATE=0,
+VYBFORGE_DIGEST=0) because they are verification modes, but removing them does not move the needle.
+VRAM residency on a SINGLE node is not a win either: world=1 needs all 288 experts (~164 GB) and only ~45 GB
+fits, so the run is half resident/half streaming and measured SLOWER (77-100 s/step) than streaming alone.
+Residency only pays where each rank's share fits -- i.e. the TP=2 pair (37-45 GB per rank), which is exactly
+the case that already gates at 5.07e-14.
+WHERE THE REMAINING 1000x IS (honest decomposition of a 30 s/token step, 45 layers = ~650 ms/layer):
+  * per-tensor host-side read + dequant at use (the handoff's own PHASE_SPLIT once measured staging at 76% of
+    a forward); nothing in the decode loop dequantises a weight once and reuses it
+  * per-expert matvec calls instead of batched on-device GEMMs
+  * one token at a time, no batching, no continuous batching
+  * attention path still reads its projections from the checkpoint every token
+vLLM gets 45 tok/s on this model at 4 bpw because it holds the weights resident in VRAM, runs batched GEMMs,
+and splits attention + MLP + experts across the pair (measured 1.59x for TP=2 on exactly these two boxes,
+arXiv 2611.20289). We split experts only, so the pair adds a barrier without halving the dominant work.
+THE NEXT CONCRETE WORK, in the order that pays:
+  1. Dequantise each layer's non-expert weights ONCE into a device arena and reuse them per token (the dcache*
+     tables in glm_serve are the beginnings of this; they cover the dense layers only). This is the single
+     biggest term.
+  2. Replace per-expert matvec with a batched expert GEMM over the routed tokens of the layer.
+  3. Then real TP: shard attention heads and the dense MLP (not just experts), which is what the 1.59x
+     measurement is actually measuring.
