@@ -9273,3 +9273,23 @@ path. That would be consistent across ranks and would show as ~1e-5, not 1.07 --
 before the knob is called safe, because a fallback boundary inside a layer is precisely the kind of thing
 that can split a tensor's treatment.
 BISECT IN FLIGHT: pair at NLAY=6 with P6_FPROJ_NOSYNC=0, everything else identical.
+--- ROUND 240 continued: NOSYNC IS A REAL CONTRIBUTOR AND IS NOW DEAD; A RESIDUAL REMAINS ---
+Bisect 1 (pair, NLAY=6, VRAM_GB=24, BF16_ATTN=1, P6_FPROJ_NOSYNC=0 -> artifacts/tp2/m2b_pair6_sync):
+    SEC STEP 3995 / 3962 ms both ranks, CHAIN_OK, rank0 chain md5 == rank1 (3e35b845...)
+    vs single node (m1d_qkvo): worst 3.30e-02 at l5s0, 2.06e-02 at l5s1, 6.51e-03 at l4s0, and
+    l0-l3 BIT-IDENTICAL (9 of 12 rows within 1e-6)
+So restoring the intra-projection syncs took the corruption from 1.07 (45 layers) to 3.3e-2 (6 layers) at the
+SAME layers where it is measurable -- NOSYNC=1 genuinely breaks the pair, which is consistent with "an mvn
+launch still in flight when the per-layer all-reduce reads accr". It was already retracted as a speed win at
+world=1; it is now also unsafe at world>1. TREAT P6_FPROJ_NOSYNC AS DEAD: do not enable it, and delete it
+rather than leaving a knob that only looks harmless.
+A RESIDUAL REMAINS and it is NOT explained by the syncs: 3.3e-2 at l4/l5 with syncs restored, while the
+round-233 healthy pair at 45 layers was 5.07e-14. Note l0-l3 are bit-identical and the divergence starts at
+l4 -- the third sparse layer -- which is where routing first sends different expert sets to the two ranks
+(ownership is strided, so WHICH experts each rank holds is fixed, but which are ROUTED varies per token).
+That is the shape of a reduce that is combining the wrong set, not of precision.
+Bisect 2 in flight, and it is the control that isolates my changes from the model: pair NLAY=6 with
+P6_BF16_ATTN=0, P6_FPROJ_NOSYNC=0 -- i.e. exactly the configuration that gated at 5e-14 in round 233 except
+for the harness fixes. If that is bit-identical to single, the bf16 attention path is implicated; if it also
+shows ~1e-2, then something in the harness or the slab path (not the bf16 work) is the cause and the model
+code is exonerated.
