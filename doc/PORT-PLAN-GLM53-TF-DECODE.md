@@ -124,8 +124,35 @@ any maths -- with 8 routed experts x 11 DSA layers that is ~800 resolver calls p
 cost the suh/svh work removed from the KDA path. It should be converted to the resident map for the same
 reason, and it is where the DSA layer's FFN time goes.
 
-### Round 250: THE DSA FFN CANNOT CALL moe_tail_step -- THE SLOT MAPS DIFFER (and CHAIN_OK does not validate)
+### Round 251: DSA FFN ON THE SHARED TAIL -- moe_tail_step SLOT-PARAMETERISED (gate 2.0e-14)
 
+The right fix for round 250's false start: `moe_tail_step` hard-coded the KDA-n>=3 slots (fnF 17, base 18,
+scale 19, ln2 13), so the DSA branch could not call it. It now takes those four as parameters:
+  KDA n>=3: 17, 18, 19, 13        DSA: 18, 19, 20, 21     (router 22, shared 24/25/26: same on both)
+The 260-line DSA inline FFN is deleted -- 11 of 45 layers stop resolving 9 names and reading 9 tensors per
+expert per token, stop deq'ing three 67 MB f64 matrices per expert, and start using the resident slab, the
+fused path and the suh/svh residency.
+  NLAY=6   step 1969 -> 1047 ms; DSA stream agrees with f64 to 7.7e-07, attention digest bit-identical
+  45 pair  step 22.08 s; layerbody 11.1 s total = DSA 547 ms/layer + KDA/dense 150 ms/layer
+           (KDA MoE was 377-440 before the suh/svh residency: that is the residency paying off)
+  45 single step 22.05 s
+  GATE     pair (slab 70 GB) vs single (no slab): 2.00e-14, 51/90 bit-identical, logits PASS
+Traps, both caught only by per-layer digests: the FFN slots are NOT the attention slots (passing 14/15/16
+shifted the weights so layer 3 looked right to 4e-6 while layer 4's v0 flipped sign); and an EMPTY Vec
+digests to n=0/sum=0, which a cross-run comparison reads as a 100% deviation -- the mlp digest is now
+emitted only when mlp is non-empty.
+
+STATE AFTER ROUND 251 -- the map is COMPLETE for both layer types:
+  resident: attention q/k/v/o, f_a/g_a/f_b/g_b, hc mix (both types), stageS vectors, dt/alog,
+            all nine DSA attention weights, shared expert, and every layer's expert trellises + suh/svh
+  step composition (pair, 45 layers): layerbody 11.1 s (DSA 6.0, KDA/dense 5.1) + p2dsa ~2-5 s + the rest
+  single 22.0 s / pair 22.1 s -- both at their best-ever values, and now EQUAL, which is what a
+  split-but-duplicated-attention design should look like once the I/O stops dominating.
+NEXT (in value order): the KDA/DSA attention sites' host f64 maths (Stage B/C -- `delta_rule_step`,
+`hc_glue`, `rms_rows`, `gated_norm` are all still host loops and they are now the largest remaining terms);
+then graph-captured rounds (D) and speculation (E).
+
+### Round 250: THE DSA FFN CANNOT CALL moe_tail_step -- THE SLOT MAPS DIFFER (and CHAIN_OK does not validate)
 The tempting cleanup -- delete the DSA branch's ~260-line inline FFN and call `moe_tail_step` like the KDA
 path does -- is INVALID, and it produced a very convincing false positive:
   NLAY=6 step 1969 -> 1054 ms ("1.87x"), CHAIN_OK, logits argmax unchanged, gate would have PASSED.
