@@ -406,6 +406,31 @@ res_upload(raw<String>)<Int> -> {
     return 0
 }
 
+// bf16_map_dev -- device-resident BF16-NATIVE weight per (layer, slot), uploaded ONCE per process.
+//
+// The same contract as glm_serve's bf16_dev, but callable from INSIDE the engine: moe_tail_step owns the
+// shared expert's three matrices and they are bf16-native here (only the routed experts are 4bpw), so
+// retaining them in their native form removes three 67 MB f64 deqs per layer per token. `ch` is
+// [.., 0,0, ptr per key], `st` is [budgetBytes, usedBytes]; a tensor that does not fit returns 0 and the
+// caller keeps the gx_read + deq path, so the budget can never be silently over-committed.
+share(all)
+bf16_map_dev(ch<their<Vec<Int>>>, st<their<Vec<Int>>>, key<Int>, lg<GxLoc>, slot<Int>)<Int> -> {
+    if (ch.len() < 3 || st.len() < 2 || key < 0 || key + 2 >= ch.len()) { return 0 }
+    have<Int> = ch.get(2 + key)
+    if (have != 0) { return have }
+    maxB<Int> = st.get(0)
+    if (maxB <= 0) { return 0 }
+    raw<String> = gx_read(lg, slot)
+    if (raw.len() == 0) { return 0 }
+    used<Int> = st.get(1)
+    if (used + raw.len() > maxB) { return 0 }
+    qp<Int> = res_upload(raw)
+    if (qp == 0) { return 0 }
+    ch.set(2 + key, qp)
+    st.set(1, used + raw.len())
+    return qp
+}
+
 // deq_bf16_res -- deq_bf16 against a device-resident packed tensor (no disk read, no upload).
 //
 // Identical maths to deq_bf16: same kernel, same launch geometry, same (n, z) contract, same return (the
@@ -4637,7 +4662,8 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
               arA<Int>, arB<Int>, arC<Int>, arD<Int>, arG<Int>, arH<Int>, arI<Int>, mapdev<Int>, invbase<Int>,
               fcast32<Int>, fgp<Int>, fgr<Int>, pb32<Int>,
               ech<their<Vec<String>>>, est<their<Vec<Int>>>, ekey<Int>, expLo<Int>, expHi<Int>,
-              tpc<their<Vec<Int>>>, vram<their<Vec<Int>>>, sfn<Int>, sbase<Int>, sscale<Int>, sln2<Int>)<Vec<Float>> -> {
+              tpc<their<Vec<Int>>>, vram<their<Vec<Int>>>, sfn<Int>, sbase<Int>, sscale<Int>, sln2<Int>,
+              fbpp<Int>, bfOn<Int>, bfch<their<Vec<Int>>>, bfst<their<Vec<Int>>>)<Vec<Float>> -> {
     ms0<Int> = time_mono_millis()
     nonev<Vec<Float>> = Vec()
     best<Int> = 0
@@ -5137,16 +5163,39 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     w3.push(lpre + "mlp.shared_experts.gate_proj.weight")
     w3.push(lpre + "mlp.shared_experts.up_proj.weight")
     w3.push(lpre + "mlp.shared_experts.down_proj.weight")
-    gs<GxLoc> = gx_resolve_tab(tab, dir, total, w3)
-    g_gs_0 = gx_read(gs, 0)
-    d_sg<Int> = deq_bf16(fbf, g_gs_0, EINTER * H, H)
-    g_gs_1 = gx_read(gs, 1)
-    d_su<Int> = deq_bf16(fbf, g_gs_1, EINTER * H, H)
-    g_gs_2 = gx_read(gs, 2)
-    d_sd<Int> = deq_bf16(fbf, g_gs_2, H * EINTER, EINTER)
-    if (d_sg == 0 || d_su == 0 || d_sd == 0) { return nonev }
-    sgate<Vec<Float>> = mm_host(h2, R, H, d_sg, EINTER, fgemm)
-    sup<Vec<Float>> = mm_host(h2, R, H, d_su, EINTER, fgemm)
+    # SHARED EXPERT RESIDENCY: these three are bf16-native here (only the ROUTED experts are 4bpw), so
+    # bf16_dev keeps them in their native form and mm_bf16 replaces the f64 mm_host. Measured before the
+    # change, pair with the expert slab full: `SEC_MOE2 shared=3882` of a 7417 ms FFN over 42 layers --
+    # the largest single term left in layerbody, because the slab fill evicts the page cache these
+    # gx_reads had been relying on.
+    lkey<Int> = ekey / (NE * 9)
+    vshg<Int> = 0
+    vshu<Int> = 0
+    vshd<Int> = 0
+    if (bfOn == 1) {
+        vshg = bf16_map_dev(bfch, bfst, lkey * 48 + 40, gt, 24)
+        vshu = bf16_map_dev(bfch, bfst, lkey * 48 + 41, gt, 25)
+        vshd = bf16_map_dev(bfch, bfst, lkey * 48 + 42, gt, 26)
+    }
+    d_sg<Int> = 0
+    d_su<Int> = 0
+    d_sd<Int> = 0
+    if (vshg == 0 || vshu == 0 || vshd == 0) {
+        gs<GxLoc> = gx_resolve_tab(tab, dir, total, w3)
+        g_gs_0 = gx_read(gs, 0)
+        d_sg = deq_bf16(fbf, g_gs_0, EINTER * H, H)
+        g_gs_1 = gx_read(gs, 1)
+        d_su = deq_bf16(fbf, g_gs_1, EINTER * H, H)
+        g_gs_2 = gx_read(gs, 2)
+        d_sd = deq_bf16(fbf, g_gs_2, H * EINTER, EINTER)
+        if (d_sg == 0 || d_su == 0 || d_sd == 0) { return nonev }
+    }
+    sgate<Vec<Float>> = vecf()
+    if (vshg != 0) { sgate = mm_bf16(h2, R, H, vshg, EINTER, fcast32, fbpp, fgr) }
+    if (sgate.len() == 0) { sgate = mm_host(h2, R, H, d_sg, EINTER, fgemm) }
+    sup<Vec<Float>> = vecf()
+    if (vshu != 0) { sup = mm_bf16(h2, R, H, vshu, EINTER, fcast32, fbpp, fgr) }
+    if (sup.len() == 0) { sup = mm_host(h2, R, H, d_su, EINTER, fgemm) }
     sact<Vec<Float>> = Vec()
     i = 0
     while (i < sgate.len()) {
@@ -5158,7 +5207,9 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         sact.push(silu(g1) * u1)
         i = i + 1
     }
-    shared<Vec<Float>> = mm_host(sact, R, EINTER, d_sd, H, fgemm)
+    shared<Vec<Float>> = vecf()
+    if (vshd != 0) { shared = mm_bf16(sact, R, EINTER, vshd, H, fcast32, fbpp, fgr) }
+    if (shared.len() == 0) { shared = mm_host(sact, R, EINTER, d_sd, H, fgemm) }
     freedom {
         cuMemFree_v2(d_sg)
         cuMemFree_v2(d_su)
