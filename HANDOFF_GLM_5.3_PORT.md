@@ -8857,3 +8857,69 @@ THE NEXT CONCRETE WORK, in the order that pays:
   2. Replace per-expert matvec with a batched expert GEMM over the routed tokens of the layer.
   3. Then real TP: shard attention heads and the dense MLP (not just experts), which is what the 1.59x
      measurement is actually measuring.
+
+################################################################################
+=== START HERE (new session, state at commit after round 236) ===
+################################################################################
+GOAL (Rick, explicit): FULL VRAM residency AND acceptable performance on the two Sparks. vLLM does ~45 tok/s
+on this model at 4 bpw on the same hardware; the bar is to beat that.
+STATUS: residency DONE AND CORRECT. Performance NOT acceptable (~1000x off). The remaining work is a
+decode-execution rewrite plus real TP, and it was deliberately not started (see "where the time goes").
+WHAT IS VERIFIED (do not redo):
+  * VRAM residency of the owned expert trellises: 45 layers x 45 GB per rank, gate PASS worst 5.07e-14,
+    42/90 decode rows bit-identical, rank0 == rank1. NLAY=6/8 GB is BIT-IDENTICAL (worst 0.00e+00).
+    Mechanism: vram_slab_layer() uploads one layer's owned gate/up/down trellis into a cuMemAlloc slab,
+    table = [4 + (layer*NE+expert)*6 + k*2] = (absolute device ptr, byte length); moe_tail_step copies it
+    VRAM->VRAM (cuMemcpyDtoD_v2) into the caller's dQ per use, then fused_proj(qmode=1) skips the HtoD.
+    THE COPY IS MANDATORY: handing fused_proj a pointer into the slab made scratch use of dQ corrupt
+    resident weights (divergence at l5 with 6 layers, l9 with 45, invisible at small scale).
+    Knob: VYBFORGE_VRAM_GB (0 = off, the default). 45 GB covers a whole rank's share (~37-45 GB).
+  * TP=2 expert parallelism: strided ownership {rank, rank+world, ...} over the full [0,NE) range;
+    prefill (tail_site) is split too; one all-reduce per layer on accr only (shared is duplicated).
+    VYBFORGE_EP_CONTIG=1 restores contiguous halves (contiguous reads are ~30% faster than strided, but
+    striding balances the expert work -- both measured).
+  * world=1 anchor md5 7291d8a64ab3727ecc8ef1e777e24431 reproduces EXACTLY on every configuration above.
+OPERATIONAL FACTS THAT COST HOURS (all now encoded in the scripts):
+  * SSH orchestration by TAILSCALE NAME (lefty.tail62b3b3.ts.net / righty.tail62b3b3.ts.net; MagicDNS
+    short names lefty/righty work too). NEVER raw LAN IPs.
+  * Inter-node DATA on the RoCE rail 192.168.192.1/.2: the prompt push, NCCL (NCCL_IB_HCA=
+    rocep1s0f0,roceP2p1s0f0 AND NCCL_SOCKET_IFNAME=enp1s0f0np0), and bulk copies (rsync with
+    -e "ssh -o HostName=192.168.192.2" so the alias still supplies the identity).
+  * **/srv/models/vybforge/native/out MUST EXIST ON BOTH NODES.** It holds gx_tabs.cache; without the
+    directory the engine prints "S0cache saved" anyway, silently re-walks the 83-shard index and becomes a
+    5.5x slower node (resolve 20 s vs 0.7 s, deq 37 s vs 7 s). tp_pair.sh now creates it and seeds the
+    cache from the peer.
+  * BOTH nodes must read weights from LOCAL disk. lefty used to read /mnt/apex (apex /usr/export over Wi-Fi
+    NFS, 38.9 MB/s vs righty's local 2.8 GB/s). lefty now has /srv/models/glm53-checkpoint (83/83 shards,
+    pulled over the rail at 704 MB/s; USB SSD at ~1 GB/s). scripts/lefty_local_checkpoint.sh.
+  * Engine defaults that HURT serving and are now overridden in tp_rank.sh: P6_FUSED_GATE=0 (it recomputes
+    every projection a second way and prints FGATE lines), VYBFORGE_DIGEST=0 (per-layer digest strings).
+    Measured: together they cost only ~1 s of a 30 s step, so do not expect a win from them.
+SCRIPTS: scripts/tp_pair.sh single|pair|gate [NLAY] [NSTEPS] [STAMP]  (artifacts in artifacts/tp2/<STAMP>);
+scripts/tp_rank.sh (per-host rank runner, resolves model dir/stdlib/binary per host); scripts/tp_gate.py
+(logits tolerance + hard chain-aggregate gate, CHAIN_TOL=1e-9). Env: VRAM_GB, ECACHE_GB, EP_CONTIG, NLAY.
+MEASURED PERFORMANCE (45 layers, one request, teacher-forced 2 steps, local weights):
+  one node : decode 29-36 s/token, prefill 46-55 s for 20 tokens  => ~0.03 tok/s
+  pair     : decode 77-82 s/token (experts 140/190 ms per layer with residency)
+  for scale: vLLM on these two boxes ~45 tok/s single-stream (22 ms/token); TP=2 measures 1.59x over one
+  Spark (arXiv 2611.20289), and Qwen3-32B-AWQ 11.47 -> 20.10 tok/s at TP=2 on a rented pair.
+WHERE THE REMAINING ~1000x GOES (decomposition of a 30 s/token step, 45 layers = ~650 ms/layer):
+  1. EVERY weight is read + dequantised PER USE, PER TOKEN. Nothing is dequantised once and reused.
+     Largest single term (an older PHASE_SPLIT put staging at 76% of a forward).
+  2. Per-expert matvec calls instead of batched on-device GEMMs over the layer's routed tokens.
+  3. One token at a time: no batching, no continuous batching.
+  4. Attention re-reads its projections from the checkpoint every token (~400 ms/layer, biggest per-layer
+     term: attention ~18 s, MoE ~6.4 s, dense/other ~10 s of a 35 s step).
+  5. The pair splits EXPERTS ONLY, so both nodes duplicate attention + dense + shared and still pay a
+     per-layer all-reduce -> slower than one node. vLLM's TP shards attention heads and the MLP as well;
+     with MoE it either TP-shards every expert or EP-shards experts with sparse dispatch/combine.
+NEXT STEPS, IN ORDER (do them on ONE NODE first so the pair's barrier is not in the way):
+  1. Dequantise each layer's NON-EXPERT weights once into a device arena and reuse per token (attention
+     projections, dense FFN, shared expert, norms). The dcacheF/G/U/D tables in glm_serve already do this
+     for a few dense tensors -- generalise them. This is the biggest term.
+  2. Replace the per-expert matvec with a batched expert GEMM over the layer's routed tokens.
+  3. Then real TP: shard attention heads and the dense MLP (and the shared expert) across the two ranks;
+     the expert split already exists and gates. That is what the 1.59x measurement measures.
+  4. Only after 1-3: re-run scripts/tp_pair.sh single|pair|gate and compare tok/s.
+Do NOT re-litigate: the tab cache, the local-disk copies, the transport split, strided vs contiguous
+ownership, the VRAM slab mechanism, or whether the fused-gate/digest knobs matter. All are settled above.
