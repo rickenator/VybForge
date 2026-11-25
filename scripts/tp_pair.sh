@@ -115,7 +115,15 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   # per-layer digests. BOTH are gate artifacts, not product -- but the chain gate needs them, so a timing run
   # with them off is not gateable and must be reported as a serving-mode number only.
   local DO="VYBFORGE_SERVE_DUMP=${SERVE_DUMP:-1} VYBFORGE_DIGEST=${DIGEST:-1} VYBFORGE_IDX_REFRESH=${IDX_REFRESH:-1}"
-  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/tp2_chain$R.txt $PUSH $EC $CT $VR $NS $BF $BC $DO setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null & echo launched" >/dev/null 2>&1
+  # WHERE THE WEIGHTS COME FROM. Default is the engine's own default, an NFS4 export at 45 MB/s
+  # (192.168.1.253:/usr/export -> /mnt/apex) that the 164 GB checkpoint lives on. That is the single
+  # biggest performance variable in this project: measured 20 s steps when the slab's pages are cached
+  # and 400 s steps when they are not, and every 5x "machine variance" sample is that cache state.
+  # Both nodes now carry a LOCAL copy at /srv/models/glm53-checkpoint (righty's pre-existing, lefty's
+  # rsynced over the 192.168.192.x rail at ~280 MB/s); set GX_DIR to it to take the network out.
+  local GD=""
+  if [ -n "${GX_DIR:-}" ]; then GD="VYBFORGE_GX_DIR=$GX_DIR"; fi
+  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/tp2_chain$R.txt $PUSH $EC $CT $VR $NS $BF $BC $DO $GD setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null & echo launched" >/dev/null 2>&1
   echo "   rank $R ($H) launched, log $LOG"
 }
 
