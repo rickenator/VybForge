@@ -9777,3 +9777,48 @@ caches, the reads behind the resident test, the dt/alog parse, the hc-mix deq). 
 the MoE expert segment at 15-20 s, whose gather kernel is 52x off bandwidth and whose per-token reads are
 also what makes the pair timing swing. That design is the open question; everything else on the list is
 small change.
+
+=== ROUND 245: DSA VECTORS CACHED (BIT-IDENTICAL), AND THE REFERENCE POINT THAT REFRAMES THE WHOLE PLAN ===
+LANDED:
+  * the DSA site deq'd + DtoH'd six immutable f32 vectors per layer per token (input_layernorm,
+    post_attention_layernorm, q_a / kv_a layernorms, the indexer's knw/knb): 6 deqv + 5 bulk_dtoh + 6
+    frees, on all 11 DSA layers. Parsed once per layer into a flat host cache keyed by the LAYER index.
+    Chain digests BIT-IDENTICAL to the pre-change run (pure move), p2dsa ph=mix 371 -> 49 ms/layer.
+  * a permanent `SEC shared` probe (deq / gate+up / down). It EXONERATES the MoE shared expert: the three
+    50 MB f64 matrices are 37 ms TOTAL, 0.9 ms/layer. Do not "optimise" it.
+  * scripts/tp_pair.sh accepts the ENGINE knob spellings (P6_ECACHE_GB / VYBFORGE_VRAM_GB /
+    VYBFORGE_EP_CONTIG) as aliases -- setting P6_ECACHE_GB=40 on its command line used to be ignored, so
+    an experiment that "tested the cache" silently ran with it off. TP_RANK_ENV is the authority.
+VERIFIED: single 26.1 s / pair 23.0 s at 45 layers this round; TP_PAIR_GATE PASS, chain worst 4.43e-14,
+rank0 == rank1, logits PASS. artifacts/tp2/m3n_dsa45 (and m3l/m3m for the residency A/B below).
+TWO RESIDENCY KNOBS MEASURED HARMFUL -- WITH A CORRECTION THAT MATTERS MORE THAN THE NUMBERS:
+  interleaved back to back, identical code, 45 layers single node:
+      P6_ECACHE_GB=40 (host RAM expert cache): 46.9 s, reads unchanged (4793 ms)
+      VYBFORGE_VRAM_GB=60 (device slab):       56.9 s, reads WORSE (7792 ms)
+      both off (baseline):                     23.0 s, reads 2634 ms
+  CORRECTION: this says a PARTIAL cache on ONE node is a loss, and that is the configuration the
+  TensorFold skill explicitly calls "the least informative configuration available" for deciding
+  residency (a partial host cache competes with the page cache; ~13 GB of routed-expert caching measured
+  ~10% SLOWER). Residency must be judged where a rank holds its ENTIRE share in-process, i.e. at TP=2 with
+  PACKED weights resident. Round 245 shows two knobs are harmful as configured on one node; it does NOT
+  test residency, and it must not be read as "residency does not work".
+THE REFERENCE POINT (Rick's steer; it reframes D1/D2): TensorFold is the engine actually serving
+  GLM-5.3-Flash on these same two Sparks, measured at math 87.7 / code 69.6 tok/s = 11.4-14.4 ms/token
+  (4-stream aggregate 85.6) with the SAME 4bpw EXL3 checkpoint. This engine is at 23-29 s/token: a ~2000x
+  gap that is ARCHITECTURAL. TensorFold (mia-tf v0.6.0 + 30 patches, lefty:/srv/models/mia-tf/patches):
+    1. PACKED 4-bit weights resident, 88.50/87.13 GB per node, dequantised per layer ON THE DEVICE.
+       Dequantised-to-bf16 residency is ~4x the packed size and can never fit 121 GB (bf16-resident
+       attention in THIS engine is already the wrong shape for the end state).
+    2. fp8 dense path (0002) with a q4 option (0005) -- no f64 GEMM anywhere in the token path.
+    3. CUDA-GRAPH-captured decode rounds, verify windows of 1-8 rows (0013 decode-rounds, 0016/0019
+       decode-kernels), with the RoCE all-gather captured INTO the graph (0006).
+    4. SPECULATIVE decoding: DFlash2 drafts, up to 5 per round plus context copy-drafts
+       (0007/0011/0021/0025/0027). This is how 87 tok/s exists at all: single-stream physics caps a plain
+       decode at ~21.7 tok/s, so the bar is beaten with FEWER BYTES and FEWER ROUNDS, not a faster kernel.
+    5. hc split (0010), chunked KDA + GB10 variant (0012/0014), multi-KDA/DSA/stream (0026/0029/0030).
+  This engine, for contrast: f64 host dequant + f64 GEMM per token, most weights re-read per token, no
+  graphs, no speculation, R=1. The per-token fixed costs chased in rounds 243-245 are real but they are
+  symptoms of that execution model, not the shape of the target.
+NEXT: D5 (below) -- port TensorFold's decode model into Vyb (packed residency + device dequant into device
+  GEMMs + captured decode rounds + speculative drafts), or treat TensorFold as the serving path and keep
+  the Vyb engine as a research track. Shaving per-token deqs off a host-f64 path cannot close 2000x.
