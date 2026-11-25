@@ -9192,3 +9192,18 @@ re-read, a String-lifetime workaround -- D3), the shared expert + lm_head (still
 lm_head alone was 941 ms at full depth), and the MoE gather kernel (52x off bandwidth).
 KNOB POLICY: P6_BF16_ATTN stays DEFAULT-OFF until the pair and 45 layers pass with it on. It has earned that
 validation run: 1.47x on the steady-state step at NLAY=6, gated.
+--- ROUND 239 continued: THE NEXT TWO TARGETS, READ OUT OF THE CODE (no GPU needed) ---
+lm_head (glm_serve.vyb:2391-2432) is read FROM THE FILE in 154880-row chunks on EVERY token --
+open_read + read_at + deq_bf16 + mm_host per chunk -- and SEC_DEQ reported len=1268776960 (1.27 GB) with
+htotal 941 ms at full depth. This is the same shape as the attention deq that just went 37.8x: resolve the
+tensor ONCE, upload its bf16 to device (1.27 GB whole on one node, 0.64 GB/rank if sharded by vocab at
+TP=2), then run mm_bf16 over the resident buffer in the same chunks. Expected: 941 ms -> ~10-20 ms of read
+plus GEMM, i.e. 50-90x on that term, and it is a wiring job on the primitive that already gates at 4e-05.
+P1b (glm_serve.vyb:1100-1160) is ~960 ms of per-token setup and is the next largest term after lm_head. It
+re-reads map.bin and the WHOLE shard index per token, dumps three DSA cache arrays to text, and re-reads +
+deqs an embedding row. The re-read is a documented workaround for a String held across phase 1 being
+corrupted; two exits and neither is "just hoist it": (a) fix the String lifetime in Vyb (D3 territory), or
+(b) hold the bytes in a Vec<Int> and rebuild the String per token (no disk, no long-lived String). The three
+cache dumps are verification output and should come out of the serving path entirely.
+ORDER AFTER THE 45-LAYER AND PAIR VALIDATION OF THE BF16 KNOB: lm_head residency (biggest, same mechanism),
+then P1b, then the MoE gather kernel (52x off bandwidth, 3% of the step at NLAY=6 but 4.33 GB/token at 45).
