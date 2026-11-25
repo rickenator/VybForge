@@ -9355,3 +9355,26 @@ on the grounds that it never bought anything at world=1.
 STILL OUTSTANDING FOR THE KNOB: the 45-layer pair with ECACHE=0 -- which also re-measures the pair number
 that round 240's 66 s/token figure does not represent (it was taken through the corrupted configuration).
 That run is in flight.
+=== ROUND 242: 45-LAYER PAIR CLEAN — GATE 4.43e-14, STEP 43.1 s vs a 77-82 s BASELINE (1.85x) ===
+artifacts/tp2/m3a_pair45_clean -- pair, NLAY=45, VRAM_GB=66, ECACHE_GB=0, BF16_ATTN=1, BFCACHE=12, syncs on:
+    VRAM_READY gb=66 both ranks (81% of each rank's 81 GB expert share)
+    BF16_USED used_gb=8 budget_gb=12  -- complete for the KDA set (34 layers x 4 projections x 64 MB = 8.7 GB
+                                          less integer division); layer 3 and the other DSA layers are not
+                                          on this path, which is why 8 and not 11.3
+    SEC STEP rank0 35,924 / 43,082 ms   rank1 35,960 / 43,981 ms   -> 43.1 s/token steady state
+    CHAIN vs single node (bf16 both sides): worst 4.43e-14 at l23s1, 90/90 rows within 1e-6
+THE HEADLINE: the pair's full-depth token time went from the recorded 77-82 s baseline to 43.1 s = 1.85x, and
+for the first time that number is taken through a CLEAN configuration (ECACHE=0) and gated at the
+reassociation level (4.4e-14) rather than through the ECACHE corruption (round 240's 66 s was a broken run).
+Round 240's chain FAIL is fully retired: it was ECACHE_GB=82, and with it at 0 the pair is exact.
+THE KNOB IS NOW DEFAULT ON (scripts/tp_rank.sh: P6_BF16_ATTN=1, P6_BFCACHE_GB=12), on three gates:
+    single NLAY=6  4.26e-05, 2973 -> 2028 ms
+    pair   NLAY=6  4.26e-05, rank0 == rank1, 2985 -> 2029 ms
+    pair   NLAY=45 4.43e-14 vs single, 43.1 s vs 77-82 s
+NOTE THE t=0 vs t=1 ASYMMETRY at full depth (35.9 then 43.1 s): with 81% of the experts resident, 19% still
+stream, so the second step pays cache pressure. The next residency increment (raising VRAM_GB or sharding
+attention so more room is left for experts) has a measured target rather than a guess.
+WHERE THE REMAINING 43 s GOES, in the order already measured: P1b per-token setup ~1 s x 45 layers is NOT
+per layer -- it is ~1 s per TOKEN, so it is ~2% of this; the expert segment (res+read+proj per layer) and the
+DSA layers are the mass; lm_head is 941 ms/token (2%). The honest next move is the per-layer breakdown from
+this run rather than another guess -- the SEC moekern/SEC_MOE2 lines in rank0.log are already there.

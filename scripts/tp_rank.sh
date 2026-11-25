@@ -62,7 +62,7 @@ rm -f "$CHAIN"
 #   VYBFORGE_SKIP_MTP must be 1 or startup dies in the known MTP stage rc=700 path.
 #   VYBFORGE_VRAM_GB > 0 keeps this rank's owned expert trellises in a device slab.
 #   The effective values are echoed below so a future truncation of this list is visible.
-echo "TP_RANK_ENV rank=$RANK world=$WORLD nlay=$NLAY skip_mtp=${SKIP_MTP:-1} vram_gb=${VYBFORGE_VRAM_GB:-0} fused_gate=${P6_FUSED_GATE:-0} nosync=${P6_FPROJ_NOSYNC:-0} bf16=${P6_BF16_ATTN:-0} bfgb=${P6_BFCACHE_GB:-0} ep_contig=${EP_CONTIG:-0} ecache_gb=${P6_ECACHE_GB:-0} nccl_if=${NCCL_SOCKET_IFNAME:-unset}"
+echo "TP_RANK_ENV rank=$RANK world=$WORLD nlay=$NLAY skip_mtp=${SKIP_MTP:-1} vram_gb=${VYBFORGE_VRAM_GB:-0} fused_gate=${P6_FUSED_GATE:-0} nosync=${P6_FPROJ_NOSYNC:-0} bf16=${P6_BF16_ATTN:-1} bfgb=${P6_BFCACHE_GB:-12} ep_contig=${EP_CONTIG:-0} ecache_gb=${P6_ECACHE_GB:-0} nccl_if=${NCCL_SOCKET_IFNAME:-unset}"
 
 env \
   VYB_STDLIB="$STD" \
@@ -83,8 +83,14 @@ env \
   P6_ECACHE_GB="${P6_ECACHE_GB:-0}" \
   P6_FUSED_GATE="${P6_FUSED_GATE:-0}" \
   P6_FPROJ_NOSYNC="${P6_FPROJ_NOSYNC:-0}" \
-  P6_BF16_ATTN="${P6_BF16_ATTN:-0}" \
-  P6_BFCACHE_GB="${P6_BFCACHE_GB:-0}" \
+  # BF16-RESIDENT ATTENTION IS NOW DEFAULT ON. Validated at both shapes, gated both times:
+  #   single NLAY=6  worst 4.26e-05, step 2973 -> 2028 ms
+  #   pair   NLAY=6  worst 4.26e-05, rank0 == rank1, step 2985 -> 2029 ms
+  #   pair   NLAY=45 worst 4.43e-14 vs single (90/90 rows within 1e-6), step 43.1 s vs a 77-82 s baseline
+  # The budget sizes the resident q/k/v/o set: 34 KDA layers x 4 projections x 64 MB = 8.7 GB, so 12 GB
+  # covers every KDA layer with headroom. Set P6_BF16_ATTN=0 to get the f64 dequant path back.
+  P6_BF16_ATTN="${P6_BF16_ATTN:-1}" \
+  P6_BFCACHE_GB="${P6_BFCACHE_GB:-12}" \
   VYBFORGE_VRAM_GB="${VYBFORGE_VRAM_GB:-0}" \
   P6_HCACHE_GB="${P6_HCACHE_GB:-0}" \
   NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 \
