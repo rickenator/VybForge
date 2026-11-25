@@ -9378,3 +9378,24 @@ WHERE THE REMAINING 43 s GOES, in the order already measured: P1b per-token setu
 per layer -- it is ~1 s per TOKEN, so it is ~2% of this; the expert segment (res+read+proj per layer) and the
 DSA layers are the mass; lm_head is 941 ms/token (2%). The honest next move is the per-layer breakdown from
 this run rather than another guess -- the SEC moekern/SEC_MOE2 lines in rank0.log are already there.
+--- ROUND 242 continued: WHERE THE 43 s GOES NOW (clean pair, 45 layers, rank0 step t=0 35,924 ms) ---
+Aggregated SEC timers for one full decode step (parent timers contain children, so read the groups):
+    attention   p2kda 16,908 ms (34 KDA layers = 497 ms/layer)  +  p2dsa 7,928 ms (11 DSA layers = 720 ms/layer)
+      of which   stageS  8,025 ms (236/layer)  -- the residual per-token deq: 12-14 SMALL tensors per layer
+                                                (f_a/g_a, f_b/g_b, norms, convs, dt, alog), dominated by
+                                                per-call overhead (alloc+launch+sync), not by bytes
+                 parseA  8,845 ms (260/layer)  -- HC glue + the attention math on f64 host Vecs
+                 p2attn  1,939 / qkvB 1,885
+    MoE         layerbody 18,207 ms (moexpert 18,464 nested inside)  = 405 ms/layer of 45
+    setup       P1b 4,050 ms  -- the per-TOKEN re-read (map.bin + shard index + cache dumps), 4 s not 45
+    other       DEQ_SLOW 2,711, moestage 3,329, moekern 2,482 (nested)
+So the honest split at full depth is ATTENTION ~60-65%, MoE ~35%, per-token setup ~10% (parent/child overlap
+means these do not sum to the step). THE NEXT THREE, BY MEASURED MASS:
+  1. stageS residual, 8.0 s: the small per-token deq calls. 34 layers x ~4 MB of small tensors = ~140 MB
+     total, so making them resident costs nothing and removes a 236 ms/layer call-overhead tax. Same
+     bf16_dev/arena mechanism as q/k/v/o; the win is in the CALL COUNT, which is why it did not shrink when
+     the big tensors moved.
+  2. parseA, 8.8 s: HC glue and the attention math on f64 host Vecs -- the "activations cross the bus" term,
+     and the part of M1 that genuinely needs the device-resident decode graph rather than more caching.
+  3. MoE expert segment, 18.2 s: the gather kernel, 52x off bandwidth (round 64's 13x gather divisor).
+     Unchanged in this round by design -- residency fixed the I/O, not the kernel.
