@@ -1,0 +1,211 @@
+// Gate for native/kernels/rmsnorm_blk.vyb -- the block-reduction RMSNorm.
+//
+// Runs the PRODUCTION shapes the decode path needs on the device and verifies every element against
+// an in-Vyb f64 CPU reference (no Python, same discipline as rmsnorm_driver.vyb):
+//   case A: S=2, D=16384, UNWEIGHTED -- the residual mix  rms_rows(streams, R, HC*H, Vec())
+//   case B: S=2, D=4096,  WEIGHTED   -- the layer input norm rms_rows(collapsed, R, H, in_ln)
+// Case A is the one that motivated the kernel: the per-thread `rmsnorm` does 268M loads there.
+//
+// usage: vyb --module-path native/tensor native/host/rmsnorm_blk_driver.vyb
+import io::{open_read, read_all}
+
+extern "C" {
+    cuInit(flags<CUInt>)<CInt>
+    cuDeviceGetCount(count<loc<CInt>>)<CInt>
+    cuDeviceGet(device<loc<CInt>>, ordinal<CInt>)<CInt>
+    cuCtxCreate_v2(pctx<loc<loc<CVoid>>>, flags<CUInt>, dev<CInt>)<CInt>
+    cuModuleLoadData(hmod<loc<loc<CVoid>>>, image<CString>)<CInt>
+    cuModuleGetFunction(hfunc<loc<loc<CVoid>>>, hmod<loc<CVoid>>, name<CString>)<CInt>
+    cuMemAlloc_v2(dptr<loc<Int>>, bytesize<Int>)<CInt>
+    cuMemcpyHtoD_v2(dstDevice<Int>, srcHost<loc<CVoid>>, ByteCount<Int>)<CInt>
+    cuMemcpyDtoH_v2(dstHost<loc<CVoid>>, srcDevice<Int>, ByteCount<Int>)<CInt>
+    cuMemFree_v2(dptr<Int>)<CInt>
+    cuCtxSynchronize()<CInt>
+    cuda_launch4i(f<loc<CVoid>>, gridX<CUInt>, gridY<CUInt>, gridZ<CUInt>,
+                  blockX<CUInt>, blockY<CUInt>, blockZ<CUInt>,
+                  a0<Int>, a1<Int>, a2<Int>, a3<Int>)<CInt>
+}
+
+main()<Int> -> {
+    eps<Float> = 0.000001
+
+    freedom {
+        if (cuInit(0) != 0) { println("SKIP: no CUDA"); return 0 }
+        var<CInt> ndev = 0
+        if (cuDeviceGetCount(loc(ndev)) != 0 || ndev < 1) { println("SKIP: no CUDA device"); return 0 }
+        var<CInt> dev = 0
+        if (cuDeviceGet(loc(dev), 0) != 0) { return 14 }
+        ctx<loc<CVoid>> = from<loc<CVoid>>(0)
+        if (cuCtxCreate_v2(loc(ctx), 0, dev) != 0) { return 14 }
+    }
+
+    ptx<String> = ""
+    match (open_read("native/build/rmsnorm_blk.ptx")) {
+        f -> { match (read_all(f)) { g -> { ptx = g } ? -> { return 13 } } }
+        ? -> { return 13 }
+    }
+
+    # ================= case A: S=2, D=16384, unweighted (the residual mix) =================
+    SA<Int> = 2
+    DA<Int> = 16384
+    xa<Vec<Float>> = Vec()
+    ia<Int> = 0
+    while (ia < SA * DA) {
+        xa.push(((ia * 37 + 11) % 1000) / 50.0 - 3.0)
+        ia = ia + 1
+    }
+    refA<Vec<Float>> = Vec()
+    sa<Int> = 0
+    while (sa < SA) {
+        m2<Float> = 0.0
+        ja<Int> = 0
+        while (ja < DA) {
+            vv<Float> = xa.get(sa * DA + ja)
+            m2 = m2 + vv * vv
+            ja = ja + 1
+        }
+        r<Float> = 1.0 / sqrt(m2 / (DA as Float) + eps)
+        ja = 0
+        while (ja < DA) {
+            refA.push(xa.get(sa * DA + ja) * r)
+            ja = ja + 1
+        }
+        sa = sa + 1
+    }
+
+    freedom {
+        hmodA<loc<CVoid>> = from<loc<CVoid>>(0)
+        if (cuModuleLoadData(loc(hmodA), ptx) != 0) { return 9 }
+        hfA<loc<CVoid>> = from<loc<CVoid>>(0)
+        if (cuModuleGetFunction(loc(hfA), hmodA, "rmsnorm_blk") != 0) { return 10 }
+        XA<Int> = 0
+        YA<Int> = 0
+        PA<Int> = 0
+        if (cuMemAlloc_v2(loc(XA), SA * DA * 8) != 0) { return 11 }
+        if (cuMemAlloc_v2(loc(YA), SA * DA * 8) != 0) { return 11 }
+        if (cuMemAlloc_v2(loc(PA), 48) != 0) { return 11 }
+        ia = 0
+        while (ia < SA * DA) {
+            xv<Float> = xa.get(ia)
+            if (cuMemcpyHtoD_v2(XA + ia * 8, loc(xv), 8) != 0) { return 15 }
+            ia = ia + 1
+        }
+        zerow<Int> = 0
+        if (cuMemcpyHtoD_v2(PA + 0, loc(XA), 8) != 0) { return 15 }
+        if (cuMemcpyHtoD_v2(PA + 8, loc(zerow), 8) != 0) { return 15 }
+        if (cuMemcpyHtoD_v2(PA + 16, loc(YA), 8) != 0) { return 15 }
+        if (cuMemcpyHtoD_v2(PA + 24, loc(SA), 8) != 0) { return 15 }
+        if (cuMemcpyHtoD_v2(PA + 32, loc(DA), 8) != 0) { return 15 }
+        if (cuMemcpyHtoD_v2(PA + 40, loc(eps), 8) != 0) { return 15 }
+        # ONE CTA PER ROW, 256 threads cooperating on the row statistic.
+        rcA<CInt> = cuda_launch4i(from<loc<CVoid>>(addr(hfA)), SA, 1, 1, 256, 1, 1, PA, 0, 0, 0)
+        if (rcA != 0) { println("LAUNCH_FAIL A"); println_int(rcA); return 12 }
+        cuCtxSynchronize()
+        badA<Int> = 0
+        maxA<Float> = 0.0
+        ia = 0
+        while (ia < SA * DA) {
+            rv<Float> = 0.0
+            if (cuMemcpyDtoH_v2(loc(rv), YA + ia * 8, 8) != 0) { return 16 }
+            dA<Float> = rv - refA.get(ia)
+            if (dA < 0.0) { dA = 0.0 - dA }
+            if (dA > maxA) { maxA = dA }
+            if (dA > 0.000001) { badA = badA + 1 }
+            ia = ia + 1
+        }
+        cuMemFree_v2(XA)
+        cuMemFree_v2(YA)
+        cuMemFree_v2(PA)
+        println("CASE A (S=2 D=16384 unweighted) bad=" + badA.to_string() + " maxabs=" + maxA.to_string())
+    }
+
+    # ================= case B: S=2, D=4096, weighted (the layer input norm) =================
+    SB<Int> = 2
+    DB<Int> = 4096
+    xb<Vec<Float>> = Vec()
+    ib<Int> = 0
+    while (ib < SB * DB) {
+        xb.push(((ib * 53 + 7) % 1000) / 40.0 - 6.0)
+        ib = ib + 1
+    }
+    wb<Vec<Float>> = Vec()
+    ib = 0
+    while (ib < DB) {
+        wb.push(0.5 + ((ib * 11) % 100) / 200.0)
+        ib = ib + 1
+    }
+    refB<Vec<Float>> = Vec()
+    sb<Int> = 0
+    while (sb < SB) {
+        n2<Float> = 0.0
+        jb<Int> = 0
+        while (jb < DB) {
+            vv2<Float> = xb.get(sb * DB + jb)
+            n2 = n2 + vv2 * vv2
+            jb = jb + 1
+        }
+        rb<Float> = 1.0 / sqrt(n2 / (DB as Float) + eps)
+        jb = 0
+        while (jb < DB) {
+            refB.push(xb.get(sb * DB + jb) * rb * wb.get(jb))
+            jb = jb + 1
+        }
+        sb = sb + 1
+    }
+
+    freedom {
+        hmodB<loc<CVoid>> = from<loc<CVoid>>(0)
+        if (cuModuleLoadData(loc(hmodB), ptx) != 0) { return 9 }
+        hfB<loc<CVoid>> = from<loc<CVoid>>(0)
+        if (cuModuleGetFunction(loc(hfB), hmodB, "rmsnorm_blk") != 0) { return 10 }
+        XB<Int> = 0
+        WB<Int> = 0
+        YB<Int> = 0
+        PB<Int> = 0
+        if (cuMemAlloc_v2(loc(XB), SB * DB * 8) != 0) { return 11 }
+        if (cuMemAlloc_v2(loc(WB), DB * 8) != 0) { return 11 }
+        if (cuMemAlloc_v2(loc(YB), SB * DB * 8) != 0) { return 11 }
+        if (cuMemAlloc_v2(loc(PB), 48) != 0) { return 11 }
+        ib = 0
+        while (ib < SB * DB) {
+            xv2<Float> = xb.get(ib)
+            if (cuMemcpyHtoD_v2(XB + ib * 8, loc(xv2), 8) != 0) { return 15 }
+            ib = ib + 1
+        }
+        ib = 0
+        while (ib < DB) {
+            wv2<Float> = wb.get(ib)
+            if (cuMemcpyHtoD_v2(WB + ib * 8, loc(wv2), 8) != 0) { return 15 }
+            ib = ib + 1
+        }
+        if (cuMemcpyHtoD_v2(PB + 0, loc(XB), 8) != 0) { return 15 }
+        if (cuMemcpyHtoD_v2(PB + 8, loc(WB), 8) != 0) { return 15 }
+        if (cuMemcpyHtoD_v2(PB + 16, loc(YB), 8) != 0) { return 15 }
+        if (cuMemcpyHtoD_v2(PB + 24, loc(SB), 8) != 0) { return 15 }
+        if (cuMemcpyHtoD_v2(PB + 32, loc(DB), 8) != 0) { return 15 }
+        if (cuMemcpyHtoD_v2(PB + 40, loc(eps), 8) != 0) { return 15 }
+        rcB<CInt> = cuda_launch4i(from<loc<CVoid>>(addr(hfB)), SB, 1, 1, 256, 1, 1, PB, 0, 0, 0)
+        if (rcB != 0) { println("LAUNCH_FAIL B"); println_int(rcB); return 12 }
+        cuCtxSynchronize()
+        badB<Int> = 0
+        maxB<Float> = 0.0
+        ib = 0
+        while (ib < SB * DB) {
+            rv2<Float> = 0.0
+            if (cuMemcpyDtoH_v2(loc(rv2), YB + ib * 8, 8) != 0) { return 16 }
+            dB<Float> = rv2 - refB.get(ib)
+            if (dB < 0.0) { dB = 0.0 - dB }
+            if (dB > maxB) { maxB = dB }
+            if (dB > 0.000001) { badB = badB + 1 }
+            ib = ib + 1
+        }
+        cuMemFree_v2(XB)
+        cuMemFree_v2(WB)
+        cuMemFree_v2(YB)
+        cuMemFree_v2(PB)
+        println("CASE B (S=2 D=4096 weighted) bad=" + badB.to_string() + " maxabs=" + maxB.to_string())
+    }
+
+    println("RMSNORM_BLK_DONE")
+    return 0
+}

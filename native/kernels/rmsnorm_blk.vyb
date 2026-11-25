@@ -1,0 +1,80 @@
+// Block-reduction RMSNorm: y[s][d] = x[s][d] * rmsinv(s) * w[d]
+//   rmsinv(s) = 1 / sqrt( mean_d(x[s][d]^2) + eps )
+//
+// WHY THIS EXISTS (and why `rmsnorm` in rmsnorm.vyb is not enough): that kernel has every thread
+// compute the row statistic itself (`for j in 0..D-1` inside each thread). It is correct and cheap
+// for small D, but the decode path's residual mixes are D = HC*H = 16384, where it means 16384
+// threads each issuing 16384 f64 loads -- 268M loads (~2 GB of redundant traffic) per row. Wiring
+// that into the token path would be SLOWER than the host loop it replaces, so Stage B needs this
+// form first: ONE CTA per row, threads cooperate on the statistic, then scale.
+//
+// Params buffer (device, 48 B): +0 X, +8 W (0 = unweighted), +16 Y, +24 S rows, +32 D, +40 eps(f64 bits).
+// Launch: grid = S CTAs, block = 256 threads. Every thread walks its slice with stride dim_x(), so
+// the kernel is correct for any D and any block size; the only limit is the shared reduction region
+// (nt * 8 bytes, 2 KB at 256 threads, well inside the 32 KB __vyb_kernel_shared).
+//
+// Kernel modules cannot import: vSqrt is copied verbatim from native/kernels/rmsnorm.vyb. The `sqrt`
+// libm builtin does not reliably lower to a device instruction, so it is built from +,-,*,/ (Newton).
+
+// Pure-arithmetic sqrt (Newton), same helper as rmsnorm.vyb.
+vsqrt(x<Float>, iters<Int>)<Float> -> {
+    r<Float> = x
+    if (x > 0.0) {
+        r = x * 0.5 + 0.5
+        i<Int> = 0
+        while (i < iters) {
+            r = 0.5 * (r + x / r)
+            i = i + 1
+        }
+    }
+    return r
+}
+
+rmsnorm_blk(p<Int>) -> {
+    X<Int> = ld_i64(p + 0)
+    W<Int> = ld_i64(p + 8)
+    Y<Int> = ld_i64(p + 16)
+    S<Int> = ld_i64(p + 24)
+    D<Int> = ld_i64(p + 32)
+    eps<Float> = ld_f64(p + 40)
+    # CTA index is the row: one block per row (blk_x() is the CTA, not a thread id).
+    s<Int> = blk_x()
+    if (s < S) {
+        nt<Int> = dim_x()
+        tid<Int> = tid_x()
+        base<Int> = s * D
+        # Pass 1: each thread accumulates the squares of its strided slice.
+        acc<Float> = 0.0
+        j<Int> = tid
+        while (j < D) {
+            v<Float> = ld_f64(X + (base + j) * 8)
+            acc = acc + v * v
+            j = j + nt
+        }
+        # Shared slots are indexed with COMPUTED offsets: a literal offset is scalarised by the
+        # compiler into its own variable and never aliases the computed slab.
+        st_shared_f64(tid * 8, acc)
+        kernel_barrier()
+        # Thread 0 reduces the block and publishes rmsinv into slot 0.
+        if (tid == 0) {
+            tot<Float> = 0.0
+            k<Int> = 0
+            while (k < nt) {
+                tot = tot + ld_shared_f64(k * 8)
+                k = k + 1
+            }
+            st_shared_f64(0, 1.0 / vsqrt(tot / (D as Float) + eps, 24))
+        }
+        kernel_barrier()
+        r<Float> = ld_shared_f64(0)
+        # Pass 2: scale. W == 0 means unweighted (the residual mix), which skips the weight load.
+        j2<Int> = tid
+        while (j2 < D) {
+            xv<Float> = ld_f64(X + (base + j2) * 8)
+            wv<Float> = 1.0
+            if (W != 0) { wv = ld_f64(W + j2 * 8) }
+            st_f64(Y + (base + j2) * 8, xv * r * wv)
+            j2 = j2 + nt
+        }
+    }
+}
