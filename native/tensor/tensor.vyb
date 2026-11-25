@@ -26,6 +26,7 @@ import cuda_binding::{cuInit, cuDeviceGetCount, cuDeviceGet,
                       cuModuleGetFunction, cuLaunchKernel, cuMemAlloc_v2,
                       cuMemcpyHtoD_v2, cuMemcpyDtoH_v2, cuMemFree_v2, cuCtxSynchronize}
 import io::{open_read, read_all}
+import env::{env_get}
 
 // Initialize the CUDA driver and retain+set the primary context of device 0.
 // Returns 0 on success, else a negative code.
@@ -158,8 +159,15 @@ share(all) bulk_dtoh(base<Int>, n<Int>)<Vec<Float>> -> {
         dp<Int> = at(hdr)
         if (dp != 0) { cuMemcpyDtoH_v2(from<loc<CVoid>>(dp), base, n * 8) }
     }
-    # probe: the just-written buffer as Vyb reads it back
-    println("BDPROBE r0=" + r.get(0).to_string() + " n=" + n.to_string())
+    # PROBE, OFF BY DEFAULT. This println sat in the hot path of the SHARED tensor module, so
+    # every device->host read in every driver printed a line: 2004 lines per decode step at 45
+    # layers, each one a float format plus a write syscall, inside the path every timing in this
+    # project is taken through. It was never visible from the engine sources -- that is why it
+    # survived. Set VYB_TENSOR_PROBE=1 when you actually want it.
+    prb<String> = env_get("VYB_TENSOR_PROBE") else "0"
+    if (prb == "1") {
+        println("BDPROBE r0=" + r.get(0).to_string() + " n=" + n.to_string())
+    }
     return r
 }
 

@@ -9057,3 +9057,40 @@ WHAT THIS MAKES POSSIBLE (ledger arithmetic): attention per token goes from 58 G
 + 46 written as f64) to 11.7 GB read, i.e. from ~6.8 s to 50-140 ms at TP=1 depending on coalescing,
 and half that on the pair. That is the single biggest term in the plan and it is now a wiring job on a
 validated primitive, not a kernel research project.
+--- ROUND 238 continued: RETRACTION — THE 1.46x "SYNC" WIN DOES NOT REPRODUCE; AND A HOT-PATH PROBE FOUND ---
+RETRACTED: round 237 claimed dropping fused_proj's five intra-projection syncs gave 1.46x (2985 -> 2040 ms
+steady state). It did not reproduce. Same config, same binary, different run:
+    m0b_vram       nosync=0  : 3019 / 2971 ms
+    m0c_sync       nosync=0  : 3039 / 2985 ms
+    m0c_nosync     nosync=1  : 2988 / 2040 ms   <- the number I quoted
+    m0e_noprobe    nosync=1  : 3039 / 2978 ms   <- same config, repeat: back to ~2980
+So 2040 was a run-to-run outlier. At NLAY=6 the decode step varies 2040-3039 ms between identical runs
+(~50%), and the cause is identifiable: VRAM_GB=8 covers only ~8 GB of the ~22 GB that SIX layers' 288 experts
+need, so part of every step streams from disk and the page-cache state sets the pace. THE ONLY DEFENSIBLE
+CLAIMS ARE: the chain md5 is identical with the knob on and off (366d995b...), and the more thorough
+conclusion from M0 stands -- at NLAY=6 the MoE is 3% of the step, so nothing done to the expert path moves
+this number. Any A/B below ~50% at NLAY=6 is undecidable without multi-run medians; measure at NLAY=6 with a
+slab that actually covers its experts, or on the pair where each rank's share fits.
+HOT-PATH PROBE FOUND IN THE SHARED MODULE: native/tensor/tensor.vyb's bulk_dtoh ended with
+    # probe: the just-written buffer as Vyb reads it back
+    println("BDPROBE r0=" + r.get(0).to_string() + " n=" + n.to_string())
+i.e. EVERY device->host read in EVERY driver printed a line -- 2004 of them per decode step at 45 layers,
+each a float format plus a write syscall, inside the path every timing in this project is taken through.
+Nobody found it by reading the engine, because it lives in the shared tensor module rather than in
+glm_serve. Now gated behind VYB_TENSOR_PROBE=1 (default off). Verified: same driver run prints 0 BDPROBE
+lines and the chain md5 is unchanged (366d995b...). This does not explain the 77 s steps below on its own,
+but every timing taken since it was added includes some part of it.
+45-LAYER SINGLE-NODE STREAMING RUN (artifacts/tp2/m0d_45_nosync, VRAM_GB=0, NOSYNC=1): SEC STEP t=0 28.0 s,
+t=1 77.0 s. IT IS I/O-DOMINATED AND MUST NOT BE USED AS A KERNEL YARDSTICK:
+    SEC moekern experts=8 res=88-91 read=262-303 sub=0 proj=37-59 acc=0 loop=415-454  (ms per layer)
+  -- of ~450 ms/layer of expert work, ~280 ms is the HOST READ of the packed trellis and ~90 ms is tensor
+  resolve; the actual matvec (proj) is 37-59 ms for 103 MB = ~2.3 GB/s, and BENCH_LAYER per_ms is 531-578.
+  Page cache is 61 GB against a 164 GB checkpoint, so most expert reads miss and the disk sets the pace;
+  t=1 being 2.7x t=0 is cache state, not a leak.
+  The unattributed slice is per-token setup: parseA 17.2 s, p2kda 31.1 s, P1b 7.0 s, DSA 6.2 s, attn 4.7 s
+  over 45 layers. parseA/p2kda were 1-5 ms per layer at NLAY=6, so the 45-layer cost is NOT the same code
+  path at the same shape -- attribute it before optimising it. NEXT SESSION'S FIRST MEASUREMENT.
+CONCLUSION FOR M1 (unchanged, and now better supported): the win is bf16-direct attention (27x per
+projection, gated 5e-6), because it removes a 268 MB f64 materialisation per layer per token, not because
+of launch plumbing. Judge every change on the PAIR with a covering slab, or at NLAY=6 with a slab >= the
+experts it owns; do not quote NLAY=6 A/Bs under 2x as real.
