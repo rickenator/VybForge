@@ -9101,3 +9101,18 @@ And an `if` is only free when the compiler can prove it impossible -- a flag tha
 provable, so it costs one predictable branch per call, which is the correct price. Idiom to copy:
 `share(all) TPRB<Int> = 0` + `share(all) tensor_probe_on()<Int> -> { TPRB = 1 ; return 0 }` (the same shape
 as glm_engine's set_engine_R), checked as `if (TPRB == 1)`. tensor.vyb now uses it.
+--- ROUND 238 FINAL: THE NLAY=6 VARIANCE WAS RESIDENCY COVERAGE (1.45x), NOT THE SYNC KNOB ---
+The covered-slab run settles the scatter: VRAM_GB=24, NLAY=6, NOSYNC=1 (artifacts/tp2/m0f_cov24):
+VRAM_READY gb=10 buf_gb=24 ms=2945 ; SEC_MOE2 experts 29-36 ms/layer ; SEC STEP t=0 3021, t=1 2060 ms.
+So the four NLAY=6 resident runs sort by SLAB COVERAGE, not by the sync knob:
+    2060 ms (24 GB slab, covers what it can)   2050 ms (8 GB slab, page cache happened to hold the rest)
+    2978-3039 ms (8 GB slab, experts partially streaming)
+That is exactly the picture the 45-layer run painted: an expert read that misses the slab costs
+~280 ms/layer here and sets the pace. THE 1.46x IS REAL BUT IT IS A RESIDENCY-COVERAGE EFFECT; the
+attribution to P6_FPROJ_NOSYNC in round 237 was wrong and stays retracted. The sync knob's only verified
+property is that it does not change the chain (md5 366d995b... on and off).
+RESIDENCY'S TRUE SIZE AT NLAY=6, now that both ends are measured: streaming VRAM_GB=0 22.0 s vs fully
+covered 2.06 s = 10.7x, and PARTIAL coverage costs 1.45x of that. Corollary for all future A/Bs at NLAY=6:
+size the slab to the whole expert set of the layers under test (VRAM_READY gb= must reach ~6 x 3.7 = 22 GB
+for 6 layers at world=1; gb=10 here means it still is not covering everything), or the measurement is
+reporting the page cache rather than the change under test.
