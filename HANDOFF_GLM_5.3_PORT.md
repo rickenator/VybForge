@@ -9207,3 +9207,25 @@ corrupted; two exits and neither is "just hoist it": (a) fix the String lifetime
 cache dumps are verification output and should come out of the serving path entirely.
 ORDER AFTER THE 45-LAYER AND PAIR VALIDATION OF THE BF16 KNOB: lm_head residency (biggest, same mechanism),
 then P1b, then the MoE gather kernel (52x off bandwidth, 3% of the step at NLAY=6 but 4.33 GB/token at 45).
+--- ROUND 239 FINAL(2): 45-LAYER VALIDATION — SEGMENT 1.43x, TOKEN TIME UNMOVED, AND WHY THAT IS CORRECT ---
+NLAY=45, single node, VRAM_GB=0 (experts streaming), NOSYNC=1, P6_BF16_ATTN=1 P6_BFCACHE_GB=12
+(artifacts/tp2/m1e_45_bf16 vs m0d_45_nosync):
+    stageS (34 KDA layers)   12853 ms -> 8978 ms   = 1.43x   (378 -> 264 ms/layer)
+    SEC STEP                 27996 / 76957 ms -> 31979 / 71962 ms   -- unchanged within noise
+and it must be read as two separate facts:
+ 1. THE SEGMENT WIN SHRINKS WITH DEPTH, and the reason is visible in the numbers. At NLAY=6 those 1888 ms
+    were ~24 big-tensor deqs (q/k/v/o, 64 MB each). At 45 layers the same 12853 ms is 34 x 14 deq calls,
+    most of them SMALL (f_a/g_a [128,4096], f_b/g_b [8192,128], norms, convs, dt, alog -- every one under
+    3 MB). Removing the four big ones leaves ~264 ms/layer that is dominated by PER-CALL OVERHEAD --
+    alloc, launch, sync, ~12-14 calls a layer -- not by bytes. That is exactly the M1 goal "one launch
+    chain, zero alloc in the loop" and it is now the measured residue, not a theory.
+ 2. THE TOKEN TIME DID NOT MOVE because a 45-layer single-node STREAMING step is I/O-bound on the expert
+    path (round 238: read=262-303 ms/layer of a 415-454 ms expert segment). 4.33 GB/token of expert
+    trellis through gx_read at a few GB/s is ~12 s of the 72 s step, and the resolve/prefill terms are
+    another ~4 s. No attention-side change can show up against that.
+SO THE KNOB'S EVIDENCE STANDS WHERE IT WAS MEASURED: NLAY=6 with the experts covered, 1888 -> 50 ms on the
+segment and 2973 -> 2028 ms on the step, gated at 4.26e-05. The 45-layer run neither confirms nor refutes it
+for the pair; it only shows the residual is call-count overhead and that single-node streaming at 45 layers
+is the wrong instrument (third time this has been established -- stop using it as a yardstick).
+OUTSTANDING BEFORE THE KNOB DEFAULTS ON: the pair. TP=2 with each rank's expert share resident is the
+configuration this whole goal is about, and every number above is single-node.
