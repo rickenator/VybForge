@@ -116,6 +116,20 @@ exl3 device deq already dequantise from a device pointer, so the work is the MAP
   projection, host round trips per layer) are what squeeze it out. Kill the transients first, then the map
   fits, then the reads go to zero and layerbody finally falls. Doing A before B cannot work on this box.
 
+  AND THE READ COST IS NOT BYTES AT ALL (round 247, third measurement -- this is the one that redirects
+  the work). With the slab filling every owned trellis AND a 2 GB host cache for the side vectors:
+    moekern read = 3168 ms, res = 1573, step 47.9 s  (worse than both off)
+  Arithmetic that matches the measurement: the resident expert loop makes SIX `res_get_host` calls per
+  expert (su/sv for gate, up and down), i.e. 6 x 144 = 864 per layer, 36,288 per token across 42 layers.
+  Each returns a String BY VALUE out of the cache vector -- no disk access needed for the return to cost
+  a lookup plus a copy. At ~0.08 ms per call that is ~3 s/token, which is exactly what `read` reports.
+  So the MoE `read=` timer is RESOLVER/COPY overhead, not I/O, and no cache size will move it.
+  The fix is the one the plan already prescribes for a different reason: keep su/sv ON THE DEVICE next to
+  their trellis (the slab's per-expert record grows from (trellis ptr,len) to (trellis, su, sv) each with
+  ptr+len, uploaded once at slab build), and have the token loop hand `fused_proj` the resident pointers --
+  it already takes dsu/dsv device buffers, so the change is to skip the HtoD and the String path, not to
+  write a new kernel. Where the record is absent, the current path stays as the fallback.
+
 1. A resident loader per rank: resolve the layer's tensors, sort by `(shard, offset)`, merge runs closer
    than 64 KB, ONE read + ONE upload per merged range, and address tensors as `base + (off - range_off)`.
    Verify a sample byte-for-byte against individual reads (the reference's rule -- a wrong delta feeds
