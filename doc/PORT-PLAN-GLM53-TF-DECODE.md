@@ -80,6 +80,8 @@ reason it does not show up in the step:
 ### Round 248: DSA attention residency works (619 -> 41 ms/layer) but the DSA FFN is a SECOND, INLINE
 ### expert loop in glm_serve that OOMs the device -- reverted until that is understood
 
+RESOLVED in round 249 -- see below. The blocker was NOT memory.
+
 Attempted: the DSA site's nine GEMM weights (fnA, qa, qb, kva, wqb, wk, wproj, gatei, gw) on bf16_dev +
 mm_bf16 with mb16_setup(16384, 8*16384) (q_b needs N = HEADS*NOPE = 16384 -> KSP*N = 131072 floats of
 partials; the old capN was 8*8192 and mm_bf16 refused the shape, silently falling back).
@@ -121,6 +123,24 @@ Also: the DSA inline loop resolves NINE tensor names and does NINE `gx_read`s PE
 any maths -- with 8 routed experts x 11 DSA layers that is ~800 resolver calls per token, the same class of
 cost the suh/svh work removed from the KDA path. It should be converted to the resident map for the same
 reason, and it is where the DSA layer's FFN time goes.
+
+### Round 249: THE BLOCKER WAS A NULL POINTER, NOT MEMORY -- DSA ATTENTION RESIDENCY IS LANDED AND GATED
+
+Root cause: `d_gw`'s FETCH was made resident while its CONSUMER (`logits = mm_host(h2, R, H, d_gw, NE)`,
+the indexer router) was not. With the weight resident, `d_gw` is 0, so the f64 GEMM was handed a NULL B,
+which faulted the context -- `MMSYNC rc=700 M=1 N=288 K=4096` -- and the three `EXL3FAIL32 fdalloc` lines
+after it are a dead context, not exhaustion (m3f_fnA_chk had run fine at 68.8 GB).
+**Rule: for every tensor you make resident, grep its consumers and convert them in the same change.**
+`grep -nE "mm_host\([^)]*d_X|gemm\([^)]*d_X"` is the check.
+
+LANDED (commit 1f11dfc): all nine DSA GEMM weights on bf16_dev + mm_bf16, f64 fallback intact,
+mb16_setup(16384, 8*16384) so q_b (N=16384) fits instead of being silently refused.
+  DSA mix    376 -> 194 ms/layer single, 619 -> 41 in the pair with the slab
+  p2dsa      single 4134 -> 2135, pair 6825 -> 4946
+  GATE       pair (slab 70 GB) vs single (no slab): 9.74e-14, 47/90 bit-identical, logits PASS
+  NLAY=6     drift 7.5e-06 vs the f64 DSA path; step 1993 -> 1969 ms
+The step itself has not moved (single 26.1 s / pair 36.0 s in that sample; the machine was in its slow
+state, layerbody 19.9 s) -- the per-window wins are what this bought, and `layerbody` is now the target.
 
   full-share TP=2 A/B, 45 layers x 2 steps, interleaved, identical code
     VRAM_GB=66: step 25.1 s | moekern read=1165 loop=2275 | layerbody 19891 | p2dsa 4254
