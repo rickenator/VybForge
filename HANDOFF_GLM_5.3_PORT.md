@@ -9335,3 +9335,23 @@ CONSEQUENCES TO CARRY:
     gated against m2d_pair6_ec0 (the same pair with bf16 off), which is a clean isolation of the knob.
   * Never again: pair and single references must share ECACHE_GB. A knob that changes the expert weight path
     must be identical on both sides of a correctness gate or the gate is measuring configuration drift.
+=== ROUND 241: THE BF16 KNOB IS PAIR-SAFE — SAME 1.47x AND SAME 4.26e-05 AS SINGLE NODE ===
+Clean isolation, everything else identical (NLAY=6, VRAM_GB=24, ECACHE_GB=0, NOSYNC=0, syncs restored):
+    pair bf16 OFF (m2d_pair6_ec0) : worst 0.00e+00 vs single (bit-identical), rank0 step 3054 / 2985 ms
+    pair bf16 ON  (m2e_pair6_bf16_ec0): worst 4.26e-05 at l1s0, 12/12 rows within 1e-4,
+                                        rank0 == rank1 (4cda864f...), LOGITS 0 argmax / 0.000e+00,
+                                        rank0 step 3955 / 2029 ms, BF16_USED used_gb=1 budget_gb=2
+THE NUMBERS MATCH SINGLE NODE EXACTLY, which is the point: at world=1 the same change measured worst
+4.26e-05 and 2973 -> 2028 ms. So
+  * the bf16 attention residency is numerically identical in character on the pair and on one node;
+  * its steady-state win reproduces on the pair (2029 vs 2985 ms = 1.47x);
+  * and the BF16_USED line confirms coverage (1 GB of a 2 GB budget = the 5 KDA layers of the six; layer 3
+    is DSA and does not go through this path, which is why it is 1 GB and not 1.25).
+THE PAIR'S PREVIOUS FAILURE IS FULLY ACCOUNTED FOR: ECACHE_GB=82 (host-RAM expert cache) zeroed whole
+layers, and with it at 0 the pair is bit-identical to single. Nothing in the bf16 work was ever at fault,
+and NOSYNC's contribution (1.07 -> 3.3e-2) was measured on top of the ECACHE corruption, so it should be
+read as "adds corruption on a broken baseline" rather than a quantified cost on a clean one. It stays dead
+on the grounds that it never bought anything at world=1.
+STILL OUTSTANDING FOR THE KNOB: the 45-layer pair with ECACHE=0 -- which also re-measures the pair number
+that round 240's 66 s/token figure does not represent (it was taken through the corrupted configuration).
+That run is in flight.
