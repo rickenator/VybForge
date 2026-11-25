@@ -143,6 +143,16 @@ do_single() {
   scp -q "$TS_L":/tmp/tp2_single.log "$OUT/single.log"
   scp -q "$TS_L":/tmp/tp2_chain0.txt "$OUT/single_chain.txt" 2>/dev/null || echo "   (no chain file)"
   cleanup_ranks
+  # THE LAUNCHER'S EXIT CODE IS NOT THE RUN'S HEALTH. A rank that dies mid-step (CHAIN_FAIL, an
+  # rc=700 fault, a `return 11` guard) still leaves curl exit 0 and a response body behind, and this
+  # script used to return 0 for it -- which reads as a green run in any chained command. The engine's
+  # own CHAIN_OK line is the authority; require it, and say what happened when it is missing.
+  if ! grep -q "^CHAIN_OK" "$OUT/single.log" 2>/dev/null; then
+    echo "   RUN FAILED: no CHAIN_OK in $OUT/single.log"
+    grep -E "CHAIN_FAIL|EXL3FAIL|MMSYNC|FDEC_FAIL|Segmentation" "$OUT/single.log" | tail -3 | sed 's/^/      /'
+    say "collected $OUT/single_logits.txt (FAILED run)"
+    return 1
+  fi
   say "collected $OUT/single_logits.txt"
 }
 
@@ -166,9 +176,19 @@ do_pair() {
     scp -q "$H:/tmp/tp2_chain$RK.txt" "$OUT/rank${RK}_chain.txt" 2>/dev/null || echo "   rank$RK: no chain file"
     echo "   rank$RK tail:"; ssh -o ConnectTimeout=8 "$H" "tail -3 /tmp/tp2_rank$RK.log" | sed 's/^/      /'
   done
-  ssh -o ConnectTimeout=8 "$TS_L"  'grep -c . /dev/null' >/dev/null 2>&1 || true
+  # same rule as do_single: CHAIN_OK in BOTH rank logs is the authority, not curl's exit code.
+  # A rank that dies mid-step still leaves curl 0 and a response body behind.
+  local bad=0
+  for RK in 0 1; do
+    if ! grep -q "^CHAIN_OK" "$OUT/rank${RK}.log" 2>/dev/null; then bad=1; fi
+  done
   say "collected under $OUT"
   cleanup_ranks
+  if [ "$bad" = "1" ]; then
+    echo "   RUN FAILED: a rank log lacks CHAIN_OK"
+    grep -hE "CHAIN_FAIL|EXL3FAIL|MMSYNC|FDEC_FAIL|Segmentation" "$OUT"/rank*.log 2>/dev/null | tail -3 | sed 's/^/      /'
+    return 1
+  fi
 }
 
 do_gate() {

@@ -104,7 +104,23 @@ Two facts follow, and they are the next investigation:
      DSA GEMM that was NOT converted. Whether that is the cause or the first visible symptom of the
      memory exhaustion is not yet established; do not assume.
 REVERTED to 83df44e (the verified suh/svh state); the DSA-attention residency is preserved as the diff to
-re-apply once the inline loop is fixed. Evidence: artifacts/tp2/m3y_dsa6{,b,c,d}.
+re-apply once the inline loop is fixed. Evidence: artifacts/tp2/m3y_dsa6{,b,c,d}; the DSA-attempt sources
+are parked at artifacts/parked/*.dsa_residency and still staged on lefty
+(/srv/models/vybforge/native/{host,glm53}/, md5 e6c02f3 / 2e0ec4e).
+
+CORRECTION to the "OOM" reading above (round 248 continued): the failure is an ILLEGAL ACCESS, not memory
+exhaustion. Proof: m3f_fnA_chk completed with the device at **68.8 GB**, while the DSA run died at 46.5 GB.
+The sequence is `MMSYNC rc=700` (a fault) -> context dead -> three `EXL3FAIL32 fdalloc` -> `CHAIN_FAIL deq
+expert 19`. The prefill's `DEVMEM expert` series is FLAT (336 samples at 46.4-46.5 GB), so the prefill loop
+does not leak; the fault is inside the DSA decode layer's FFN, which is the *inline* expert loop in
+glm_serve (lines ~1941-2035) -- it deq's three 67 MB f64 buffers per routed expert with `exl3_deq32` and
+frees them with a direct `freedom { cuMemFree_v2(...) }` block present in the source, so the next step is to
+find which buffer the faulting shape actually touches. The first suspect is the indexer gate (d_gw,
+N=288 K=4096), the one DSA GEMM left on the f64 path in that attempt.
+Also: the DSA inline loop resolves NINE tensor names and does NINE `gx_read`s PER EXPERT PER TOKEN before
+any maths -- with 8 routed experts x 11 DSA layers that is ~800 resolver calls per token, the same class of
+cost the suh/svh work removed from the KDA path. It should be converted to the resident map for the same
+reason, and it is where the DSA layer's FFN time goes.
 
   full-share TP=2 A/B, 45 layers x 2 steps, interleaved, identical code
     VRAM_GB=66: step 25.1 s | moekern read=1165 loop=2275 | layerbody 19891 | p2dsa 4254
