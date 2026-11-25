@@ -8765,3 +8765,20 @@ NEXT STEP, precisely: byte-verify the slab. Read one resident trellis back with 
 If the bytes match, the fault is in how mvn_run consumes an externally-owned trellis buffer (e.g. the kernel
 touching dQ beyond the tensor, which the streaming path hides because it re-uploads every use); if they do not
 match, the upload path is wrong. Until that is settled VYBFORGE_VRAM_GB stays 0 by default.
+--- ROUND 234 continued: RESIDENCY IS NUMERICALLY CORRECT WHEN THE SLAB IS NOT UNDER PRESSURE ---
+vram3 (NLAY=6, VRAM_GB=12, both ranks): gate PASS, worst aggregate deviation 8.42e-16, both ranks identical,
+slab reports gb=5 of a 12 GB buffer. So the resident path itself is byte-correct: same tensors, same pointers,
+no read, no HtoD.
+vram1/vram2 (NLAY=6, VRAM_GB=8) both FAILED at exactly 5.18e-01 on l5s0 -- and note the slab used only 5 GB of
+the 8 GB budget, so the budget boundary was never crossed. Identical error magnitude with and without 256-byte
+padding rules out alignment AND partial-fill logic: what differs is the SIZE OF THE RESERVATION. An 8 GB slab
+leaves less device memory for the decode path's own buffers, and the failure signature is a wrong result rather
+than a crash, i.e. a silently failed or degenerate allocation downstream of the slab.
+LESSON: when a resident slab is allocated, every other device allocation in the process must be checked for
+success -- the engine currently continues past a failed dev_alloc and produces plausible-but-wrong numbers.
+TODO (next session, in order):
+  1. Make dev_alloc failures loud (print + abort) so memory pressure can never masquerade as a numeric bug.
+  2. Re-run NLAY=6 at VRAM_GB=8 with that in place to confirm the diagnosis, then delete the 8 GB case.
+  3. The real target: 45 layers with VYBFORGE_VRAM_GB=80 per rank (each rank owns 144 experts ~82 GB packed).
+     Expect the slab to fill to the budget and the decode expert path to stop touching disk; measure with the
+     existing SEC_MOE2 experts= segment before/after, and gate on the same 1e-9 chain tolerance.
