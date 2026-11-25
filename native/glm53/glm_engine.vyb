@@ -4358,7 +4358,7 @@ fused_proj(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, fmb<Int>, flt<Int>,
            fcast32<Int>, hdg32<Int>, mapdev<Int>, invbase<Int>,
            dxf<Int>, dxh<Int>, dyr<Int>, dyp<Int>, dsub64<Int>, dsu<Int>, dsv<Int>, dQ<Int>,
            dLUT<Int>, pP<Int>, g_trellis<String>, g_su<String>, g_sv<String>, sub<Vec<Float>>,
-           nt<Int>, nin<Int>, cw<Int>, nout<Int>, pb<Int>, dqres<Int>, qmode<Int>)<Vec<Float>> -> {
+           nt<Int>, nin<Int>, cw<Int>, nout<Int>, pb<Int>, dqres<Int>, qmode<Int>, qss<Int>)<Vec<Float>> -> {
     nonev<Vec<Float>> = Vec()
     if (fxb == 0 || fyb == 0 || fmbDet == 0 || fmbRed == 0 || fmb == 0 || flt == 0) { return nonev }
     if (nt <= 0) { return nonev }
@@ -4379,8 +4379,13 @@ fused_proj(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, fmb<Int>, flt<Int>,
     wr_pdev(pb, 0, dLUT)
     launch_kernel(flt, 256, pb)
     if (nsyc == 0) { sync() }
-    cuMemcpyHtoD_v2(dsu, g_su, g_su.len())
-    cuMemcpyHtoD_v2(dsv, g_sv, g_sv.len())
+    # qss==1: dsu/dsv are ALREADY device pointers into the resident slab (round 247) -- the su/sv pair
+    # never leaves the device, so the HtoD and the String round trip are both skipped. qss==0 keeps the
+    # original upload byte-for-byte.
+    if (qss == 0) {
+        cuMemcpyHtoD_v2(dsu, g_su, g_su.len())
+        cuMemcpyHtoD_v2(dsv, g_sv, g_sv.len())
+    }
     # VRAM RESIDENCY (round 234): qmode==1 means the packed trellis is ALREADY a device pointer
     # (dqres), uploaded once by vram_slab_build; skip the per-use HtoD entirely.
     dqh<Int> = dQ
@@ -4583,17 +4588,27 @@ vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int
         epre<String> = lpre + "mlp.experts." + e.to_string() + "."
         w<Vec<String>> = Vec()
         w.push(epre + "gate_proj.trellis")
+        w.push(epre + "gate_proj.suh")
+        w.push(epre + "gate_proj.svh")
         w.push(epre + "up_proj.trellis")
+        w.push(epre + "up_proj.suh")
+        w.push(epre + "up_proj.svh")
         w.push(epre + "down_proj.trellis")
+        w.push(epre + "down_proj.suh")
+        w.push(epre + "down_proj.svh")
         ge<GxLoc> = gx_resolve_tab(tab, dir, total, w)
         nf<Int> = 0
         j<Int> = 0
-        while (j < 3) { if (ge.found.get(j) == 1) { nf = nf + 1 }; j = j + 1 }
+        while (j < 3) { if (ge.found.get(j * 3) == 1) { nf = nf + 1 }; j = j + 1 }
         seenE = seenE + 1
+        # STRIDE 18 (round 247): nine tensors per expert -- trellis, su, sv for gate/up/down. The su/sv
+        # pair used to stay on the String path and cost SIX res_get_host returns per expert per token
+        # (36,288 per token over 42 layers, ~3 s of pure lookup+copy). They are a few KB each, so keeping
+        # them resident next to their trellis costs almost nothing and removes the whole String round trip.
         if (nf == 3) {
             fullE = fullE + 1
             k<Int> = 0
-            while (k < 3) {
+            while (k < 9) {
                 raw<String> = gx_read(ge, k)
                 # Align BEFORE the budget test: checking the unpadded `used` lets a padded upload land past
                 # the end of the slab (silent corruption of whatever the allocator put next).
@@ -4601,8 +4616,8 @@ vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int
                 if (raw.len() > 0 && pad + raw.len() <= budget) {
                     used = pad
                     cuMemcpyHtoD_v2(base + used, raw, raw.len())
-                    tbl.set(4 + ((l * ne + e) * 6 + k * 2), base + used)
-                    tbl.set(5 + ((l * ne + e) * 6 + k * 2), raw.len())
+                    tbl.set(4 + ((l * ne + e) * 18 + k * 2), base + used)
+                    tbl.set(5 + ((l * ne + e) * 18 + k * 2), raw.len())
                     ncopy = ncopy + 1
                     used = used + raw.len()
                 }
@@ -4923,18 +4938,37 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             vlg<Int> = 0
             vlu<Int> = 0
             vld<Int> = 0
+            # resident side vectors (stride 18: trellis,su,sv per projection). 0 = not resident, and the
+            # String path stays as the fallback -- so a partial slab is still correct, just slower.
+            vsg<Int> = 0
+            vvg<Int> = 0
+            vsu2<Int> = 0
+            vvu2<Int> = 0
+            vsd2<Int> = 0
+            vvd2<Int> = 0
             if (vram.len() >= 4) {
-                # stride 6: (ptr, len) per projection, gate/up/down in that order
-                vix<Int> = 4 + (ekey / 9 + e) * 6
+                # stride 18: (ptr, len) for trellis, su, sv of gate/up/down in that order
+                #   0,1 gate trellis | 2,3 gate su | 4,5 gate sv
+                #   6,7 up   trellis | 8,9 up   su | 10,11 up   sv
+                #  12,13 down trellis | 14,15 down su | 16,17 down sv
+                vix<Int> = 4 + (ekey / 9 + e) * 18
                 vqg = vram.get(vix)
                 vlg = vram.get(vix + 1)
-                vqu = vram.get(vix + 2)
-                vlu = vram.get(vix + 3)
-                vqd = vram.get(vix + 4)
-                vld = vram.get(vix + 5)
+                vsg = vram.get(vix + 2)
+                vvg = vram.get(vix + 4)
+                vqu = vram.get(vix + 6)
+                vlu = vram.get(vix + 7)
+                vsu2 = vram.get(vix + 8)
+                vvu2 = vram.get(vix + 10)
+                vqd = vram.get(vix + 12)
+                vld = vram.get(vix + 13)
+                vsd2 = vram.get(vix + 14)
+                vvd2 = vram.get(vix + 16)
             }
-            g_ge_2 = res_get_host(ech, est, ekey + e * 9 + 2, ge, 2)
-            g_ge_1 = res_get_host(ech, est, ekey + e * 9 + 1, ge, 1)
+            g_ge_2 = ""
+            if (vvg == 0) { g_ge_2 = res_get_host(ech, est, ekey + e * 9 + 2, ge, 2) }
+            g_ge_1 = ""
+            if (vsg == 0) { g_ge_1 = res_get_host(ech, est, ekey + e * 9 + 1, ge, 1) }
             g_ge_0 = ""
             if (vqg == 0) { g_ge_0 = res_get_host(ech, est, ekey + e * 9 + 0, ge, 0) }
             dWg<Int> = 0
@@ -4942,8 +4976,10 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
                 dWg = exl3_deq32(fdeq32, fdqs, fhad132, fhad232, fcvt32, g_ge_0, g_ge_1,
                                  g_ge_2, body, EINTER, 32768, hdg32, arA, arB, arC, arD, arG, arH, arI, mapdev, invbase)
             }
-            g_ge_5 = res_get_host(ech, est, ekey + e * 9 + 5, ge, 5)
-            g_ge_4 = res_get_host(ech, est, ekey + e * 9 + 4, ge, 4)
+            g_ge_5 = ""
+            if (vvu2 == 0) { g_ge_5 = res_get_host(ech, est, ekey + e * 9 + 5, ge, 5) }
+            g_ge_4 = ""
+            if (vsu2 == 0) { g_ge_4 = res_get_host(ech, est, ekey + e * 9 + 4, ge, 4) }
             g_ge_3 = ""
             if (vqu == 0) { g_ge_3 = res_get_host(ech, est, ekey + e * 9 + 3, ge, 3) }
             dWu<Int> = 0
@@ -4951,8 +4987,10 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
                 dWu = exl3_deq32(fdeq32, fdqs, fhad132, fhad232, fcvt32, g_ge_3, g_ge_4,
                                  g_ge_5, body, EINTER, 32768, hdg32, arA, arB, arC, arD, arG, arH, arI, mapdev, invbase)
             }
-            g_ge_8 = res_get_host(ech, est, ekey + e * 9 + 8, ge, 8)
-            g_ge_7 = res_get_host(ech, est, ekey + e * 9 + 7, ge, 7)
+            g_ge_8 = ""
+            if (vvd2 == 0) { g_ge_8 = res_get_host(ech, est, ekey + e * 9 + 8, ge, 8) }
+            g_ge_7 = ""
+            if (vsd2 == 0) { g_ge_7 = res_get_host(ech, est, ekey + e * 9 + 7, ge, 7) }
             g_ge_6 = ""
             if (vqd == 0) { g_ge_6 = res_get_host(ech, est, ekey + e * 9 + 6, ge, 6) }
             dWd<Int> = 0
@@ -4990,9 +5028,13 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
                     tkCpy = tkCpy + (time_mono_millis() - cp0)
                     qmg = 1
                 }
+                dsu_gv<Int> = dsud
+                dsv_gv<Int> = dsvd
+                qs_gv<Int> = 0
+                if (vsg != 0 && vvg != 0) { dsu_gv = vsg ; dsv_gv = vvg ; qs_gv = 1 }
                 gv = fused_proj(fxbd, fybd, fmbDd, fmbRd, fmbAd, fltd, fcast32, hdg32, mapdev, invbase,
-                                dxfd, dxhd, dyrd, dypd, dsub64d, dsud, dsvd, dQd, dLUTd, pPd,
-                                g_ge_0, g_ge_1, g_ge_2, sub, nt, H, EINTER, EINTER, pb32, dQd, qmg)
+                                dxfd, dxhd, dyrd, dypd, dsub64d, dsu_gv, dsv_gv, dQd, dLUTd, pPd,
+                                g_ge_0, g_ge_1, g_ge_2, sub, nt, H, EINTER, EINTER, pb32, dQd, qmg, qs_gv)
                 if (gv.len() == 0) { println("FDEC_FAIL gate"); fdec_free(dQd, dLUTd, dsud, dsvd, dsub64d, dxfd, dxhd, dyrd, dypd, pPd) ; return nonev }
             } else {
                 gv = mm_host(sub, nt, H, dWg, EINTER, fgemm)
@@ -5006,9 +5048,13 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
                     tkCpy = tkCpy + (time_mono_millis() - cp0)
                     qmu = 1
                 }
+                dsu_uv<Int> = dsud
+                dsv_uv<Int> = dsvd
+                qs_uv<Int> = 0
+                if (vsu2 != 0 && vvu2 != 0) { dsu_uv = vsu2 ; dsv_uv = vvu2 ; qs_uv = 1 }
                 uv = fused_proj(fxbd, fybd, fmbDd, fmbRd, fmbAd, fltd, fcast32, hdg32, mapdev, invbase,
-                                dxfd, dxhd, dyrd, dypd, dsub64d, dsud, dsvd, dQd, dLUTd, pPd,
-                                g_ge_3, g_ge_4, g_ge_5, sub, nt, H, EINTER, EINTER, pb32, dQd, qmu)
+                                dxfd, dxhd, dyrd, dypd, dsub64d, dsu_uv, dsv_uv, dQd, dLUTd, pPd,
+                                g_ge_3, g_ge_4, g_ge_5, sub, nt, H, EINTER, EINTER, pb32, dQd, qmu, qs_uv)
                 if (uv.len() == 0) { println("FDEC_FAIL up"); fdec_free(dQd, dLUTd, dsud, dsvd, dsub64d, dxfd, dxhd, dyrd, dypd, pPd) ; return nonev }
             } else {
                 uv = mm_host(sub, nt, H, dWu, EINTER, fgemm)
@@ -5033,9 +5079,13 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
                     tkCpy = tkCpy + (time_mono_millis() - cp0)
                     qmd = 1
                 }
+                dsu_yv<Int> = dsud
+                dsv_yv<Int> = dsvd
+                qs_yv<Int> = 0
+                if (vsd2 != 0 && vvd2 != 0) { dsu_yv = vsd2 ; dsv_yv = vvd2 ; qs_yv = 1 }
                 yv = fused_proj(fxbd, fybd, fmbDd, fmbRd, fmbAd, fltd, fcast32, hdg32, mapdev, invbase,
-                                dxfd, dxhd, dyrd, dypd, dsub64d, dsud, dsvd, dQd, dLUTd, pPd,
-                                g_ge_6, g_ge_7, g_ge_8, act, nt, EINTER, H, H, pb32, dQd, qmd)
+                                dxfd, dxhd, dyrd, dypd, dsub64d, dsu_yv, dsv_yv, dQd, dLUTd, pPd,
+                                g_ge_6, g_ge_7, g_ge_8, act, nt, EINTER, H, H, pb32, dQd, qmd, qs_yv)
                 if (yv.len() == 0) { println("FDEC_FAIL down"); fdec_free(dQd, dLUTd, dsud, dsvd, dsub64d, dxfd, dxhd, dyrd, dypd, pPd) ; return nonev }
             } else {
                 yv = mm_host(act, nt, EINTER, dWd, H, fgemm)
