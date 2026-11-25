@@ -124,6 +124,30 @@ any maths -- with 8 routed experts x 11 DSA layers that is ~800 resolver calls p
 cost the suh/svh work removed from the KDA path. It should be converted to the resident map for the same
 reason, and it is where the DSA layer's FFN time goes.
 
+### Round 254: THE MYSTERY WAS LEFTY'S DISK -- 1050 ms on righty, 5990 ms on lefty
+
+The cross-machine test settled it. Same binary, same NLAY=6/NSTEPS=2/`P6_BF16_ATTN=1`/`P6_BFCACHE_GB=16`,
+same local checkpoint, run as a WORLD=1 rank on **righty**: prologue 35/45 ms, steps 2966/**1050** ms,
+CHAIN_OK. On **lefty**, minutes earlier, identical source: prologue 1967 ms, steps 4048/**5994** ms.
+Righty reproduces round 251's 1028/1047 ms exactly; **lefty is the degraded node**.
+
+Localised to storage, both nodes measured minutes apart:
+    4K direct reads x200:   lefty 1.218 s (6.1 ms each)   righty 0.185 s (0.93 ms each)   6.6x
+    1 GB sequential read:   lefty 916 MB/s                righty 2.9 GB/s                  3.2x
+Same drive model (ESL01TBTLCZ-27J2-TYN), same scheduler, same fullness, no nvme errors in dmesg, no
+swap, no memory pressure, governor=performance. That is the whole story: the decode path does per-tensor
+`gx_read` (open+seek+read) per layer per token, so **step time is a direct function of storage latency**.
+6 layers x ~100 tensors x 6.1 ms ~ 3.7 s is the lefty/righty gap almost exactly.
+
+Consequences: every timing from m4o onward was taken on a degraded lefty and is NOT comparable to
+round 251's pair 22.08 s / single 22.05 s / gate 2.00e-14, which stay the reference. Leftly's drive needs
+`smartctl` as root (Rick's hands) before any further measurement there. And the useful lesson: at 6 layers
+righty's 1050 ms still holds roughly half a second of read latency, which is the quantitative case for
+Stage A residency -- the step is currently closer to a disk benchmark than to a GPU one.
+
+Also corrected: `tp_rank.sh` has preferred the local checkpoint on both nodes since an earlier round, so
+round 253's "everything read over NFS" was wrong; the `GX_DIR` passthrough is belt-and-braces.
+
 ### Round 253: THE INDEX READ IS FREE (A/B SETTLED) -- AND THE MACHINE FELL OFF A CLIFF
 
 The question round 252 left open ("is the 15.6 MB per-token index re-read the 4-5 s prologue?") is
