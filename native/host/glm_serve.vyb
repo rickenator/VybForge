@@ -521,6 +521,14 @@ main()<Int> -> {
     # measured at 236 ms/layer at 45 layers (7774 ms of a 31 s step). Cache the PARSED vectors.
     sv_hcDt<Vec<Float>> = Vec()    # NSLOT*HEADS*KD    decay dt
     sv_hcAl<Vec<Float>> = Vec()    # NSLOT*HEADS       decay alog
+    # The DSA site's six immutable f32 vectors, keyed by LAYER index (one entry per layer, 45 max).
+    sv_dcOK<Vec<Int>> = Vec()
+    sv_dcLn<Vec<Float>> = Vec()    # 45*H          input_layernorm
+    sv_dcLn2<Vec<Float>> = Vec()   # 45*H          post_attention_layernorm
+    sv_dcQa<Vec<Float>> = Vec()    # 45*Q_LORA     q_a_layernorm
+    sv_dcKv<Vec<Float>> = Vec()    # 45*KV_LORA    kv_a_layernorm
+    sv_dcKnw<Vec<Float>> = Vec()   # 45*IDIM       indexer k norm weight
+    sv_dcKnb<Vec<Float>> = Vec()   # 45*IDIM       indexer k norm bias
     d_x = 0
     lg = GxLoc { found = Vec(), shard = Vec(), tix = Vec(), off = Vec(), nbytes = Vec(),
                         dts = Vec(), paths = Vec() }
@@ -1207,9 +1215,20 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     while (sv_hci < sv_NSLOT * sv_HEADS * sv_KD) { sv_hcDt.push(0.0); sv_hci = sv_hci + 1 }
                     sv_hci = 0
                     while (sv_hci < sv_NSLOT * sv_HEADS) { sv_hcAl.push(0.0); sv_hci = sv_hci + 1 }
+                    sv_hci = 0
+                    while (sv_hci < sv_NLAY) { sv_dcOK.push(0); sv_hci = sv_hci + 1 }
+                    sv_hci = 0
+                    while (sv_hci < sv_NLAY * sv_H) { sv_dcLn.push(0.0); sv_dcLn2.push(0.0); sv_hci = sv_hci + 1 }
+                    sv_hci = 0
+                    while (sv_hci < sv_NLAY * sv_Q_LORA) { sv_dcQa.push(0.0); sv_hci = sv_hci + 1 }
+                    sv_hci = 0
+                    while (sv_hci < sv_NLAY * sv_KV_LORA) { sv_dcKv.push(0.0); sv_hci = sv_hci + 1 }
+                    sv_hci = 0
+                    while (sv_hci < sv_NLAY * sv_IDIM) { sv_dcKnw.push(0.0); sv_dcKnb.push(0.0); sv_hci = sv_hci + 1 }
                     println("HCACHE sized=" + sv_hcOK.len().to_string() + " ln=" + sv_hcLn.len().to_string() +
                             " conv=" + sv_hcCq.len().to_string() + " on=" + sv_hcOn.len().to_string() +
-                            " dt=" + sv_hcDt.len().to_string())
+                            " dt=" + sv_hcDt.len().to_string() + " dsa=" + sv_dcOK.len().to_string() +
+                            " dsav=" + sv_dcQa.len().to_string())
 
                     t = 0
                     while (t < nsteps) {
@@ -1381,11 +1400,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 raw_scaleA<String> = g_lg_2
                                 j = 0
                                 while (j < 3) { scaleA.push(f32_at(raw_scaleA, j)); j = j + 1 }
-                                g_lg_3 = res_get_host(borrow(hch), borrow(hst), n * 48 + 3, lg, 3)
-                                d_lnA<Int> = deq_bf16(fbf, g_lg_3, sv_H, 0)
-                                if (d_lnA == 0) { return 11 }
-                                in_ln<Vec<Float>> = bulk_dtoh(d_lnA, sv_H)
-                                free_dev(d_lnA)
+                                # slot 3 (input_layernorm) is filled with the other five DSA vectors below.
 
                                 g_lg_4 = res_get_host(borrow(hch), borrow(hst), n * 48 + 4, lg, 4)
                                 d_qa = deq_bf16(fbf, g_lg_4, sv_Q_LORA * sv_H, sv_H)
@@ -1430,27 +1445,72 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     println("CHAIN_FAIL weight deq dsa " + n.to_string())
                                     return 13
                                 }
-                                g_lg_5 = res_get_host(borrow(hch), borrow(hst), n * 48 + 5, lg, 5)
-                                d_qaln = deq_bf16(fbf, g_lg_5, sv_Q_LORA, 0)
-                                g_lg_8 = res_get_host(borrow(hch), borrow(hst), n * 48 + 8, lg, 8)
-                                d_kvaln = deq_bf16(fbf, g_lg_8, sv_KV_LORA, 0)
-                                g_lg_13 = res_get_host(borrow(hch), borrow(hst), n * 48 + 13, lg, 13)
-                                d_knw = deq_bf16(fbf, g_lg_13, sv_IDIM, 0)
-                                g_lg_14 = res_get_host(borrow(hch), borrow(hst), n * 48 + 14, lg, 14)
-                                d_knb = deq_bf16(fbf, g_lg_14, sv_IDIM, 0)
-                                g_lg_21 = res_get_host(borrow(hch), borrow(hst), n * 48 + 21, lg, 21)
-                                d_ln2 = deq_bf16(fbf, g_lg_21, sv_H, 0)
-                                if (d_qaln == 0 || d_kvaln == 0 || d_knw == 0 || d_knb == 0 || d_ln2 == 0) { return 13 }
-                                qaln_w<Vec<Float>> = bulk_dtoh(d_qaln, sv_Q_LORA)
-                                kvaln_w<Vec<Float>> = bulk_dtoh(d_kvaln, sv_KV_LORA)
-                                knw<Vec<Float>> = bulk_dtoh(d_knw, sv_IDIM)
-                                knb<Vec<Float>> = bulk_dtoh(d_knb, sv_IDIM)
-                                post_ln2<Vec<Float>> = bulk_dtoh(d_ln2, sv_H)
-                                free_dev(d_qaln)
-                                free_dev(d_kvaln)
-                                free_dev(d_knw)
-                                free_dev(d_knb)
-                                free_dev(d_ln2)
+                                # the DSA site's six immutable f32 VECTORS (q/kv layernorms, the indexer's
+                                # knw/knb, post_attention_layernorm) were deq'd + DtoH'd per layer per
+                                # token: 6 deqv + 5 bulk_dtoh + 6 frees on every one of the 11 DSA layers.
+                                # Parsed once per layer into a flat host cache, keyed by the LAYER index
+                                # (these slots are per-layer-type, so n is the key: 45 entries at most).
+                                if (sv_dcOK.get(n) == 0) {
+                                    g_lg_3 = res_get_host(borrow(hch), borrow(hst), n * 48 + 3, lg, 3)
+                                    d_lnA = deq_bf16(fbf, g_lg_3, sv_H, 0)
+                                    g_lg_5 = res_get_host(borrow(hch), borrow(hst), n * 48 + 5, lg, 5)
+                                    d_qaln = deq_bf16(fbf, g_lg_5, sv_Q_LORA, 0)
+                                    g_lg_8 = res_get_host(borrow(hch), borrow(hst), n * 48 + 8, lg, 8)
+                                    d_kvaln = deq_bf16(fbf, g_lg_8, sv_KV_LORA, 0)
+                                    g_lg_13 = res_get_host(borrow(hch), borrow(hst), n * 48 + 13, lg, 13)
+                                    d_knw = deq_bf16(fbf, g_lg_13, sv_IDIM, 0)
+                                    g_lg_14 = res_get_host(borrow(hch), borrow(hst), n * 48 + 14, lg, 14)
+                                    d_knb = deq_bf16(fbf, g_lg_14, sv_IDIM, 0)
+                                    g_lg_21 = res_get_host(borrow(hch), borrow(hst), n * 48 + 21, lg, 21)
+                                    d_ln2 = deq_bf16(fbf, g_lg_21, sv_H, 0)
+                                    if (d_lnA == 0 || d_qaln == 0 || d_kvaln == 0 || d_knw == 0 || d_knb == 0 || d_ln2 == 0) {
+                                        return 13
+                                    }
+                                    dcat<Vec<Float>> = bulk_dtoh(d_lnA, sv_H)
+                                    i = 0
+                                    while (i < sv_H) { sv_dcLn.set(n * sv_H + i, dcat.get(i)); i = i + 1 }
+                                    dcat = bulk_dtoh(d_ln2, sv_H)
+                                    i = 0
+                                    while (i < sv_H) { sv_dcLn2.set(n * sv_H + i, dcat.get(i)); i = i + 1 }
+                                    dcat = bulk_dtoh(d_qaln, sv_Q_LORA)
+                                    i = 0
+                                    while (i < sv_Q_LORA) { sv_dcQa.set(n * sv_Q_LORA + i, dcat.get(i)); i = i + 1 }
+                                    dcat = bulk_dtoh(d_kvaln, sv_KV_LORA)
+                                    i = 0
+                                    while (i < sv_KV_LORA) { sv_dcKv.set(n * sv_KV_LORA + i, dcat.get(i)); i = i + 1 }
+                                    dcat = bulk_dtoh(d_knw, sv_IDIM)
+                                    i = 0
+                                    while (i < sv_IDIM) { sv_dcKnw.set(n * sv_IDIM + i, dcat.get(i)); i = i + 1 }
+                                    dcat = bulk_dtoh(d_knb, sv_IDIM)
+                                    i = 0
+                                    while (i < sv_IDIM) { sv_dcKnb.set(n * sv_IDIM + i, dcat.get(i)); i = i + 1 }
+                                    free_dev(d_lnA)
+                                    free_dev(d_qaln)
+                                    free_dev(d_kvaln)
+                                    free_dev(d_knw)
+                                    free_dev(d_knb)
+                                    free_dev(d_ln2)
+                                    sv_dcOK.set(n, 1)
+                                    println("DSACACHE fill layer=" + n.to_string() + " ms=" + (now_ms() - secM).to_string())
+                                }
+                                in_ln<Vec<Float>> = Vec()
+                                i = 0
+                                while (i < sv_H) { in_ln.push(sv_dcLn.get(n * sv_H + i)); i = i + 1 }
+                                post_ln2<Vec<Float>> = Vec()
+                                i = 0
+                                while (i < sv_H) { post_ln2.push(sv_dcLn2.get(n * sv_H + i)); i = i + 1 }
+                                qaln_w<Vec<Float>> = Vec()
+                                i = 0
+                                while (i < sv_Q_LORA) { qaln_w.push(sv_dcQa.get(n * sv_Q_LORA + i)); i = i + 1 }
+                                kvaln_w<Vec<Float>> = Vec()
+                                i = 0
+                                while (i < sv_KV_LORA) { kvaln_w.push(sv_dcKv.get(n * sv_KV_LORA + i)); i = i + 1 }
+                                knw<Vec<Float>> = Vec()
+                                i = 0
+                                while (i < sv_IDIM) { knw.push(sv_dcKnw.get(n * sv_IDIM + i)); i = i + 1 }
+                                knb<Vec<Float>> = Vec()
+                                i = 0
+                                while (i < sv_IDIM) { knb.push(sv_dcKnb.get(n * sv_IDIM + i)); i = i + 1 }
 
                                 ape<Vec<Float>> = Vec()
                                 g_lg_16 = res_get_host(borrow(hch), borrow(hst), n * 48 + 16, lg, 16)
@@ -1976,6 +2036,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     e = e + 1
                                 }
 
+                                shrT<Int> = now_ms()
                                 g_lg_24 = gx_read(lg, 24)
                                 d_sg = deq_bf16(fbf, g_lg_24, sv_EINTER * sv_H, sv_H)
                                 g_lg_25 = gx_read(lg, 25)
@@ -1983,6 +2044,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 g_lg_26 = gx_read(lg, 26)
                                 d_sd = deq_bf16(fbf, g_lg_26, sv_H * sv_EINTER, sv_EINTER)
                                 if (d_sg == 0 || d_su == 0 || d_sd == 0) { return 25 }
+                                shrA<Int> = now_ms()
                                 sgate<Vec<Float>> = mm_host(h2, sv_R, sv_H, d_sg, sv_EINTER, fgemm)
                                 sup<Vec<Float>> = mm_host(h2, sv_R, sv_H, d_su, sv_EINTER, fgemm)
                                 sact<Vec<Float>> = Vec()
@@ -1996,7 +2058,14 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     sact.push(silu(g1) * u1)
                                     i = i + 1
                                 }
+                                shrB<Int> = now_ms()
                                 shared<Vec<Float>> = mm_host(sact, sv_R, sv_EINTER, d_sd, sv_H, fgemm)
+                                shrC<Int> = now_ms()
+                                # the shared expert's three 50 MB bf16 matrices are deq'd to f64 + gx_read
+                                # from disk on EVERY token: 3 x 67 MB alloc + DtoH + 3 f64 GEMMs per layer,
+                                # for 42 MoE layers. This probe measures it before anything is converted.
+                                println("SEC shared n=" + n.to_string() + " deq=" + (shrA - shrT).to_string() +
+                                        " gu=" + (shrB - shrA).to_string() + " dn=" + (shrC - shrB).to_string())
                                 free_dev(d_sg)
                                 free_dev(d_su)
                                 free_dev(d_sd)

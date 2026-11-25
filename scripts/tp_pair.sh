@@ -94,11 +94,16 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   # no defence. Default 0 on BOTH sides from now on -- and always run the single reference with the
   # same ECACHE_GB, or the gate measures a configuration difference. Evidence:
   # artifacts/tp2/m2c_pair6_nobf16 (82) vs m2d_pair6_ec0 (0).
-  if [ "$W" = "1" ]; then EC="P6_ECACHE_GB=${ECACHE_GB:-0}"; else EC="P6_ECACHE_GB=${ECACHE_GB:-0}"; fi
+  # NOTE the input names are deliberately permissive: tp_pair.sh has always taken ECACHE_GB / VRAM_GB /
+  # EP_CONTIG, while the engine knobs they set are P6_ECACHE_GB / VYBFORGE_VRAM_GB / VYBFORGE_EP_CONTIG.
+  # Setting the ENGINE name on this script's command line used to be silently ignored (a run that "tested
+  # the expert cache" with P6_ECACHE_GB=40 ran with it at 0). Both spellings now work; TP_RANK_ENV in the
+  # log is the authority on what the engine actually got.
+  if [ "$W" = "1" ]; then EC="P6_ECACHE_GB=${ECACHE_GB:-${P6_ECACHE_GB:-0}}"; else EC="P6_ECACHE_GB=${ECACHE_GB:-${P6_ECACHE_GB:-0}}"; fi
   # Owner layout must reach the ENGINE: tp_rank.sh only sees what this launch line forwards.
-  local CT="VYBFORGE_EP_CONTIG=${EP_CONTIG:-0}"
+  local CT="VYBFORGE_EP_CONTIG=${EP_CONTIG:-${VYBFORGE_EP_CONTIG:-0}}"
   # VRAM residency of the owned expert trellises (round 234); 0 = streaming path.
-  local VR="VYBFORGE_VRAM_GB=${VRAM_GB:-0}"
+  local VR="VYBFORGE_VRAM_GB=${VRAM_GB:-${VYBFORGE_VRAM_GB:-0}}"
   # M0 experiment passthrough: 1 = drop the five blocking syncs inside one fused projection
   # (default stream is already ordered). Measured A/B; arithmetic unchanged.
   local NS="P6_FPROJ_NOSYNC=${P6_FPROJ_NOSYNC:-0}"
