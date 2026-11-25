@@ -1,0 +1,182 @@
+# Port plan: TensorFold's decode model into the Vyb engine
+
+Status: PLAN, written 2026-11-25 after rounds 243-245. No code exists for stages A+ yet.
+Owner: the Vyb engine track (`native/host/glm_serve.vyb` + `native/glm53/glm_engine.vyb`).
+Reference implementation: TensorFold v0.6.0 + the Mia-AiLab recipe's patches, on lefty at
+`/srv/models/mia-tf` (32 patches, ~12k added lines; source lives inside the image
+`tensorfold-glm53:v0.6.0`, not on disk).
+
+## Why this plan exists
+
+Measured on the same two Sparks, same checkpoint family:
+
+| engine | 45-layer token | notes |
+|---|---|---|
+| TensorFold v0.6.0 (+patches) | **11.4-14.4 ms** (math 87.7 / code 69.6 tok/s, 4-stream agg 85.6) | 4bpw packed resident, 88.50/87.13 GB per node, fp8 dense, graph-captured rounds, DFlash2 drafts |
+| this engine, after rounds 243-245 | **23-29 s** (0.04 tok/s) | f64 host dequant + f64 GEMMs, most weights re-read per token, no graphs, no speculation, R=1 |
+
+That is a ~2000x gap, and rounds 243-245 proved it is not made of missing caches: they removed every
+per-token fixed cost they could find (stageS 8009 -> 963 ms, dt/alog 7774 -> 2 ms, hc-mix and DSA
+vector deqs gone, 43.1 -> 23.0 s) and the remaining time is still dominated by per-token disk reads of
+expert bytes plus f64 host maths. Those are symptoms of the execution model, not bugs in it.
+
+The 45-50 tok/s bar is therefore NOT hypothetical, and it is not reachable by shaving deqs.
+It needs the same three structural moves TensorFold makes. This document is those moves, in order,
+each with the gate that decides it.
+
+## What TensorFold actually does (from the patches, by file)
+
+Decode path, `tensorfold/families/glm5_next/cuda/`:
+
+- `exl3.cpp/.cu/.py`, `exl3_mm.py` -- EXL3 4-bit kernels, and matrices dequantised **per layer, on the
+  device**, straight into a device GEMM. 0001 adds prompt-expert variants; 0016/0019 add decode variants
+  (`dec_settings`, `dec_tile`, `reserve`) and a decode hc kernel (`hc.cpp/.cu`).
+- `qmm.py`, `qmm.cpp/.cu` (tensorfold/cuda/kernels) -- quantised mat-mul dispatch: one entry point per
+  weight format (fp8 `_matmul_f8` from 0002, 4-bit dense from 0005, EXL3 from exl3_mm) with `make_f8` /
+  `stack_f8` builders. No f64 anywhere in the token path.
+- `kda.py`, `kda_chunked.py` (0012, GB10 variant 0014, multi-stream 0026) -- the delta-rule recurrence in
+  CHUNKED form: `_tri_inverse` over the chunk's triangular factor, then matmuls, with `chunked_reference`
+  (f64) as the oracle and explicit tf32 rounding points (`mm_round`, `state_round`). The sequential
+  per-token recurrence this engine runs on host f64 is replaced by a chunk-parallel form.
+- `hcsplit.py` + `comm.py::exchange` (0010) -- the hc mix is SPLIT across ranks with a paired
+  send/recv inside one NCCL group, not duplicated; `partials`/`out_proj`/`split_layers` carry it.
+- `roce.cpp/.cu/.py` + `roce_proxy.c` (0006) -- a custom RoCE all-gather (`RoceGather`, `fits`,
+  `all_gather`, HCA list from env) that runs ON the capture stream so it can be captured into a graph.
+- `decode.py` (0013) -- decode ROUNDS: a round processes a window of rows (verify windows of 1-8),
+  with `_Clock`/`_Late` for honest timing; `MLA_DECODE_ROWS = 64` sizes the buffers.
+- `multi.py`, `pool.py`, `verify.py` (0030) -- several requests over one shared cache pool, `graphed()`
+  per state, `slot_bytes`/`multi_draft_bytes` geometry, streamed admission.
+- `dflash2.py`, `dflash2_multi.py`, `draft_sim.py`, `copy_drafts.py` (0007/0011/0021/0025/0027/0032) --
+  speculative decoding: a separate drafter (incoai/GLM-5.3-Flash-DFlash2 or the checkpoint's own MTP
+  head) proposes up to 5 tokens per round, including "copy drafts" mined from earlier context, and the
+  target verifies the whole window in ONE forward pass. This is what makes 87 tok/s possible at all:
+  a plain single-stream decode is capped near 21.7 tok/s by bytes/rank at the 235 GB/s floor, so the
+  win comes from fewer bytes (4bpw resident) AND fewer rounds per token (speculation).
+
+## What this engine already has (so the port is smaller than it looks)
+
+- `res_upload` + `deq_bf16_res`: dequantise from a DEVICE-resident packed tensor with no disk read and no
+  upload (round 211b, verified bit-identical to `deq_bf16` on identical tensors).
+- device GEMM entry points: `gemm32_p/gemm32_r` (f32), `bfgemm_p` + `mm_bf16` (bf16 from checkpoint bytes),
+  `gemm` (f64). All take DEVICE pointers.
+- EXL3 dequant kernels already in `native/build/exl3.ptx` (`exl3deq`, `exl3deq32`, `exl3dq1s`, `exl3dq1s4`,
+  `exl3hgen`, hadamard 1/2), i.e. the 4-bit expert path exists on the device.
+- **CUDA graph capture already works in Vyb**: `native/host/ridge_decode.vyb` does
+  `cuStreamCreate` -> `cuStreamBeginCapture_v2` -> `cuStreamEndCapture` -> instantiate/launch. There is a
+  working in-tree example, so stage D is not a language question.
+- NCCL via FFI (`ncclCommInitRank`, `ncclAllReduce`); `ncclAllGather` is not yet bound.
+- Flat host caches for every immutable per-layer vector (rounds 243-245) -- keep these, they are correct
+  and orthogonal.
+
+## What is missing, in the order it must be fixed
+
+### Stage A -- packed full-share residency, dequantised on the device
+
+Today the engine re-reads most weights per token: `res_get_host` (a disk read when
+`P6_HCACHE_GB=0`) and `gx_read` for the expert path, then dequantises into f64 and copies to host.
+
+Build:
+1. A resident loader per rank: resolve the layer's tensors, sort by `(shard, offset)`, merge runs closer
+   than 64 KB, ONE read + ONE upload per merged range, and address tensors as `base + (off - range_off)`.
+   Verify a sample byte-for-byte against individual reads (the reference's rule -- a wrong delta feeds
+   wrong weights and still looks fine).
+2. Hold PACKED bytes resident for the rank's whole share (experts by ownership, ~88 GB/rank at TP=2 for
+   the 4bpw checkpoint). Do NOT convert to a wider dtype for residency: bf16 residency is ~4x the packed
+   size and can never fit 121 GB. The bf16-resident attention added in rounds 239-242 is a transitional
+   measure and is expected to be replaced by this (keep the knob so it can be A/B'd).
+3. Route every per-token deq to `deq_bf16_res` / the exl3 device deq against the resident pointer.
+
+Gate A: per-layer chain digests BIT-IDENTICAL to the current path (same dtype, same maths -- only where
+the bytes come from changes), and the MoE segment's `read=` timer in `SEC moekern` going to ~0 on step 1.
+Then and only then is the residency question answered -- and it must be answered at TP=2 with the FULL
+share held in-process, never with a partial single-node cache (round 245's two negative results are
+exactly that invalid configuration; see the handoff correction).
+
+### Stage B -- keep the GEMMs on the device
+
+Today the token path does `bulk_dtoh` to host, f64 host maths, `bulk_htod` back. Replace with device
+pointer chains: deq -> `gemm32_r`/`bfgemm_p` -> next deq, and DtoH only for the final logits row.
+
+Gate B: same numerics class as today's bf16 conversions (chain drift <= 1e-4 relative at 6 layers,
+0 at 45 for pair-vs-single), and the per-layer `SEC` windows dropping the DtoH/htod time. Instrument with
+the existing `SEC_DEQ SLOW` breakdown (`allocQ/allocO/htod/launchsync/free`) so the attribution is measured,
+not assumed.
+
+### Stage C -- chunked KDA (and chunked DSA) instead of the sequential host recurrence
+
+`delta_rule_step` on host f64 is a per-token sequential loop over 64 heads x 128 x 128. TensorFold's
+`kda_chunked` turns it into a triangular inverse plus matmuls. Port the maths with the SAME oracle
+discipline the repo already uses: a f64 Vyb reference of the chunked form that must match the existing
+sequential `delta_rule_step` to a stated tolerance before the kernel replaces it.
+
+Gate C: per-layer max-abs vs the sequential path within a tolerance fixed BEFORE the run (the reference
+used tf32 rounding points; expect ~1e-3 relative on the state, and check the chain digests), plus the
+KDA window (`SEC p2kda` + `p2attn`) per layer dropping by the predicted amount.
+
+### Stage D -- graph-captured decode rounds
+
+A round = one decode step over a row window (1 row today; up to 8 for a verify window). Capture with the
+`ridge_decode.vyb` pattern on a private stream, with the NCCL all-gather INSIDE the capture (bind
+`ncclAllGather`; TF wrote their own RoCE gather for this, which is the fallback if NCCL's capture support
+on this image misbehaves).
+
+Gate D: identical logits to the uncaptured path (bit-level, since nothing about the maths changes), and the
+per-round dispatch overhead (currently `SEC STEP` minus the sum of its segments) collapsing to <1 ms.
+
+### Stage E -- speculation (the multiplier, not the enabler)
+
+DFlash2 drafter (external, incoai/GLM-5.3-Flash-DFlash2) or the checkpoint's own MTP head (the stage
+`mtp_stage_deqs` / `mtp_layer_step` code already in the tree, currently skipped with `SKIP_MTP=1` because
+it faulted at startup). Up to 5 drafts per round plus context copy-drafts; verify the window in one pass.
+
+Gate E: acceptance rate per round and tokens/round on a fixed prompt set, with the token stream identical
+to greedy decode when the drafts are rejected (speculation must never change the output).
+
+### Stage F -- multi-stream / shared pool
+
+Only if serving concurrency is required after E. Patches 0030/0027/0029 are the reference (shared cache
+pool, per-stream state, `slot_bytes` geometry). Out of scope until A-E are done.
+
+## Ordering, effort, and what decides each step
+
+A -> B is where the physics is (fewer bytes, no host round trip). C is the biggest single maths port.
+D is the biggest single engineering win per line of code once A-C are in place. E is the multiplier.
+
+Do not interleave: each stage has a numerical gate, and mixing two stages makes a failure unattributable --
+which is precisely how rounds 240-242 burned runs (a knob difference read as a numerical failure).
+
+Rough sizes, from the patch inventory: A ~300-600 Vyb lines + loader; B ~200-400; C ~600-1000 (the
+chunked algebra and its oracle); D ~200-400 (pattern proven in `ridge_decode.vyb`); E ~800-1500 (drafter
+wiring, verify window, cache handling). A and B are days; C and E are weeks of careful work.
+
+## Risks that have already bitten this project
+
+- **A partial cache is worse than none.** Judge residency only with the full share resident at TP=2.
+- **A wrong coalesced offset feeds wrong weights and still "works".** Verify the mapping.
+- **`mm_bf16` silently refuses an oversized shape** and falls back to f64: check `rows*K <= capK` and
+  `KSP*rows*N <= capN`, and prefer a ref-vs-A-vs-B print over a belief.
+- **Every launch-script knob must reach the engine.** A `#` inside the `env \` continuation drops the rest
+  of the list; the tp_pair.sh/tp_rank.sh name split (ECACHE_GB vs P6_ECACHE_GB) silently ignored a knob
+  until round 245. `TP_RANK_ENV` in the log is the authority.
+- **Pair timings are a range**, not a number, while the expert path reads per token.
+- **Determinism**: a 2-rank reduce is reproducible run-to-run but is not bit-identical to a single node;
+  decide the tolerance before the run.
+
+## Explicitly out of scope
+
+- Vision, tool calling, the Anthropic Messages API, multi-request admission (0003/0023/0030).
+- Prefill speed except where it blocks the decode gates (the engine's prefill already runs).
+- Replacing the checkpoint or re-quantising: A-E work against the SAME 4bpw EXL3 checkpoint TF uses.
+
+## First milestone after this plan is approved
+
+Stage A, step 1-2, on the pair: a resident loader that holds each rank's ENTIRE share of packed bytes and
+answers every per-token deq from device memory, measured on the 45-layer single-node and pair runs with
+the existing gates:
+
+    scripts/tp_pair.sh single 45 2 <stamp>        # chain digests must be BIT-IDENTICAL to m3n_dsa45
+    scripts/tp_pair.sh pair   45 2 <stamp>        # then the gate: expect ~1e-13, logits PASS
+    the number that decides it: SEC moekern read= on step 1, and SEC STEP t=1
+
+If that measurement does not remove the reads (or the digests move), stop and fix the loader -- do not
+proceed to B on top of a residency path that cannot answer for itself.
