@@ -28,6 +28,7 @@ echo "== righty only: NLAY=$NLAY NSTEPS=$NSTEPS port=$PORT"
 ssh -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && (RANK=0 WORLD=1 NLAY=$NLAY NSTEPS=$NSTEPS \
   VYBFORGE_SERVE_PORT=$PORT VYBFORGE_CHAIN_OUT=$CH \
   P6_BF16_ATTN=${P6_BF16_ATTN:-1} P6_BFCACHE_GB=${P6_BFCACHE_GB:-16} \
+  P6_DEVRMS=${P6_DEVRMS:-0} \
   VRAM_GB=${VRAM_GB:-0} GX_DIR=${GX_DIR:-/srv/models/glm53-checkpoint} \
   setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null &)"
 for i in $(seq 1 90); do

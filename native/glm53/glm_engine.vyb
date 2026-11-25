@@ -818,6 +818,86 @@ wr_pdev(p<Int>, off<Int>, v<Int>)<Int> -> {
     return rcw
 }
 
+// wr_pfdev — write one Float (8 bytes) into a device params buffer. Kernels read scalar f64
+// params with ld_f64, so eps and friends go through this; wr_pdev would take a Float and
+// write it as an Int word.
+share(all)
+wr_pfdev(p<Int>, off<Int>, v<Float>)<Int> -> {
+    rcw<Int> = 1
+    freedom { rcw = cuMemcpyHtoD_v2(p + off, loc(v), 8) as Int }
+    return rcw
+}
+
+// mm_bf16_d — the DEVICE-IN/DEVICE-OUT twin of mm_bf16. Same maths, same launch geometry, same
+// scratch (gbA/gbS/gbPB), but the activation arrives as a device pointer (so no bulk_htod) and the
+// f64 result STAYS on the device at outDev (so no bulk_dtoh). Returns 1 on success, 0 on refusal --
+// a caller that needs the host value reads it out itself.
+//
+// This is the primitive Stage B needs: a chain of norm -> GEMM -> norm -> GEMM can then run without a
+// host round trip per projection. The caller must own outDev and must not hand back a pointer that a
+// later stage overwrites while its consumer is still pending.
+//
+// sync() before the params rewrite: the params buffer is read by the kernel AT LAUNCH, so rewriting it
+// for the next stage while the previous launch has not started yet delivers the wrong words to the
+// wrong kernel. One sync per call is ~10-20 us and is the documented rule in this tree.
+share(all)
+mm_bf16_d(aDev<Int>, rows<Int>, K<Int>, dB<Int>, N<Int>, fcast32<Int>, fbpp<Int>, fr<Int>, outDev<Int>)<Int> -> {
+    if (gbA64 == 0 || gbPB == 0 || GBK == 0 || GBN == 0) { return 0 }
+    if (rows <= 0 || K <= 0 || N <= 0 || dB == 0 || aDev == 0 || outDev == 0) { return 0 }
+    if (rows * K > GBK || GBKSP * rows * N > GBN) { return 0 }
+    sync()
+    # f64 activations (already on device) -> f32 (params: +0 src, +8 dst, +16 n)
+    wr_pdev(gbPB, 0, aDev)
+    wr_pdev(gbPB, 8, gbA)
+    wr_pdev(gbPB, 16, rows * K)
+    if (launch_kernel(fcast32, (rows * K + 255) / 256, gbPB) != 0) { return 0 }
+    # bfgemm_p: +0 A, +8 B, +16 SK, +24 M, +32 N, +40 K, +56 KSP, +64 TRANSP
+    wr_pdev(gbPB, 0, gbA)
+    wr_pdev(gbPB, 8, dB)
+    wr_pdev(gbPB, 16, gbS)
+    wr_pdev(gbPB, 24, rows)
+    wr_pdev(gbPB, 32, N)
+    wr_pdev(gbPB, 40, K)
+    wr_pdev(gbPB, 56, GBKSP)
+    wr_pdev(gbPB, 64, 1)
+    nblk<Int> = (((rows + 3) / 4) * N + 255) / 256
+    if (launch_kernel(fbpp, nblk * GBKSP, gbPB) != 0) { return 0 }
+    # gemm32_r: +0 SK, +8 SCR(f64), +16 M, +24 N, +48 KSP -- output straight to the caller's buffer
+    wr_pdev(gbPB, 0, gbS)
+    wr_pdev(gbPB, 8, outDev)
+    wr_pdev(gbPB, 16, rows)
+    wr_pdev(gbPB, 24, N)
+    wr_pdev(gbPB, 48, GBKSP)
+    if (launch_kernel(fr, (rows * N + 255) / 256, gbPB) != 0) { return 0 }
+    return 1
+}
+
+// rmsnorm_eps — the epsilon rms_rows uses (module constant EPS). The device path MUST take its eps
+// from here rather than a literal: a 1e-6 literal against the host's 1e-5 measured 0.06 absolute on
+// qfull, which reads exactly like a broken kernel.
+share(all)
+rmsnorm_eps()<Float> -> {
+    return EPS
+}
+
+// rmsnorm_p — the block-reduction RMSNorm (native/kernels/rmsnorm_blk.vyb) on device pointers.
+// One CTA per row; wDev == 0 means unweighted (the residual mix), grid = S.
+// pb must be a dedicated 48-byte params buffer (NOT gbPB: two stages sharing one params buffer need a
+// sync between every rewrite, and this function already syncs for its own launch).
+share(all)
+rmsnorm_p(xDev<Int>, S<Int>, D<Int>, wDev<Int>, eps<Float>, outDev<Int>, fkr<Int>, pb<Int>)<Int> -> {
+    if (fkr == 0 || pb == 0 || xDev == 0 || outDev == 0 || S <= 0 || D <= 0) { return 0 }
+    sync()
+    wr_pdev(pb, 0, xDev)
+    wr_pdev(pb, 8, wDev)
+    wr_pdev(pb, 16, outDev)
+    wr_pdev(pb, 24, S)
+    wr_pdev(pb, 32, D)
+    wr_pfdev(pb, 40, eps)
+    if (launch_kernel(fkr, S, pb) != 0) { return 0 }
+    return 1
+}
+
 // mm_host32 — the f32-path twin of mm_host: A comes in as a host f64 Vec,
 // is htod'd and cast32'd to f32 (the same cast path the layer uses for
 // activations), B is already f32 on device (from exl3_deq32f), and the gemm

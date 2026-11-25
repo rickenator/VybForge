@@ -142,6 +142,13 @@ main()<Int> -> {
     # the gate's evidence, not the product: each one walks 4k-16k floats on the host and appends a string,
     # every layer, every token. Default 1 so every existing gate keeps its evidence.
     digOn<Int> = 1
+    # P6_DEVRMS=1: run the device-resident norm->GEMM chain at the DSA latent-projection site, BOTH
+    # paths in the same run (the host path stays authoritative), and print the two digests side by side.
+    # Default 0. This is the Stage B swap done the way this repo requires: ref/A/B in one run before
+    # anything flips.
+    devRms<Int> = 0
+    drv<String> = env_get("P6_DEVRMS") else "0"
+    if (drv == "1") { devRms = 1 }
     dgv<String> = env_get("VYBFORGE_DIGEST") else "1"
     if (dgv == "0") { digOn = 0 }
     # VYBFORGE_IDX_REFRESH=0 skips the per-token model.safetensors.index.json re-read (15.6 MB/token,
@@ -573,6 +580,29 @@ main()<Int> -> {
     }
     pb32 = dev_alloc(192)
     if (pb32 == 0) { println("CHAIN_FAIL pb32"); return 4 }
+    # Stage B device chain (P6_DEVRMS): the block-reduction RMSNorm + the row buffers the chain rotates.
+    # 16384 f64 = the widest row in the token path (HEADS*NOPE for q_b), so one size covers every stage.
+    fkr<Int> = 0
+    pbR<Int> = 0
+    ddA<Int> = 0
+    dd1<Int> = 0
+    dd2<Int> = 0
+    dd3<Int> = 0
+    ddW<Int> = 0
+    if (devRms == 1) {
+        fkr = load_fn("native/build/rmsnorm_blk.ptx", "rmsnorm_blk")
+        pbR = dev_alloc(48)
+        ddA = dev_alloc(16384 * 8)
+        dd1 = dev_alloc(16384 * 8)
+        dd2 = dev_alloc(16384 * 8)
+        dd3 = dev_alloc(16384 * 8)
+        ddW = dev_alloc(16384 * 8)
+        if (fkr == 0 || pbR == 0 || ddA == 0 || dd1 == 0 || dd2 == 0 || dd3 == 0 || ddW == 0) {
+            println("DEVRMS disabled: fkr=" + fkr.to_string() + " pb=" + pbR.to_string() + " bufs=" + ddA.to_string())
+            devRms = 0
+        }
+        println("DEVRMS on fkr=" + fkr.to_string())
+    }
     if (fdqs == 0 || fdqs4 == 0 || finvk == 0 || fdeq32 == 0 || fhgen32 == 0 || fhad132 == 0 || fhad232 == 0 || fcvt32 == 0) {
         println("CHAIN_FAIL kernels32")
         return 4
@@ -1693,6 +1723,53 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 qfull<Vec<Float>> = Vec()
                                 if (vqb != 0) { qfull = mm_bf16(qa_ln, sv_R, sv_Q_LORA, vqb, sv_HEADS * sv_NOPE, fcast32, fbpp, fgr) }
                                 if (qfull.len() == 0) { qfull = mm_host(qa_ln, sv_R, sv_Q_LORA, d_qb, sv_HEADS * sv_NOPE, fgemm) }
+                                # ---- Stage B device chain, BOTH paths in one run (P6_DEVRMS=1) ----
+                                # h_a -> q_a -> rmsnorm(qaln_w) -> q_b, entirely on the device: no DtoH of
+                                # qres, no host rms loop, no HtoD of qa_ln. The host path above stays
+                                # authoritative; this compares against it and prints the worst deviation.
+                                # What to expect: maxabs in the 1e-12..1e-6 band, NOT bit-identical -- the
+                                # device cast32 rounds the activations to f32, which the host path also
+                                # does, but the norm's reduction order differs from the host loop's.
+                                if (devRms == 1) {
+                                    qfullD<Vec<Float>> = Vec()
+                                    bulk_htod(ddA, view(h_a))
+                                    bulk_htod(ddW, view(qaln_w))
+                                    if (mm_bf16_d(ddA, sv_R, sv_H, vqa, sv_Q_LORA, fcast32, fbpp, fgr, dd1) == 1) {
+                                        if (rmsnorm_p(dd1, sv_R, sv_Q_LORA, ddW, rmsnorm_eps(), dd2, fkr, pbR) == 1) {
+                                            # component gate: the normed row alone, before q_b. If THIS is
+                                            # large the kernel is at fault; if it is tiny and qfull is not,
+                                            # the GEMM chain is.
+                                            qa_ln_d<Vec<Float>> = bulk_dtoh(dd2, sv_R * sv_Q_LORA)
+                                            if (qa_ln_d.len() == qa_ln.len() && qa_ln.len() > 0) {
+                                                nlmax<Float> = 0.0
+                                                nlk<Int> = 0
+                                                while (nlk < qa_ln.len()) {
+                                                    nld<Float> = qa_ln_d.get(nlk) - qa_ln.get(nlk)
+                                                    if (nld < 0.0) { nld = 0.0 - nld }
+                                                    if (nld > nlmax) { nlmax = nld }
+                                                    nlk = nlk + 1
+                                                }
+                                                println("DEVRMS norm n=" + qa_ln.len().to_string() + " maxabs=" + nlmax.to_string())
+                                            }
+                                            if (mm_bf16_d(dd2, sv_R, sv_Q_LORA, vqb, sv_HEADS * sv_NOPE, fcast32, fbpp, fgr, dd3) == 1) {
+                                                qfullD = bulk_dtoh(dd3, sv_R * sv_HEADS * sv_NOPE)
+                                            }
+                                        }
+                                    }
+                                    if (qfullD.len() == qfull.len() && qfull.len() > 0) {
+                                        dvmax<Float> = 0.0
+                                        dvk<Int> = 0
+                                        while (dvk < qfull.len()) {
+                                            dvd<Float> = qfullD.get(dvk) - qfull.get(dvk)
+                                            if (dvd < 0.0) { dvd = 0.0 - dvd }
+                                            if (dvd > dvmax) { dvmax = dvd }
+                                            dvk = dvk + 1
+                                        }
+                                        println("DEVRMS qchain n=" + qfull.len().to_string() + " maxabs=" + dvmax.to_string())
+                                    } else {
+                                        println("DEVRMS qchain FAILED dev=" + qfullD.len().to_string() + " host=" + qfull.len().to_string())
+                                    }
+                                }
                                 ckraw<Vec<Float>> = Vec()
                                 if (vkva != 0) { ckraw = mm_bf16(h_a, sv_R, sv_H, vkva, sv_KV_LORA, fcast32, fbpp, fgr) }
                                 if (ckraw.len() == 0) { ckraw = mm_host(h_a, sv_R, sv_H, d_kva, sv_KV_LORA, fgemm) }
