@@ -82,16 +82,25 @@ reason it does not show up in the step:
     VRAM_GB=0 : step 38.0 s | moekern read=4183 loop=6764 | layerbody 28641 | p2dsa 8820
     VRAM_GB=0, same code, good machine state (m3n_dsa45): step 23.0 s | layerbody 16217 | p2dsa 4108
 
-  The slab does what it says on the reads (3.6x cheaper reads, 3x cheaper MoE loop) and yet `layerbody`
-  is 3.7 s WORSE than the good-state no-slab run, and the 38.0 s control is an unlucky sample (its p2dsa
-  is 2.1x the good-state value while p2dsa cannot see the expert slab at all -- the machine state, not the
-  knob). The tax is mechanical: the slab copies each trellis VRAM->VRAM into the caller's working buffer
-  ON EVERY USE (round 235's correctness fix), and that copy plus the device-memory pressure costs more
-  than the reads it saves.
+  and the coverage sweep that settled the question (round 247):
+    VRAM_GB=82 pair: VRAM_READY gb=70 (every owned expert trellis resident) but the fill took 75 s and
+    step t=1 = 37.0 s | moekern read=1380 cpy=7 | layerbody 29842 | p2dsa 10050
+    -> the expert reads did drop, the copy is irrelevant (cpy = 4-7 ms TOTAL for 126 projections), and
+    EVERYTHING ELSE got slower: p2dsa 2.4x, layerbody 1.5x. Filling 70 GB evicts the page cache that the
+    still-streaming non-expert weights were living in (the DSA site alone deqs 17 tensors per layer from
+    disk, the shared expert does a gx_read per layer, dense layers deq too).
 
-So Stage A is: dequantise STRAIGHT OUT OF the resident buffer into a device GEMM, with no working copy --
-`deq_bf16_res(faddr, qdev, n, z)` already does exactly this (device-resident packed input, verified
-bit-identical to `deq_bf16`), and the exl3 device deq kernels take a device pointer too. The work is:
+  CONCLUSION (this kills the "remove the per-use copy" premise): an experts-only slab is a ZERO-SUM move
+  on this engine -- you cannot cover the experts without evicting the cache that covers the rest.
+  Residency has to be ALL-OR-NOTHING, exactly as the reference says ("judge residency where the rank holds
+  its ENTIRE share in-process, and nothing is left to evict"). Coverage arithmetic from the sweep: experts
+  70 GB + attention 8 GB (bf16-native in this checkpoint, already resident) + DSA weights ~2.4 GB +
+  shared expert ~4.2 GB + hc/convs/norms -> ~85 GB/rank, i.e. the same ballpark as TensorFold's
+  88.50/87.13 GB. It fits; what does not fit is a PARTIAL map plus a page cache doing the rest.
+
+So Stage A is: make the resident map COMPLETE per rank (every tensor the decode path touches), then the
+per-token reads go to zero and the page cache stops mattering. `deq_bf16_res(faddr, qdev, n, z)` and the
+exl3 device deq already dequantise from a device pointer, so the work is the MAP, not new kernels:
 
 1. A resident loader per rank: resolve the layer's tensors, sort by `(shard, offset)`, merge runs closer
    than 64 KB, ONE read + ONE upload per merged range, and address tensors as `base + (off - range_off)`.
