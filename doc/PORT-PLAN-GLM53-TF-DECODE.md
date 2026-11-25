@@ -124,6 +124,31 @@ any maths -- with 8 routed experts x 11 DSA layers that is ~800 resolver calls p
 cost the suh/svh work removed from the KDA path. It should be converted to the resident map for the same
 reason, and it is where the DSA layer's FFN time goes.
 
+### Round 252: THE STEP FINALLY TILES -- AND 25% OF A TOKEN IS SPENT BEFORE THE FIRST LAYER
+
+Three earlier attempts at a step budget used windows that do not tile (every SEC marker is a SUB-window of
+another one, so summing them double-counts). The instrumentation that does add up is now permanent:
+  `SEC LAYER n=.. attn=.. ffn=..`   layer start -> end of the attention site, then the rest of the layer
+  `SEC steppre` / `SEC steplayers`  the per-token prologue, and the layer loop
+Measured, pair 45 layers with the expert slab:
+    step 20.05 s = prologue 5.06 + attn 8.72 + ffn 5.17 + tail ~1.1
+    with the gate's dumps and digests off (`SERVE_DUMP=0 DIGEST=0`) the prologue is ~4.0 s
+So the honest current budget is: ATTENTION SITES 8.7 s, FFN 5.2 s, PROLOGUE 5.1 s, tail 1.1 s.
+
+THE PROLOGUE IS A 15.6 MB READ OF `model.safetensors.index.json` PER TOKEN, through
+`idxtext = gx_read_index(dir)` -- an assignment whose value is never read. It looks like free money.
+Removing it is numerically invisible (every chain row bit-identical), but whether it is SAFE to remove is
+UNRESOLVED: one 45-layer pair run without it was catastrophic (392 s/step), while the machine's own
+variance on IDENTICAL source is 5x (6-layer step 1028 ms vs 5033 ms for the same build), so that 392 s does
+not attribute to the removal either. Settle it with INTERLEAVED runs (present / absent, back to back) --
+the same protocol the slab residency question required. The line is unchanged until then.
+
+**Machine variance is the standing obstacle to every A/B in this file.** Two identical-source 6-layer runs
+today: 1028 and 5033 ms. Any single-run comparison in this project is worth nothing; only interleaved pairs
+that differ in one knob, repeated, are evidence. This is now the first thing to control for before believing
+any number below.
+
+
 ### Round 251: DSA FFN ON THE SHARED TAIL -- moe_tail_step SLOT-PARAMETERISED (gate 2.0e-14)
 
 The right fix for round 250's false start: `moe_tail_step` hard-coded the KDA-n>=3 slots (fnF 17, base 18,
