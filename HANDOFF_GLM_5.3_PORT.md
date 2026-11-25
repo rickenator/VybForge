@@ -9229,3 +9229,21 @@ for the pair; it only shows the residual is call-count overhead and that single-
 is the wrong instrument (third time this has been established -- stop using it as a yardstick).
 OUTSTANDING BEFORE THE KNOB DEFAULTS ON: the pair. TP=2 with each rank's expert share resident is the
 configuration this whole goal is about, and every number above is single-node.
+--- ROUND 239 continued: lm_head RESIDENCY — EXACT SHAPE FOR THE NEXT CHANGE (read, not yet written) ---
+Site: glm_serve.vyb:2391-2432 (the final head, MTP branch). crows = 8192 (glm_serve.vyb:450), so the chunk
+loop takes 154880 rows in 19 chunks of 8192, and for EACH chunk it does open_read + read_at (16 MB) then
+deq_bf16(cn*H) then mm_host(finv, 1, H, d_lmw, cn). Per token. At full depth that measured 941 ms
+(SEC_DEQ len=1268776960).
+The change, sized:
+  * lm_head is one tensor of 154880 x 4096 bf16 = 1.27 GB. Upload it ONCE with res_upload and keep the
+    device pointer; 19 chunks then become pointer arithmetic: dB = lmbase + cbase * sv_H * 2.
+  * Each chunk: mm_bf16(finv, 1, sv_H, dB, cn, fcast32, fbpp, fgr). mm_bf16's capacity is already
+    rows*K = 4096 <= 8192 and KSP*rows*N = 8*8192 = 65536 <= 8*8192, so cn = 8192 fits EXACTLY at the
+    current mb16_setup(8192, 8*8192) -- no new setup, no new kernel.
+  * Cost: +1.27 GB device per rank (0.64 GB if the vocab is split at TP=2, which M3 wants anyway). On the
+    pair that is 78 GB of slab + 1.27 + ~2 activations = ~81 GB against 88 allocatable: it fits, tighter
+    if the vocab is sharded.
+  * Expected: 1.27 GB read at the measured 235 GB/s = 5.4 ms, plus a 154880x4096 GEMM (1.27 GFLOP), against
+    941 ms -- 50-90x on that term, and it is the same primitive that gates at 4.26e-05.
+NOT DONE HERE because the pair validation run is in flight and the tree is green at HEAD; this is the next
+change to write and gate.
