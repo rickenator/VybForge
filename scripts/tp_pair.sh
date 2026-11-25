@@ -147,6 +147,15 @@ do_single() {
   # rc=700 fault, a `return 11` guard) still leaves curl exit 0 and a response body behind, and this
   # script used to return 0 for it -- which reads as a green run in any chained command. The engine's
   # own CHAIN_OK line is the authority; require it, and say what happened when it is missing.
+  # CHAIN_OK IS PRINTED UNCONDITIONALLY -- it says the loop completed, not that the numbers are sane.
+  # A saturated digest (9223372036854775807 = INT64_MAX) means the stream went inf/NaN, which is exactly
+  # how the DSA-FFN swap announced itself in round 250: a "1.87x faster" run whose DSA layer digests were
+  # all INT64_MAX. Treat a saturated aggregate as a failed run.
+  if [ -f "$OUT/single_chain.txt" ] && grep -q "9223372036854775807" "$OUT/single_chain.txt"; then
+    echo "   RUN FAILED: saturated digest in $OUT/single_chain.txt (inf/NaN in the stream)"
+    say "collected $OUT/single_logits.txt (FAILED run)"
+    return 1
+  fi
   if ! grep -q "^CHAIN_OK" "$OUT/single.log" 2>/dev/null; then
     echo "   RUN FAILED: no CHAIN_OK in $OUT/single.log"
     grep -E "CHAIN_FAIL|EXL3FAIL|MMSYNC|FDEC_FAIL|Segmentation" "$OUT/single.log" | tail -3 | sed 's/^/      /'

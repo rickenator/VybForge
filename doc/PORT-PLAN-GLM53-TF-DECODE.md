@@ -124,6 +124,28 @@ any maths -- with 8 routed experts x 11 DSA layers that is ~800 resolver calls p
 cost the suh/svh work removed from the KDA path. It should be converted to the resident map for the same
 reason, and it is where the DSA layer's FFN time goes.
 
+### Round 250: THE DSA FFN CANNOT CALL moe_tail_step -- THE SLOT MAPS DIFFER (and CHAIN_OK does not validate)
+
+The tempting cleanup -- delete the DSA branch's ~260-line inline FFN and call `moe_tail_step` like the KDA
+path does -- is INVALID, and it produced a very convincing false positive:
+  NLAY=6 step 1969 -> 1054 ms ("1.87x"), CHAIN_OK, logits argmax unchanged, gate would have PASSED.
+  What actually happened: the DSA layer's streams went inf/NaN and every DSA digest saturates to
+  **9223372036854775807 (INT64_MAX)**. The speed came from doing the wrong work.
+WHY: the two layer types number their tensors differently, and `moe_tail_step` hard-codes the KDA map.
+  KDA n<3:     17 fnA, 18 base, 19 scale        KDA n>=3: 14 fnA, 15 base, 16 scale
+  DSA:  0 fnA, 1 baseA, 2 scaleA, 3 lnA, 4 qa, 5 qaln, 6 qb, 7 kva, 8 kvaln, 9 kvb, 10 o, 11 wqb,
+        12 wk, 13 knw, 14 knb, 15 wproj, 16 ape, 17 gatei, 19 baseF, 20 scaleF, 21 ln2, 22 gw
+  So for a DSA layer, `moe_tail_step`'s "slot 17 = fnA" reads the indexer gate as the hc-mix weight.
+  The inline copy in glm_serve is NOT duplicated code -- it is a different tensor map, and that is why it
+  existed. Converting it means making it SLOT-AWARE (or giving moe_tail_step a slot map argument), not
+  deleting it.
+LESSONS: (a) `CHAIN_OK` is printed unconditionally -- it reports that the loop finished, never that the
+  numbers are sane; (b) a saturated digest is the tell for inf/NaN, and tp_pair.sh now fails a run whose
+  chain contains INT64_MAX; (c) a big speed win with unchanged argmax is the signature of work not done --
+  check the DIGESTS, not the tokens, before believing it.
+REVERTED to 1f11dfc. The DSA inline loop remains the last hole in the map, and it needs the slot-aware
+treatment (plus the fused/resident path it currently does not use).
+
 ### Round 249: THE BLOCKER WAS A NULL POINTER, NOT MEMORY -- DSA ATTENTION RESIDENCY IS LANDED AND GATED
 
 Root cause: `d_gw`'s FETCH was made resident while its CONSUMER (`logits = mm_host(h2, R, H, d_gw, NE)`,
