@@ -2174,3 +2174,35 @@ THE PROGRAM, corrected:
 
 The diagnostic instruments stay: `syncs/syncMs` (barriers are 3%), `gemmn/gemmTflop` (arithmetic is 32 GFLOP),
 `GXREAD bytes` (the 4.24 GB is the real number to drive down or to serve faster).
+
+## STEP 67: the reads are MEASURED at 1,790 MB/s (2.4 s/step) -- read-bound is dead too. The remaining ~19-25 s is kernel execution.
+
+Instrumented `gx_read` itself (`GX_MS`, printed as `readMs=` in SEC GXREAD) instead of inferring read time by
+dividing bytes by step time:
+
+    t=1  bytes 4,242,739,760 over readMs delta 2,370  ->  1,790 MB/s
+    t=0  readMs 13,440 of a 19,729 ms step (the fill)
+    syncMs=684, gemmn=152, gemmTflop=0.0092
+
+So of a ~20-28 s step: reads 2.4 s, barriers 0.7 s, GEMM 0.02 s. Everything else -- roughly 19-25 s -- is GPU
+kernel execution of kernels that are neither the GEMM entry points nor the read path: the exl3 fused decode
+family (mvnodB_det/xhatB/yhatB) and the attention kernels.
+
+Effective rate for the token's ~32 GFLOP over that time: ~1.3-1.7 GFLOP/s. That is 3-4 ORDERS below what the
+same GPU does on any well-formed kernel. This is not a bandwidth, placement, precision, launch or barrier
+problem -- each of those is now measured and each is small. It is the kernels themselves.
+
+Where to look (source evidence for the inefficiency, not a guess): `native/kernels/exl3mv.vyb` decodes per
+element with per-bit loops (its `fp16_to_f64` alone runs a multi-step halving loop per value), has no mma
+anywhere (grep: 0 hits), and `mvnodB_det` produces scalar partials through `pb32`. A scalar trellis decode
+plus a scalar FMA per element, with no vectorisation and no tensor cores, is exactly the shape that lands at
+1-2 GFLOP/s.
+
+THREE FRAMINGS NOW RETIRED BY DIRECT MEASUREMENT (do not resurrect any of them without new numbers):
+  I/O / page cache        reads 1,790 MB/s, 2.4 s/step, warm reads measured at 25 GB/s on the box
+  launches / barriers     7,641 launches, syncMs 684 (3%)
+  arithmetic precision    32 GFLOP total through every GEMM entry, 0.0092 TFLOP of it f64
+  (and the 37 TFLOP figure of STEPS 63-65 was my own 2000x units error, retracted in STEP 66)
+
+THE WORK IS THE EXPERT AND ATTENTION KERNELS: vectorised, tiled, and fed into mma -- the same conclusion
+TensorFold's design points to, but now arrived at from measured time rather than analogy.
