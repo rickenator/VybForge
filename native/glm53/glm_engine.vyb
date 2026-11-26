@@ -798,7 +798,8 @@ k_stats()<String> -> {
            " dqread=" + K_DQRD.to_string() + " dqres=" + K_DQRS.to_string() +
            " f64tflop=" + ((F64FLOP / 1000000000000.0).to_string_precise()) +
            " bf16tflop=" + ((BF16FLOP / 1000000000000.0).to_string_precise()) +
-           " f64calls=" + F64CALLS.to_string() + " bf16calls=" + BF16CALLS.to_string()
+           " f64calls=" + F64CALLS.to_string() + " bf16calls=" + BF16CALLS.to_string() +
+           " mvn=" + KMB_N.to_string() + " mvnMs=" + KMB_MS.to_string()
 }
 
 share(all)
@@ -812,11 +813,29 @@ k_stats_reset()<Int> -> {
     BF16FLOP = 0.0
     F64CALLS = 0
     BF16CALLS = 0
+    KMB_N = 0
+    KMB_MS = 0
     return 0
 }
 
+// Per-kernel attribution. The step's ~19-25 s is kernel execution (STEP 67), and the two call paths that
+// own it are the expert fused matvec and the attention site. Timing ONE kernel -- mvnodB_det, the expert
+// matvec -- needs no table and no module Vec (a Vec read from here on every launch would deep-copy and leak,
+// the documented 83 GB failure). Its launches are ~7 ms each, so the millisecond clock resolves them.
+share(all) FMB_DET<Int> = 0
+share(all) KMB_N<Int> = 0
+share(all) KMB_MS<Int> = 0
+
 launch_kernel(faddr<Int>, grid<Int>, pb<Int>)<Int> -> {
     K_LNCH = K_LNCH + 1
+    if (FMB_DET != 0 && faddr == FMB_DET) {
+        mt0<Int> = time_mono_millis()
+        rc2<Int> = 0
+        freedom { rc2 = cuda_launch4i(from<loc<CVoid>>(faddr), grid, 1, 1, 256, 1, 1, pb, 0, 0, 0) as Int }
+        KMB_N = KMB_N + 1
+        KMB_MS = KMB_MS + (time_mono_millis() - mt0)
+        return rc2
+    }
     freedom {
         rc<Int> = cuda_launch4i(from<loc<CVoid>>(faddr), grid, 1, 1, 256, 1, 1, pb, 0, 0, 0) as Int
         return rc
@@ -3960,6 +3979,7 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
     # per expert -- which this loop did, 16 times per iteration -- cost ~1.2 s per layer and was
     # hiding inside the T_MOE "mm" timer. Load once per layer instead.
     fmbDet<Int> = load_fn("native/build/exl3mv.ptx", "mvnodB_det")
+    FMB_DET = fmbDet
     fmbRed<Int> = load_fn("native/build/exl3mv.ptx", "mvnodR")
     fxb<Int> = load_fn("native/build/exl3mv.ptx", "xhatB")
     fyb<Int> = load_fn("native/build/exl3mv.ptx", "yhatB")

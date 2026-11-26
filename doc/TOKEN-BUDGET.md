@@ -2206,3 +2206,28 @@ THREE FRAMINGS NOW RETIRED BY DIRECT MEASUREMENT (do not resurrect any of them w
 
 THE WORK IS THE EXPERT AND ATTENTION KERNELS: vectorised, tiled, and fed into mma -- the same conclusion
 TensorFold's design points to, but now arrived at from measured time rather than analogy.
+
+## STEP 68: the fused expert path was ON all along, and my own harness wiring could have disabled it (caught before it corrupted anything)
+
+A/B with the kernel timer watching, digest=1:
+
+    fd0  P6_FUSED_DEC=0   27,444 ms   syncs=1,160   gemmn=1,160   DIFF=106  <- NOT the reference behaviour
+    fd1  P6_FUSED_DEC=1   24,992 ms   syncs=7,208   gemmn=152     MATCH
+
+Two findings:
+
+1. The reference chain corresponds to the FUSED path. `P6_FUSED_DEC`'s module default is `1`
+   (`env_get("P6_FUSED_DEC") else "1"`, glm_engine:5005). Every earlier "matched" run was the fused path.
+   The non-fused deq path (arm 0) is both slower and numerically different: 106 lines.
+
+2. THE HARNESS TRAP, AGAIN, AND THIS TIME MINE: wiring the variable into tp_rank.sh/measure_reads.sh with
+   `${P6_FUSED_DEC:-0}` overrode the module default with 0 and silently disabled the fused expert path for
+   every run that used the updated scripts. That is the identical polarity mistake as the earlier `mmbf=1`
+   echo, and it is now proven by 106 chain diffs rather than suspected. Both scripts default it to 1 with a
+   comment saying why. THE RULE, now with a scar: a harness default must equal the MODULE default, and a
+   variable you wire must be checked by an A/B that is expected to DIFFER, not only by one expected to match.
+
+Also measured: `mvn=0 mvnMs=0` even with the fused path ON, so `mvnodB_det` is not reached through
+`launch_kernel` -- `mvn_det_run` launches by another route (28 `cuda_launch4i` calls in the engine bypass
+`launch_kernel`), so the expert matvec's time is still unattributed. The per-kernel hook must move into
+`mvn_det_run` (or into all 28 direct sites) before the 19-25 s can be split by kernel.
