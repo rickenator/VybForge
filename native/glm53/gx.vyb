@@ -318,6 +318,7 @@ gx_bytes(g<GxLoc>, i<Int>)<Int> -> {
 # offsets from the header and does not need a GxLoc round trip).
 share(all)
 gx_read_at(path<String>, off<Int>, n<Int>)<String> -> {
+    # same short-read rule as gx_read: verify the length and retry once before refusing
     r<String> = ""
     match (open_read(path)) {
         f -> {
@@ -326,6 +327,25 @@ gx_read_at(path<String>, off<Int>, n<Int>)<String> -> {
                 ? -> { r = "" }
             }
             close(f)
+            if (r.len() != n) {
+                GX_SHORT = GX_SHORT + 1
+                r = ""
+                match (open_read(path)) {
+                    f2 -> {
+                        match (read_at(f2, off, n)) {
+                            s2 -> { r = s2 }
+                            ? -> { r = "" }
+                        }
+                        close(f2)
+                    }
+                    ? -> { r = "" }
+                }
+                if (r.len() != n) {
+                    GX_FAIL = GX_FAIL + 1
+                    println("GXFAIL short read_at got=" + r.len().to_string() + " want=" + n.to_string() + " path=" + path)
+                    r = ""
+                }
+            }
         }
         ? -> { r = "" }
     }
@@ -342,6 +362,14 @@ gx_read_at(path<String>, off<Int>, n<Int>)<String> -> {
 share(all)
 GX_N<Int> = 0
 GX_B<Int> = 0
+# GX_SHORT: reads that came back short and had to be retried; GX_FAIL: reads that stayed short and were
+# refused. A short read used to be returned as if it were the tensor, which let a consumer dequantise `n`
+# elements out of a short buffer -- stale device memory, a wrong MoE output, no counter movement
+# (root cause of the ~1-in-6 chain divergence, STEP 62 addendum 4).
+share(all)
+GX_SHORT<Int> = 0
+share(all)
+GX_FAIL<Int> = 0
 GX_SMALL<Int> = 0
 GX_EXPERT<Int> = 0
 GX_BIG<Int> = 0
@@ -350,7 +378,8 @@ share(all)
 gx_stats()<String> -> {
     return "n=" + GX_N.to_string() + " bytes=" + GX_B.to_string() +
            " small=" + GX_SMALL.to_string() + " expert4MB=" + GX_EXPERT.to_string() +
-           " big16MB=" + GX_BIG.to_string()
+           " big16MB=" + GX_BIG.to_string() +
+           " short=" + GX_SHORT.to_string() + " fail=" + GX_FAIL.to_string()
 }
 
 share(all)
@@ -370,13 +399,40 @@ gx_read(g<GxLoc>, i<Int>)<String> -> {
     r<String> = ""
     if (i < 0 || i >= g.found.len()) { return r }
     if (g.found.get(i) != 1) { return r }
+    # A SHORT READ IS AN ERROR, NOT A SMALLER TENSOR. read_at can return fewer bytes than the header's
+    # nbytes (short read syscall / failed chunk), and every consumer dequantises exactly `n` elements out
+    # of this String: a short buffer makes the kernel read past the upload into whatever the allocator
+    # left there. That is a wrong answer with no counter movement -- the mechanism behind the ~1-in-6
+    # chain divergence on the first MoE layer of a step (STEP 62). Retry once with a fresh open, then
+    # refuse by returning "": every caller already treats "" as a failed read.
+    want<Int> = g.nbytes.get(i)
     match (open_read(g.paths.get(i))) {
         f -> {
-            match (read_at(f, g.off.get(i), g.nbytes.get(i))) {
+            match (read_at(f, g.off.get(i), want)) {
                 s -> { r = s }
                 ? -> { r = "" }
             }
             close(f)
+            if (r.len() != want) {
+                GX_SHORT = GX_SHORT + 1
+                r = ""
+                match (open_read(g.paths.get(i))) {
+                    f2 -> {
+                        match (read_at(f2, g.off.get(i), want)) {
+                            s2 -> { r = s2 }
+                            ? -> { r = "" }
+                        }
+                        close(f2)
+                    }
+                    ? -> { r = "" }
+                }
+                if (r.len() != want) {
+                    GX_FAIL = GX_FAIL + 1
+                    println("GXFAIL short read slot=" + i.to_string() + " got=" + r.len().to_string() +
+                            " want=" + want.to_string() + " path=" + g.paths.get(i))
+                    r = ""
+                }
+            }
             n<Int> = r.len()
             GX_N = GX_N + 1
             GX_B = GX_B + n

@@ -1937,3 +1937,40 @@ THE INSTRUMENT IS NOW IN PLACE: with P6_MOEDET=1, the next occurrence prints whe
 how much) BEFORE the s2 digest diverges -- so the next run to hit the 1-in-6 event localises the fault
 without another hunt. Both anomalies so far occurred in slow, memory-pressured windows (34.6 s and ~45 s per
 step against a 17.5 s reference), which is the condition to reproduce under.
+
+### STEP 62 addendum 4: ROOT CAUSE FOUND -- gx_read returned SHORT READS as if they were tensors
+
+The decisive observation came from a REPRODUCED divergence (pr1: P6_ECACHE_GB=48 + P6_BFCACHE_GB=32, 32 of
+286 lines differ from l19s1):
+
+    at n=19 t=1, MID s1 identical to the matching run, MID h2 identical to the matching run,
+    MOEDET max=0 (the twin re-computation agrees), yet the MoE OUTPUT differs.
+
+Identical inputs + a deterministic function + different output is only possible if the function reads
+something that is neither an activation input nor re-derived per call -- i.e. a WRONG CACHED WEIGHT, taken
+once and reused (which is also why the twin run agrees: it reads the same bad bytes).
+
+`native/glm53/gx.vyb:369 gx_read` did exactly that:
+
+    match (read_at(f, g.off.get(i), g.nbytes.get(i))) { s -> { r = s } ? -> { r = "" } }
+
+`read_at` can return FEWER bytes than the header's `nbytes` (short read syscall / failed chunk), and the
+result was returned as the tensor with no length check. Every consumer then dequantises exactly `n` elements
+out of that String, so a short buffer makes the kernel read past the upload into whatever the allocator left
+there: a small wrong result on one layer, no counter movement, no error -- and, because `res_get_host` caches
+the short String, a second computation inside the same run reproduces it exactly.
+
+That single defect explains every observation: rare (needs a short read), pressure-correlated (both
+divergences occurred in 34-48 s/step windows), no counter movement, layered on the FIRST MoE layer of a step,
+deterministic within a run, and invisible to digests until the wrong bytes reach the output.
+
+FIX (native/glm53/gx.vyb, both gx_read and gx_read_at, the same defect exists in both):
+check `r.len() == want`; on a short read, RETRY ONCE with a fresh open; if it is still short, count it, print
+`GXFAIL short read slot= got= want= path=` and return "" -- which every caller already treats as a failed
+read (DEQFAIL / bf16_map_dev miss / fallback), so the layer fails loudly instead of computing on garbage.
+Two counters, `GX_SHORT` and `GX_FAIL`, are printed in every `SEC GXREAD` line (`short= fail=`) so the next
+occurrence is visible in the log without any hunting.
+
+VERIFIED: compiles; 2 legs under the same pressure config MATCH the reference with short=0 fail=0, i.e. the
+check is neutral when reads are complete. (No short read occurred in those legs, which is expected at the
+observed rate -- the point is that one would now be counted, retried, and refused rather than silently used.)
