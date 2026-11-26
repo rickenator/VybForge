@@ -16,7 +16,22 @@ matching TensorFold on the same hardware. Budget at 235 GB/s sustained = 5.22 GB
     SINGLE node: 152.2 GB > 121 GB RAM -> streams NVMe -> 0.68 tok/s ceiling. EXCLUDED.
     PAIR: 76.1 + 14.0 = 90.1 GB of 121 GB -> fits -> 9.0 ms/rank floor = 111 tok/s ceiling.
 
-## The measured defect (three runs, /proc/PID/io, no engine instrumentation)
+## CORRECTED DIAGNOSIS (round 258, read attribution in gx_read -- this supersedes everything below)
+
+    steady state, per step:  4.223 GB/token   2,127 reads   507 expert-sized   1,474 small
+    = the ledger's 4.228 GB/token to within 0.1%
+    one-time startup fill:   ~207 GB / ~137k reads (NOT per token)
+
+The earlier "40.361 GB/token" and "114.590 GB/token" figures divided that one-time startup fill by
+two steps. They are RETRACTED. We do NOT over-read: steady state already reads what the maths needs.
+A step still takes 41 s, and 4.223 GB at NVMe speed is ~1.5 s, so **~39 of 41 seconds are
+dequantise, kernel launches, host loops and syncs -- compute, not I/O.**
+
+THE GOAL FOR THIS PHASE IS THEREFORE: kill ~39 s of in-step non-I/O work. The size split points at
+507 expert-sized deqs + 1,474 small reads per token. Do NOT spend more time on the file system, on
+read sizes, or on residency coverage -- those were measured and are fine.
+
+## HISTORICAL (superseded -- kept only so the retracted numbers are not re-derived)
 
     rchar        80.72 GB / 2 steps = 40.361 GB/token   REPRODUCIBLE, byte-identical every run
     syscr        77,047 reads = 38,524 reads/token
