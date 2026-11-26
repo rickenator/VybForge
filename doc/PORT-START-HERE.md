@@ -94,8 +94,12 @@ dequantised pointers per (layer, slot):
 - attempt 1 (`smc`, 2026-11-25 early): compiled, ran, digests identical -- but `.get()` always returned 0,
   so nothing was cached and deqs stayed 276.
 - attempt 2 (`dcq` over 3 sites): ran, deqs 276 -> 265 (-11), step slower; reverted.
-- attempt 3 (`dcq` over the 9 sites the static attribution proved per-step): compiled, then the engine
-  DIED in setup -- log ends at `SETUP S0cache hit / SETUP S1tab 0`, no `glm_serve listening`. Reverted.
+- attempt 3 (`dcq` over the 9 sites the static attribution proved per-step): compiled and ran to
+  completion -- CHAIN_OK, digests IDENTICAL, rc700=0 -- but deqs 276 -> 265 (-11 of an expected ~138) and
+  stageS 8,012 against 5,217 baseline. Reverted because it does not pay, NOT because it crashed: I first
+  reported "engine died in setup" from a `pgrep` taken after the process had already exited, which was
+  wrong. The -11 says `.get()` still returned 0 at most sites, so the main-scope Vec store is unreliable
+  rather than fatal.
 
 So: a main-local `Vec<Int>` sized by push is not a reliable device-pointer store in this program, even
 though the isolated probe (`/tmp/vlen.vyb`) shows `len=2160` and working set/get. The caches that DO work
