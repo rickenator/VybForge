@@ -711,3 +711,25 @@ Gate: chain bit-identical, SEC_DEQ SLOW lines disappear, stageS falls from ~3 s/
 This single item is ~1/3 of the step and it is not a kernel problem, not a read problem, not a cache
 problem: it is allocation. Every prior theory (index re-read, bus round trips, read shape, residency,
 graph capture, cache keys, deq kernel speed, per-call sync) is now measured and dead.
+
+## STEP 21: the ring attempt OOMed -- and the memory-NEUTRAL fix for allocO=901 ms
+
+Attempted: preallocate four 268 MB outputs (dq_ring_get) and hand them out round-robin, with free_dev
+guarded to never free them. It compiled, then died at runtime:
+
+    DEQFAIL alloc q rc=700  (x3)   ->   L0_FAIL weight deq   ->   CHAIN_FAIL attention layer 4
+
+rc=700 == CUDA_ERROR_ILLEGAL_ADDRESS/out-of-memory: four extra 268 MB slots = 1.07 GB on top of the
+11 GB bf16 cache, and this part does not have it. Reverted; glm_engine.vyb is back to the committed
+state and glm_serve compiles (verified).
+
+THE CORRECT FIX IS MEMORY-NEUTRAL -- reuse, do not add. The 268 MB buffers already exist: the decode
+path allocates one per deq and calls free_dev on it at the end of the layer. So:
+    1. keep a two-entry free list for large buffers (>= 64 MB);
+    2. free_dev on a large buffer returns it to the list instead of calling cuMemFree_v2;
+    3. deq_bf16's alloc path takes from the list when the size matches, else allocates.
+Zero extra device memory (the buffers already existed), no first-touch cost on reuse, and the second
+and later layers per token pay nothing. Gate exactly as before: chain bit-identical, `SEC_DEQ SLOW`
+count 8 -> 0, stageS ~3 s/step -> ~0, and NO rc=700 anywhere.
+
+That is the whole remaining item for one third of the step, and it is a free-list, not a pool.
