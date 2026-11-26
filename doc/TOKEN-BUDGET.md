@@ -1214,3 +1214,36 @@ shared expert the consumer the DSA layers already use -- resolve `w3` into `gs`,
 through `gs` slots 0/1/2 instead of `gt` slots 24-26, and call mm_bf16. That drops 93 deqs and ~6.2 GB/step
 of f64 writes at once. Then the router (key 47) and the two hc weights. DSA kv_b (16777216) has no twin and
 stays f64 at 369 MB/step of packed reads.
+
+## STEP 41: the shared-expert consumer swap is a MEASURED DEAD END -- 93 deqs removed, zero time moved
+
+Item 2 of the port (make the KDA layers consume the shared expert's resident bf16 copies with mm_bf16,
+the path the 11 DSA layers already ran) was implemented and gated, then REVERTED on its own numbers.
+
+What it changed: resolve `w3` into `gs` before the lookup and key the table by `lkey*48+40/41/42` through
+gs slots 0/1/2 instead of gt slots 24-26 (which KDA's 23-entry want-list does not have). A `VYBFORGE_
+SHBF16=0` arm kept the f64 path at that one site for an interleaved A/B.
+
+    4 legs, one binary, CHAIN_OK x4, rc=700 = 0 x4
+    arm on   deqs 183 (dqread=1   dqres=182)  reads/step 3403  launches 7641  shared 41.5 | 41.9 ms/layer
+    arm off  deqs 309 (dqread=127 dqres=182)  reads/step 3529  launches 7263  shared 42.0 | 41.9 ms/layer
+
+So the swap removes 126 read-path dequantises per step (93 of them the KDA shared expert) and 126 reads,
+and the shared-expert window does not move at all: 41.5 vs 42.0 ms/layer inside a 1.2% difference.
+Step totals do not separate (18.0/29.0 and 28.1/23.9 vs 20.0/20.9 and 24.0/36.0). The on-arm chain is
+deterministic (same md5 both reps) but stops being bit-identical to the pre-change baseline, which is the
+cost side of the trade: 2 GB of device memory and a numerical re-baseline for nothing.
+
+NUMERICS (VYBFORGE_BF16_CHECK=1 now also reports SHDELTA for this site, 84 lines = 42 layers x 2 steps):
+max-abs 1.30e-06 at the first MoE layer, 4e-08 to 1e-07 everywhere else -- the same class as the existing
+bf16 consumers, i.e. the path was correct; it simply does not pay.
+
+WHY, and what it re-points: 41 ms/layer for three [1,4096]x[2048,4096] matmuls is ~25 MFLOP at ~0.6
+GFLOP/s. The shared expert is not weight-bound and not arithmetic-bound -- it is per-call overhead, the
+same signature as `mix` (104 ms for ~1 MFLOP, STEP 11). Removing a dequantise from a window whose cost is
+launch/dtoh/free moves nothing. That is an argument for collapsing calls (STEP 4's item: one params block
+per launch, then CUDA graphs), not for more residency work.
+
+HARNESS NOTE (fixed here): measure_reads.sh builds its remote env EXPLICITLY and did not forward
+VYBFORGE_BF16_CHECK, so the first verification leg ran with the check off and printed zero SHDELTA lines
+while looking like a clean pass. It is forwarded now. This is the third instance of the same trap.
