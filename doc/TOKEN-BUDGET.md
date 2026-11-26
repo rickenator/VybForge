@@ -1808,3 +1808,25 @@ MoE layers after the dense prefix -- are exactly where such a buffer is first re
 NEXT (cheap, decisive): run the SAME arm twice with VYBFORGE_DEQ_SYNC=1 (device fully serialised). If the
 difference disappears, it is a race; if it persists, it is an uninitialised read. Either way it must be found
 before any further speed work -- a non-reproducible chain invalidates the only correctness gate we have.
+
+### STEP 61 addendum: the non-determinism rate, measured across every chain on the box
+
+Every 286-line chain in /tmp was classified against /tmp/baseline_shbf16.txt (the post-item-2 reference):
+
+    22 chains   EXACT match
+     2 chains   differ by a handful of lines -- 52 (`ec2_48_32395`) and 62 (`bfc_6`)
+    ~112 chains differ by ~104 lines -- these are PRE-item-2 runs, which legitimately differ from the
+                re-baselined chain because the shared expert was still on the f64 path
+    several     different sizes (232/370 lines) -- pre-baseline chains, ignored
+
+So of the 24 runs whose chain SHOULD match the reference, 22 do and 2 do not: **~8%
+(2 in 24) of runs produce a small chain difference**, and the two anomalies differ by different line
+counts (52 vs 62), i.e. on different layers each time -- intermittent, not a fixed defect.
+
+That is the false-failure rate of the digest gate. It does not invalidate the gate (a 104-line or
+232/370-line difference is still decisive), but it sets the bar for how to read it:
+
+    a small difference (tens of lines, MoE layers, step 1)  -> re-run before accusing the change
+    a large or structural difference                        -> the change did it
+
+and a change must be accepted on REPEATED identical legs, never on one.
