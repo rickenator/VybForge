@@ -882,3 +882,20 @@ THE LEVER IS NOW THE CACHE BUDGET, and it is a knob, not new code:
 and the arithmetic says the pair needs 90.1 GB of a ~100 GB pool -- feasible with ~10 GB of slack for
 workspace, which is exactly what these two knobs control. Next run: VRAM_GB=76 with P6_BFCACHE_GB=8,
 and the gate is CHAIN_OK on BOTH ranks, not the fill completing.
+
+## RETRACTION of STEP 27's conclusion: T_MOE/mmG are PREFILL counters, not decode
+
+`acc_mmG` is declared at glm_engine:3686 and printed at 4445 -- both inside `tail_site`, which is the
+PREFILL path. So the lines I read as "the decode still burns 350-474 ms/layer in deq with mmG=0" were
+PREFILL lines, and `P6_FUSED_GATE=0` (tp_rank.sh's default) is exactly why the fused path took zero
+time there. STEP 27's "residency does not fix the deq because the fused matvec is never selected in
+decode" is WITHDRAWN as unmeasured -- I have not yet looked at a decode-phase expert timing at all.
+
+What survives from that run is only the memory fact, which the failure itself proved:
+    full slab 71 GB + bf16 cache 11 GB + workspace ~18 GB = ~100 GB -> rc=700 on an 8 KB alloc
+    => usable device pool ~100 GB, and the pair's 90.1 GB + workspace does not fit at those budgets.
+
+ACTIONABLE, and it is a knob rather than a bug: prefill with P6_FUSED_GATE=1 (and P6_FUSED_ONLY=1,
+the engine default) exercises the fused path that currently reads zero. Whether decode's expert timing
+has the same shape is still UNMEASURED and must be read from SEC moekern (decode) rather than T_MOE
+(prefill) -- that distinction is the whole correction.
