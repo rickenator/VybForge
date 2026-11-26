@@ -297,3 +297,23 @@ driver calls per token -- that is the entire difference.
     30% of the calls are gone but the remaining 31,248 still dominate, and single-run variance is 5x.
     NEXT: the same collapse in mm_host, mm_bf16_d, mm_host32 and the deq helpers brings
     paramWrites 31,248 -> ~7,362, i.e. 45,618 total calls -> ~14,700 (3x). Then graph capture.
+
+## STEP 6 (item 1, the hot one): fused_proj collapsed -- TOTAL CALLS HALVED, chain bit-identical
+
+    fused_proj: 16 param writes -> 4 bulk uploads (flt / fcast32 / xhatB / yhatB stages)
+
+    GATE: CHAIN_IDENTICAL vs the pre-change baseline
+          paramWrites 31,248 -> 15,120   (-16,128 = 1,344 fused_proj calls/step x 12 saved)
+          launches     7,362 unchanged
+          TOTAL driver calls 45,618 -> 22,482
+          steps        19.07 / 28.94 s
+
+Halved the driver calls with a bit-identical chain. Step time is not yet clearly down (19.1 / 28.9 s
+against 22.9 / 22.0) because the remaining 15,120 param writes plus 7,362 launches still dominate and
+single-run variance is 5x -- but the call count is the honest proxy and it is now measurable passing
+through every step (SEC KSTAT).
+
+REMAINING param writes (15,120), by site count: mvn_run 10, mvn_det_run 15 -- both inside the fused
+matvec, called per projection -- then mm_bf16_d 16 / mm_host32 16 / rmsnorm_p 5 (only under
+P6_DEVRMS). Collapsing mvn_run + mvn_det_run takes the total to ~7,362, at which point every remaining
+call is one launch and graph capture is the only lever left.
