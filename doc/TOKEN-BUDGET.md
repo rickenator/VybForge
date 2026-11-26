@@ -1380,3 +1380,20 @@ graphs make a 4-10 ms/layer effect visible above the machine's 2.5x variance).
 HARNESS: `mmbf=` in TP_RANK_ENV now reports 0, matching the engine default. Note the polarity trap this
 created: a module default of 0 plus an env default of 1 echoed `mmbf=1` while the engine ran 0 -- the
 echo must be built from the SAME default as the module, which is why both are 0 now and only "1" enables.
+
+## STEP 46: DSA kv_b is 20 ms/layer, not 1.5 s -- "largest f64 matrix" is the wrong heuristic
+
+kv_b_proj is 16,777,216 params and its f64 matrix is 134 MB per DSA layer per token; 11 layers = ~1.5 GB of
+materialisation per step, which looked like the biggest remaining consumer-swap target. Stamped the whole
+block (dtoh / host transpose / alloc+htod), 22 rows = 2 steps x 11 DSA layers, timing mode:
+
+    SEC p2kvb  dtoh=7-10 ms   transpose=11-12 ms   alloc+htod=0-1 ms   tot=19-21 ms   (per layer)
+
+so the site costs ~0.22 s/step, not 1.5 s. The bytes are large but the transfers run at ~13 GB/s, and the
+host transpose (kx 8.4M element loop x2) is 11 ms. Converting this to bf16 would need either a host cache
+of ukm/uvm (2 x 134 MB x 11 layers = 2.9 GB of RAM) or a device-side rewrite of the absorbed-key/value
+build, for ~1.4% of the step. CLOSED -- do not spend a session here.
+
+The general lesson, which now has three instances (STEP 40 reads, STEP 41/44 shared expert, this): for
+single-row decode the per-site cost is dominated by CALLS and WAITS, not by bytes. Ranking sites by "f64
+bytes materialised" ranks them wrong. Rank by a per-call stamp.
