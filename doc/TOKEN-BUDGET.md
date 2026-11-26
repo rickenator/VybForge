@@ -1647,3 +1647,22 @@ So the two real targets are unchanged but now sized correctly: the expert loop (
 of reads) and the KDA attention prelude.
 
 MEASUREMENT RULE FROM HERE: NSTEPS=3 and report the LAST step (plus the fill cost separately once).
+
+## STEP 56: the "NSTEPS=3 / warm request" rule is IMPOSSIBLE -- report t=1 and state the fill
+
+Correcting STEP 55's rule before anyone builds on it. Two hard constraints:
+
+1. `tid = ids.get(20 + t)` and the harness sends 22 ids, so exactly TWO decode steps exist. NSTEPS=3
+   indexes off the end of the vector -- not a knob, a bound.
+2. A warm-up request cannot be issued: THE ENGINE SERVES ONE REQUEST PER PROCESS AND EXITS. Measured
+   directly -- a throwaway nsteps=1 request completed (CHAIN_OK, its own SEC STEP t=0) and the second
+   (measured) curl then failed with rc=56 because the process was gone. The harness's single-curl design
+   is not an oversight.
+
+So the fill is structural in every run: step 0 pays it (SEC stageS sum 7,046 ms over the 34 KDA layers;
+deqs 1301 in a cold step vs 183 warm). The reporting rule that actually works:
+
+    NSTEPS=2 (fixed). Report t=1 as the steady state. State the step-0 fill once, separately.
+    Never quote the mean of t=0 and t=1 as "the step" -- it is ~3.5 s too slow by construction.
+
+The attempt was reverted; measure_reads.sh is unchanged and the tree is clean.
