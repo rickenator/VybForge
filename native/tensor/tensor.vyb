@@ -21,7 +21,7 @@
 // Assumes the FFI/cuda_binding pointer intrinsics (loc/from/addr/CVoid) are
 // resolvable: run with `--module-path <repo>/native/tensor:<repo>/<Vyb>/bindings/cuda`.
 
-import cuda_binding::{cuInit, cuDeviceGetCount, cuDeviceGet,
+import cuda_binding::{cuInit, cuDeviceGetCount, cuDeviceGet, cuMemHostRegister_v2, cuMemHostUnregister, cuMemcpyHtoDAsync_v2,
                       cuDevicePrimaryCtxRetain, cuCtxSetCurrent, cuModuleLoadData,
                       cuModuleGetFunction, cuLaunchKernel, cuMemAlloc_v2,
                       cuMemcpyHtoD_v2, cuMemcpyDtoH_v2, cuMemFree_v2, cuCtxSynchronize}
@@ -142,6 +142,73 @@ share(all) bulk_htod(base<Int>, v<their<Vec<Float> const>>)<Int> -> {
         return cuMemcpyHtoD_v2(base, from<loc<CVoid>>(dp), n * 8) as Int
     }
     return 1
+}
+
+// ---- pinned/async upload for PACKED BYTES (Strings), knob-gated and fallback-safe ----------------
+// Why: a synchronous cuMemcpyHtoD_v2 out of a freshly malloc'd pageable String costs ~3.7 ms per 4.2 MB
+// call (measured: 24/layer = ~90 ms/layer, ~4 s/token) because the driver stages pageable transfers
+// through a bounce buffer. This registers the String's own buffer in place (no extra copy), issues the
+// copy asynchronously, waits, then unregisters. If ANY step fails it falls back to the plain synchronous
+// copy, so it can never change behaviour, only speed. Default OFF: HTPIN=1 enables it.
+share(all) HTPIN<Int> = 0
+share(all) HPIN_N<Int> = 0
+share(all) HPIN_OK<Int> = 0
+share(all) HPIN_FAIL<Int> = 0
+share(all) HPIN_MS<Int> = 0
+
+share(all) bulk_htod_str(base<Int>, s<their<String> const>)<Int> -> {
+    n<Int> = s.len()
+    if (n == 0) { return 0 }
+    if (HTPIN != 1) {
+        freedom {
+            hdr<loc<Int>> = from<loc<Int>>(addr(s))
+            dp<Int> = at(hdr)
+            if (dp == 0) { return 2 }
+            return cuMemcpyHtoD_v2(base, from<loc<CVoid>>(dp), n) as Int
+        }
+    }
+    HPIN_N = HPIN_N + 1
+    ht0<Int> = time_mono_millis()
+    var<Int> hr = 1
+    freedom {
+        hdr<loc<Int>> = from<loc<Int>>(addr(s))
+        dp<Int> = at(hdr)
+        if (dp == 0) { hr = 2 } else {
+            rg<Int> = cuMemHostRegister_v2(from<loc<CVoid>>(dp), n, 3) as Int
+            if (rg == 0) {
+                cp<Int> = cuMemcpyHtoDAsync_v2(base, from<loc<CVoid>>(dp), n, from<loc<CVoid>>(0)) as Int
+                if (cp == 0) {
+                    cc<Int> = cuCtxSynchronize() as Int
+                    dummyU<Int> = cuMemHostUnregister(from<loc<CVoid>>(dp)) as Int
+                    if (cc == 0) { hr = 0 }
+                } else {
+                    dummyU2<Int> = cuMemHostUnregister(from<loc<CVoid>>(dp)) as Int
+                }
+            }
+        }
+    }
+    HPIN_MS = HPIN_MS + (time_mono_millis() - ht0)
+    if (hr == 0) {
+        HPIN_OK = HPIN_OK + 1
+        return 0
+    }
+    HPIN_FAIL = HPIN_FAIL + 1
+    freedom {
+        hdr2<loc<Int>> = from<loc<Int>>(addr(s))
+        dp2<Int> = at(hdr2)
+        if (dp2 == 0) { return 3 }
+        return cuMemcpyHtoD_v2(base, from<loc<CVoid>>(dp2), n) as Int
+    }
+    return 1
+}
+
+share(all) hpin_report()<String> -> {
+    r<String> = "hpin=" + HPIN_N.to_string() + " ok=" + HPIN_OK.to_string() + " fail=" + HPIN_FAIL.to_string() + " hpinMs=" + HPIN_MS.to_string()
+    HPIN_N = 0
+    HPIN_OK = 0
+    HPIN_FAIL = 0
+    HPIN_MS = 0
+    return r
 }
 
 // debug probe flag for bulk_dtoh (off by default; on via tensor_probe_on()).

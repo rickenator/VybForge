@@ -24,7 +24,7 @@ import io::{open_read, read_all, read_at, open_write, open_append, write_str, cl
 import env::{env_get}
 import safetensors
 import gx
-import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod, bulk_dtoh, sync, gemm, sync_report, sync_reset, gemm_report}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod, bulk_dtoh, sync, gemm, sync_report, sync_reset, gemm_report, hpin_report, HTPIN}
 
 # TP=2 rendezvous + collective (round 226). ncclFloat64 = 8 (4 is ncclInt64 and sums bit patterns).
 extern "C" {
@@ -173,6 +173,10 @@ main()<Int> -> {
     moeDet<Int> = 0
     mdv<String> = env_get("P6_MOEDET") else ""
     if (mdv == "1") { moeDet = 1 }
+    # P6_HTPIN=1: pin the trellis String and DMAs out of it instead of letting the driver stage 4.2 MB
+    # through a bounce buffer (~3.7 ms/call measured, ~90 ms/layer). Off = the plain synchronous copy.
+    htpv<String> = env_get("P6_HTPIN") else ""
+    if (htpv == "1") { HTPIN = 1 }
     # P6_DEVRMS=1: run the device-resident norm->GEMM chain at the DSA latent-projection site, BOTH
     # paths in the same run (the host path stays authoritative), and print the two digests side by side.
     # Default 0. This is the Stage B swap done the way this repo requires: ref/A/B in one run before
@@ -2927,7 +2931,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         stMon<Int> = time_mono_millis() - stTm
                         println("SEC STEP t=" + t.to_string() + " ms=" + stNow.to_string() +
                                 " msMono=" + stMon.to_string() +                                " clockSkew=" + (stNow - stMon).to_string() +
-                                " " + sync_report() + " " + gemm_report())
+                                " " + sync_report() + " " + gemm_report() + " " + hpin_report())
                         sync_reset()
                         if (hchMax > 0) {
                             println("RES_HOST_STATS used_mb=" + (hst.get(1) / 1048576).to_string() + " budget_mb=" + (hchMax / 1048576).to_string())

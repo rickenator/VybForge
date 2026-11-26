@@ -2324,3 +2324,32 @@ THREE WAYS TO KILL IT, cheapest first:
 This is now the largest single identified lever: `experts` 6.6 s + DSA attention 3.0 s + KDA attention 1.9 s
 + router 0.7 s + shared 0.16 s = 12.4 s of the ~16.5 s step, and the biggest slice of it is transfer setup,
 not compute, not bandwidth, not the kernels.
+
+## STEP 72: pinned/async upload path -- binding landed (approved), consumer side CRASHES at HTPIN=1, reverted to the sync copy
+
+Rick approved editing the Vyb CUDA binding for this, so:
+
+  Vyb repo, commit ad1051f8 (+ uncommitted-in-this-note additions): cuda_binding gained
+  `cuMemHostAlloc`, `cuMemFreeHost`, `cuMemcpyHtoDAsync_v2`, `cuMemcpyDtoHAsync_v2`, `cuMemHostRegister_v2`,
+  `cuMemHostUnregister`. Declarations only; inert until used.
+
+  VybForge: `bulk_htod_str(base, s)` in native/tensor/tensor.vyb -- registers the String's own buffer in place,
+  issues the copy asynchronously, syncs, unregisters, and FALLS BACK to the plain synchronous copy on any
+  non-zero return. Knob `P6_HTPIN` (default 0), wired through tp_rank.sh + measure_reads.sh and echoed as
+  `htpin=` in TP_RANK_ENV; counters `hpin= ok= fail= hpinMs=` printed in the SEC STEP line.
+
+MEASURED:
+
+    htpin=0   t1=19,906 ms   experts=182      (unchanged behaviour, as expected -- the knob is off)
+    htpin=1   engine dies at startup, NO Vyb error (segfault class); log has only TP_RANK_ENV
+
+So the pin-and-async path crashes before the first step and the call site has been REVERTED to
+`cuMemcpyHtoD_v2`; the helper and the binding calls remain in the tree, inert and knob-gated.
+
+NEXT (for whoever picks this up): the crash is in the first `cuMemHostRegister_v2` on a Vyb String buffer.
+Prime suspects, in order: (a) the pointer taken as `at(addr(s))` for a BORROWED String is not the element
+buffer the way it is for a borrowed Vec<Float> -- verify with a standalone two-line probe that registers a
+freshly read String and prints the rc, before touching the engine; (b) the driver refusing a non-page-aligned
+or non-round length (4.2 MB is fine, but `n` is the String length, not the allocation size); (c) registering
+memory the Vyb allocator owns and then hitting a GC/allocator assumption. A standalone probe that prints rc
+and isolates (a) from (b) is the correct first move -- do not debug it inside the engine.
