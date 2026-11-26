@@ -1102,3 +1102,23 @@ PORT ORDER, from the counts:
     2. the router (1,179,648) -- 127 calls; same treatment.
     3. dense MLP 8192x4096 (102) and the 2048x4096 expert pair (312 combined).
     4. the 4096-vector norms (267) -- negligible bytes, fixed per-call overhead only.
+
+## STEP 36: the deq sync switch exists, but the A/B was INVALID (stale harness on the node)
+
+Implemented, compiled, default OFF (DQ_NS = 1 = historical behaviour, so nothing changes unless asked):
+
+    glm_engine: DQ_NS switch; both sync points (deq_bf16:375, deq_bf16_res:453) become
+                `if (DQ_NS == 1) { cuCtxSynchronize() }`; deq_set_nosync() clears it
+    glm_serve:  VYBFORGE_DEQ_NOSYNC=1 -> deq_set_nosync() at startup
+    tp_rank.sh: forwards VYBFORGE_DEQ_NOSYNC (default 0) and prints deqns= in TP_RANK_ENV
+
+THE A/B IS INVALID. The run with VYBFORGE_DEQ_NOSYNC=1 produced CHAIN_OK and DIGESTS_IDENTICAL, but the
+node's TP_RANK_ENV line reads `... bfchk=0 devrms=0` with NO `deqns=` field at all -- righty executed a
+STALE tp_rank.sh, so the flag never reached the engine and both arms ran with the sync ON. Its numbers
+(20,018 / 23,901 ms, stageS 8,823) therefore describe the CONTROL, not the change.
+
+Lesson, third time in this session: the harness that RUNS is the one on the node. Before any A/B, check
+that the field you added appears in TP_RANK_ENV -- the log is the authority, not the repo.
+
+The change is safe to keep (default off, digests identical either way) and the next step is: rsync
+scripts/ to righty, confirm `deqns=1` appears, then run the interleaved A/B.

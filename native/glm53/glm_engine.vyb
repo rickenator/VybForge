@@ -372,7 +372,7 @@ deq_bf16(faddr<Int>, raw<String>, n<Int>, z<Int>)<Int> -> {
             println("DEQFAIL launch rc=" + lrc.to_string() + " blocks=" + blocks.to_string() + " len=" + raw.len().to_string())
             return 0
         }
-        cuCtxSynchronize()
+        if (DQ_NS == 1) { cuCtxSynchronize() }
         dqD<Int> = now_ms() - dq0 - dqA - dqB - dqC
         cuMemFree_v2(q)
         dqE<Int> = now_ms() - dq0 - dqA - dqB - dqC - dqD
@@ -450,7 +450,7 @@ deq_bf16_res(faddr<Int>, qdev<Int>, n<Int>, z<Int>)<Int> -> {
         blocks<Int> = (n + 255) / 256
         lrc<Int> = cuda_launch4i(from<loc<CVoid>>(faddr), blocks, 1, 1, 256, 1, 1, qdev, o, n, z) as Int
         if (lrc != 0) { println("RESFAIL launch rc=" + lrc.to_string()); return 0 }
-        cuCtxSynchronize()
+        if (DQ_NS == 1) { cuCtxSynchronize() }
         out = o
     }
     return out
@@ -469,6 +469,18 @@ deq_bf16_res(faddr<Int>, qdev<Int>, n<Int>, z<Int>)<Int> -> {
 // integers: st[0] = maxBytes (0 disables), st[1] = usedBytes. Keeping the counters out of the String vector
 // avoids parsing integers back out of strings on every call.
 // A tensor that does not fit the budget falls back to gx_read, so the cache can never silently overrun.
+# DQ_NS -- 1 keeps the per-dequantise cuCtxSynchronize (historical), 0 drops it.
+# Every deq launches on the default stream and its output is consumed by later launches on that same
+# stream, so the sync is not needed for ordering; it is needed only before a HOST read, and bulk_dtoh
+# already synchronises for that. 276 deqs a step means 276 full device syncs at 1.
+share(all)
+DQ_NS<Int> = 1
+share(all)
+deq_set_nosync()<Int> -> {
+    DQ_NS = 0
+    return 0
+}
+
 share(all)
 res_get_host(ch<their<Vec<String>>>, st<their<Vec<Int>>>, key<Int>, lg<GxLoc>, slot<Int>)<String> -> {
     if (ch.len() < 1 || st.len() < 2 || key < 0 || key >= ch.len()) { return gx_read(lg, slot) }
