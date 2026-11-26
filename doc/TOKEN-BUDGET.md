@@ -1,0 +1,76 @@
+# TOKEN BUDGET — what 45 tok/s costs in bytes (GLM-5.3-Flash, GB10 pair)
+
+Every number here is computed from the checkpoint's own `config.json` and
+`quantization_config.json` on righty, not from memory. This file decides whether the bar is
+reachable, and by which route, before any code changes.
+
+## The checkpoint as shipped
+
+    hidden_size 4096        moe_intermediate_size 2048      num_hidden_layers 45
+    n_routed_experts 288    num_experts_per_tok 8            n_shared_experts 1
+    intermediate_size 12288 (layers 0-2 are dense FFN)       first_k_dense_replace 3
+    layer_types: 34 linear_attention (KDA) + 11 deepseek_sparse_attention (DSA)
+    q_lora_rank 1536        kv_lora_rank 512                 hc_mult 4
+    quantisation: EXL3 4.0 bits, ROUTED EXPERTS ONLY; everything else bf16 unchanged
+
+## Bytes per token
+
+    per expert, per layer   3 x 4096 x 2048 = 25.17 M params  -> 12.58 MB at 4 bpw
+    top-8 per layer         8 x 12.58 MB                       = 100.66 MB
+    42 MoE layers           ->                                 = 4.228 GB / token
+    whole expert set        288 x 12.58 MB x 42 layers         = 152.2 GB
+
+Non-expert weights are the SAME bytes for every token, so they are residency, not traffic:
+
+    attention (bf16 cache, measured)   10.98 GB
+    shared expert (1 per layer, bf16)   2.11 GB
+    dense FFN layers 0-2                0.91 GB
+    total non-expert                   14.00 GB
+
+## The budgets that follow
+
+    bar 45 tok/s = 22.2 ms/token  ->  5.22 GB/token at 235 GB/s sustained
+    expert bytes alone             =  4.23 GB  =  81% of that budget
+    => non-expert must be 100% resident; there is 0.97 GB of slack for everything else.
+
+    SINGLE node (all 8 experts)    4.23 GB/token -> floor 18.0 ms -> ceiling 55.6 tok/s
+    PAIR (TP=2, 4 experts/rank)    2.11 GB/rank  -> floor  9.0 ms -> ceiling 111.2 tok/s
+
+## The decisive finding: single-node cannot win, and the pair wins by residency
+
+The expert set is 152.2 GB. One Spark has 121 GB of RAM. **A single node cannot hold the model,
+so its expert reads must stream from NVMe** (2.9 GB/s measured): 4.23 GB / 2.9 GB/s = 1.46 s
+per token = 0.68 tok/s ceiling, before any inefficiency. Single-node is out for this bar, by
+arithmetic, not by tuning.
+
+The pair splits the experts: **76.1 GB per rank + 14.0 GB non-expert = 90.1 GB of 121 GB.**
+It fits, with ~31 GB spare. That is the configuration in which every expert a rank needs is in
+its own DRAM, and the floor becomes 9.0 ms/rank = 111 tok/s — 2.5x the bar.
+
+So the bar needs exactly three things, in this order:
+    1. the per-rank expert half RESIDENT (90.1 GB of 121 GB)  -- necessary
+    2. expert reads issued as bulk contiguous slab reads, top-k only  -- the floor above assumes it
+    3. everything else resident and no host loops in the row path -- the remaining 0.97 GB budget
+
+## Why our 21-24 s is 1000x off its floor
+
+Our step reads 4.23 GB but takes 8.8 s of read time (SEC stageS, 45 layers, righty): effective
+~480 MB/s, against 2.9 GB/s NVMe and 235 GB/s DRAM. The reads are per-tensor open+seek+read of
+~4 MB at 0.93 ms of latency each, and on a node where the expert set does not fit they hit
+NVMe every token. 0.93 ms of latency for a 4 MB read is the signature: the device is idle
+waiting for syscalls, not moving bytes.
+
+## What this retires
+
+- "Wrap it in a batch and the bar falls": batching divides the 4.23 GB by B, so at B=32 the
+  pair floor would be ~0.3 ms/token. That is true and it is why the project's own 88 tok/s
+  record exists -- but it is a MULTIPLIER on residency, not a substitute. Batching a
+  disk-bound path just amortises the disk.
+- Any single-node plan for 45 tok/s. 152.2 GB of experts does not fit in 121 GB.
+- Any kernel-level optimisation while the experts stream: 1000x of the gap is access, not maths.
+
+## Next action this file dictates
+
+Measure the per-rank device/host memory actually consumed at full coverage and find the gap
+between 90.1 GB (needed) and what the engine currently allocates, then make the owned expert
+half resident. Everything else in the plan is downstream of that one number.
