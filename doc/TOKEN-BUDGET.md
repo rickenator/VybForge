@@ -1617,3 +1617,33 @@ and both are now measurable per layer without artefacts.
 WHAT TO DISTRUST FROM EARLIER STEPS: every per-layer number taken with the old clock (the stageS spikes,
 T_MOE deq=350-474, STEP 17b's bimodality, the 915 ms family). Step totals and any aggregate that spans a
 step are unaffected (they agreed within 2%).
+
+## STEP 55: first correct cost map, and a measurement bias in EVERY 2-step number in this file
+
+Monotonic clock, 45 layers / 2 steps, digest=0. Per-layer means (rows = layers x steps):
+
+    KDA layer   attn 208 = mix 128.5 (mixRms 127.7, qkv 3.0, tail 8.9) + rec 16.2 + out 1.3
+                ffn  207 = router 18.1 + experts 174.2 + shared 10.7
+                experts   = read 95.3 + res 29.4 + proj 31.9 + experts 8.0  (loop 168.5)
+                prelude   = SEC p2kda ph=pre 127.5, of which SEC stageS 114.3
+
+TWO THINGS FELL OUT OF THAT, both about measurement rather than code:
+
+1. `SEC stageS` (the flat host cache fill for ln/ln2/conv/onorm) is a ONE-TIME cost, and it is split
+   exactly by step: step 0 sum 7,046 ms over 34 KDA layers (mean 207), step 1 sum 726 ms (mean 21).
+   **Every A/B in this file used NSTEPS=2, so every reported step time carries ~3.5 s of amortised
+   first-touch fill.** The steady-state token is the LAST step, not the mean of two.
+2. With stageS excluded, `mixRms` is ~21 ms of fill + a few ms of lookups, and `rms_rows` over 16384 is
+   ~0 -- the "127 ms/LAYER mystery" in STEP 11/12 was dominated by the one-time fill all along, which is
+   why gating it and re-measuring never moved anything.
+
+STEADY-STATE COST (step 1 of this run, which was a slow leg: 23.1 s; the best steady legs measured this
+session are 13.0-15.0 s):
+    expert loop 168.5 ms/layer x 42 = 7.1 s   (of which reads 95.3 -> 4.0 s)
+    KDA attn    ~158 ms/layer x 34   = 5.4 s
+    router 18.1, shared 10.7 per MoE layer   = 1.2 s
+    stageS steady 726 ms, slices 11.1/layer
+So the two real targets are unchanged but now sized correctly: the expert loop (mostly its 95 ms/layer
+of reads) and the KDA attention prelude.
+
+MEASUREMENT RULE FROM HERE: NSTEPS=3 and report the LAST step (plus the fill cost separately once).
