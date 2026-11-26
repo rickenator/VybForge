@@ -74,3 +74,23 @@ waiting for syscalls, not moving bytes.
 Measure the per-rank device/host memory actually consumed at full coverage and find the gap
 between 90.1 GB (needed) and what the engine currently allocates, then make the owned expert
 half resident. Everything else in the plan is downstream of that one number.
+
+## MEASURED (righty): the page cache is eating the residency budget
+
+    before eviction:  Mem 121 total / 4 used / 63 free   Cached 57,290,072 kB (57.3 GB)
+    after  eviction:  Mem 121 total / 4 used / 117 free  Cached    922,448 kB (0.9 GB)
+
+110 checkpoint files / 175.7 GB evicted with posix_fadvise(POSIX_FADV_DONTNEED) -- no root needed.
+No CUDA process was running: the 57 GB was pure page cache holding model bytes that the engine
+ALSO wants to keep resident. That is double residency of identical data on a unified-memory part,
+and it is why the slab could never hold the owned expert half: 121 - 4 - 57 = 58 GB available
+against 90.1 GB needed. This matches round 211's independent finding (116 GiB with the pool empty,
+~88 GiB with the checkpoint warm in page cache).
+
+CONCLUSION: the resident-slab plan is not memory-infeasible -- it is cache-conflicted. The engine's
+model reads must stop populating the page cache (O_DIRECT, or POSIX_FADV_DONTNEED after each read)
+so those bytes exist once, in the slab, at DRAM speed, instead of twice, with the copy nobody reads
+pinned in the cache while the slab streams from NVMe.
+
+(nvidia-smi and free agree; cuMemGetInfo on this part reported 58 then 4 GB free across two runs
+while host free went 63 -> 117, so it is not a reliable indicator here. Use host free + Cached.)
