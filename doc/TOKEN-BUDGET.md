@@ -1309,3 +1309,43 @@ every historical "5x variance" observation was taken with digests on. So:
 
 HARNESS: measure_reads.sh and tp_rank.sh now forward VYBFORGE_DIGEST and echo `digest=` in TP_RANK_ENV.
 Fourth instance of the same trap (the variable must be in BOTH explicit env lists or it is silently dropped).
+
+## STEP 44: item 2 LANDED -- the shared expert's bf16 consumer is 31.2 -> 9.2 ms/layer (STEP 41 re-tested)
+
+STEP 41 measured this swap as a null result and reverted it. THAT MEASUREMENT WAS WRONG: it ran in gate
+mode (digests on), where the within-arm spread is 2.5x (STEP 43), and it measured one aggregate window that
+a 25 ms/layer noise term dominates. Re-tested the correct way -- digests OFF, per-call stamps in BOTH arms,
+three interleaved pairs, one binary, arm confirmed from `shbf=` and `digest=` in TP_RANK_ENV:
+
+    shared expert, ms/layer (mean of 84 rows)   arm on  SHBF=1     arm off  SHBF=0
+      lookup (gt/gx_resolve + bf16_map_dev)      7.5 - 9.4 (step-0 fills, ~0 on hits)
+      dequantise + gate matmul                   0.3 - 0.4          27.0 - 29.5
+      gate / up / swiglu+down                    0.3 / 0.3 / 0.4    1.3 / 1.2 - 1.5 / 0.8
+      TOTAL                                      8.5 - 10.5         29.9 - 32.3
+      warm step t=1 (3 reps)                     19.0 / 14.0 / 13.0  18.0 / 17.0 / 20.1
+                                                 mean 15.34 s        mean 18.37 s
+
+    counters: deqs 183 vs 309, dqread 1 vs 127, launches 7641 vs 7263, reads 4.34 vs 6.46 GB/step
+    rc=700 = 0 all six legs; chain md5 identical across the three on-arm reps (f348c844...)
+
+WHAT IS CLAIMED: the shared-expert window falls 31.2 -> 9.2 ms/layer in 3/3 interleaved pairs with tight
+within-arm spreads (8.5-10.5 vs 29.9-32.3), i.e. -22 ms/layer x 42 layers = -0.92 s/step of f64
+materialisation removed. The gate call that cost 12 ms was waiting on three 67 MB f64 deq kernels
+(STEP 42); with bf16 consumers there is nothing to wait for and it costs 0.3 ms.
+WHAT IS NOT CLAIMED: the step-time difference (18.37 -> 15.34 s, -16%) is larger than the 0.92 s the window
+explains and the on-arm spread is 46%, so step time is DIRECTIONAL (3/3 consistent means) while the per-call
+counter is the solid result. Effective rate 4.34 GB / 15.34 s = 283 MB/s, still 3 orders below 208-220 GB/s.
+
+NUMERICS: bf16 weights, f32 accumulate -- visible by construction. Measured on this exact code path
+(VYBFORGE_BF16_CHECK=1, SHDELTA per layer, 84 lines): max-abs 1.30e-06 at the first MoE layer, 4e-08 to
+1e-07 elsewhere; identical chain md5 to that instrumented build, so the evidence applies to what landed.
+
+RE-BASELINE: this is the first change that is NOT digest-identical to /tmp/baseline_pre_pblock.txt. The new
+reference is /tmp/baseline_shbf16.txt (286 lines), deterministic across two gate legs (md5 9c48a63c...).
+Identity-gated work still compares against the pre-change baseline; this site is now on the bf16 side.
+
+CHANGES: `moe_tail_step` resolves the shared expert's own GxLoc and looks keys lkey*48+40/41/42 up through
+gs slots 0/1/2 (the KDA want-list has no slots 24-26, which is why this site NEVER hit before); the f64
+fallback is the plain read path again (the packed residency it used would compete for the same 2.1 GB);
+`SHBF` / `VYBFORGE_SHBF16=0` is the A/B arm, forwarded through tp_rank.sh and measure_reads.sh.
+Device cost: BF16_USED 11 -> 13 GB of 16 GB (the shared expert's 2.1 GB replaces the f64 residency's 2.1 GB).

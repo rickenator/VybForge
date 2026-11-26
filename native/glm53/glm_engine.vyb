@@ -739,6 +739,17 @@ deq_set_nores()<Int> -> {
     DQRES = 0
     return 0
 }
+# SHBF = 1 (default): the shared expert's resident bf16 copies are consumed by mm_bf16 -- the path the
+# 11 DSA layers already ran, now extended to the KDA layers. SHBF = 0 keeps the f64 deq + mm_host path
+# at that site only, for an interleaved A/B on one binary. Numerically VISIBLE (bf16 weights), so its
+# gate is max-abs delta (VYBFORGE_BF16_CHECK) plus chain stability, not digest identity.
+share(all)
+SHBF<Int> = 1
+share(all)
+shb_set_off()<Int> -> {
+    SHBF = 0
+    return 0
+}
 
 share(all)
 k_stats()<String> -> {
@@ -5361,28 +5372,29 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     # change, pair with the expert slab full: `SEC_MOE2 shared=3882` of a 7417 ms FFN over 42 layers --
     # the largest single term left in layerbody, because the slab fill evicts the page cache these
     # gx_reads had been relying on.
-    # the shared expert's residency keys are lkey * 48 + 40/41/42 (see the lookup above)
+    # THE LOOKUP GOES THROUGH THE SHARED EXPERT'S OWN GxLoc, NOT THROUGH gt.
+    # The KDA layer want-list has 23 entries, so `gt` holds no slots 24-26 and bf16_map_dev(..., gt, 24)
+    # read an empty String on every KDA layer -- 93 of the step's 276 deqs. The 11 DSA layers (27
+    # entries) hit through gt and already ran the mm_bf16 consumer. One key space for both types:
+    # lkey*48+40/41/42 with gx slots 0/1/2 of the shared expert's own table.
+    gs<GxLoc> = gx_resolve_tab(tab, dir, total, w3)
     vshg<Int> = 0
     vshu<Int> = 0
     vshd<Int> = 0
-    if (bfOn == 1) {
-        vshg = bf16_map_dev(bfch, bfst, lkey * 48 + 40, gt, 24)
-        vshu = bf16_map_dev(bfch, bfst, lkey * 48 + 41, gt, 25)
-        vshd = bf16_map_dev(bfch, bfst, lkey * 48 + 42, gt, 26)
+    if (bfOn == 1 && SHBF == 1) {
+        vshg = bf16_map_dev(bfch, bfst, lkey * 48 + 40, gs, 0)
+        vshu = bf16_map_dev(bfch, bfst, lkey * 48 + 41, gs, 1)
+        vshd = bf16_map_dev(bfch, bfst, lkey * 48 + 42, gs, 2)
     }
     d_sg<Int> = 0
     d_su<Int> = 0
     d_sd<Int> = 0
     if (vshg == 0 || vshu == 0 || vshd == 0) {
-        # The f64 fallback keeps its OWN residency keys (31/32/33), separate from the bf16 consumer's
-        # 40/41/42: filling 40/41/42 here would make the NEXT layer's vsh* lookup hit and silently
-        # switch this site from the f64 path to mm_bf16, which changes the arithmetic (and therefore
-        # the chain digests). Residency of the packed bytes is identity-safe; the consumer swap is a
-        # separate, numerically-visible change.
-        gs<GxLoc> = gx_resolve_tab(tab, dir, total, w3)
-        d_sg = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 31, gs, 0, EINTER * H, H)
-        d_su = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 32, gs, 1, EINTER * H, H)
-        d_sd = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 33, gs, 2, H * EINTER, EINTER)
+        # Fallback only: budget refusal, bfOn=0 or the A/B arm. Plain read path -- residency here
+        # would consume the ~2.1 GB the bf16 consumers need for a path that only runs when they refuse.
+        d_sg = deq_bf16(fbf, gx_read(gs, 0), EINTER * H, H)
+        d_su = deq_bf16(fbf, gx_read(gs, 1), EINTER * H, H)
+        d_sd = deq_bf16(fbf, gx_read(gs, 2), H * EINTER, EINTER)
         if (d_sg == 0 || d_su == 0 || d_sd == 0) { return nonev }
     }
     sgate<Vec<Float>> = vecf()
@@ -5405,6 +5417,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     shared<Vec<Float>> = vecf()
     if (vshd != 0) { shared = mm_bf16(sact, R, EINTER, vshd, H, fcast32, fbpp, fgr) }
     if (shared.len() == 0) { shared = mm_host(sact, R, EINTER, d_sd, H, fgemm) }
+
     freedom {
         cuMemFree_v2(d_sg)
         cuMemFree_v2(d_su)

@@ -85,7 +85,26 @@ time do not separate from the spread**. No speedup is claimed: `read_bytes` was 
 page-cache hits, and every converted site still materialises the same f64 matrix. Device cost 11 -> 13 GB
 of the 16 GB budget; a refusal falls back to the old path.
 
-## THE NEXT EDIT (item 2), precisely located -- AND MEASURED, AND REJECTED
+## Item 2 LANDED (commit follows): the shared expert's bf16 consumer, 31.2 -> 9.2 ms/layer
+
+The section below says item 2 was measured and rejected. THAT WAS WRONG -- it was measured in gate mode
+(digests on), where the within-arm spread is 2.5x, and through one aggregate window. Re-tested with digests
+OFF, per-call stamps in both arms, three interleaved pairs:
+
+    shared expert ms/layer   SHBF=1 (mm_bf16)   SHBF=0 (f64 deq + mm_host)
+      total                  8.5 - 10.5         29.9 - 32.3
+      of which the wait      0.3 - 0.4          27.0 - 29.5
+    warm step t=1 (3 reps)   19.0/14.0/13.0     18.0/17.0/20.1   (means 15.34 vs 18.37 s)
+    deqs 183 vs 309   dqread 1 vs 127   reads 4.34 vs 6.46 GB/step   rc700=0 x6
+
+Claimed: -22 ms/layer x 42 = -0.92 s/step of f64 materialisation, 3/3 pairs, tight spreads. Not claimed: the
+-16% step-time difference (larger than the window explains; on-arm spread 46%) -- directional only.
+
+NEW DIGEST BASELINE: /tmp/baseline_shbf16.txt (286 lines, md5 9c48a63c..., identical across two gate legs).
+This site is now on the bf16 side; identity-gated work still compares against /tmp/baseline_pre_pblock.txt.
+Numerics: SHDELTA max-abs 1.30e-06 (one layer), 4e-08 typical. A/B arm: VYBFORGE_SHBF16=0.
+
+## (SUPERSEDED) Item 2 as first measured -- rejected in gate mode, re-tested and landed above
 
 Item 2 was implemented and gated on 2026-11-26 (commit ee1e8e5 records the numbers): the KDA layers were
 given the shared expert consumer the DSA layers already ran -- `w3` resolved into `gs`, keys 40/41/42
