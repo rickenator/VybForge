@@ -104,6 +104,23 @@ NEW DIGEST BASELINE: /tmp/baseline_shbf16.txt (286 lines, md5 9c48a63c..., ident
 This site is now on the bf16 side; identity-gated work still compares against /tmp/baseline_pre_pblock.txt.
 Numerics: SHDELTA max-abs 1.30e-06 (one layer), 4e-08 typical. A/B arm: VYBFORGE_SHBF16=0.
 
+## Router consumer swap: landed DEFAULT OFF (commit c6e712f)
+
+Same mechanism as the shared expert, at the router (288 x 4096 bf16-native; its f64 matrix is 9.4 MB per
+layer per token = 396 MB/step of writes). `VYBFORGE_MMBF16=1` enables it, `MMBF` defaults to 0.
+
+    router ms/layer   on (mm_bf16)   off (f64)
+      rep 1            13.01          24.73
+      rep 2             9.45          19.29
+      rep 3            24.08          14.13     <- this leg ran ~1.8x slower overall
+      mean             15.51          19.38
+    deqs 141 vs 183, launches 7767 vs 7641, rc700=0 x6, md5 stable per arm
+
+Two pairs favour it by ~50%, one inverts in both windows at once, so the spread beats the effect in 1 of 3.
+It is numerically visible (would re-baseline the chain), so it stays opt-in: the default build reproduces
+the landed baseline byte-for-byte. Re-test when the box is quiet or after graphs shrink the step -- the
+mechanism is not in doubt, only the timing evidence.
+
 ## (SUPERSEDED) Item 2 as first measured -- rejected in gate mode, re-tested and landed above
 
 Item 2 was implemented and gated on 2026-11-26 (commit ee1e8e5 records the numbers): the KDA layers were
