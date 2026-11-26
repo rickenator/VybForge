@@ -982,3 +982,31 @@ fa/fb/ga/gb pair), and guessing which has now failed twice.
 What settles it: count deqs PER SLOT rather than in total. A 48-entry counter in the deq wrapper keyed
 by (slot) tells us exactly which six fire, in one run, and then the port targets them instead of the
 three that cost nothing.
+
+## STEP 32: the host residency cache is sized for 34 ENTRIES, not 2,160 -- it thrashes, and turning it on is SLOWER
+
+The per-slot miss histogram (33,893 misses, spread evenly over ~every slot at ~715 each) said the host
+cache holds almost nothing. The reason is printed by the cache itself:
+
+    HCACHE sized=34
+
+30 slots x 45 layers = 2,160 keys; the cache is built with capacity 34. It can never hold the working
+set, so every token misses nearly every key, reads it again, and the 4.6 GB/token re-read is structural
+rather than a knob left at zero.
+
+Measured, with P6_HCACHE_GB=20 (a budget large enough for the 14 GB non-expert set):
+
+                        P6_HCACHE_GB=0        P6_HCACHE_GB=20
+    SEC STEP t=0        28,975 ms             30,996 ms
+    SEC STEP t=1        20,058 ms             34,077 ms
+    stageS total         4,243 ms             11,060 ms
+    GXREAD/step          33,838 reads          36,474 reads
+    CHAIN_OK             yes                   yes
+
+Turning the cache ON is 40-70% SLOWER with no reduction in reads: a 34-entry cache over a 2,160-key
+working set can only evict-and-refill, so it pays the copy in and the read again. That also explains why
+every earlier "read" measurement was stable -- the cache was a no-op, never a residency store.
+
+THE REAL PORT ITEM, now precisely located: `sized=34` is computed wrong. Residency needs capacity =
+layers*slots (2,160), a per-key size ledger, and eviction only on genuine budget exhaustion. Until that
+arithmetic is fixed, P6_HCACHE_GB must stay 0 -- it is not a tuning knob, it is a broken cache.
