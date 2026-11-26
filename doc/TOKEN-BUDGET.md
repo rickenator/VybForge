@@ -1048,3 +1048,26 @@ on identical source is 5x -- that means:
     (one binary, free list on/off, repeated, report the spread) says otherwise.
 
 That A/B is the next run, not another rewrite.
+
+## STEP 34: interleaved A/B kills the free list -- REMOVED. Best clean step so far: 15,965 ms
+
+Same node, same source per arm, ON/OFF/ON/OFF, 45 layers, 2 steps, all four runs CHAIN_OK with 232/232
+digests identical and zero rc=700:
+
+    arm   rep   t=0 (ms)   t=1 (ms)   stageS (ms)
+    on     1     22,046     31,968        6,218
+    off    1     18,000     15,965        6,892
+    on     2     22,080     29,959        8,010
+    off    2     21,052     22,972        8,849
+
+stageS favours ON in both reps (~10%), but TOTAL STEP favours OFF in both reps (on 54.0 s and 52.0 s per
+pair vs off 34.0 s and 44.1 s), and the within-arm spread is 29% -- three times the effect. A change that
+wins one counter and loses the wall clock, inside a spread larger than the effect, is NOISE.
+
+DECISION: the free list is REMOVED (engine reverted to 502ddde). Its a2be61b "stageS 6,108 -> 4,243"
+claim is withdrawn -- that was a single run, and the interleaved data does not support it. This also
+retires the 64 MB-vs-1 MB threshold question entirely: the feature is gone, so nothing to tune.
+
+WHAT SURVIVES, and it is the best number of the session: with the free list OFF, rep 1 ran
+18,000 / 15,965 ms -- 16.0 s on the second step, all digests identical. That is the new floor to beat,
+measured clean, from stock code.
