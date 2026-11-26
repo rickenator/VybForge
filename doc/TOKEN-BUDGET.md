@@ -640,3 +640,28 @@ rows, which are most likely the deqs whose weight is not yet touched in that pro
 268 MB f64 materialisation). That is consistent with deqs/step dropping 1,394 -> 276 between steps and
 with the bf16 hits being 416/416 afterwards. So the 6-deq-per-layer fix remains right, and the expected
 win should be measured as a DISTRIBUTION (median and max per layer), not as a mean.
+
+## STEP 18: the six-deq list, made concrete (KDA branch, glm_serve 2152-2269)
+
+    line  deq        shape (params)                f64 bytes
+    2152  d_q        H x HEADS*KD = 4096 x 8192     268 MB
+    2157  d_k        same                           268 MB
+    2162  d_v        same                           268 MB
+    2171  d_o        HEADS*KD x H = 8192 x 4096     268 MB
+    2174  d_b        H x HEADS = 4096 x 64            2 MB
+    2186  d_fa       H x 128                          4 MB
+    2193  d_fb       128 x HEADS*KD = 128 x 8192       8 MB
+    2200  d_ga       H x 128                          4 MB
+    2207  d_gb       128 x HEADS*KD                    8 MB
+    2219  d_ln / 2221 d_ln2 / 2269 d_onorm        ~32 KB each
+    2223  d_cq / 2225 d_ck / 2227 d_cv   HEADS*KD*CONV_K   ~25 MB each (one of the two variants fires)
+
+Steady state fires ~6.1 of these per layer. The four 268 MB matrices (q, k, v, o) dominate any mixture,
+and 11 ms for 268 MB is ~24 GB/s -- i.e. the deqs are not slow kernels, they are just enormous objects
+being materialised in f64 every token.
+
+THE FIX, precisely: q, k, v, o already have bf16 resident twins (vq, vk, vv, vo) and an `if (v* != 0)`
+guard. So either those four lookups are returning 0 (and BDSTAT shows the cache is healthy, so this
+would be a key/slot mismatch at exactly these four sites) or the deq is unconditional ahead of the
+guard. Reading those four call sites is the entire remaining question -- 4 x 268 MB per layer is ~1 GB
+of f64 materialisation per layer, per token, and it is 29% of the step.
