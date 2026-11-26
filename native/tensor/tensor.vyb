@@ -164,10 +164,23 @@ share(all) bulk_dtoh(base<Int>, n<Int>)<Vec<Float>> -> {
         r.push(0.0)
         i = i + 1
     }
+    # CHECK THE COPY. A failed D2H used to leave the pre-filled ZEROS in place and return them as if they
+    # were the data: no length change, no error, a wrong result that no assertion in the tree would catch
+    # (it is the same class of defect as the unchecked HtoD calls in the engine's fused expert path).
+    # Returning an EMPTY vector makes every caller's existing `len() == 0` / exact-length check fire.
+    var<Int> drc = 0
     freedom {
         hdr<loc<Int>> = from<loc<Int>>(addr(r))
         dp<Int> = at(hdr)
-        if (dp != 0) { cuMemcpyDtoH_v2(from<loc<CVoid>>(dp), base, n * 8) }
+        if (dp == 0) {
+            drc = 2
+        } else {
+            drc = cuMemcpyDtoH_v2(from<loc<CVoid>>(dp), base, n * 8) as Int
+        }
+    }
+    if (drc != 0) {
+        println("BDFAIL dtoh rc=" + drc.to_string() + " n=" + n.to_string())
+        return Vec()
     }
     # PROBE, OFF BY DEFAULT. This println sat in the hot path of the SHARED tensor module, so
     # every device->host read in every driver printed a line: 2004 lines per decode step at 45

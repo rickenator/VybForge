@@ -1878,3 +1878,19 @@ TWO CANDIDATES LEFT, both testable, neither yet proven:
 
 Neither is settled; the checked transfers above are landed because they remove a class of silent wrongness
 regardless of which candidate turns out to be the anomaly.
+
+### STEP 62 addendum: the second silent-return path, in shared substrate
+
+`bulk_dtoh` (native/tensor/tensor.vyb) pre-fills the destination vector with zeros and then called
+`cuMemcpyDtoH_v2` with its return value DISCARDED. A failed readback therefore returned a vector of zeros as
+if it were the data: same length, no error, silently wrong -- and it is the readback used by every consumer in
+the engine. It now checks the rc and returns an EMPTY vector on failure ("BDFAIL dtoh rc= n="), which makes
+every existing `len() == 0` and exact-length check fire.
+
+With the fused_proj checks (STEP 62) this closes the class: no transfer in the decode path can fail silently
+any more. Both changes are neutral on success -- verified on the landed tree: CHAIN_OK, 232/232 identical to
+baseline_shbf16, rc=700 = 0, zero BDFAIL/FDEC_FAIL lines.
+
+NO KNOB WAS DISABLED. P6_ECACHE_GB keeps its original default (0) and its full function; VYBFORGE_DEQ_RES,
+VYBFORGE_SHBF16, VYBFORGE_MMBF16, VYBFORGE_FNBF16, P6_FFNSYNC and P6_FUSED_DEC are all untouched. What
+changed is that a failed transfer is now a visible failure instead of a wrong number.
