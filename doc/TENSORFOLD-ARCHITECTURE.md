@@ -179,3 +179,28 @@ And a second confirmation from the source, load-once: every file access in the f
 (load-time `np.memmap`) or the drafter loader. `forward.py`, `qmm.py`, `kda.py`, `attention.py`, `glue.py`,
 `sparse.py` contain **no disk I/O at all**. Decode never touches storage -- our `gx_read` per token is the
 single largest structural difference between the two engines.
+
+## 8. The counter-example in our own code, line by line
+
+`native/glm53/glm_engine.vyb:349` `deq_bf16`, executed 276x per step (measured `SEC KSTAT deqs=276`):
+
+    359  cuMemAlloc(q, raw.len())      staging allocation            every call
+    362  cuMemAlloc(o, n * 8)          output is n x 8 BYTES = f64   <- TF never forms a weight matrix
+    365  cuMemcpyHtoD(q, raw)          upload packed bytes           TF loaded these at startup
+    370  cuda_launch4i(dequant...)      one kernel launch            TF decodes into mma B fragments
+    375  cuCtxSynchronize()            FULL DEVICE SYNC, per call    TF: one graph replay per step
+    377  cuMemFree(q)                  free staging (o left to caller)
+
+So a token costs 276 allocations + 276 uploads + 276 launches + **276 device-wide synchronises**, each
+returning an f64 matrix that TF would never build. That is the 1000x, named:
+
+    TF      weights on device; one mma reads a 2 KB tile straight from memory; 1 sync per STEP
+    Ours    per tensor: alloc, upload, launch, full sync, f64 output; 276 syncs per TOKEN
+
+The sync is the worst part and it is not a size problem: a device-wide synchronise between every one of 276
+tiny operations destroys pipelining entirely, which is why the step cost never tracked bytes or slab coverage.
+
+P1a rewritten, exactly: replace `deq_bf16` at the non-expert sites with (i) a one-time `bf16_dev` upload at
+load and (ii) `mm_bf16` on that resident device buffer -- 50 call sites, the machinery (`mm_bf16`,
+`mm_bf16_d`, `bf16_dev`, `bf16_map_dev`) already exists and is gated. No dequantise, no per-call alloc, no
+per-call sync.
