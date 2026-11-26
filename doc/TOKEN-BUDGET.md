@@ -1276,3 +1276,36 @@ launches still have to happen, and swapping the consumer (item 2) changes nothin
 same 200 MB of f64 materialisation is replaced by three mm_bf16 calls that are themselves per-call-overhead
 bound. The next lever is fewer, larger calls -- one params block per launch, then CUDA graphs per
 (rows, KDA parity) -- which is what TF's ~5 kernels/layer buys and what STEP 4 already measured.
+
+## STEP 43: the digests are the VARIANCE, not a fixed cost -- timing runs must use VYBFORGE_DIGEST=0
+
+The per-layer/per-step chain digests are gated (`digOn`, `VYBFORGE_DIGEST`, default 1) and every measurement
+above ran with them on, because they are the gate's evidence. They were never separated from the timing.
+Three interleaved pairs, one binary, 45 layers / 2 steps, arm confirmed from `digest=` in TP_RANK_ENV, chain
+286 lines (on) vs 145 (off), CHAIN_OK x6:
+
+    arm      rep   t=0 ms    t=1 ms
+    digest=1  1    19,010    39,920
+    digest=0  1    26,019    21,050
+    digest=1  2    18,943    34,014
+    digest=0  2    19,017    19,935
+    digest=1  3    19,989    16,021
+    digest=0  3    18,055    23,954
+
+    warm step t=1:  digest ON  mean 30.0 s  range 16.0-39.9  (2.5x within arm)
+                    digest OFF mean 21.7 s  range 19.9-24.0  (1.2x within arm)
+
+Reads are invariant across all six legs: 4,341,830,192 bytes and 3,403 reads on the last step, so the
+effective rate is 145 MB/s (ON mean) against 200 MB/s (OFF mean), and 271 MB/s on the fastest leg ever
+recorded (16.0 s). Against TensorFold's 208-220 GB/s the structural gap is unchanged.
+
+WHAT THIS DOES AND DOES NOT SAY. The ON/OFF mean difference (8.3 s) is smaller than the ON arm's own spread
+(24 s), so "digests cost 8 s" is NOT claimed -- this is the STEP 34 situation again. What is solid is that
+the verification path is the dominant source of run-to-run variance: 2.5x with it on, 1.2x with it off, and
+every historical "5x variance" observation was taken with digests on. So:
+
+    timing runs   VYBFORGE_DIGEST=0    (report ms/token AND MB/s AND the spread from these)
+    gate runs     VYBFORGE_DIGEST=1    (the chain is the evidence; its timing is not the product's)
+
+HARNESS: measure_reads.sh and tp_rank.sh now forward VYBFORGE_DIGEST and echo `digest=` in TP_RANK_ENV.
+Fourth instance of the same trap (the variable must be in BOTH explicit env lists or it is silently dropped).
