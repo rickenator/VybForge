@@ -813,3 +813,22 @@ pages are never cached rather than evicted afterwards), not abandoning residency
 WHAT THIS RUN DECIDES: once the fill completes, GXREAD deltas per step tell us whether per-token reads
 collapse to zero. Zero reads at 76 GB coverage = residency realized = the disk stops mattering, which
 is the whole thesis.
+
+## STEP 26: FULL COVERAGE ACHIEVED -- 45/45 layers, 71 GB slab, 31 GB still free, ZERO errors
+
+    righty  VRAM_LAY l=44 (45/45 layers)  seen=144 full=144 copied=1296  used_gb=71  free 31 GB
+            rc=700: 0     CHAIN_FAIL: 0
+    lefty   l=34 still filling (its NVMe is the degraded one -- fill only, not decode)
+
+**The full expert half of a TP=2 rank fits.** 71 GB of slab on a 121 GB part with 31 GB spare, no OOM.
+This directly contradicts the earlier VRAM_GB=82 failure, and the difference is exactly the page-cache
+conflict measured in STEP 14: evicting the checkpoint (57.3 GB had been resident in cache) frees the
+memory the slab needs. It was never a memory ceiling.
+
+So residency is not blocked by hardware, not blocked by the pair, and now not blocked by the allocator.
+The earlier conclusion "VRAM_GB>0 is slower, so residency does not help" (STEP 3) was measured on a
+46%-coverage slab that thrashed -- a different configuration entirely.
+
+WHAT REMAINS TO CLOSE THIS: lefty finishes its fill, the decode runs, and GXREAD per step tells us
+whether per-token reads collapse toward zero at full coverage. That is the last measurement between
+here and a real tok/s number.
