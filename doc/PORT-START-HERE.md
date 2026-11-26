@@ -104,6 +104,22 @@ NEW DIGEST BASELINE: /tmp/baseline_shbf16.txt (286 lines, md5 9c48a63c..., ident
 This site is now on the bf16 side; identity-gated work still compares against /tmp/baseline_pre_pblock.txt.
 Numerics: SHDELTA max-abs 1.30e-06 (one layer), 4e-08 typical. A/B arm: VYBFORGE_SHBF16=0.
 
+## THE TIMING CLOCK WAS WRONG UNTIL 7c7e482 (read this before trusting any per-layer number)
+
+`now_ms()` used to derive from `/proc/uptime` and disagreed with `time_mono_millis()` by 390-700 ms on some
+layers while step totals agreed within 2%. It now delegates to the monotonic clock, so every window in
+every module is trustworthy. Consequences:
+
+- the "~915 ms FFN spikes", "bimodal layers", "first-touch spikes" and STEP 49's "580 ms gap" were the
+  clock: on the monotonic clock the same run has ZERO layers above 500 ms (max 368, mean ffn 207).
+- step totals and any aggregate spanning a step were never affected (2% agreement).
+- distrust every PER-LAYER number measured before 7c7e482; keep the step totals.
+
+FIRST TRUSTWORTHY DECOMPOSITION of the ~20.4 s step: per layer attn 208 ms + ffn 207 ms (~415 ms/layer
+x 45); ffn = router 18 + experts 174 + shared 11; the wrapper is ~0 (call= 211 vs ffn 207). The two real
+targets are the expert loop (174 ms/layer for 100 MB of packed weights = ~575 MB/s) and attention
+(208 ms/layer).
+
 ## Closed avenues in the consumer-swap vein (measured, do not re-open)
 
 - shared expert: LANDED (31.2 -> 9.2 ms/layer, the only proven win of this vein).
