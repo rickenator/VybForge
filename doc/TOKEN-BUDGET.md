@@ -772,3 +772,19 @@ THE FLOOR ON THIS NODE, stated plainly: 4.23 GB/token must come off NVMe at 2.9 
 minimum, and the expert read is already 2.29 s/step -- within 1.6x of that floor. So single-node reads
 cannot fall much further; the next real gains are residency (which needs the PAIR) and the remaining
 non-read terms: stageS 4.2 s, res 2.1 s, proj 1.95 s.
+
+## STEP 24: free-list threshold 64 MB -> 1 MB: digests identical, stageS UNCHANGED (not a win)
+
+    digests  IDENTICAL (232/232)      rc=700  0
+    DEQ SLOW 9 -> 5                   stageS  4,243 -> 4,361   (noise)
+    steps    21,000 / 28,041          (t=1 is machine variance)
+
+Keeping it (identical digests, no memory risk, fewer slow deqs) but NOT claiming it: the small-tensor
+allocations were never the cost. The 268 MB ones were, and the 64 MB threshold already covered them.
+
+TALLY AFTER TWO FIXES (all gated on identical digests):
+    driver calls   45,618 -> 7,362
+    stageS          6,108 -> 4,243   (-31%, the real win -- recurring 268 MB reallocation)
+    expert loop    10,848 -> 9,552   (-12%, same fix via shared deq_bf16)
+    step           21-24 s -> 18-21 s
+    false starts    one (preallocated ring, rc=700 OOM) caught and reverted
