@@ -20,13 +20,22 @@ ssh -o ConnectTimeout=8 "$H" "for p in \$(pgrep -f 'glm_serve\.vyb'); do kill -9
 
 echo "== NLAY=$NLAY NSTEPS=$NSTEPS VRAM_GB=$VRAM on righty"
 ssh -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && (RANK=0 WORLD=1 NLAY=$NLAY NSTEPS=$NSTEPS \
-  VYBFORGE_SERVE_PORT=$PORT VYBFORGE_CHAIN_OUT=$CH P6_BF16_ATTN=1 P6_BFCACHE_GB=16 VRAM_GB=$VRAM \
+  VYBFORGE_SERVE_PORT=$PORT VYBFORGE_CHAIN_OUT=$CH P6_BF16_ATTN=1 P6_BFCACHE_GB=16 VYBFORGE_VRAM_GB=$VRAM \
   setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null &)"
 for i in $(seq 1 90); do
   ssh -o ConnectTimeout=5 "$H" "grep -q 'glm_serve listening' $LOG 2>/dev/null" && break
   sleep 2
 done
 echo "   listening"
+# ASSERT the knob reached the engine. tp_rank.sh reads VYBFORGE_VRAM_GB; passing VRAM_GB (the
+# tp_pair.sh spelling) here is silently ignored and produced a bogus 0-vs-0 A/B once already.
+GOTV=$(ssh -o ConnectTimeout=8 "$H" "grep -m1 TP_RANK_ENV $LOG | grep -o 'vram_gb=[0-9]*' | cut -d= -f2")
+if [ "${GOTV:-none}" != "$VRAM" ]; then
+  echo "   ABORT: asked for vram_gb=$VRAM, engine got '${GOTV:-none}'"
+  ssh -o ConnectTimeout=5 "$H" "for p in \$(pgrep -f 'glm_serve\.vyb'); do kill -9 \$p; done" >/dev/null 2>&1
+  exit 8
+fi
+echo "   engine vram_gb=$GOTV (verified in TP_RANK_ENV)"
 
 # snapshot BEFORE, then run, then snapshot immediately (the process must still be alive)
 ssh -o ConnectTimeout=8 "$H" "
