@@ -52,6 +52,26 @@ populate the page cache (O_DIRECT / FADV_DONTNEED). The extern `posix_fadvise` d
 module scope in gx.vyb BROKE the module (239 cascading errors, reverted) -- find the extern
 idiom in a 20-line file first.
 
+## THE ANSWER (round 259, measured): 45,618 driver calls per token
+
+    launches 7,362/step (164/layer) + paramWrites 38,256/step (851/layer, 5.2/launch)
+    = 45,618 synchronous driver round trips per token, ~484 us each = the 22 s step (I/O ~2 s)
+    At a perfect 5 us/call that is STILL 228 ms/token = 4.4 tok/s, so the calls must GO, not
+    merely get faster. TensorFold: ~0.5 ms/layer = 22 ms for 45 layers.
+
+## WORK ORDER (do these in order; 1 is a prerequisite for 2)
+
+1. COLLAPSE PARAM WRITES: one bulk HtoD per launch instead of 5.2 individual ones.
+   - mm_bf16 alone writes 3 + 8 + 5 = 16 words one at a time, each a synchronous cuMemcpyHtoD.
+   - Build the params block host-side in a Vec<Int> in slot order and upload it once
+     (addr-of-data + one cuMemcpyHtoD of n*8), then launch. Expected: 38,256 -> 7,362 calls.
+   - Gate: chain digests bit-identical. KSTAT prints per step (SEC KSTAT), so the count is visible.
+   - Note: capture (item 2) REQUIRES stable params, so this is not optional.
+2. CUDA GRAPH CAPTURE of the layer sequence (plan Stage D). 7,362 launches -> 1 graph launch.
+   Capture on a private stream; bind the all-gather inside the graph (or use the RoCE gather).
+   Gate: identical logits (bit-level beats the 5e-7 the fused path was gated at) and calls/token ~1.
+3. Only then touch kernels; 45,618 calls is the wall, not the maths.
+
 ## Next actions, in order
 
 1. Finish the VRAM=0 vs VRAM=70 A/B with the FIXED harness (scripts/measure_reads.sh
