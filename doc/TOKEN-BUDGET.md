@@ -398,3 +398,28 @@ NEXT AND ONLY NEXT: split `moexpert` into its deq part and its matvec part insid
 per expert, and compare with the 0.5 ms fused-projection figure. That decides between "the deq is 9 ms
 too slow" and "the matvec is 9 ms too slow" with no further guessing. p2kda/p2dsa get the identical
 treatment after.
+
+## STEP 10 (expert loop split, from the existing tk* timers): reads are HALF of it
+
+`SEC moekern` already splits the expert loop (tkRead/tkRes/tkProj/...). 84 rows = 2 steps x 42 MoE layers:
+
+    loop     10,848 ms  (129.1 ms/layer)   <- the whole expert window (24% of a 21 s step)
+    read      5,608 ms  ( 66.8)  52% of the loop   gx_read
+    res       2,152 ms  ( 25.6)  20%               dequantise
+    proj      2,105 ms  ( 25.1)  19%               projections
+    experts     672 ms  (  8.0)
+    sub 26 / acc 0 / cpy 0
+
+So inside the expert path: reads 52%, dequantise 20%, projections 19%. Reads at ~2.8 s/step for
+4.23 GB is ~1.5 GB/s -- half the NVMe's sequential rate, from 1 MB scattered reads.
+
+THE WHOLE STEP, now allocated without double counting, per token:
+    expert loop            ~10.8 s of which reads 5.6, res 2.2, proj 2.1
+    attention p2kda+p2dsa  ~12.4 s (never split cleanly; p2attn_kda is only 1.2 of it)
+    prologue + tail        ~1-2 s
+    21 s total.
+
+CONCLUSION FOR THE GOAL: there is no single wall left to break. The 1000x is distributed -- reads ~27%,
+the two attention families ~30% (unsplit), deq ~10%, projections ~10% -- and each share needs its own
+~1000x. That is a structural port (resident weights + a batched device pipeline), not a bug fix, and the
+honest sequencing is: split p2kda/p2dsa (the largest UNSIZED share) before choosing any single target.
