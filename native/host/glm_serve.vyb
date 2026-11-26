@@ -800,6 +800,10 @@ main()<Int> -> {
                     # VYBFORGE_DEQ_NOSYNC=1 drops the per-dequantise device sync (A/B knob, default off).
                     dsnv<String> = env_get("VYBFORGE_DEQ_SYNC") else ""
                     if (dsnv == "1") { deq_set_sync() }
+                    # VYBFORGE_DEQ_RES=0 forces the pre-port read+upload path at every deq_cached site:
+                    # the B arm of the interleaved A/B, same binary, so only this flag differs.
+                    drsv<String> = env_get("VYBFORGE_DEQ_RES") else ""
+                    if (drsv == "0") { deq_set_nores() }
                     bfv<String> = env_get("P6_BF16_ATTN") else ""
                     if (bfv == "1") { bfOn = 1 }
                     # VYBFORGE_BF16_CHECK=1: also run the f64 deq + mm_host path for f_a/g_a/f_b/g_b and
@@ -1505,8 +1509,11 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 if (bfOn == 1) { vfnA = bf16_dev(borrow(bfch), borrow(bfst), n * 48 + 0, lg, 0) }
                                 d_fnA = 0
                                 if (vfnA == 0) {
-                                    g_lg_0 = res_get_host(borrow(hch), borrow(hst), n * 48 + 0, lg, 0)
-                                    d_fnA = deq_bf16(fbf, g_lg_0, 24 * sv_HC * sv_H, sv_HC * sv_H)
+                                    # key 43, not 0: on a DSA layer slot 0 IS hc_attn_fn, so key 0 is what
+                                    # the vfnA lookup above reads. Filling key 0 here would turn that
+                                    # lookup into a hit on the next step and switch this site to the
+                                    # bf16 consumer, which changes the arithmetic. Residency only.
+                                    d_fnA = deq_cached(fbf, bfOn, borrow(bfch), borrow(bfst), n * 48 + 43, lg, 0, 24 * sv_HC * sv_H, sv_HC * sv_H)
                                 }
                                 if (d_fnA == 0 && vfnA == 0) { return 11 }
                                 baseA<Vec<Float>> = Vec()
@@ -1545,8 +1552,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     d_kva = deq_bf16(fbf, g_lg_7, sv_KV_LORA * sv_H, sv_H)
                                 }
                                 if (dsaCacheOn == 0 || dsaOK.get(n) == 0) {
-                                    g_lg_9 = res_get_host(borrow(hch), borrow(hst), n * 48 + 9, lg, 9)
-                                    d_kvb = deq_bf16(fbf, g_lg_9, sv_HEADS * (sv_NOPE + sv_VDIM) * sv_KV_LORA, 0)
+                                    d_kvb = deq_cached(fbf, bfOn, borrow(bfch), borrow(bfst), n * 48 + 34, lg, 9, sv_HEADS * (sv_NOPE + sv_VDIM) * sv_KV_LORA, 0)
                                 } else {
                                     d_kvb = dsaKVB.get(n)
                                 }
@@ -1689,8 +1695,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 raw_scaleF<String> = g_lg_20
                                 j = 0
                                 while (j < 3) { sv_scaleF.push(f32_at(raw_scaleF, j)); j = j + 1 }
-                                g_lg_18 = res_get_host(borrow(hch), borrow(hst), n * 48 + 18, lg, 18)
-                                d_fnF = deq_bf16(fbf, g_lg_18, 24 * sv_HC * sv_H, sv_HC * sv_H)
+                                d_fnF = deq_cached(fbf, bfOn, borrow(bfch), borrow(bfst), n * 48 + 44, lg, 18, 24 * sv_HC * sv_H, sv_HC * sv_H)
                                 if (d_fnF == 0) { return 11 }
 
                                 g_lg_23 = res_get_host(borrow(hch), borrow(hst), n * 48 + 23, lg, 23)
@@ -2178,8 +2183,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     g_lg_3 = res_get_host(borrow(hch), borrow(hst), n * 48 + 3, lg, 3)
                                     d_o = deq_bf16(fbf, g_lg_3, sv_HEADS * sv_KD * sv_H, sv_HEADS * sv_KD)
                                 }
-                                g_lg_4 = res_get_host(borrow(hch), borrow(hst), n * 48 + 4, lg, 4)
-                                d_b = deq_bf16(fbf, g_lg_4, sv_H * sv_HEADS, sv_H)
+                                d_b = deq_cached(fbf, bfOn, borrow(bfch), borrow(bfst), n * 48 + 46, lg, 4, sv_H * sv_HEADS, sv_H)
                                 # M1b: the four small KDA GEMM inputs are bf16 weights as well, so they
                                 # get the same treatment as q/k/v/o -- resident bf16 + mm_bf16 (the f64
                                 # mm_host twin), with the deq path as the budget-exhausted fallback.

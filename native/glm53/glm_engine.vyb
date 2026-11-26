@@ -348,6 +348,7 @@ free_dev(p<Int>)<Int> -> {
 share(all)
 deq_bf16(faddr<Int>, raw<String>, n<Int>, z<Int>)<Int> -> {
     K_DQ = K_DQ + 1
+    K_DQRD = K_DQRD + 1
     var<Int> out = 0
     freedom {
         var<Int> q = 0
@@ -438,9 +439,29 @@ bf16_map_dev(ch<their<Vec<Int>>>, st<their<Vec<Int>>>, key<Int>, lg<GxLoc>, slot
 // device pointer to the n*8-byte f64 output). The ONLY difference is that `qdev` was uploaded once by
 // res_upload instead of being fetched from disk and uploaded on every call -- which is why an A/B against
 // deq_bf16 on identical tensors must agree bit-for-bit.
+
+// deq_cached -- bf16_map_dev first; on a hit dequantise from the resident device copy
+// (deq_bf16_res: no disk read, no per-call upload), otherwise fall back to the plain
+// read+upload path. The f64 output is bit-identical to deq_bf16 by construction (same
+// kernel, same launch geometry, same n/z), which is what makes it gateable on chain digests.
+//
+// `onc` is the caller's bfOn flag: with P6_BF16_ATTN=0 nothing is cached and the old path runs
+// unchanged. `key` must be a distinct (layer, tensor) key in the caller's bfch table; `slot` is the
+// gx slot that actually holds this tensor in `lg`. DQRES=0 (VYBFORGE_DEQ_RES=0) disables the cache
+// read for an interleaved A/B without touching a call site.
+share(all)
+deq_cached(faddr<Int>, onc<Int>, ch<their<Vec<Int>>>, st<their<Vec<Int>>>, key<Int>, lg<GxLoc>, slot<Int>, n<Int>, z<Int>)<Int> -> {
+    if (onc == 1 && DQRES == 1) {
+        qp<Int> = bf16_map_dev(ch, st, key, lg, slot)
+        if (qp != 0) { return deq_bf16_res(faddr, qp, n, z) }
+    }
+    return deq_bf16(faddr, gx_read(lg, slot), n, z)
+}
+
 share(all)
 deq_bf16_res(faddr<Int>, qdev<Int>, n<Int>, z<Int>)<Int> -> {
     K_DQ = K_DQ + 1
+    K_DQRS = K_DQRS + 1
     var<Int> out = 0
     if (qdev == 0 || n <= 0) { return 0 }
     freedom {
@@ -701,11 +722,29 @@ K_WR<Int> = 0
 # If this is ~10/layer the deqs are mandatory and efficient (fix = stop taking the f64 branch);
 # if it is many more, the deq path itself is being entered repeatedly.
 K_DQ<Int> = 0
+# Split the deq counter by PATH, because the port's whole point is that the same dequantises stop
+# touching the disk: DQRD = read+upload path (deq_bf16), DQRS = resident path (deq_bf16_res, packed
+# bytes already on the device). K_DQ = DQRD + DQRS.
+share(all)
+K_DQRD<Int> = 0
+share(all)
+K_DQRS<Int> = 0
+# DQRES = 1 (default): deq_cached may serve a packed tensor from the bfch residency table.
+# DQRES = 0 forces every deq_cached site back to the read+upload path -- the B arm of the
+# interleaved A/B, same binary, so the flag is the only difference between the arms.
+share(all)
+DQRES<Int> = 1
+share(all)
+deq_set_nores()<Int> -> {
+    DQRES = 0
+    return 0
+}
 
 share(all)
 k_stats()<String> -> {
     return "launches=" + K_LNCH.to_string() + " paramWrites=" + K_WR.to_string() +
-           " deqs=" + K_DQ.to_string()
+           " deqs=" + K_DQ.to_string() +
+           " dqread=" + K_DQRD.to_string() + " dqres=" + K_DQRS.to_string()
 }
 
 share(all)
@@ -713,6 +752,8 @@ k_stats_reset()<Int> -> {
     K_LNCH = 0
     K_WR = 0
     K_DQ = 0
+    K_DQRD = 0
+    K_DQRS = 0
     return 0
 }
 
@@ -4901,8 +4942,12 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     d_ln2<Int> = 0
     body<String> = mapbody
 
-    g_gt_17 = gx_read(gt, sfn)
-    d_fnF = deq_bf16(fbf, g_gt_17, 24 * HC * H, HC * H)
+    # lkey: this layer's index in the bfch key space (key = lkey * 48 + slot). Hoisted above the
+    # first cached lookup so every resident site in this function can use it.
+    lkey<Int> = ekey / (NE * 9)
+    # hc_ffn_fn: was a 786 KB disk read + upload + f64 deq on EVERY layer of EVERY token. Now the
+    # packed bytes are uploaded once and the dequantise runs on the device copy (same f64 output).
+    d_fnF = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 44, gt, sfn, 24 * HC * H, HC * H)
     if (d_fnF == 0) { return nonev }
     baseF<Vec<Float>> = Vec()
     g_gt_18 = gx_read(gt, sbase)
@@ -4920,8 +4965,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         scaleF.push(f32_at(raw_scaleF, j))
         j = j + 1
     }
-    g_gt_13 = gx_read(gt, sln2)
-    d_ln2 = deq_bf16(fbf, g_gt_13, H, 0)
+    d_ln2 = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 45, gt, sln2, H, 0)
     if (d_ln2 == 0) { return nonev }
     post_ln<Vec<Float>> = bulk_dtoh(d_ln2, H)
     free_dev(d_ln2)
@@ -4967,7 +5011,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     want.push(lpre + "mlp.gate.e_score_correction_bias")
     g<GxLoc> = gx_resolve_tab(tab, dir, total, want)
     g_g_0 = gx_read(g, 0)
-    d_gw<Int> = deq_bf16(fbf, g_g_0, NE * H, H)
+    d_gw<Int> = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 47, g, 0, NE * H, H)
     if (d_gw == 0) { return nonev }
     logits<Vec<Float>> = mm_host(h2, R, H, d_gw, NE, fgemm)
     mR2<Int> = time_mono_millis()      # end of router (moe_tail_step)
@@ -5317,7 +5361,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     # change, pair with the expert slab full: `SEC_MOE2 shared=3882` of a 7417 ms FFN over 42 layers --
     # the largest single term left in layerbody, because the slab fill evicts the page cache these
     # gx_reads had been relying on.
-    lkey<Int> = ekey / (NE * 9)
+    # the shared expert's residency keys are lkey * 48 + 40/41/42 (see the lookup above)
     vshg<Int> = 0
     vshu<Int> = 0
     vshd<Int> = 0
@@ -5330,13 +5374,15 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     d_su<Int> = 0
     d_sd<Int> = 0
     if (vshg == 0 || vshu == 0 || vshd == 0) {
+        # The f64 fallback keeps its OWN residency keys (31/32/33), separate from the bf16 consumer's
+        # 40/41/42: filling 40/41/42 here would make the NEXT layer's vsh* lookup hit and silently
+        # switch this site from the f64 path to mm_bf16, which changes the arithmetic (and therefore
+        # the chain digests). Residency of the packed bytes is identity-safe; the consumer swap is a
+        # separate, numerically-visible change.
         gs<GxLoc> = gx_resolve_tab(tab, dir, total, w3)
-        g_gs_0 = gx_read(gs, 0)
-        d_sg = deq_bf16(fbf, g_gs_0, EINTER * H, H)
-        g_gs_1 = gx_read(gs, 1)
-        d_su = deq_bf16(fbf, g_gs_1, EINTER * H, H)
-        g_gs_2 = gx_read(gs, 2)
-        d_sd = deq_bf16(fbf, g_gs_2, H * EINTER, EINTER)
+        d_sg = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 31, gs, 0, EINTER * H, H)
+        d_su = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 32, gs, 1, EINTER * H, H)
+        d_sd = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 33, gs, 2, H * EINTER, EINTER)
         if (d_sg == 0 || d_su == 0 || d_sd == 0) { return nonev }
     }
     sgate<Vec<Float>> = vecf()
