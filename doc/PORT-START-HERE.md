@@ -104,6 +104,15 @@ NEW DIGEST BASELINE: /tmp/baseline_shbf16.txt (286 lines, md5 9c48a63c..., ident
 This site is now on the bf16 side; identity-gated work still compares against /tmp/baseline_pre_pblock.txt.
 Numerics: SHDELTA max-abs 1.30e-06 (one layer), 4e-08 typical. A/B arm: VYBFORGE_SHBF16=0.
 
+## Closed avenues in the consumer-swap vein (measured, do not re-open)
+
+- shared expert: LANDED (31.2 -> 9.2 ms/layer, the only proven win of this vein).
+- router: opt-in, default off (VYBFORGE_MMBF16=1); 2/3 pairs favour it, spread beats effect in one.
+- DSA kv_b_proj: 20 ms/layer total (dtoh 7-10, host transpose 11-12, alloc+htod 0-1) = 0.22 s/step.
+  Converting it needs a 2.9 GB host cache of ukm/uvm or a device rewrite for ~1.4% of the step. CLOSED.
+- Stamping rule that came out of all three: rank sites by a per-call stamp, never by f64 bytes
+  materialised -- single-row decode is calls and waits, not bytes.
+
 ## Router consumer swap: landed DEFAULT OFF (commit c6e712f)
 
 Same mechanism as the shared expert, at the router (288 x 4096 bf16-native; its f64 matrix is 9.4 MB per
