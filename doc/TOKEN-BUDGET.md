@@ -1687,3 +1687,36 @@ ALSO: STEP 43's conclusion that "digests are the variance" was measured with the
 within-arm spread was largely the /proc/uptime artefact, not the digests). On the fixed clock, gate-mode
 t=0 reproduces to 0.08% and t=1 to 5.2% -- so that A/B must be re-run before its conclusion is used again.
 It is flagged here rather than silently reused.
+
+## STEP 58: the expert read term, step-split -- and a null result for the residency-budget knob
+
+Steady-state split of the expert loop (reference run ref_1, monotonic clock, rows = 42 MoE layers):
+
+    step 0: loop 95.5 = read 43.8 + res 18.5 + proj 25.0 + experts 8.0
+    step 1: loop 149.0 = read 79.4 + res 26.7 + proj 32.1 + experts 8.0
+
+Step 1 is the SLOWER one, which is the opposite of the fill story (stageS gets cheaper in step 1 while the
+expert loop gets dearer). First hypothesis: the bf16 residency (13 GB of a unified-memory part) squeezes the
+page cache that was keeping the routed experts' 100 MB/layer hot. Tested with the existing knob, no code
+change -- P6_BFCACHE_GB 16 (default) vs 6, digest=1, one leg each:
+
+    budget   BF16_USED   t=0      t=1      step-1 expert loop: read / res / proj / loop
+    16 GB    13 GB       18.7 s   31.2 s   223 / 80 / 44 / 373 ms per layer
+     6 GB     6 GB       24.5 s   42.3 s   210 / 76 / 40 / 354 ms per layer
+
+READS DID NOT SPEED UP when the residency shrank (223 -> 210, -6%, inside any spread) and the step got much
+worse, so **the page-cache-squeeze hypothesis is UNSUPPORTED and this knob is not a lever.**
+
+IMPORTANT CAVEAT ON THIS PAIR: both legs ran ~2.4x slower than the reference run an hour earlier (step-1 loop
+373 vs 149 ms/layer, t=1 31-42 s vs 17.5 s). The two legs are comparable to each other but neither is
+comparable to the reference, and n=1 per arm. The result is recorded as null-with-a-drift, not as a
+measurement of the knob; a re-run must be interleaved inside one window.
+
+WHAT THIS LEAVES for the expert loop's ~79-223 ms/layer of reads: the fix is TF's, i.e. the routed experts
+resident on the device and read as bulk tiles at their own slot -- not a budget tweak, and not the host LRU
+(STEP 32 settled that). The `ech`/`est` device cache and the VRAM slab are the two existing mechanisms; the
+slab's blocker is prefill workspace (STEP 28).
+
+ALSO EVIDENCED HERE: the box can be 2.4x slower than an hour earlier with identical code and identical
+digests. Any A/B that is not interleaved inside a single window is worthless -- this pair is the cleanest
+demonstration of it in the file.
