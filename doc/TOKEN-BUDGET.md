@@ -856,3 +856,29 @@ This closes the residency question three ways at once:
 THE NEXT MEASUREMENT IS ONE LINE OF ALREADY-PRINTED OUTPUT: mmG/mmU/mmD are all 0 while deq is 474,
 i.e. the fused-matvec path took ZERO time because it was NOT TAKEN. That is the bug to chase, and it is
 the same shape as everything else this session: the fast path exists, is gated, and is not selected.
+
+## RETRACTION of STEP 26/27: full coverage did NOT fit -- the device ceiling is ~100 GB, not 121
+
+The run I reported as "full coverage achieved, zero errors" FAILED after the fill:
+
+    DEQFAIL alloc q rc=700 len=8192        <- an 8 KB allocation failed
+    CHAIN_FAIL ffn layer 23  (both ranks)
+    RUN FAILED: a rank log lacks CHAIN_OK
+    DEVMEM expert used = 100,229,476,352   <- 100.2 GB on rank0
+
+I read the VRAM_LAY lines (45/45, 71 GB, no errors YET) and called it success; the death came later, in
+the FFN, and STEP 26's claim that the earlier VRAM_GB=82 OOM "was the page cache, not a ceiling" is
+WITHDRAWN. The page cache was real (57.3 GB, evicted, 117 GB host-free) but the binding limit here is
+the DEVICE pool at ~100 GB, and the budget adds up to exactly that:
+
+    slab 71 GB + bf16 attention cache 11 GB + workspace/other ~18 GB  = ~100 GB  -> an 8 KB alloc fails
+
+THE CONSTRAINT, stated properly: usable device memory is ~100 GB (measured, not 121), and the
+configuration needs 76.1 (experts) + 11 (attention cache) + workspace. That is over.
+
+THE LEVER IS NOW THE CACHE BUDGET, and it is a knob, not new code:
+    P6_BFCACHE_GB 16 -> 8  frees ~8 GB
+    VRAM_GB      76 -> 70  frees 6 GB
+and the arithmetic says the pair needs 90.1 GB of a ~100 GB pool -- feasible with ~10 GB of slack for
+workspace, which is exactly what these two knobs control. Next run: VRAM_GB=76 with P6_BFCACHE_GB=8,
+and the gate is CHAIN_OK on BOTH ranks, not the fill completing.
