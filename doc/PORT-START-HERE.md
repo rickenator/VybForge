@@ -110,3 +110,32 @@ The next attempt should not try to re-create this pattern. Either (a) extend `bf
 cover these slots -- it is proven and its budget is not the limit (STEP 39) -- or (b) take the TF route
 directly: upload the weights as BF16 once at load and consume them with `mm_bf16`, with no f64 matrix and
 no pointer cache at all.
+
+## THE ANSWER: the 276 deqs are ENGINE-side, not in glm_serve
+
+Chased to the end. `BF16_ATTN on: budget_gb=16` is in the log, `BD_HIT=416` and every other bf16 counter
+is zero -- so `bfOn = 1`, `bf16_dev` is called, and it HITS. All the host-side consumers exist already:
+`mm_bf16` is used for `vq/vk/vv` (glm_serve:2448-2456, each with an `mm_host` fallback), `vfnA` (1744,
+2387), and the DSA set `vqa/vqb/vkva/vwqb/vwk/vga/vwproj/vdo` (1801-2058).
+
+So the deqs are not in the host path at all. They are in `native/glm53/glm_engine.vyb`, in the tail
+functions that own their own tensors:
+
+    2898  d_fnA = deq_bf16(fbf, g_g_0,  24 * HC * H, HC * H)     <- shape 393216 / 16384
+    2915  d_lnA = deq_bf16(fbf, g_g_3,  H, 0)                   <- shape 4096 / 0
+    3079  d_fnA = deq_bf16(fbf, g_g_14, 24 * HC * H, HC * H)
+    3086  d_fnF = deq_bf16(fbf, g_g_17, 24 * HC * H, HC * H)
+    3208  d_ln  = deq_bf16(fbf, g_g_12, H, 0)
+    3225  d_q   = deq_bf16(fbf, g_g_0,  H * HEADS * KD, H)      <- shape 16777216 / 4096
+    3227  d_k   = deq_bf16(fbf, g_g_1,  H * HEADS * KD, H)
+    3229  d_v   = deq_bf16(fbf, g_g_2,  H * HEADS * KD, H)
+
+These are the histogram's 53 (fnA/fnF), 43 (ln), and 11 (4096x4096) entries; the expert-shaped
+8388608/262144 entries come from `deq_auto` (502) in the same file.
+
+WHY THIS IS GOOD NEWS: the engine already possesses both halves of the TF pattern --
+`bf16_map_dev` (418, the same contract as `bf16_dev`) and `mm_bf16` (809) -- and already uses them for the
+shared expert (keys layer*48+40/41/42). The remaining work is to give these eight engine sites the same
+treatment, which is the port's item 1 and is now precisely located instead of inferred.
+
+So every earlier attempt in the host path was aiming at code that was already correct.
