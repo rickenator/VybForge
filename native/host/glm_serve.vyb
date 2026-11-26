@@ -880,6 +880,12 @@ main()<Int> -> {
     # ---- expert-parallel communicator (only at world>1; world==1 must NOT touch the network) ----
     # tpc layout: [0]=comm, [1]=world, [2]=device buffer for the per-layer reduce
     tpc<Vec<Int>> = Vec()
+    # PORT (TF residency): small per-layer tensors with no bf16 twin (ln, ln2, onorm) stay on the
+    # device after first touch instead of being re-dequantised every token. push() at main scope is
+    # verified working (len=2160, set/get correct), so a flat sized cache is safe. Key n*48+slot.
+    smc<Vec<Int>> = Vec()
+    smi<Int> = 0
+    while (smi < 45 * 48) { smc.push(0); smi = smi + 1 }
     tpc.push(0)
     tpc.push(tpWorld)
     tpc.push(0)
@@ -1642,7 +1648,6 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     free_dev(d_kvaln)
                                     free_dev(d_knw)
                                     free_dev(d_knb)
-                                    free_dev(d_ln2)
                                     sv_dcOK.set(n, 1)
                                     println("DSACACHE fill layer=" + n.to_string() + " ms=" + (now_ms() - secM).to_string())
                                 }
@@ -2216,9 +2221,17 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 if (sv_hcOK.get(kslot) == 0) {
                                     if (n < 3) {
                                         g_lg_15 = res_get_host(borrow(hch), borrow(hst), n * 48 + 15, lg, 15)
-                                        d_ln = deq_bf16(fbf, g_lg_15, sv_H, 0)
+                                        d_ln = smc.get(n * 48 + 15)
+                                        if (d_ln == 0) {
+                                            d_ln = deq_bf16(fbf, g_lg_15, sv_H, 0)
+                                            smc.set(n * 48 + 15, d_ln)
+                                        }
                                         g_lg_16 = res_get_host(borrow(hch), borrow(hst), n * 48 + 16, lg, 16)
-                                        d_ln2 = deq_bf16(fbf, g_lg_16, sv_H, 0)
+                                        d_ln2 = smc.get(n * 48 + 16)
+                                        if (d_ln2 == 0) {
+                                            d_ln2 = deq_bf16(fbf, g_lg_16, sv_H, 0)
+                                            smc.set(n * 48 + 16, d_ln2)
+                                        }
                                         g_lg_24 = res_get_host(borrow(hch), borrow(hst), n * 48 + 24, lg, 24)
                                         d_cq = deq_bf16(fbf, g_lg_24, sv_HEADS * sv_KD * sv_CONV_K, 0)
                                         g_lg_25 = res_get_host(borrow(hch), borrow(hst), n * 48 + 25, lg, 25)
@@ -2227,9 +2240,17 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                         d_cv = deq_bf16(fbf, g_lg_26, sv_HEADS * sv_KD * sv_CONV_K, 0)
                                     } else {
                                         g_lg_12 = res_get_host(borrow(hch), borrow(hst), n * 48 + 12, lg, 12)
-                                        d_ln = deq_bf16(fbf, g_lg_12, sv_H, 0)
+                                        d_ln = smc.get(n * 48 + 12)
+                                        if (d_ln == 0) {
+                                            d_ln = deq_bf16(fbf, g_lg_12, sv_H, 0)
+                                            smc.set(n * 48 + 12, d_ln)
+                                        }
                                         g_lg_13 = res_get_host(borrow(hch), borrow(hst), n * 48 + 13, lg, 13)
-                                        d_ln2 = deq_bf16(fbf, g_lg_13, sv_H, 0)
+                                        d_ln2 = smc.get(n * 48 + 13)
+                                        if (d_ln2 == 0) {
+                                            d_ln2 = deq_bf16(fbf, g_lg_13, sv_H, 0)
+                                            smc.set(n * 48 + 13, d_ln2)
+                                        }
                                         g_lg_20 = res_get_host(borrow(hch), borrow(hst), n * 48 + 20, lg, 20)
                                         d_cq = deq_bf16(fbf, g_lg_20, sv_HEADS * sv_KD * sv_CONV_K, 0)
                                         g_lg_21 = res_get_host(borrow(hch), borrow(hst), n * 48 + 21, lg, 21)
@@ -2266,14 +2287,15 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                         i = i + 1
                                     }
                                     g_lg_9 = res_get_host(borrow(hch), borrow(hst), n * 48 + 9, lg, 9)
-                                    d_onorm = deq_bf16(fbf, g_lg_9, sv_KD, 0)
+                                    d_onorm = smc.get(n * 48 + 9)
+                                    if (d_onorm == 0) {
+                                        d_onorm = deq_bf16(fbf, g_lg_9, sv_KD, 0)
+                                        smc.set(n * 48 + 9, d_onorm)
+                                    }
                                     if (d_onorm == 0) { return 16 }
                                     hct = bulk_dtoh(d_onorm, sv_KD)
                                     i = 0
                                     while (i < sv_KD) { sv_hcOn.set(kslot * sv_KD + i, hct.get(i)); i = i + 1 }
-                                    free_dev(d_onorm)
-                                    free_dev(d_ln)
-                                    free_dev(d_ln2)
                                     free_dev(d_cq)
                                     free_dev(d_ck)
                                     free_dev(d_cv)

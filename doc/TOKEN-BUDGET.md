@@ -964,3 +964,21 @@ an existing sized cache.
 ALSO OWED: the free list needs its 64 MB cap (STEP 29) -- it is reverted to HEAD here, and HEAD's
 1 MB threshold is the version that breaks pair prefill. The 64 MB-capped build was compiled and a
 pair gate was launched; that gate is the next thing to run.
+
+## STEP 31: FIRST PORT ITEM LANDED (TF residency for small tensors) -- correct, but the deqs did not move
+
+Landed: ln / ln2 / onorm stay on the device after first touch, keyed n*48+slot in a flat 2,160-entry
+cache; the deq now only runs on a miss and their free_dev calls are gone.
+
+    CHAIN_OK              both steps
+    DIGESTS_IDENTICAL     232/232 vs the pre-change baseline
+    deqs/step             1,394 -> 276   UNCHANGED
+    steps                 28,975 / 20,058 ms
+
+So it is behaviour-preserving and it works -- and it removes nothing, because **ln, ln2 and onorm were
+not among the six deqs that fire per layer**. The hot six are something else (b, the conv trio, or the
+fa/fb/ga/gb pair), and guessing which has now failed twice.
+
+What settles it: count deqs PER SLOT rather than in total. A 48-entry counter in the deq wrapper keyed
+by (slot) tells us exactly which six fire, in one run, and then the port targets them instead of the
+three that cost nothing.
