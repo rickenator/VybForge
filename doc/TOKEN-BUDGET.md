@@ -2003,3 +2003,25 @@ short read was OBSERVED, so the retry refused nothing in these legs; the counter
 one occurs it is either repaired by the retry or refused loudly instead of being dequantised from a short
 buffer. Note the box is running at 41-48 s/step against a 17.5 s reference, i.e. still in the degraded
 window, which is exactly where the pre-fix divergence appeared.
+
+### STEP 62 addendum 6: pf3 was OOM-killed, the driver logged NV_ERR_NO_MEMORY, and the pressure config is over the ceiling
+
+    pf3  Killed (signal 9) at layer 35, no chain file   -- the kernel OOM killer, not the code
+    righty kernel log, same window:
+      Nov 26 21:16:17  NVRM: nvCheckOkFailedNoLog: Check failed: Out of memory [NV_ERR_NO_MEMORY]
+                       (0x00000051) returned from _memdescAllocInternal(pMemDesc)
+      Nov 26 21:30:13 / 21:30:21  same message twice more
+
+P6_ECACHE_GB=48 with P6_BFCACHE_GB=32 asks for ~80 GB of host caches on a 121 GB box that also holds the
+model and the page cache; `free -g` right after the batch showed 4 GB used, 68 free, 49 in buff/cache.
+That configuration is at the ceiling and one leg in four died of it. It is the right config for REPRODUCING
+the divergence (pressure is the trigger) but not for a repeated A/B, and a leg that prints "Killed" must be
+recorded as a casualty, not counted as pending.
+
+The same driver message is the mechanism by which a `cuMemAlloc_v2` can fail mid-step. The alloc sites on the
+decode path were audited: the dequantise/residency sites check their rc (DEQFAIL/RESFAIL/DEQFAILF), but the
+SEVEN arena allocations in glm_serve only printed "CHAIN_FAIL arena" and then CARRIED ON with null pointers --
+computing into address 0. That now aborts (`SETUP_FAIL arena b=...`, return 41).
+
+CORRECTED TALLY (pressure config, post-fix): gx1, gx2, gx3, pf1, pf2, pf4, tz2 = 7 legs MATCH with
+short=0/fail=0 and no GXFAIL/TZFAIL; pf3 died of host OOM. Against 1 divergence in 3 legs pre-fix.
