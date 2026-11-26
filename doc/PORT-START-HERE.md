@@ -12,9 +12,23 @@ listed so they are not re-explored.
             step 0 is 21.29 s and reproducible to 0.08% -- it carries the one-time fill (~4.2 s)
     TF      57 ms/step on this EXL3 checkpoint, 43.8 tok/s greedy = 57 ms x ~2.5 tokens/window
 
-We are ~790x off and the gap is structural: the expert loop reads 100 MB/layer at ~575 MB/s effective
-(95 ms of a 168 ms loop), attention costs ~158-208 ms/layer, and there are 7,641 launches per step with
-no graph capture. TF: weights resident, 4-bit tiles decoded straight into mma B fragments, one replay.
+We are ~790x off, and as of STEP 63 THE GAP IS NOT I/O AND NOT LAUNCHES -- it is FP64 ARITHMETIC. Measured
+with an instrumented sync() (whole-step accounting, first time): syncs=7,208 at syncMs=695 (3% of the step),
+7,641 launches (~0.7 s), reads 4.24 GB/step through BUFFERED reads (no O_DIRECT in the runtime) that the page
+cache already serves -- which is why every read-side fix (ecache, residency, dqres) measured null on wall
+clock.
+
+The step is arithmetic at fp64 peak: 8 experts x 3 projections x (4096x2048 = 34.4 GFLOP) = 825 GFLOP/layer,
+37 TFLOP/token; the measured 174 ms/layer for exactly those 24 matvecs is 7.25 ms each = 1.8 TFLOPS, which is
+GB10's fp64 rate, at peak. 37 TFLOP at that rate MUST take ~20 s. Every projection dequantises 4-bit weights
+into f64 matrices (~68 GB of f64 material per token) and multiplies in f64.
+
+THEREFORE: bf16 tensor-core matvecs are worth more than every other item combined (same 37 TFLOP is ~0.15 s at
+bf16 peak, ~1.5 s at 10%). Priority order is now:
+  1. bf16 matvec on the EXPERT path (4-bit trellis decoded into bf16 tiles fed to mma) -- 174 ms/layer
+  2. bf16 on the ATTENTION path -- 208 ms/layer, the single largest block; audit why it is not already mm_bf16
+     (bfOn=1 and 416 tensors resident, so a 127 ms KDA prelude means something is still on the f64 path)
+  3. grouped expert kernels, CUDA graphs (~0.7 s of 20.5 s -- LAST, not next), drafting
 
 MEASUREMENT DISCIPLINE (learned the hard way; see the gates section below): the timing clock was wrong
 until 7c7e482, so every PER-LAYER number measured before it is suspect while step totals are sound; the
