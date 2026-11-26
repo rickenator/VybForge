@@ -1,0 +1,64 @@
+// their_vec_probe.vyb -- does element access through a `their<Vec<Float>> const` parameter copy?
+//
+// rms_rows(x<their<Vec<Float>> const>, ...) reads 16384 elements and measures 107 ms/call.
+// A local Vec does the same 16384 reads in under 1 ms, and push() is also fast (measured).
+// The remaining difference is the PARAMETER TYPE. This measures one loop over a local Vec against
+// the identical loop inside a function that takes `their<Vec<Float>> const`.
+//
+// If the their<> version is ~100 ms and the local one ~0.1 ms, then every host helper in the engine
+// that takes a their<Vec<Float>> is paying a per-access copy, and that single fact explains the
+// 7.3 s "mix" window and probably most of the other host-shaped costs.
+//
+// Pure host code: no CUDA, no GPU.
+import time::{time_mono_millis}
+
+sum_local(x<Vec<Float>>, n<Int>)<Float> -> {
+    s<Float> = 0.0
+    i<Int> = 0
+    while (i < n) {
+        s = s + x.get(i)
+        i = i + 1
+    }
+    return s
+}
+
+sum_their(x<their<Vec<Float>> const>, n<Int>)<Float> -> {
+    s<Float> = 0.0
+    i<Int> = 0
+    while (i < n) {
+        s = s + x.get(i)
+        i = i + 1
+    }
+    return s
+}
+
+main()<Int> -> {
+    N<Int> = 16384
+    v<Vec<Float>> = Vec()
+    i<Int> = 0
+    while (i < N) {
+        v.push(1.0 + (i % 5) as Float)
+        i = i + 1
+    }
+
+    # warm-up both paths
+    a<Float> = sum_local(v, 256)
+    b<Float> = sum_their(borrow(v), 256)
+
+    t0<Int> = time_mono_millis()
+    a = sum_local(v, N)
+    t1<Int> = time_mono_millis()
+    println("LOCAL  n=16384 ms=" + (t1 - t0).to_string() + " acc=" + a.to_string())
+
+    t2<Int> = time_mono_millis()
+    b = sum_their(borrow(v), N)
+    t3<Int> = time_mono_millis()
+    println("THEIR  n=16384 ms=" + (t3 - t2).to_string() + " acc=" + b.to_string())
+
+    # second pass, to show it repeats
+    t4<Int> = time_mono_millis()
+    b = sum_their(borrow(v), N)
+    t5<Int> = time_mono_millis()
+    println("THEIR2 n=16384 ms=" + (t5 - t4).to_string())
+    return 0
+}

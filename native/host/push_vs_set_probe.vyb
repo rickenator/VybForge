@@ -1,0 +1,64 @@
+// push_vs_set_probe.vyb -- is Vec.push() O(n) per call (making a 16384-element build O(n^2))?
+//
+// rms_rows() builds its 16384-element output with dst.push(vv) per element and measures 107 ms per
+// call (SEC ATTN2 mixRms, 68 calls, 106.9 ms/row). A million MACs in a plain while-loop measure under
+// 1 ms, so the arithmetic cannot explain it. If push() reallocates-and-copies each time, 16384 pushes
+// is ~134M element copies -- which is exactly the order of 100 ms.
+//
+// Pure host code: no CUDA, no GPU. Run it anywhere the vyb binary runs.
+import time::{time_mono_millis}
+
+main()<Int> -> {
+    N<Int> = 16384
+
+    # (a) the shape rms_rows uses: push every element into a fresh Vec
+    t0<Int> = time_mono_millis()
+    a<Vec<Float>> = Vec()
+    i<Int> = 0
+    while (i < N) {
+        a.push(1.0 * i)
+        i = i + 1
+    }
+    t1<Int> = time_mono_millis()
+    println("PUSH_BUILD n=" + N.to_string() + " ms=" + (t1 - t0).to_string())
+
+    # (b) the shape that should be O(n): pre-size by pushing once then overwrite with set()
+    t2<Int> = time_mono_millis()
+    b<Vec<Float>> = Vec()
+    i = 0
+    while (i < N) {
+        b.push(0.0)
+        i = i + 1
+    }
+    t3<Int> = time_mono_millis()
+    i = 0
+    while (i < N) {
+        b.set(i, 1.0 * i)
+        i = i + 1
+    }
+    t4<Int> = time_mono_millis()
+    println("SIZE_THEN_SET n=" + N.to_string() + " size_ms=" + (t3 - t2).to_string() + " set_ms=" + (t4 - t3).to_string())
+
+    # (c) repeat (a) to show it is not a one-off
+    t5<Int> = time_mono_millis()
+    c<Vec<Float>> = Vec()
+    i = 0
+    while (i < N) {
+        c.push(2.0)
+        i = i + 1
+    }
+    t6<Int> = time_mono_millis()
+    println("PUSH_BUILD2 ms=" + (t6 - t5).to_string())
+
+    # (d) 1000 elements, to expose the quadratic shape (should be ~1/256 of (a) if O(n^2))
+    t7<Int> = time_mono_millis()
+    d<Vec<Float>> = Vec()
+    i = 0
+    while (i < 1000) {
+        d.push(1.0)
+        i = i + 1
+    }
+    t8<Int> = time_mono_millis()
+    println("PUSH_BUILD_n1000 ms=" + (t8 - t7).to_string())
+    return 0
+}

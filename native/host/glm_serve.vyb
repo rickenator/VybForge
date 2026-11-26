@@ -1458,6 +1458,11 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             #   tail = conv1_step x3, l2_rows x2, the beta GEMM + sigmoid, and fa/fb
                             secP1<Int> = secT2
                             secP2<Int> = secT2
+                            # `mix` is 7,116 ms (17% of the step) for ~1 MFLOP, so it is split into its
+                            # four parts: rms(16384) / the narrow vfnA GEMM / hc_glue / split+rms(4096).
+                            secM1<Int> = secT2
+                            secM2<Int> = secT2
+                            secM3<Int> = secT2
                             if (is_dsa == 1) {
                                 # ------------------------------------------------ DSA layer step
                                 # (glm_decode_l3.vyb's step body; caches ride in ckvAll/ikAll/gscAll)
@@ -2319,6 +2324,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 secM = now_ms()
                                 # ---- attn site: hc mix -> input_layernorm -> KDA -> o_proj -> hc apply
                                 flat<Vec<Float>> = rms_rows(borrow(streams), sv_R, sv_HC * sv_H, Vec())
+                                secM1 = now_ms()
                                 mv<Vec<Float>> = Vec()
                                 if (vfnA != 0) {
                                     mv = mm_bf16(flat, sv_R, sv_HC * sv_H, vfnA, 24, fcast32, fbpp, fgr)
@@ -2364,7 +2370,9 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 }
                                 free_dev(d_fnA)
 
+                                secM2 = now_ms()
                                 res<Vec<Float>> = hc_glue(mv, base, scale, streams)
+                                secM3 = now_ms()
                                 collapsed<Vec<Float>> = Vec()
                                 i = 0
                                 while (i < sv_R * sv_H) { collapsed.push(res.get(i)); i = i + 1 }
@@ -2534,7 +2542,11 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                         " out=" + (secFF - secA2).to_string() +
                                         " mix=" + (secP1 - secT2).to_string() +
                                         " qkv=" + (secP2 - secP1).to_string() +
-                                        " tail=" + (secA1 - secP2).to_string())
+                                        " tail=" + (secA1 - secP2).to_string() +
+                                        " mixRms=" + (secM1 - secT2).to_string() +
+                                        " mixGemm=" + (secM2 - secM1).to_string() +
+                                        " mixGlue=" + (secM3 - secM2).to_string() +
+                                        " mixNorm=" + (secP1 - secM3).to_string())
 
                                 println("SEC attnC n=" + n.to_string() + " " + (now_ms() - secT).to_string())
                                 secT = now_ms()

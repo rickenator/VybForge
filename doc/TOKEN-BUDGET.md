@@ -449,3 +449,28 @@ NEXT AND ONLY NEXT: four stamps inside `mix` (rms16384 / vfnA GEMM / hc_glue / r
 prints which of the four owns ~104 ms. Expected candidates: the vfnA deq when the bf16 slot misses,
 or hc_glue's host work being far more expensive than its element count suggests (measured 1M MACs in
 <1 ms, so if hc_glue is the owner it is doing something other than MACs).
+
+## STEP 12: mix is the layer PRELUDE (d_fnA deq + slices), not the norm -- and 3 micro-hypotheses died
+
+Stamps added inside `mix`:
+    mixRms  7,266 ms (106.9/row)   mixGemm 2 ms   mixGlue 6 ms   mixNorm 0 ms
+
+So the whole 7.3 s sits in the FIRST stamp. But that stamp runs from secT2 (LAYER START) to after
+`flat = rms_rows(...)`, so it covers the entire prelude -- and the engine's own comment at that site
+already says what the prelude contains and that it is unexplained:
+
+    "attribution probe: p2kda (layer start -> here) minus preS+stageS+dtal is the d_fnA deq +
+     base/scale slices. These two are the only unexplained ~150 ms/layer left in a KDA layer."
+
+Three candidate explanations MEASURED and eliminated on silicon (pure host code, no GPU):
+    Vec.push build of 16384 elements .......... 0 ms      (not realloc-quadratic)
+    element access through their<Vec<Float>> const ... 0 ms  (borrow is not per-access copying)
+    1,000,000 element MAC loop ................. 0 ms      (<1 ms)
+
+So neither the norm, nor push, nor their<> access explains 107 ms. What is left in that window is the
+per-layer PRELUDE: the d_fnA dequantise (786 KB, 24 x 16384), the base/scale slice copies and the alog
+loop -- exactly what the comment names.
+
+NEXT: stamp inside the prelude, before and after the d_fnA deq, and around the base/scale slices.
+107 ms for a 786 KB dequantise would be ~7 MB/s, which is the kind of number that means a kernel is
+being launched per element or a copy is happening per access inside the deq path.
