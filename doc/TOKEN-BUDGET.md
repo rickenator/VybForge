@@ -495,3 +495,26 @@ decides which:
 STAMP PLAN (next run, one edit): time around the `if (vfnA == 0)` block, and around the baseA/scaleA
 slice construction that follows it, and print vfnA != 0 as a flag per layer. That is three numbers and
 it separates a cache-policy bug from a copy bug -- the last unknown in the largest single window.
+
+## STEP 13: THE CACHE NEVER HITS -- vfnA_hits = 0/68, with 11 GB of cache filled
+
+    rows=68 (2 steps x 34 KDA layers)
+    vfnA_hits = 0/68                the fnA bf16 slot MISSES on EVERY layer, every step
+    d_fnA        2 ms (0.0/row)     once the string is in res_get_host's cache the deq is free
+    slices     944 ms (13.9/row)
+
+So the prelude's deq is NOT the cost (2 ms). The 7.1 s "mix" window is its OTHER contents -- the
+stageS/dtal staging of the per-layer attention tensors -- and those are paid because nothing is served
+from the resident cache.
+
+THE KEY MISMATCH (source, not inference):
+    lookup:  vfnA = bf16_dev(bfch, bfst, n * 48 + 0, lg, 0)        <- slot 0
+    deq:     res_get_host(..., n * 48 + 17, ...) / n * 48 + 14     <- slots 17 / 14
+The cache is FILLED under the real per-tensor keys and LOOKED UP under slot 0, so a hit is
+impossible by construction. That is consistent with BF16_USED used_gb=11 (the cache really is full)
+and vfnA_hits=0/68 (it is never consulted). 11 GB of resident weights that no layer ever reads,
+while every layer re-stages and re-deqs from disk: ~7.3 s of the 21 s step.
+
+NEXT: make the lookup use the same key the fill uses (slots 14/17, per layer type as the deq does).
+That is a small, local change with a bit-identical-chain gate, and it is worth up to 35% of the step.
+Verify by printing vfnA_hits again -- it must go from 0/68 to 68/68.
