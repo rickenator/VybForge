@@ -474,3 +474,24 @@ loop -- exactly what the comment names.
 NEXT: stamp inside the prelude, before and after the d_fnA deq, and around the base/scale slices.
 107 ms for a 786 KB dequantise would be ~7 MB/s, which is the kind of number that means a kernel is
 being launched per element or a copy is happening per access inside the deq path.
+
+## STEP 12b: both d_fnA deq sites are correctly gated -- so the 107 ms is a CACHE MISS, not a hot path
+
+    glm_serve:2074 (KDA) and :1472 (DSA) both read:
+
+        d_fnA = 0
+        if (vfnA == 0) {                       <- only when the fnA bf16 slot is absent
+            g_lg_0 = res_get_host(hch, hst, n*48+0, lg, 0)   <- 786 KB read
+            d_fnA  = deq_bf16(fbf, g_lg_0, 24*HC*H, HC*H)    <- dequantise
+        }
+
+So the 107 ms/row is paid ONLY on a slot miss. Two very different fixes follow, and the next run
+decides which:
+    (a) if the slot misses, the fix is cache POLICY (the fnA slot is 786 KB x 34 layers = 27 MB, which
+        fits trivially in a 16 GB budget) -- i.e. the fills are being evicted or never placed;
+    (b) if the slot hits and 107 ms is still spent there, the cost is elsewhere in the prelude
+        (base/scale slice copies, the alog loop) and the comment's other half is the suspect.
+
+STAMP PLAN (next run, one edit): time around the `if (vfnA == 0)` block, and around the baseA/scaleA
+slice construction that follows it, and print vfnA != 0 as a flag per layer. That is three numbers and
+it separates a cache-policy bug from a copy bug -- the last unknown in the largest single window.
