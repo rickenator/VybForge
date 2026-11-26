@@ -587,3 +587,24 @@ THE STEP, fully allocated (21 s, no double counting):
 TO GET TO 22 ms EVERY ONE of those must fall ~1000x. The two biggest (expert loop 10.8 s, stageS 6.1 s)
 are both "many small per-tensor operations per layer", which is the same shape: the answer is not one
 kernel, it is fewer, larger operations over resident data -- i.e. the batched device-resident pipeline.
+
+## STEP 16: stageS is the LAYER WEIGHT-DEQ WINDOW (not small-tensor staging)
+
+The `SEC stageS` print (glm_serve:2342) closes a window that starts at the previous secT reset and
+contains the per-layer weight dequantisation -- the `CHAIN_FAIL weight deq kda` guard is inside it. So
+the 6,108 ms / 44.9 ms-per-layer is the f64 deq of the attention projection weights, not "small tensors"
+as STEP 15 guessed.
+
+Why that matters: a single 4096 x 8192 f64 dequantised matrix is 268 MB, and a KDA layer dequants
+several (q, k, v, o, b, plus the fa/fb pair). ~45 ms/layer is ~22 GB/s of dequantisation traffic --
+fast for a kernel, but paid PER TOKEN because the consumer is fed in f64 from `d_q`/`d_k`/... rather
+than from the bf16-resident `vq`/`vk`/....
+
+That is the same shape as the expert loop: the bf16 resident path exists and hits (BDSTAT 416/416) for
+the keys it asks about, while these projections still take the f64 deq branch. Which branch each of the
+~10 named deqs takes per layer is the single remaining question in this window.
+
+NEXT (one counter, no code change beyond it): count deq_bf16/deq_bf16_res calls per layer, and print
+alongside which of vq/vk/vv/vo/vfa/vfb were zero. That says whether stageS is 10 mandatory deqs or a
+handful of missed resident lookups -- and the difference between those two answers is whether the fix
+is a cache key (bad) or "the f64 path is simply the default at this site" (good, and big).
