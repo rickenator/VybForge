@@ -85,3 +85,24 @@ per step or once per layer. That check would have saved three false starts.
 - Check the log for your new field (e.g. `deqns=1`, `bfgb=32`) before believing any A/B result.
 - Kill by PID, never `pkill -f`. Flat `Vec<Float>` indexed `slot*stride`, never nested.
 - lefty's NVMe is degraded: single-node timing on righty only.
+
+## UPDATE: main-scope Vec device caches do NOT work here (three failures)
+
+`dcq`, built in main exactly like `bfch` (push in a `while` loop before use), and used to hold already
+dequantised pointers per (layer, slot):
+
+- attempt 1 (`smc`, 2026-11-25 early): compiled, ran, digests identical -- but `.get()` always returned 0,
+  so nothing was cached and deqs stayed 276.
+- attempt 2 (`dcq` over 3 sites): ran, deqs 276 -> 265 (-11), step slower; reverted.
+- attempt 3 (`dcq` over the 9 sites the static attribution proved per-step): compiled, then the engine
+  DIED in setup -- log ends at `SETUP S0cache hit / SETUP S1tab 0`, no `glm_serve listening`. Reverted.
+
+So: a main-local `Vec<Int>` sized by push is not a reliable device-pointer store in this program, even
+though the isolated probe (`/tmp/vlen.vyb`) shows `len=2160` and working set/get. The caches that DO work
+(`bfch` via `bf16_dev`, `dsaQB/dsaKVB/dsaO`, `dcacheF/G/U/D`) are declared and filled in their own
+startup block and are read through module functions.
+
+The next attempt should not try to re-create this pattern. Either (a) extend `bf16_dev`'s own table to
+cover these slots -- it is proven and its budget is not the limit (STEP 39) -- or (b) take the TF route
+directly: upload the weights as BF16 once at load and consume them with `mm_bf16`, with no f64 matrix and
+no pointer cache at all.
