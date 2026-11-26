@@ -1774,3 +1774,37 @@ STATUS: P6_ECACHE_GB = do not enable. It is a measured mechanism with no wall-cl
 unexplained chain difference. Next: diff an ech-on chain against the same run's ech-off chain on the SAME
 box state, and check whether the differing layers are the ones whose experts took the ech path
 (`RES_EXPERT_CACHE` / FDEC counters will say).
+
+## STEP 61: the ech chain difference is NOT the knob -- the decode chain is INTERMITTENTLY non-deterministic
+
+Chased STEP 60's differing leg to the counters. All four legs are identical in every execution counter:
+
+    leg            ecache_gb   launches  deqs  dqread  dqres  FDEC-calls
+    ec2_0_11048    0           7,641     183   1       182    84
+    ec2_48_11279   48          7,641     183   1       182    84
+    ec2_48_32395   48          7,641     183   1       182    84     <-- the differing chain
+    ec2_0_1352     0           7,641     183   1       182    84
+
+So the code path, the launch count and the dequantise count are the SAME in the leg that produced a different
+chain. Explanation (b) from STEP 60 -- ecache routing experts around the fused path onto the f64 deq path --
+is therefore DEAD: that would have raised deqs.
+
+What is left is worse and more important: **the 48 GB arm ran twice and only ONE of the two runs differed**
+(52 of 286 lines, MoE layers 3-4 at step 1, ~1% deltas), while both 0 GB runs matched. A configuration cannot
+cause an intermittent difference that appears in one of its own two runs. The decode chain is intermittently
+non-deterministic -- roughly 1 in 4 runs here -- on specific layers.
+
+IMPLICATION FOR EVERY GATE IN THIS FILE: a single differing leg is not proof of a code change's guilt, and a
+single identical leg is not proof of its innocence. The digests are still the right instrument, but the gate
+must be run at least twice per arm, and an intermittent difference now has a known signature: a handful of
+MoE layers at step 1, ~1% deltas in sum/abs/sq, with unchanged counters.
+
+LEADING CAUSE, and it is testable: an uninitialised device read (a buffer whose tail is read beyond what its
+kernel wrote), which would make the value depend on whatever the allocator last put there. The fused expert
+path allocates ~21 MB of scratch per layer per token (dQd/dsud/dsvd/...) and the historical note at that site
+records a previous "overwrote them and produced deltas of 7900x" incident. Layers 3-4 at step 1 -- the first
+MoE layers after the dense prefix -- are exactly where such a buffer is first reused across steps.
+
+NEXT (cheap, decisive): run the SAME arm twice with VYBFORGE_DEQ_SYNC=1 (device fully serialised). If the
+difference disappears, it is a race; if it persists, it is an uninitialised read. Either way it must be found
+before any further speed work -- a non-reproducible chain invalidates the only correctness gate we have.
