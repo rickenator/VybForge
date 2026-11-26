@@ -540,3 +540,28 @@ Print the four counters per step beside BF16_USED. That single line distinguishe
 
 Do this before changing the key: two of the four causes are not key-related, and the session has
 already shown three times what happens when a key theory is acted on without the counter.
+
+## RETRACTION of STEP 13: THE CACHE IS HEALTHY (hit=416/put=416). Do not "fix the key".
+
+The four-way counter (BDSTAT) settles it:
+
+    step 0:  hit=0    put=416
+    step 1:  hit=416  put=416        <- every slot that was put is hit
+    read0=0  budget=0  upload0=0  keybad=0
+
+So the bf16 device cache fills once and then serves 100% of lookups, with no read, budget, upload or
+key failures of any kind. **STEP 13's "11 GB filled and never read / fix the lookup key" is WRONG and is
+withdrawn.** `vfnA = 0` was true only for the one key that call site uses, and that is expected -- the
+KDA branch takes its deq path by design, not because the cache is broken.
+
+What this means for the 7.3 s `mix` window: the attention weights ARE being served from the resident
+cache, so those 7.3 s are NOT cache misses. They are the prelude's own work (stageS/dtal staging
+bookkeeping, the base/scale slices at 13.9 ms/row measured, and the surrounding per-layer setup).
+
+Also note the step time in this run: 21,951 / 19,007 ms -- t=1 is the fastest single step measured this
+session, with the same code that measured 20.9-22.0 s before. That is the 5x-variance machine again, and
+it is why no step-time claim is made from it.
+
+NEXT (unchanged direction, corrected target): the prelude's stageS/dtal work -- 7.3 s, not a cache bug.
+Split it with the stamps already in place (SEC stageS and SEC dtal are existing windows) and size what
+they actually do, then decide. Do NOT touch bf16_dev or the cache keys.

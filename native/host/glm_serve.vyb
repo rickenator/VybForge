@@ -114,20 +114,38 @@ find_from(s<String>, needle<String>, start<Int>)<Int> -> {
 // falls back to the existing deq path, so the knob can never over-commit memory.
 share(all)
 bf16_dev(ch<their<Vec<Int>>>, st<their<Vec<Int>>>, key<Int>, lg<GxLoc>, slot<Int>)<Int> -> {
-    if (ch.len() < 3 || st.len() < 2 || key < 0 || key + 2 >= ch.len()) { return 0 }
+    if (ch.len() < 3 || st.len() < 2 || key < 0 || key + 2 >= ch.len()) { BD_KEY = BD_KEY + 1 ; return 0 }
     have<Int> = ch.get(2 + key)
-    if (have != 0) { return have }
+    if (have != 0) { BD_HIT = BD_HIT + 1 ; return have }
     maxB<Int> = st.get(0)
-    if (maxB <= 0) { return 0 }
+    if (maxB <= 0) { BD_BUD = BD_BUD + 1 ; return 0 }
     raw<String> = gx_read(lg, slot)
-    if (raw.len() == 0) { return 0 }
+    if (raw.len() == 0) { BD_RD = BD_RD + 1 ; return 0 }
     used<Int> = st.get(1)
-    if (used + raw.len() > maxB) { return 0 }
+    if (used + raw.len() > maxB) { BD_BUD = BD_BUD + 1 ; return 0 }
     qp<Int> = res_upload(raw)
-    if (qp == 0) { return 0 }
+    if (qp == 0) { BD_UP = BD_UP + 1 ; return 0 }
+    BD_PUT = BD_PUT + 1
     ch.set(2 + key, qp)
     st.set(1, used + raw.len())
     return qp
+}
+
+# Four return-0 causes counted separately: vfnA measured 0/68 hits with 11 GB of cache filled, and
+# "always 0" does not say which cause. hit / key / budget / read / upload are five different bugs.
+share(all)
+BD_HIT<Int> = 0
+BD_KEY<Int> = 0
+BD_BUD<Int> = 0
+BD_RD<Int> = 0
+BD_UP<Int> = 0
+BD_PUT<Int> = 0
+
+share(all)
+bd_stats()<String> -> {
+    return "hit=" + BD_HIT.to_string() + " put=" + BD_PUT.to_string() +
+           " read0=" + BD_RD.to_string() + " budget=" + BD_BUD.to_string() +
+           " upload0=" + BD_UP.to_string() + " keybad=" + BD_KEY.to_string()
 }
 
 main()<Int> -> {
@@ -2814,6 +2832,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         println("SEC steplayers " + (now_ms() - stT).to_string())
                         println("SEC GXREAD " + gx_stats())
                         println("SEC KSTAT " + k_stats())
+                        println("SEC BDSTAT " + bd_stats())
                         k_stats_reset()
                         println("SEC STEP t=" + t.to_string() + " ms=" + (now_ms() - stT).to_string())
                         if (hchMax > 0) {
