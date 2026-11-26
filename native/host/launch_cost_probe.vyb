@@ -1,0 +1,102 @@
+// launch_cost_probe.vyb -- what does ONE launch_kernel-style call actually cost on this part?
+//
+// The step is 21 s with exactly 7,362 launches (paramWrites is now 0), which arithmetically implies
+// 2.85 ms per launch -- ~500x a healthy 5 us driver launch. That number decides everything that
+// follows: if a bare launch really costs ~2.85 ms, CUDA graph capture is the lever. If it costs ~10 us,
+// then the 21 s is NOT launch overhead and graph capture would buy almost nothing -- it would be
+// somewhere between the launches instead.
+//
+// Method: load cast32 from layer.ptx, launch it repeatedly over a tiny buffer (so the kernel body is
+// negligible), and time a burst with time_mono_millis. Discard the first few launches (context/JIT
+// warm-up). Report us per launch.
+//
+// usage: vyb --module-path native/tensor --module-path $VYB/bindings/cuda native/host/launch_cost_probe.vyb
+extern "C" {
+    cuInit(flags<CUInt>)<CInt>
+    cuDeviceGetCount(count<loc<CInt>>)<CInt>
+    cuDeviceGet(device<loc<CInt>>, ordinal<CInt>)<CInt>
+    cuCtxCreate_v2(pctx<loc<loc<CVoid>>>, flags<CUInt>, dev<CInt>)<CInt>
+    cuModuleLoadData(hmod<loc<loc<CVoid>>>, image<CString>)<CInt>
+    cuModuleGetFunction(hfunc<loc<loc<CVoid>>>, hmod<loc<CVoid>>, name<CString>)<CInt>
+    cuMemAlloc_v2(dptr<loc<Int>>, bytesize<Int>)<CInt>
+    cuMemcpyHtoD_v2(dstDevice<Int>, srcHost<loc<CVoid>>, ByteCount<Int>)<CInt>
+    cuMemFree_v2(dptr<Int>)<CInt>
+    cuCtxSynchronize()<CInt>
+    cuda_launch4i(f<loc<CVoid>>, gridX<CUInt>, gridY<CUInt>, gridZ<CUInt>,
+                  blockX<CUInt>, blockY<CUInt>, blockZ<CUInt>,
+                  a0<Int>, a1<Int>, a2<Int>, a3<Int>)<CInt>
+}
+import io::{open_read, read_all}
+import time::{time_mono_millis}
+
+main()<Int> -> {
+    ptx<String> = ""
+    match (open_read("native/build/layer.ptx")) {
+        f -> { match (read_all(f)) { g -> { ptx = g } ? -> { return 13 } } }
+        ? -> { return 13 }
+    }
+    REP<Int> = 1000
+    freedom {
+        if (cuInit(0) != 0) { println("SKIP: no CUDA"); return 0 }
+        var<CInt> ndev = 0
+        if (cuDeviceGetCount(loc(ndev)) != 0 || ndev < 1) { println("SKIP: no device"); return 0 }
+        var<CInt> dev = 0
+        if (cuDeviceGet(loc(dev), 0) != 0) { return 14 }
+        ctx<loc<CVoid>> = from<loc<CVoid>>(0)
+        if (cuCtxCreate_v2(loc(ctx), 0, dev) != 0) { return 14 }
+        hmod<loc<CVoid>> = from<loc<CVoid>>(0)
+        if (cuModuleLoadData(loc(hmod), ptx) != 0) { println("FAIL load layer.ptx"); return 9 }
+        hf<loc<CVoid>> = from<loc<CVoid>>(0)
+        if (cuModuleGetFunction(loc(hf), hmod, "cast32") != 0) { println("FAIL cast32 handle"); return 10 }
+
+        A<Int> = 0
+        B<Int> = 0
+        PB<Int> = 0
+        if (cuMemAlloc_v2(loc(A), 4096) != 0) { return 11 }
+        if (cuMemAlloc_v2(loc(B), 4096) != 0) { return 11 }
+        if (cuMemAlloc_v2(loc(PB), 64) != 0) { return 11 }
+        # params: +0 src, +8 dst, +16 n -- three 8-byte words, written the same way the engine does
+        va<Int> = A
+        vb<Int> = B
+        vn<Int> = 16
+        # already inside freedom: call straight through, no nested blocks
+        pc1<CInt> = cuMemcpyHtoD_v2(PB + 0, loc(va), 8)
+        pc2<CInt> = cuMemcpyHtoD_v2(PB + 8, loc(vb), 8)
+        pc3<CInt> = cuMemcpyHtoD_v2(PB + 16, loc(vn), 8)
+
+        # warm-up (context, module, JIT)
+        w<Int> = 0
+        while (w < 5) {
+            cuda_launch4i(from<loc<CVoid>>(addr(hf)), 1, 1, 1, 256, 1, 1, PB, 0, 0, 0)
+            w = w + 1
+        }
+        cuCtxSynchronize()
+
+        # BURST 1: launches only, one sync at the end
+        t0<Int> = time_mono_millis()
+        i<Int> = 0
+        while (i < REP) {
+            cuda_launch4i(from<loc<CVoid>>(addr(hf)), 1, 1, 1, 256, 1, 1, PB, 0, 0, 0)
+            i = i + 1
+        }
+        cuCtxSynchronize()
+        dtMs<Int> = time_mono_millis() - t0
+        println("BURST_ONLY reps=" + REP.to_string() + " ms=" + dtMs.to_string())
+
+        # BURST 2: launch + sync each time (what a synchronous driver path costs)
+        t1<Int> = time_mono_millis()
+        i = 0
+        while (i < 200) {
+            cuda_launch4i(from<loc<CVoid>>(addr(hf)), 1, 1, 1, 256, 1, 1, PB, 0, 0, 0)
+            cuCtxSynchronize()
+            i = i + 1
+        }
+        dtMs2<Int> = time_mono_millis() - t1
+        println("LAUNCH+SYNC reps=200 ms=" + dtMs2.to_string())
+
+        cuMemFree_v2(A)
+        cuMemFree_v2(B)
+        cuMemFree_v2(PB)
+    }
+    return 0
+}

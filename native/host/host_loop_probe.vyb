@@ -1,0 +1,53 @@
+// host_loop_probe.vyb -- how fast is a Vyb host element loop, really?
+//
+// The step is 21 s with 45 layers = ~490 ms/layer. Reads are ~2 s, launches ~0.04 s (measured: 2-5 us
+// each), param writes 0. What is left is the host ElementWise work the layer does in Vyb itself:
+// hc_glue (16384 elements), rms_rows (16384 then 4096), l2_rows, sigmoid sweeps, delta_rule_step.
+//
+// This measures the primitive: a while-loop over a Vec<Float> doing one multiply-add per element,
+// the same shape as those routines. The number decides whether host loops can possibly explain 20 s
+// (they would need ~1 us/element at ~20M element-ops per token) or whether it is elsewhere again.
+//
+// usage: vyb native/host/host_loop_probe.vyb
+import time::{time_mono_millis}
+
+main()<Int> -> {
+    # 1M elements = 61x one 16384-wide row, so the per-element cost is easy to scale
+    N<Int> = 1000000
+    v<Vec<Float>> = Vec()
+    i<Int> = 0
+    while (i < N) {
+        v.push(1.0 + (i % 7) as Float)
+        i = i + 1
+    }
+    println("built " + N.to_string() + " elements")
+
+    # warm-up (JIT, bounds-check paths)
+    acc<Float> = 0.0
+    i = 0
+    while (i < 10000) {
+        acc = acc + v.get(i) * 1.5
+        i = i + 1
+    }
+
+    t0<Int> = time_mono_millis()
+    acc = 0.0
+    i = 0
+    while (i < N) {
+        acc = acc + v.get(i) * 1.5
+        i = i + 1
+    }
+    dt<Int> = time_mono_millis() - t0
+    println("SUM_LOOP n=" + N.to_string() + " ms=" + dt.to_string() + "  (acc=" + acc.to_string() + ")")
+
+    # a second pass with .set() as well, the shape of hc_glue/rms_rows' write-back
+    t1<Int> = time_mono_millis()
+    i = 0
+    while (i < N) {
+        v.set(i, v.get(i) * 0.5)
+        i = i + 1
+    }
+    dt2<Int> = time_mono_millis() - t1
+    println("SET_LOOP n=" + N.to_string() + " ms=" + dt2.to_string())
+    return 0
+}

@@ -354,3 +354,26 @@ Step time moved from ~22-24 s to ~21 s, which is far less than the call reductio
 remaining 7,362 launches are the wall and each is expensive (21 s / 7,362 = 2.85 ms per launch, ~500x
 a healthy 5 us launch, so the per-call path itself is also slow). **Graph capture is now the only
 lever on the launch side**, exactly as the 5-us arithmetic said it would be.
+
+## STEP 8: THREE SUSPECTS ELIMINATED BY MEASUREMENT -- graph capture would buy NOTHING
+
+Microbenchmarks on righty, in Vyb, on silicon:
+
+    launches        1000 launches in 2 ms   -> ~2 us/launch      (200 launch+sync in 1 ms -> ~5 us)
+    host loops      1,000,000 element MACs in 0 ms (<1 ms)      -> fast; NOT the wall
+    paramWrites     0/token                                      (already collapsed)
+
+So the step's 21 s is NOT: reads (~2 s, measured), launches (7,362 x 2-5 us = 0.04 s), param writes
+(0), or host element loops (~0). **My "2.85 ms per launch" inference was division-by-count again, and
+CUDA graph capture -- the next item on the work order -- would save ~37 ms of a 21 s step. Do not build
+it for performance.**
+
+That leaves the GPU-side work as the only remaining consumer: at 4.23 GB of expert weights and M=1,
+the arithmetic is ~8.5 GFLOP/token, so ~20 s means the kernels are running at ~0.4 GFLOP/s -- about
+four orders below the part. The prime suspect is the per-tensor DEQUANTISE path: ~507 expert-sized
+tensors per token, each a 4 MB deq (+ its upload/download). At even 30 ms per deq that is 15 s, and
+nothing else in the step can absorb 20 s.
+
+NEXT MEASUREMENT (cheap, decisive): time ONE deq end-to-end in isolation (gx_read + upload + deq
+kernel + readback) at the production shape, and the matvec that consumes it. That splits "deq is 30 ms"
+from "matvec is 30 ms" and names the kernel to fix. Do NOT start kernel work before that number.
