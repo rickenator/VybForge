@@ -231,3 +231,27 @@ just once more than the bar allows, and the time is spent computing.
 NEW TARGET, measured: kill 39 s of in-step non-I/O work. That is where the 1000x actually is.
 The size split says where to look: 507 expert-sized reads (~4.19 MB deq each) + 1,474 small reads per
 token, i.e. the dequantise/launch path, not the file system.
+
+## STEP 3 (control, vram_gb=0): the half-covered slab is a net LOSS, and compute is ~22 s/token
+
+    vram_gb=0    steps 24018 / 24011 ms (stable)   6.33 GB/token   3,636 reads/token   CHAIN_OK
+    vram_gb=70   steps 52961 / 41039 ms            4.22 GB/token   2,127 reads/token   CHAIN_OK
+                 (both verified via TP_RANK_ENV; per-step figures are end-of-step deltas of GXREAD)
+
+TWO RESULTS:
+
+1. On a single node VRAM_GB=70 is WORSE than no slab: it saves 2.1 GB of reads and costs ~17 s.
+   A 46%-coverage slab thrashes -- it pays the device-side deq path AND still misses half the time.
+   Do not run a partial slab. (This also means every past "VRAM_GB>0 is slower" observation was the
+   PARTIAL slab, not residency itself; the pair, at 90.1 GB for a 76.1 GB working set, is the first
+   configuration where coverage is complete.)
+
+2. THE COMPUTE FLOOR IS ~22 s/TOKEN. The stable v0 step is 24.0 s and its 6.33 GB of reads are
+   ~2.2 s at NVMe speed, so ~21.8 s is dequantise, launches, host loops and syncs. Against a 22.2 ms
+   bar that is the real 1000x -- and it is in code, not in storage, not in read shape, not in residency.
+
+So the ordering of work is now fixed by measurement:
+   a. reduce the compute/host work in the layer path (the only thing between 24 s and 22 ms),
+   b. make the slab complete rather than partial (pair only),
+   c. batching last.
+Everything about reads, read size, residency coverage and page cache is measured and closed.
