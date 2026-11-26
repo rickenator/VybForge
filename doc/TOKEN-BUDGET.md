@@ -1026,3 +1026,25 @@ That is the TF premise restated in our own numbers, and it is where the port has
     DEVICE slab for the routed top-8 only -> ~4.2 GB/token, and only those bytes are needed
 So: host cache sized for the 2,160 dense keys (cheap, correct, small), and experts resident on device
 for the routed set -- which is what VRAM_GB was doing, except that prefill workspace blocks it (STEP 28).
+
+## STEP 33: free list restored at its original 64 MB threshold -- CORRECT, but the -31% did NOT reproduce
+
+Restored `a2be61b`'s engine (free list, threshold 64 MB; the 1 MB lowering in 7e9a534 was the pair-breaking
+regression and is now gone from the tree).
+
+    CHAIN_OK                  both steps
+    DIGESTS_IDENTICAL         232/232
+    rc=700                    0
+    stageS                    7,026 ms      (a2be61b claimed 4,243)
+    steps                     20,993 / 24,033 ms   (no-free-list: 28,975 / 20,058)
+
+So the change is behaviour-preserving and pair-safe, but on this run it did NOT reproduce the -31%
+stageS. The two step totals overlap the no-free-list band exactly, and stageS came out 66% HIGHER than
+the original claim. Under the session's own rule of engagement -- never claim speed from one run, variance
+on identical source is 5x -- that means:
+
+    the free list is KEPT (correct, 0 rc=700, digests identical, no sizeable regression)
+    but its speedup is UNPROVEN and must not be cited as a win until an interleaved A/B
+    (one binary, free list on/off, repeated, report the spread) says otherwise.
+
+That A/B is the next run, not another rewrite.
