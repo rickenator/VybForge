@@ -25,14 +25,14 @@ ssh -o ConnectTimeout=8 "$H" "for p in \$(pgrep -f 'glm_serve\.vyb'); do kill -9
 # STAGE THE SOURCE. This script calls tp_rank.sh directly, so it does NOT get the staging that
 # tp_pair.sh does -- a run once carried counters in native/glm53 without the matching print in
 # native/host and reproduced the old numbers with nothing to show for it. Stage both, plus the PTX.
-for d in native/host native/glm53; do
+for d in native/host native/glm53 scripts; do   # scripts/ matters: tp_rank.sh builds the engine env
   rsync -a "$d/" "$H:/srv/models/vybforge/$d/" || { echo "   STAGE $d FAILED"; exit 9; }
 done
 rsync -a native/build/ "$H:/srv/models/vybforge/native/build/" || { echo "   STAGE native/build FAILED"; exit 9; }
 
 echo "== NLAY=$NLAY NSTEPS=$NSTEPS VRAM_GB=$VRAM on righty (log=$LOG chain=$CH)"
 ssh -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && (RANK=0 WORLD=1 NLAY=$NLAY NSTEPS=$NSTEPS \
-  VYBFORGE_SERVE_PORT=$PORT VYBFORGE_CHAIN_OUT=$CH P6_BF16_ATTN=1 P6_BFCACHE_GB="${P6_BFCACHE_GB:-16}" VYBFORGE_VRAM_GB=$VRAM \
+  VYBFORGE_SERVE_PORT=$PORT VYBFORGE_CHAIN_OUT=$CH P6_BF16_ATTN=1 P6_BFCACHE_GB="${P6_BFCACHE_GB:-16}" VYBFORGE_DEQ_NOSYNC="${VYBFORGE_DEQ_NOSYNC:-0}" VYBFORGE_VRAM_GB=$VRAM \
   setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null &)"
 for i in $(seq 1 90); do
   ssh -o ConnectTimeout=5 "$H" "grep -q 'glm_serve listening' $LOG 2>/dev/null" && break

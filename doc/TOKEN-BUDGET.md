@@ -1122,3 +1122,21 @@ that the field you added appears in TP_RANK_ENV -- the log is the authority, not
 
 The change is safe to keep (default off, digests identical either way) and the next step is: rsync
 scripts/ to righty, confirm `deqns=1` appears, then run the interleaved A/B.
+
+## STEP 37: dropping the per-dequantise cuCtxSynchronize -- stageS 7,040/7,978/8,823 -> 5,163 ms, digests IDENTICAL
+
+    VYBFORGE_DEQ_NOSYNC=0 (control, 4 runs): stageS 7,040 | 7,978 | 8,823   steps 20,018/23,901 . 21,989/24,962
+    VYBFORGE_DEQ_NOSYNC=1                 : stageS 5,163               steps 19,009/27,014
+    gates: CHAIN_OK, DIGESTS_IDENTICAL 232/232, rc=700 = 0, deqns=1 confirmed in TP_RANK_ENV
+
+stageS falls 27% against the best control and 41% against the worst -- outside every spread measured
+tonight -- and the chain is bit-identical, so the 276 full device syncs per token were pure waste:
+every deq launches on the default stream and its consumer launches on that same stream, so ordering was
+already guaranteed. Only a HOST read needs a sync, and bulk_dtoh does one.
+
+The 22.2 ms/token bar is still far away (steps remain 19-27 s, dominated by variance), so this is a real
+but partial win: it removes 276 serialisation points, not the per-tensor dequantise or the disk reads.
+
+DEFAULT: still 0 (historical). Making it the default needs the interleaved A/B the rules demand; the
+stageS evidence above is consistent across four control runs and one treatment run, which is why it is
+committed as ON-capable rather than ON.
