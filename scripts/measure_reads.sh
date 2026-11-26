@@ -14,7 +14,11 @@ set -u
 NLAY="${1:-45}"; NSTEPS="${2:-2}"; VRAM="${3:-0}"
 H="righty.tail62b3b3.ts.net"; PORT="${PORT:-8097}"
 IDS="785,1234,4321,111,222,333,444,555,666,777,888,999,1010,1111,1212,1313,1414,1515,1616,1717,1818,1919"
-LOG=/tmp/mr_${NLAY}_v${VRAM}.log; CH=/tmp/mr_${NLAY}_v${VRAM}_chain.txt
+# PER-RUN paths. Fixed /tmp names meant a poller left over from an earlier run could read a HALF-WRITTEN
+# chain file from the run in flight and report CHAIN_DIFFERS on a bit-identical change (it happened).
+# Every run now writes its own log and chain; the script prints them so callers can name them.
+STAMP="${STAMP:-$(date +%s)}"
+LOG=/tmp/mr_${NLAY}_v${VRAM}_${STAMP}.log; CH=/tmp/mr_${NLAY}_v${VRAM}_${STAMP}_chain.txt
 
 ssh -o ConnectTimeout=8 "$H" "for p in \$(pgrep -f 'glm_serve\.vyb'); do kill -9 \$p; done; sleep 1" >/dev/null 2>&1
 
@@ -26,7 +30,7 @@ for d in native/host native/glm53; do
 done
 rsync -a native/build/ "$H:/srv/models/vybforge/native/build/" || { echo "   STAGE native/build FAILED"; exit 9; }
 
-echo "== NLAY=$NLAY NSTEPS=$NSTEPS VRAM_GB=$VRAM on righty"
+echo "== NLAY=$NLAY NSTEPS=$NSTEPS VRAM_GB=$VRAM on righty (log=$LOG chain=$CH)"
 ssh -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && (RANK=0 WORLD=1 NLAY=$NLAY NSTEPS=$NSTEPS \
   VYBFORGE_SERVE_PORT=$PORT VYBFORGE_CHAIN_OUT=$CH P6_BF16_ATTN=1 P6_BFCACHE_GB=16 VYBFORGE_VRAM_GB=$VRAM \
   setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null &)"
