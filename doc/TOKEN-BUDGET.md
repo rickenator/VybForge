@@ -608,3 +608,22 @@ NEXT (one counter, no code change beyond it): count deq_bf16/deq_bf16_res calls 
 alongside which of vq/vk/vv/vo/vfa/vfb were zero. That says whether stageS is 10 mandatory deqs or a
 handful of missed resident lookups -- and the difference between those two answers is whether the fix
 is a cache key (bad) or "the f64 path is simply the default at this site" (good, and big).
+
+## STEP 17: stageS = 276 deqs/step = 6.1 per layer at ~11 ms each, materialising 268 MB f64 matrices
+
+    deqs per step:  step 0 = 1,394 (cache-filling pass)   step 1 = 276  -> 6.1 per layer, steady
+    stageS ~3.05 s/step over those 276                -> ~11 ms per dequantisation
+    a 4096 x 8192 f64 dequantised matrix is 268 MB    -> hundreds of MB materialised per layer per token
+
+So stageS is 6.1 full-size f64 weight dequantisations per layer, every token, even on the second step
+when the caches are warm (BDSTAT hit=416/416). Six deqs/layer at 11 ms is the 6.1 s window, and it is
+NOT a miss: it is the f64 path being the default at those six call sites.
+
+THE FIX SHAPE (biggest remaining single item, ~29% of the step): these six want the resident bf16 path
+the engine already has and already hits, exactly like the expert loop's projections do. Concretely:
+for each of the six, take the `v*` handle that bf16_dev already returns and call mm_bf16 instead of
+deq_bf16 + mm_host. Gate: chain bit-identical (the bf16 path is the same maths at f32 activation
+precision, which the fusion already tolerates elsewhere), and deqs/step must fall 276 -> 0 while
+stageS falls from 3.05 s to ~0.
+
+This is now the single highest-value change available and it has a one-line gate: deqs=276 -> 0.
