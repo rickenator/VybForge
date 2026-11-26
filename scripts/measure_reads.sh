@@ -18,6 +18,14 @@ LOG=/tmp/mr_${NLAY}_v${VRAM}.log; CH=/tmp/mr_${NLAY}_v${VRAM}_chain.txt
 
 ssh -o ConnectTimeout=8 "$H" "for p in \$(pgrep -f 'glm_serve\.vyb'); do kill -9 \$p; done; sleep 1" >/dev/null 2>&1
 
+# STAGE THE SOURCE. This script calls tp_rank.sh directly, so it does NOT get the staging that
+# tp_pair.sh does -- a run once carried counters in native/glm53 without the matching print in
+# native/host and reproduced the old numbers with nothing to show for it. Stage both, plus the PTX.
+for d in native/host native/glm53; do
+  rsync -a "$d/" "$H:/srv/models/vybforge/$d/" || { echo "   STAGE $d FAILED"; exit 9; }
+done
+rsync -a native/build/ "$H:/srv/models/vybforge/native/build/" || { echo "   STAGE native/build FAILED"; exit 9; }
+
 echo "== NLAY=$NLAY NSTEPS=$NSTEPS VRAM_GB=$VRAM on righty"
 ssh -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && (RANK=0 WORLD=1 NLAY=$NLAY NSTEPS=$NSTEPS \
   VYBFORGE_SERVE_PORT=$PORT VYBFORGE_CHAIN_OUT=$CH P6_BF16_ATTN=1 P6_BFCACHE_GB=16 VYBFORGE_VRAM_GB=$VRAM \
