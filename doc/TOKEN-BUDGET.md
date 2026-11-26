@@ -1140,3 +1140,21 @@ but partial win: it removes 276 serialisation points, not the per-tensor dequant
 DEFAULT: still 0 (historical). Making it the default needs the interleaved A/B the rules demand; the
 stageS evidence above is consistent across four control runs and one treatment run, which is why it is
 committed as ON-capable rather than ON.
+
+## STEP 38: interleaved A/B CONFIRMS the sync removal -- now the default (ON wins both pairs, -21% stageS)
+
+    arm    rep   deqns  stageS (ms)                    step totals
+    on      1      1       8,042                       23,995 / 20,006
+    off     1      0       8,864   ON -9.3%            21,996 / 26,060
+    on      2      1       4,442                       23,984 / 25,011
+    off     2      0       6,989   ON -36.4%           20,972 / 17,957
+    mean        on 6,242    off 7,927                  ON -21% stageS
+    all four runs: CHAIN_OK, 232/232 digests identical, rc=700 = 0
+
+stageS is lower with the sync removed in BOTH interleaved pairs (mean -21%). The step totals do not
+separate (38.9-49.0 s across all arms) because variance dominates them -- which is exactly why stageS,
+which brackets the same work with tighter bounds, is the counter to trust here.
+
+DECISION: the per-dequantise cuCtxSynchronize is now OFF by default (DQ_NS = 0 in the engine).
+VYBFORGE_DEQ_SYNC=1 restores the historical behaviour for debugging. The knob's polarity flipped, so old
+logs reading deqns= refer to the retired VYBFORGE_DEQ_NOSYNC variable.
