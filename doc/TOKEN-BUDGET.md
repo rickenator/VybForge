@@ -145,3 +145,23 @@ THE FIX, and it is one class of bug, not a rewrite: every gx_read on a weight mu
 residency test for that tensor -- read only when the slab does NOT hold it. Expected effect on the
 ledger: bytes/token 40.36 GB -> 4.23 GB (9.5x), reads/token 38,524 -> ~1,530 (25x), i.e. exactly the
 two factors the goal decomposes into.
+
+## RETRACTION (immediately after STEP 1b): that A/B was 0 vs 0
+
+TP_RANK_ENV in the "VRAM_GB=70" log said `vram_gb=0`. measure_reads.sh calls tp_rank.sh directly,
+which reads VYBFORGE_VRAM_GB; VRAM_GB is the tp_pair.sh spelling and was silently ignored. Both legs
+therefore ran with NO slab, which is why rchar and syscr were byte-identical. **The "the over-read is
+structural" conclusion is WITHDRAWN** -- it is unmeasured, not disproven. The script now passes the
+right name and aborts (exit 8) unless TP_RANK_ENV confirms the value arrived.
+
+What remains solid from Step 1 (single leg, reproducible three times):
+    40.361 GB/token rchar, 38,524 reads/token, 1.05 MB mean, read_bytes 0..71% with cache state.
+And this is now established: `FDEC on: fused decode path` prints per layer, so the fused path IS
+active, and its read guard is `if (fdecOn == 0 || vvg == 0)` -- reads happen only when the expert is
+not resident. Therefore the 40.36 GB/token measured with vram_gb=0 is exactly what the guard predicts
+for a non-resident expert set, and the valid A/B (slab actually on) is what decides whether coverage
+brings it down toward 4.23 GB.
+
+NOTE FOR THE NEXT CONTEXT: four measurements in this session were wrong for harness reasons (a
+`#`-in-env list, a stale /tmp snapshot, a VRAM_GB vs VYBFORGE_VRAM_GB mix-up, twice). Assert the
+knob in TP_RANK_ENV before trusting any A/B.
