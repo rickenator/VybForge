@@ -769,6 +769,16 @@ mmb_set_on()<Int> -> {
     MMBF = 1
     return 0
 }
+# FNBF -- hc_ffn_fn consumer swap (the hc-mix projection, 24 x HC*H). DEFAULT 0: like MMBF it is
+# numerically visible and its timing has to earn the re-baseline, so it is opt-in until an
+# interleaved A/B in timing mode separates it from the box's spread.
+share(all)
+FNBF<Int> = 0
+share(all)
+fnb_set_on()<Int> -> {
+    FNBF = 1
+    return 0
+}
 
 share(all)
 k_stats()<String> -> {
@@ -4975,10 +4985,15 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     # lkey: this layer's index in the bfch key space (key = lkey * 48 + slot). Hoisted above the
     # first cached lookup so every resident site in this function can use it.
     lkey<Int> = ekey / (NE * 9)
-    # hc_ffn_fn: was a 786 KB disk read + upload + f64 deq on EVERY layer of EVERY token. Now the
-    # packed bytes are uploaded once and the dequantise runs on the device copy (same f64 output).
-    d_fnF = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 44, gt, sfn, 24 * HC * H, HC * H)
-    if (d_fnF == 0) { return nonev }
+    # hc_ffn_fn: was a 786 KB disk read + upload + f64 deq on EVERY layer of EVERY token. Item 1 made
+    # the packed bytes resident (deq on the device copy, same f64 output); FNBF=1 goes one step further
+    # and consumes them as bf16 via mm_bf16, so the 3.1 MB f64 matrix is never formed at all.
+    vfnF<Int> = 0
+    if (bfOn == 1 && FNBF == 1) { vfnF = bf16_map_dev(bfch, bfst, lkey * 48 + 44, gt, sfn) }
+    if (vfnF == 0) {
+        d_fnF = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 44, gt, sfn, 24 * HC * H, HC * H)
+        if (d_fnF == 0) { return nonev }
+    }
     baseF<Vec<Float>> = Vec()
     g_gt_18 = gx_read(gt, sbase)
     raw_baseF<String> = g_gt_18
@@ -5001,17 +5016,21 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     free_dev(d_ln2)
 
     flat<Vec<Float>> = rms_rows(borrow(streams1), R, HC * H, vecf())
-    d_flat2 = alloc_dev(R * HC * H * 8)
-    d_mv2 = alloc_dev(R * 24 * 8)
-    d_scr2 = alloc_dev(64)
-    if (d_flat2 == 0 || d_mv2 == 0 || d_scr2 == 0) { return nonev }
-    bulk_htod(d_flat2, view(flat))
-    if (gemm(fgemm, d_scr2, d_flat2, d_fnF, d_mv2, R, 24, HC * H, 1.0, 0.0) != 0) { return nonev }
-    sync()
-    mv2<Vec<Float>> = bulk_dtoh(d_mv2, R * 24)
-    free_dev(d_flat2)
-    free_dev(d_mv2)
-    free_dev(d_scr2)
+    mv2<Vec<Float>> = vecf()
+    if (vfnF != 0) { mv2 = mm_bf16(flat, R, HC * H, vfnF, 24, fcast32, fbpp, fgr) }
+    if (mv2.len() == 0) {
+        d_flat2 = alloc_dev(R * HC * H * 8)
+        d_mv2 = alloc_dev(R * 24 * 8)
+        d_scr2 = alloc_dev(64)
+        if (d_flat2 == 0 || d_mv2 == 0 || d_scr2 == 0) { return nonev }
+        bulk_htod(d_flat2, view(flat))
+        if (gemm(fgemm, d_scr2, d_flat2, d_fnF, d_mv2, R, 24, HC * H, 1.0, 0.0) != 0) { return nonev }
+        sync()
+        mv2 = bulk_dtoh(d_mv2, R * 24)
+        free_dev(d_flat2)
+        free_dev(d_mv2)
+        free_dev(d_scr2)
+    }
     free_dev(d_fnF)
 
     res2<Vec<Float>> = hc_glue(mv2, baseF, scaleF, streams1)

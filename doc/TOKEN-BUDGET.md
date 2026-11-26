@@ -1397,3 +1397,30 @@ build, for ~1.4% of the step. CLOSED -- do not spend a session here.
 The general lesson, which now has three instances (STEP 40 reads, STEP 41/44 shared expert, this): for
 single-row decode the per-site cost is dominated by CALLS and WAITS, not by bytes. Ranking sites by "f64
 bytes materialised" ranks them wrong. Rank by a per-call stamp.
+
+## STEP 47: hc_ffn_fn consumer swap -- 1 of 3 pairs, and it ADDS launches. Opt-in, default off.
+
+The last identical site (42 deqs/step, 3.1 MB of f64 per layer, K = HC*H = 16384, N = 24). Implemented as
+`VYBFORGE_FNBF16=1`: resident bf16 -> `mm_bf16(flat, R, HC*H, vfnF, 24, ...)` instead of deq -> `gemm`.
+3 interleaved pairs, timing mode (digest=0), one binary, `fnbf=` confirmed in TP_RANK_ENV:
+
+    warm step t=1 (s)   on: 16.0 / 28.0 / 27.0 (mean 23.7)     off: 36.0 / 22.0 / 18.0 (mean 25.3)
+    counters            deqs 141, launches 7767               deqs 183, launches 7641
+    chain md5 stable per arm (on 3f9114e1..., off f348c844... = the landed baseline)
+
+One pair of three favours it; the means differ by 6.6% inside 75-100% within-arm spreads. NOISE, so it
+stays opt-in (FNBF = 0 by default, and the default build reproduces /tmp/baseline_shbf16.txt exactly).
+
+WHY IT DOES NOT PAY, and this one is structural rather than noisy: for N = 24, `mm_bf16` costs TEN launches
+(fcast32 + 8 K-slice blocks + gemm32_r) where deq+gemm cost two. It trades a 3.1 MB f64 write for +3 net
+launches per layer -- the opposite of what the call-count finding wants. Small-N consumer swaps should not
+be ported at all; the same argument retires the hc_attn_fn twin (also N = 24) before anyone spends a day
+on it.
+
+VEIN CLOSED, final tally across STEPS 40/41/44/45/47:
+    shared expert (N = 2048)    LANDED      31.2 -> 9.2 ms/layer
+    router        (N = 288)     opt-in      2/3 pairs, spread beats effect
+    hc_ffn_fn     (N = 24)      opt-in      1/3 pairs, adds launches
+    kv_b_proj     (16.8M params) closed     20 ms/layer total
+Only the wide-N consumer swap pays, because that is the only one where the f64 matrix is big relative to
+the launch cost it replaces.
