@@ -733,3 +733,23 @@ and later layers per token pay nothing. Gate exactly as before: chain bit-identi
 count 8 -> 0, stageS ~3 s/step -> ~0, and NO rc=700 anywhere.
 
 That is the whole remaining item for one third of the step, and it is a free-list, not a pool.
+
+## STEP 22 (LANDED): large-buffer free list -- stageS 6,108 -> 4,243 ms, digests IDENTICAL
+
+    free_dev() now returns >=64 MB buffers to a two-entry free list instead of calling cuMemFree_v2,
+    and deq_bf16 takes a fitting buffer from that list before allocating. Memory-neutral: the bytes
+    already existed (the decode path allocates and frees them every layer).
+
+    VERIFIED on righty, 45 layers, 2 steps:
+        digests   232/232 IDENTICAL to the pre-change baseline  (behaviour-preserving)
+        rc=700    0
+        stageS    6,108 -> 4,243 ms   (-1,865 ms, -30%)
+        step      19,994 / 18,006 ms  -- the fastest pair measured this session (was 21-22 s)
+        deqs      276 (unchanged: the pool removes the ALLOCATION, not the dequantise)
+
+The remaining 9 SEC_DEQ SLOW lines are the first deq of each distinct large tensor in the process --
+the first-touch cost is unavoidable without extra memory, and extra memory is what OOMed last attempt.
+So this change captures the recurring cost and leaves the one-time cost alone, which is the correct
+split: 1/3 of stageS was recurring, and it is gone.
+
+Cumulative, all gated bit-identical: driver calls 45,618 -> 7,362; stageS -30%; step 21-24 s -> 18-20 s.
