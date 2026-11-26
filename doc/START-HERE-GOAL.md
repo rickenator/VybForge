@@ -1,0 +1,70 @@
+# START HERE — the 45 tok/s goal
+
+Read this first. It is the compressed state of the work; everything else is detail.
+
+## The goal
+
+GLM-5.3-Flash decode on the Spark pair at **≥45 tok/s single-stream (≤22.2 ms/token)**,
+matching TensorFold on the same hardware. Budget at 235 GB/s sustained = 5.22 GB/token.
+
+## The ledger (computed from the checkpoint's own config, doc/TOKEN-BUDGET.md)
+
+    per expert/layer  3 x 4096 x 2048 = 12.58 MB at EXL3 4bpw
+    top-8 per layer  100.66 MB   x 42 MoE layers  = 4.228 GB/token   <- the real requirement
+    whole expert set 288 x 42                     = 152.2 GB
+    non-expert (attention 11.0 measured + shared 2.1 + dense 0.9) = 14.0 GB, resident
+    SINGLE node: 152.2 GB > 121 GB RAM -> streams NVMe -> 0.68 tok/s ceiling. EXCLUDED.
+    PAIR: 76.1 + 14.0 = 90.1 GB of 121 GB -> fits -> 9.0 ms/rank floor = 111 tok/s ceiling.
+
+## The measured defect (three runs, /proc/PID/io, no engine instrumentation)
+
+    rchar        80.72 GB / 2 steps = 40.361 GB/token   REPRODUCIBLE, byte-identical every run
+    syscr        77,047 reads = 38,524 reads/token
+    mean read    1.05 MB  (NOT 4 KB -- the earlier premise was wrong)
+    read_bytes   varies 0% .. 71.4% of rchar with page-cache state, and step time follows it
+
+So: **9.5x more bytes than the maths needs, ~25x more reads than the ~34 tensors/layer
+require, and whether they come from DRAM or NVMe decides the step time.** The gap is not
+kernel maths and not read size; it is read COUNT and residency.
+
+## What the memory finding means (measured on righty, no CUDA process running)
+
+    page cache held 57,290,072 kB (57.3 GB) of the checkpoint: 121-4-57 = 58 GB allocatable
+    posix_fadvise(DONTNEED) over 110 files / 175.7 GB -> Cached 0.9 GB, free 63 -> 117 GB
+The engine keeps a cache copy of weights it also wants resident: double residency on a
+unified-memory part. That is why VRAM_GB=82 OOMed and 70 "worked". Fix = reads must not
+populate the page cache (O_DIRECT / FADV_DONTNEED). The extern `posix_fadvise` declared at
+module scope in gx.vyb BROKE the module (239 cascading errors, reverted) -- find the extern
+idiom in a 20-line file first.
+
+## Next actions, in order
+
+1. Finish the VRAM=0 vs VRAM=70 A/B with the FIXED harness (scripts/measure_reads.sh
+   [NLAY] [NSTEPS] [VRAM_GB]). Decide from it whether the 9.5x over-read is structural
+   (count flat with the slab) or residency-driven (count falls).
+2. Instrument gx_read with per-slot read counters (module-scope Ints -- counters are fine,
+   the extern block is what broke). One 45-layer step, histogram vs the 34-tensor expectation.
+3. Kill the duplicate reads (slab fill + deq both touching an expert's three tensors is the
+   prime suspect), then the page-cache conflict, then take the slab to full coverage.
+4. Only then batch (B=32/128) as a multiplier.
+
+## Hard constraints
+
+- RIGHTY ONLY for timing until lefty's NVMe passes `smartctl` (6.1 vs 0.93 ms/4K, 916 vs
+  2900 MB/s, same drive model). The pair is required for the bar; righty alone cannot show it.
+- Both racks are clean of stray ranks; `single_righty.sh` and `measure_reads.sh` kill by PID.
+- `--compile` is the pre-launch gate (semantic-only misses codegen). TP_RANK_ENV is the env
+  authority -- tp_rank.sh drops unlisted knobs silently.
+- Chain digests are the gate. Measured dead ends, do not reopen: per-token index re-read
+  (free), activation bus round trips (byte-identical, 0.05%), fine-grained SEC windows
+  (20x unstable), Stage C/KDA recurrence (16% of the attention window).
+- Measurement must fail LOUDLY: a stale-snapshot fallback already produced byte-identical
+  numbers across two different configs. Three false signals this session came from
+  instrumentation, not from the engine. Verify the harness before believing a number.
+
+## Verified engine state (all gated, all committed)
+
+rmsnorm_blk (block-reduction RMSNorm, D=16384, maxabs 3.6e-15), mm_bf16_d + rmsnorm_p
+(device in/out, byte-identical chain), P6_DEVRMS dual path (proven, then flipped -- no
+speedup: 1035 vs 1033 ms), fused EXL3 matvec already in decode via fused_proj, expert slab,
+bf16 attention cache (11/16 GB), shared-expert residency.
