@@ -805,28 +805,15 @@ mm_bf16(x<Vec<Float>>, rows<Int>, K<Int>, dB<Int>, N<Int>, fcast32<Int>, fbpp<In
     if (rows * K > GBK || GBKSP * rows * N > GBN) { return nonev }
     if (x.len() < rows * K) { return nonev }
     bulk_htod(gbA64, view(x))
-    # f64 activations -> f32 (params: +0 src, +8 dst, +16 n)
-    wr_pdev(gbPB, 0, gbA64)
-    wr_pdev(gbPB, 8, gbA)
-    wr_pdev(gbPB, 16, rows * K)
+    # f64 activations -> f32 (params: +0 src, +8 dst, +16 n) -- ONE upload, not three
+    wr_pblock9(gbPB, gbA64, gbA, rows * K, 0, 0, 0, 0, 0, 0)
     launch_kernel(fcast32, (rows * K + 255) / 256, gbPB)
-    # bfgemm_p: +0 A, +8 B, +16 SK, +24 M, +32 N, +40 K, +56 KSP, +64 TRANSP
-    wr_pdev(gbPB, 0, gbA)
-    wr_pdev(gbPB, 8, dB)
-    wr_pdev(gbPB, 16, gbS)
-    wr_pdev(gbPB, 24, rows)
-    wr_pdev(gbPB, 32, N)
-    wr_pdev(gbPB, 40, K)
-    wr_pdev(gbPB, 56, GBKSP)
-    wr_pdev(gbPB, 64, 1)
+    # bfgemm_p: +0 A, +8 B, +16 SK, +24 M, +32 N, +40 K, +48 unused, +56 KSP, +64 TRANSP
+    wr_pblock9(gbPB, gbA, dB, gbS, rows, N, K, 0, GBKSP, 1)
     nblk<Int> = (((rows + 3) / 4) * N + 255) / 256
     launch_kernel(fbpp, nblk * GBKSP, gbPB)
     # gemm32_r: +0 SK, +8 SCR(f64), +16 M, +24 N, +48 KSP
-    wr_pdev(gbPB, 0, gbS)
-    wr_pdev(gbPB, 8, gbO)
-    wr_pdev(gbPB, 16, rows)
-    wr_pdev(gbPB, 24, N)
-    wr_pdev(gbPB, 48, GBKSP)
+    wr_pblock9(gbPB, gbS, gbO, rows, N, 0, 0, GBKSP, 0, 0)
     launch_kernel(fr, (rows * N + 255) / 256, gbPB)
     return bulk_dtoh(gbO, rows * N)
 }
@@ -839,6 +826,32 @@ wr_pdev(p<Int>, off<Int>, v<Int>)<Int> -> {
     rcw<Int> = 1
     freedom { rcw = cuMemcpyHtoD_v2(p + off, loc(v), 8) as Int }
     return rcw
+}
+
+// wr_pblock9 — upload a whole 72-byte params block in ONE driver call.
+//
+// Measured: 38,256 param writes + 7,362 launches = 45,618 synchronous driver round trips per token
+// at ~484 us each = the entire 22 s step. mm_bf16 alone spent 16 of those writes per GEMM
+// (3 + 8 + 5). Slots are the 8-byte words a kernel reads with ld_i64 at +0, +8, ... +64.
+//
+// addr(array) IS the storage address (verified on silicon: 9/9 slots landed correctly);
+// addr(Vec<Int>) is NOT -- it returned garbage in all 9 slots. See native/host/vec_addr_probe.vyb.
+// Unused slots are written as 0; every caller rewrites the whole block before its launch.
+share(all)
+wr_pblock9(p<Int>, s0<Int>, s1<Int>, s2<Int>, s3<Int>, s4<Int>, s5<Int>, s6<Int>, s7<Int>, s8<Int>)<Int> -> {
+    a<[Int; 9]> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    a[0] = s0
+    a[1] = s1
+    a[2] = s2
+    a[3] = s3
+    a[4] = s4
+    a[5] = s5
+    a[6] = s6
+    a[7] = s7
+    a[8] = s8
+    rc<Int> = 1
+    freedom { rc = cuMemcpyHtoD_v2(p, from<loc<CVoid>>(addr(a)), 72) as Int }
+    return rc
 }
 
 // wr_pfdev — write one Float (8 bytes) into a device params buffer. Kernels read scalar f64

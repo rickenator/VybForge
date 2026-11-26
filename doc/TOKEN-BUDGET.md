@@ -281,3 +281,19 @@ so the per-call cost is itself ~25x worse than it should be). THREE LEVERS, in o
 
 Cf. TensorFold: ~0.5 ms/layer at the same shapes. 45 layers x 0.5 ms = 22 ms. It is not doing 45,618
 driver calls per token -- that is the entire difference.
+
+## STEP 5 (work order item 1, first slice): param collapse works, chain bit-identical
+
+    wr_pblock9() uploads a whole 72-byte params block in ONE cuMemcpyHtoD (addr(array) is the
+    storage address -- verified; addr(Vec) is the header, see START-HERE).
+    mm_bf16: 3 + 8 + 5 = 16 param writes  ->  3 bulk uploads.
+
+    GATE: chain file /tmp/mr_45_v0_chain.txt IDENTICAL to the pre-change baseline (diff clean)
+          paramWrites 38,256 -> 31,248  (-7,008; mm_bf16 runs ~539x/step, 13 writes saved each)
+          launches     7,362 unchanged
+          steps        22.97 / 22.03 s
+
+    Directional saving is exact (7,008 = 539 x 13); the step time did not move measurably because
+    30% of the calls are gone but the remaining 31,248 still dominate, and single-run variance is 5x.
+    NEXT: the same collapse in mm_host, mm_bf16_d, mm_host32 and the deq helpers brings
+    paramWrites 31,248 -> ~7,362, i.e. 45,618 total calls -> ~14,700 (3x). Then graph capture.
