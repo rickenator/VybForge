@@ -1830,3 +1830,51 @@ That is the false-failure rate of the digest gate. It does not invalidate the ga
     a large or structural difference                        -> the change did it
 
 and a change must be accepted on REPEATED identical legs, never on one.
+
+## STEP 62: DEEP DRILL on the intermittent chain difference -- what it is NOT, and the two candidates left
+
+Starting point: one decode run in ~25 differs from the reference chain on the FIRST MoE layer of step 1
+(l3s1), ~1% typical, a few components up to 1/8 -- i.e. one expert's worth. Everything below is measured or
+read out of the source, not inferred.
+
+ELIMINATED, with the reason:
+
+* Not the ecache knob. All four arms had identical counters (launches 7,641, deqs 183, dqread 1, dqres 182,
+  FDEC 84); the 48 GB arm matched in 3 of its 4 runs, which a config cannot do.
+* Not a key collision in ech/est. `ech` is sized 116,640 = 45 x 288 x 9 and the key is
+  layer*2592 + e*9 + s, max 116,639 -- exactly injective, no fallback.
+* Not the residency path. STEP 40's A/B (VYBFORGE_DEQ_RES 0 vs 1) produced bit-identical chains, so
+  deq_bf16_res == deq_bf16 byte for byte.
+* Not the dequantise kernel. `bf16deq` is one thread per output element, `if (gid < n)`, full coverage for
+  every n in use (all multiples of 256).
+* Not the GEMM. native/kernels/gemm.vyb is one thread per output element with a sequential k loop and no
+  atomics, so the router logits are deterministic.
+* Not routing tie-breaks. The top-8 selection is a strict `>` scan over a fixed order, deterministic given
+  the same scores.
+* Not `bfc_6`. Its chain diverges from layer 20 of STEP 0 and stays diverged: at a 6 GB bfch budget the
+  shared expert falls back from mm_bf16 to the f64 path partway through the buffer, which is a design
+  consequence of the smaller budget, not a defect.
+
+FOUND AND FIXED (a real defect of its own, in the same neighbourhood): `fused_proj` copied the expert's
+su/sv and trellis with BARE `cuMemcpyHtoD_v2` calls and ignored `mvn_run`'s return. A failed or short
+transfer left the PREVIOUS expert's scales in dsu/dsv and the matvec ran anyway -- silent wrong output, no
+counter moved. All four transfers plus the matvec now check their return code and return nonev
+("FDEC_FAIL su/sv htod", "FDEC_FAIL trellis htod", "FDEC_FAIL matvec"), and the activation upload is size-
+checked. Verified neutral on success: two legs with the checked build MATCH the reference with zero
+FDEC_FAIL lines.
+
+TWO CANDIDATES LEFT, both testable, neither yet proven:
+
+1. USE-AFTER-FREE made possible by DQ_NS=0. The deq output is a plain cuMemAlloc buffer freed by
+   cuMemFree_v2, which is NOT stream-ordered; since the per-dequantise sync was removed (STEP 37) a deq
+   kernel can still be pending when the buffer is returned to the allocator and handed out again. That
+   produces exactly this signature -- rare, small, one layer, no counter movement -- and only on runs where
+   the free wins the race. TEST: VYBFORGE_DEQ_SYNC=1 (restores the sync) over many legs; if the divergence
+   disappears, this is it. FIX would be stream-ordered recycling of the deq outputs (not a blanket sync,
+   which is the -21% win we are keeping).
+2. PLATFORM EVENT. TensorFold's own notes name 4 KB page migration on GB10 as their dominant slow-run cause
+   (19 of 120 runs). If the divergence survives (1) it is this, and the response is the gate discipline in
+   PORT-START-HERE (run twice, small difference = re-run), not a code change.
+
+Neither is settled; the checked transfers above are landed because they remove a class of silent wrongness
+regardless of which candidate turns out to be the anomaly.

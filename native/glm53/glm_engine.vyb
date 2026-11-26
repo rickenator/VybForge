@@ -4671,9 +4671,23 @@ fused_proj(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, fmb<Int>, flt<Int>,
     # qss==1: dsu/dsv are ALREADY device pointers into the resident slab (round 247) -- the su/sv pair
     # never leaves the device, so the HtoD and the String round trip are both skipped. qss==0 keeps the
     # original upload byte-for-byte.
+    # THE COPIES MUST BE CHECKED. These were bare calls: a failed or short HtoD left the PREVIOUS
+    # expert's scales/biases in dsu/dsv and the matvec still ran, producing a small wrong result on one
+    # layer instead of an error (measured: one decode run in ~25 differed from the reference chain on the
+    # first MoE layer of step 1, a few components off by up to 1/8 -- i.e. one expert's worth). Verifying
+    # the handle alone is not enough; the transfer has to be verified too.
     if (qss == 0) {
-        cuMemcpyHtoD_v2(dsu, g_su, g_su.len())
-        cuMemcpyHtoD_v2(dsv, g_sv, g_sv.len())
+        var<Int> rcs = 0
+        var<Int> rcv = 0
+        freedom {
+            rcs = cuMemcpyHtoD_v2(dsu, g_su, g_su.len()) as Int
+            rcv = cuMemcpyHtoD_v2(dsv, g_sv, g_sv.len()) as Int
+        }
+        if (rcs != 0 || rcv != 0) {
+            println("FDEC_FAIL su/sv htod rc=" + rcs.to_string() + "/" + rcv.to_string() +
+                    " len=" + g_su.len().to_string() + "/" + g_sv.len().to_string())
+            return nonev
+        }
     }
     # VRAM RESIDENCY (round 234): qmode==1 means the packed trellis is ALREADY a device pointer
     # (dqres), uploaded once by vram_slab_build; skip the per-use HtoD entirely.
@@ -4681,7 +4695,12 @@ fused_proj(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, fmb<Int>, flt<Int>,
     if (qmode == 1) {
         dqh = dqres
     } else {
-        cuMemcpyHtoD_v2(dQ, g_trellis, g_trellis.len())
+        var<Int> rct = 0
+        freedom { rct = cuMemcpyHtoD_v2(dQ, g_trellis, g_trellis.len()) as Int }
+        if (rct != 0) {
+            println("FDEC_FAIL trellis htod rc=" + rct.to_string() + " len=" + g_trellis.len().to_string())
+            return nonev
+        }
     }
     bulk_htod(dsub64, view(sub))
     if (nsyc == 0) { sync() }
@@ -4694,7 +4713,11 @@ fused_proj(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, fmb<Int>, flt<Int>,
     launch_kernel(fxb, nt * (nin / 128), pb)
     if (nsyc == 0) { sync() }
     # the matvec itself (deterministic: per-split partials + fixed-order reduce)
-    mvn_run(fmbDet, fmbRed, fmb, (nin / 64) * (cw / 128) * 8, dyr, dxh, cw, dqh, mapdev, invbase, dLUT, nt, nin, pb, pP)
+    mvr<Int> = mvn_run(fmbDet, fmbRed, fmb, (nin / 64) * (cw / 128) * 8, dyr, dxh, cw, dqh, mapdev, invbase, dLUT, nt, nin, pb, pP)
+    if (mvr != 0) {
+        println("FDEC_FAIL matvec rc=" + mvr.to_string() + " nin=" + nin.to_string() + " cw=" + cw.to_string())
+        return nonev
+    }
     # yhat: +0 YR, +8 Y, +16 H, +24 cw, +32 SV, +40 B
     wr_pblock9(pb, dyr, dyp, hdg32, cw, dsv, nt, 0, 0, 0)
     launch_kernel(fyb, nt * (cw / 128), pb)
