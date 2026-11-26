@@ -112,6 +112,10 @@ Numerics: SHDELTA max-abs 1.30e-06 (one layer), 4e-08 typical. A/B arm: VYBFORGE
   Converting it needs a 2.9 GB host cache of ukm/uvm or a device rewrite for ~1.4% of the step. CLOSED.
 - Stamping rule that came out of all three: rank sites by a per-call stamp, never by f64 bytes
   materialised -- single-row decode is calls and waits, not bytes.
+- hc_ffn_fn (N=24): opt-in (VYBFORGE_FNBF16=1), 1/3 pairs. Structurally not worth it -- mm_bf16 costs
+  TEN launches at N=24 where deq+gemm cost two, so it trades a 3.1 MB f64 write for +3 launches.
+  The same argument retires the hc_attn_fn twin (also N=24) BEFORE anyone ports it.
+- Only WIDE-N consumer swaps pay (shared expert N=2048 is the one that landed).
 
 ## Router consumer swap: landed DEFAULT OFF (commit c6e712f)
 
