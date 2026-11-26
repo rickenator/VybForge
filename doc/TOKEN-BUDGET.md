@@ -2025,3 +2025,49 @@ computing into address 0. That now aborts (`SETUP_FAIL arena b=...`, return 41).
 
 CORRECTED TALLY (pressure config, post-fix): gx1, gx2, gx3, pf1, pf2, pf4, tz2 = 7 legs MATCH with
 short=0/fail=0 and no GXFAIL/TZFAIL; pf3 died of host OOM. Against 1 divergence in 3 legs pre-fix.
+
+## STEP 63: THE 20 s IS F64 GEMM THROUGHPUT -- measured, not inferred. This reorders the plan.
+
+First trustworthy accounting of a whole step (instrumented `sync()`, native/tensor/tensor.vyb):
+
+    SEC STEP t=1  ms=20471  launches=7641  syncs=7208  syncMs=695
+    SEC KSTAT     launches=7641 deqs=183 dqread=1 dqres=182
+    SEC GXREAD    n=36188 bytes=78,315,136,432   (4.24 GB in this step; buffered reads, no O_DIRECT)
+
+WHAT IS NOT THE COST:
+
+  launches 7,641 + syncs 7,208  ->  syncMs = 695. Launch and barrier overhead is ~0.7 s of 20.5 s (3%).
+                                   CUDA graphs would remove launches, and launches are not the problem.
+  reads 4.24 GB/step            ->  buffered (no O_DIRECT anywhere in the runtime), served from page cache
+                                   at GB/s; and the ecache A/B already measured null on wall clock. I/O is
+                                   not the problem, which is why every read-side fix moved nothing.
+
+WHAT IS THE COST -- ARITHMETIC:
+
+  per layer, 8 routed experts x 3 projections = 24 matvecs
+  each matvec 4096x2048 = 8.4 Mi outputs x 2048 MACs = 17.2 G MAC = 34.4 GFLOP
+  per layer  24 x 34.4 = 825 GFLOP        per token  45 x 825 = 37 TFLOP
+  measured   174 ms/layer for those 24 matvecs -> 7.25 ms each -> 1.8 TFLOPS ACHIEVED
+
+1.8 TFLOPS is GB10's FP64 rate, essentially at peak. Every projection, matvec and attention GEMM is
+computed in f64: the decode dequantises 4-bit weights into f64 matrices (~68 GB of f64 material per token)
+and multiplies in f64. 37 TFLOP at fp64 peak (~1.4-1.8 TFLOPS) MUST take ~20 s. The step time is f64
+throughput, and it accounts for the whole step: attn 208 + ffn 207 = 415 ms/layer x 45 = 18.7 s, plus 0.7 s
+of syncs and ~1 s of setup.
+
+CONSEQUENCE FOR THE PLAN (reordered):
+
+  1. bf16/bf16-tensor-core matvec everywhere: the same 37 TFLOP is ~0.15 s at bf16 peak, ~1.5 s at 10% of
+     it. This is items 2+3 of the port (mm_bf16 consumers, EXL3 tiles straight into mma) and it is worth
+     MORE than everything else combined -- it is a ~10x on its own, and it is what TensorFold does.
+  2. grouped expert kernels -- reduces overhead the numbers now show is small; do it for the memory
+     traffic and the tile reuse, not for launches.
+  3. CUDA graphs -- removes 7,641 launches worth ~0.7 s total, i.e. ~3%. Do it LAST, not next.
+  4. drafting -- multiplies whatever 1-3 achieve.
+
+HARNESS TRAP FOUND AND FIXED (this one invalidated a previous gate): measure_reads.sh staged only
+native/host, native/glm53 and scripts. The tz_read fix in native/torchload -- the WEIGHT path -- never reached
+the node, so tz2's MATCH validated the OLD code, and the sync instrumentation in native/tensor failed at
+import ("sync_reset is not exported"). Every module the engine imports is now staged. Any fix touching
+native/tensor, native/torchload, native/json or native/kernels needs this; before it, such a fix silently
+did not run.

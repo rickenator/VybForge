@@ -26,6 +26,7 @@ import cuda_binding::{cuInit, cuDeviceGetCount, cuDeviceGet,
                       cuModuleGetFunction, cuLaunchKernel, cuMemAlloc_v2,
                       cuMemcpyHtoD_v2, cuMemcpyDtoH_v2, cuMemFree_v2, cuCtxSynchronize}
 import io::{open_read, read_all}
+import time::{time_mono_millis}
 
 // Initialize the CUDA driver and retain+set the primary context of device 0.
 // Returns 0 on success, else a negative code.
@@ -198,8 +199,29 @@ share(all) bulk_dtoh(base<Int>, n<Int>)<Vec<Float>> -> {
 }
 
 // Block until queued device work finishes.
+//
+// INSTRUMENTED: SYNC_N counts calls and SYNC_US their total wall time. A decode step issues thousands of
+// kernels, and if each is followed by a sync the GPU idles between every one of them -- that is the
+// difference between 7,362 launches costing 18 s (2.4 ms each, i.e. sync-bound) and costing 0.07 s
+// (launch-bound). This is the number that decides whether CUDA graphs (removing launches) or sync
+// coalescing (removing barriers) is the lever, so it is measured, not assumed.
+share(all) SYNC_N<Int> = 0
+share(all) SYNC_US<Int> = 0
 share(all) sync()<CInt> -> {
-    freedom { return cuCtxSynchronize() }
+    t0<Int> = time_mono_millis()
+    r<CInt> = 0
+    freedom { r = cuCtxSynchronize() }
+    SYNC_N = SYNC_N + 1
+    SYNC_US = SYNC_US + (time_mono_millis() - t0) * 1000
+    return r
+}
+share(all) sync_reset()<Int> -> {
+    SYNC_N = 0
+    SYNC_US = 0
+    return 0
+}
+share(all) sync_report()<String> -> {
+    return "syncs=" + SYNC_N.to_string() + " syncMs=" + (SYNC_US / 1000).to_string()
 }
 
 // Launch a single-8-byte-arg kernel (the params-buffer pattern): grid blocks of

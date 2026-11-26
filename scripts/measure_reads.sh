@@ -25,7 +25,10 @@ ssh -o ConnectTimeout=8 "$H" "for p in \$(pgrep -f 'glm_serve\.vyb'); do kill -9
 # STAGE THE SOURCE. This script calls tp_rank.sh directly, so it does NOT get the staging that
 # tp_pair.sh does -- a run once carried counters in native/glm53 without the matching print in
 # native/host and reproduced the old numbers with nothing to show for it. Stage both, plus the PTX.
-for d in native/host native/glm53 scripts; do   # scripts/ matters: tp_rank.sh builds the engine env
+# EVERY module the engine imports must be staged, not just the two it used to need: a fix in
+# native/tensor (the sync wrapper, bulk_dtoh) or native/torchload (tz_read, the weight path) silently did
+# not run, and the leg then "validated" the old code. If you touch a module, add it here.
+for d in native/host native/glm53 native/tensor native/torchload native/json native/kernels scripts; do
   rsync -a "$d/" "$H:/srv/models/vybforge/$d/" || { echo "   STAGE $d FAILED"; exit 9; }
 done
 rsync -a native/build/ "$H:/srv/models/vybforge/native/build/" || { echo "   STAGE native/build FAILED"; exit 9; }
