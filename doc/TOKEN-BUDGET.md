@@ -317,3 +317,22 @@ REMAINING param writes (15,120), by site count: mvn_run 10, mvn_det_run 15 -- bo
 matvec, called per projection -- then mm_bf16_d 16 / mm_host32 16 / rmsnorm_p 5 (only under
 P6_DEVRMS). Collapsing mvn_run + mvn_det_run takes the total to ~7,362, at which point every remaining
 call is one launch and graph capture is the only lever left.
+
+## NEXT STEP, made mechanical: the matvec params are a 24-SLOT block (wr_pblock9 is too small)
+
+Slots used by the fused matvec launchers (offset = slot * 8), measured from the source:
+
+    mvn_run     -> fatomic : 0, 8, 24, 40, 48, 56, 144, 168, 176              (9 writes, max slot 22)
+    mvn_det_run -> fdet    : 0, 8, 24, 40, 48, 56, 144, 168, 176, 184        (10 writes, max slot 23)
+                   fred    : 0, 8, 16, 24, 32                                (5 writes)
+
+So the params buffer there is 192 bytes (24 slots), not the 72 that mm_bf16/fused_proj use. Add
+
+    wr_pblock24(p<Int>, s0..s23<Int>)<Int>   # one cuMemcpyHtoD of 192 B, unused slots 0
+
+(copy wr_pblock9's body and extend the array to [Int; 24]; addr(array) is verified correct) and
+rewrite the three stages above. Expected: paramWrites 15,120 -> 7,362, i.e. every remaining driver
+call is one launch. Gate as always: chain file bit-identical, SEC KSTAT on both sides.
+
+NOTE the loop `while (zw < Bt * cw * 4) { wr_pdev(T, zw, 0) }` just before mvn_run zeroes a SEPARATE
+buffer T (buffer P's header), not the params block -- leave it alone; it is not part of this count.
