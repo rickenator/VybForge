@@ -129,6 +129,11 @@ shape-based inferences got wrong.
     require: CHAIN_OK + 232/232 digests identical + rc=700 == 0 + the counter you changed
     never claim speed from one run -- interleaved A/B, one binary, report the spread
 
+TIMING RUNS USE `VYBFORGE_DIGEST=0`. The chain digests are the gate's evidence, not the product's: with
+them on the warm step measures 16.0-39.9 s (2.5x within-arm spread), with them off 19.9-24.0 s (1.2x), and
+reads are bit-identical either way (4.34 GB/step, 3,403 reads). Gate on digests, TIME without them, and
+report ms/token + effective MB/s + the spread together (STEP 43).
+
 ## Harness traps that cost hours (all now fixed, do not regress them)
 
 - `tp_rank.sh` builds the engine env **explicitly**: a new variable must be added there or it is silently
