@@ -899,3 +899,25 @@ ACTIONABLE, and it is a knob rather than a bug: prefill with P6_FUSED_GATE=1 (an
 the engine default) exercises the fused path that currently reads zero. Whether decode's expert timing
 has the same shape is still UNMEASURED and must be read from SEC moekern (decode) rather than T_MOE
 (prefill) -- that distinction is the whole correction.
+
+## STEP 28: reducing the budgets by 14 GB did NOT help -- the conflict is PREFILL WORKSPACE, not slab size
+
+    VRAM_GB=70, P6_BFCACHE_GB=8   ->  DEQFAIL alloc q rc=700 len=8192
+                                      CHAIN_FAIL ffn layer 23 (both ranks), RUN FAILED
+
+Same failure, same place, with 14 GB more headroom. So the slab budget is not the binding term: the
+allocation that fails is the 8 KB INPUT buffer of a deq inside the FFN at layer 23, and that is PREFILL
+(tail_site), whose per-expert temporaries are large and transient on top of a resident slab.
+
+What that means concretely:
+   * with VRAM_GB=0 the same code completes (CHAIN_OK) -- so prefill alone fits;
+   * with a ~70 GB slab resident, prefill's transient peak does not;
+   * the two phases have incompatible memory profiles: prefill wants workspace, decode wants residency.
+
+THE FIX IS SEQUENCING, not a smaller number: fill the slab AFTER prefill, or tear the slab down around
+the prefill and re-fill before decode. That is an engine change (a slab that can be released and
+re-taken), and it is now the specific blocker to any pair measurement at full coverage.
+
+Alternative that needs no engine change and proves the same point: VRAM_GB at ~40 keeps prefill alive
+AND leaves the expert half more resident than VRAM_GB=0, which would show whether residency moves the
+decode step at all -- measured on SEC moekern (decode), never on T_MOE (prefill).
