@@ -123,3 +123,25 @@ So the target decomposes exactly:
     40.36 GB/token / 4.23 GB needed  = 9.5x  too many bytes
     71.4% from disk at 835 MB/s      = the whole cost
     fix both -> 4.23 GB from DRAM at 235 GB/s = 18.0 ms/token = 55.6 tok/s, above the bar.
+
+## STEP 1b (valid A/B, fixed harness): the over-read is STRUCTURAL, not residency
+
+    VRAM_GB=0    rchar 80,721,198,756 (40.361 GB/token)  syscr 77,047  read_bytes 0     steps 23045/32978
+    VRAM_GB=70   rchar 80,721,198,756 (40.361 GB/token)  syscr 77,047  read_bytes 4096  steps 19031/22932
+
+IDENTICAL byte count and IDENTICAL read count with and without a 70 GB expert slab. The slab only
+saves time (t=1 32978 -> 22932 ms). Therefore:
+
+**the engine reads every expert tensor from the file even when that tensor is resident in the slab.**
+The resident path shortens the DEQ (it has the bytes to hand) but does not suppress the read. This is
+the defect round 243 fixed at one call site (`res_get_host` before the resident test) and clearly not
+at the others.
+
+That single fact explains the whole session: residency could never have helped while the reads still
+happen, and 9.5x the necessary bytes keep flowing through the page cache (read_bytes ~0 => cache hits,
+which is why it looks "fast" until the cache is cold).
+
+THE FIX, and it is one class of bug, not a rewrite: every gx_read on a weight must be gated by the
+residency test for that tensor -- read only when the slab does NOT hold it. Expected effect on the
+ledger: bytes/token 40.36 GB -> 4.23 GB (9.5x), reads/token 38,524 -> ~1,530 (25x), i.e. exactly the
+two factors the goal decomposes into.
