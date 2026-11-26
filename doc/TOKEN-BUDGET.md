@@ -423,3 +423,29 @@ CONCLUSION FOR THE GOAL: there is no single wall left to break. The 1000x is dis
 the two attention families ~30% (unsplit), deq ~10%, projections ~10% -- and each share needs its own
 ~1000x. That is a structural port (resident weights + a batched device pipeline), not a bug fix, and the
 honest sequencing is: split p2kda/p2dsa (the largest UNSIZED share) before choosing any single target.
+
+## STEP 11: THE SINGLE BIGGEST DISCRETE ITEM -- `mix` is 7,116 ms (17% of the step) for ~1 MFLOP
+
+SEC ATTN2 tiles correctly (proj+rec+out = the attn window), 68 rows = 2 steps x 34 KDA layers:
+
+    attn total   8,204 ms  20% of the 21 s step
+      proj       8,094  (119.0 ms/row)   99% of the window
+        mix      7,116  (104.6 ms/row)   87% of the window = 17% of the whole step
+        qkv         14  (  0.2)
+        tail       964  ( 14.2)
+      rec          100  (  1.5)          <- delta_rule_step + gated_norm: NOTHING
+      out           10  (  0.1)          <- output projection, resident: free
+
+`mix` is exactly the block round 257 identified: rms_rows over 16384, the narrow vfnA GEMM
+(K=16384, N=24), hc_glue (16384, HC=4 sinkhorn), then rms_rows over 4096. Total arithmetic ~1 MFLOP
+per layer. 104.6 ms for 1 MFLOP is ~0.008 GFLOP/s -- six orders below the part, and it CANNOT be
+compute. Whatever it is, it repeats 34 times per token and alone costs 7.1 s.
+
+Also settled here: the two things the old plan called the big port are both noise at this stage --
+the KDA delta-rule recurrence is 1.5 ms/layer and the output projection is 0.1 ms/layer. Stage C was
+never worth doing before this block.
+
+NEXT AND ONLY NEXT: four stamps inside `mix` (rms16384 / vfnA GEMM / hc_glue / rms4096). One run
+prints which of the four owns ~104 ms. Expected candidates: the vfnA deq when the bf16 slot misses,
+or hc_glue's host work being far more expensive than its element count suggests (measured 1M MACs in
+<1 ms, so if hc_glue is the owner it is doing something other than MACs).
