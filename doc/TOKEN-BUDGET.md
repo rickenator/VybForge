@@ -1247,3 +1247,32 @@ per launch, then CUDA graphs), not for more residency work.
 HARNESS NOTE (fixed here): measure_reads.sh builds its remote env EXPLICITLY and did not forward
 VYBFORGE_BF16_CHECK, so the first verification leg ran with the check off and printed zero SHDELTA lines
 while looking like a clean pass. It is forwarded now. This is the third instance of the same trap.
+
+## STEP 42: the shared expert, split -- 12 ms of its 16.7 ms is the FIRST consumer waiting on the deq
+
+Temporary stamps inside `moe_tail_step`'s shared-expert block (lookup / gate / up / swiglu / down), one run,
+45 layers / 2 steps, CHAIN_OK, digests identical to the pre-change baseline:
+
+    lookup   3.1 ms/layer   (15 ms on the first layer: gx_resolve + the one-time upload)
+    gate    12.0 ms/layer   <- the GATE matmul
+    up       1.0 ms/layer
+    swiglu   0.1 ms/layer
+    down     0.5 ms/layer
+    sum     16.7 ms/layer   vs SEC_MOE2 shared=18.7 ms/layer over 84 rows
+
+The gate and the up projection are the same shape, the same kernel and the same call path, and they differ
+by 12x. The reason is ordering, not arithmetic: on the KDA layers this site takes the f64 fallback (gt has
+no slots 24-26), so three `deq_bf16` kernels have just been launched writing 67 MB of f64 each and nothing
+has waited on them. `mm_host`'s HtoD + gemm + DtoH sit on the same stream, so the GATE call absorbs the
+whole wait; by the time `up` runs, the queue is drained and it costs its real ~1 ms.
+
+CONSEQUENCE, and it is the same shape as STEP 11/12 (`mix`, 104 ms for ~1 MFLOP) and STEP 22 (allocO = 901
+of 902 ms): the number that matters is not the arithmetic and not the bytes, it is WHICH call pays for the
+preceding work. A per-call stamp is therefore the only trustworthy attribution -- `SEC_MOE2 shared=` folds
+three matmuls and three dequantises into one number and swings 18-42 ms/layer between runs.
+
+It also explains STEP 40/41 cleanly: removing the READ (item 1) changes nothing because the writes and the
+launches still have to happen, and swapping the consumer (item 2) changes nothing measurable because the
+same 200 MB of f64 materialisation is replaced by three mm_bf16 calls that are themselves per-call-overhead
+bound. The next lever is fewer, larger calls -- one params block per launch, then CUDA graphs per
+(rows, KDA parity) -- which is what TF's ~5 kernels/layer buys and what STEP 4 already measured.

@@ -85,20 +85,25 @@ time do not separate from the spread**. No speedup is claimed: `read_bytes` was 
 page-cache hits, and every converted site still materialises the same f64 matrix. Device cost 11 -> 13 GB
 of the 16 GB budget; a refusal falls back to the old path.
 
-## THE NEXT EDIT (item 2), precisely located
+## THE NEXT EDIT (item 2), precisely located -- AND MEASURED, AND REJECTED
 
-Same eight sites, same keys, resident bytes already in hand: replace the f64 consumer with the bf16 one
-where it exists, which removes the f64 materialisation (~6.2 GB/step for the shared expert alone) rather
-than just the read.
+Item 2 was implemented and gated on 2026-11-26 (commit ee1e8e5 records the numbers): the KDA layers were
+given the shared expert consumer the DSA layers already ran -- `w3` resolved into `gs`, keys 40/41/42
+looked up through gs slots 0/1/2 instead of gt slots 24-26, `mm_bf16` on the hit. It removes 126
+read-path dequantises per step (93 of them the KDA shared expert) and 126 reads, and the shared-expert
+window did not move: 41.5 vs 42.0 ms/layer, step totals inside the spread. Numerics were fine (SHDELTA
+max-abs 1.3e-06 at one layer, 4e-08 typical) -- it simply does not pay, so it is REVERTED. Do not redo it.
 
-1. Shared expert: resolve `w3` into `gs` once and look the resident copy up through `gs` (slots 0/1/2)
-   into keys 40/41/42 instead of through `gt` slots 24-26. KDA layers then take the SAME mm_bf16 path the
-   11 DSA layers already take. This is numerically VISIBLE (bbox 5e-06 class), so it needs a new digest
-   baseline plus `VYBFORGE_BF16_CHECK=1` deltas -- not identity.
-2. Router (`mm_host` -> `mm_bf16`, key 47) and `hc_ffn_fn`/`hc_attn_fn` (gemm -> `mm_bf16`).
-3. DSA `kv_b_proj` (16777216) stays f64 unless a bf16 twin is added; it is 369 MB/step of packed reads.
+WHAT THAT MEASUREMENT MEANS: 41 ms/layer for three [1,4096]x[2048,4096] matmuls is ~25 MFLOP at ~0.6
+GFLOP/s. The shared expert is per-call-overhead bound, like `mix` (104 ms for ~1 MFLOP). The remaining
+decode cost is CALL COUNT and TRANSFER, not weights -- which is the STEP 4 finding, and it re-orders the
+port: collapse calls (one params block per launch, then CUDA graphs per (rows, KDA parity)) before more
+residency or kernel work.
 
-Order matters: 1 is 93 of the 276 deqs and ~6 GB/step of f64 writes; do it first and re-baseline.
+The next diagnostic that pays is therefore local and cheap: stamp inside the shared-expert block
+(sgate / sup / sact / shared / the frees) and inside `mix` (rms16384 / vfnA GEMM / hc_glue / rms4096) to
+find which call carries the ~40 ms. If it is dtoh+free per call, graphs remove it; if it is one kernel,
+that kernel is the target.
 
 ## Superseded attribution note (kept for the record)
 
