@@ -1585,3 +1585,35 @@ at secFF) and has been removed rather than left in a misleading form.
 WHAT SURVIVES about the spikes: on the monotonic clock the spiking layers still cost 220-522 ms of real
 time against ~20 ms for the rest, so the phenomenon is real and ~10-25x, just not the ~45x the old windows
 claimed. That is the number the next attribution should start from.
+
+## STEP 54: the timing clock is FIXED, the "915 ms spikes" were an artefact, and the step decomposes cleanly
+
+`now_ms()` now delegates to `time_mono_millis()` (the /proc/uptime version is kept as `now_boottime_ms` for
+provenance). Every use of now_ms in this tree is a difference, so one line fixed every window in every
+module. Verified: `SEC STEP ms=` and `msMono=` are now equal (clockSkew=0 in both steps), digests identical
+to /tmp/baseline_shbf16.txt, rc=700 = 0, deqs 183 / launches 7641, step totals unchanged in magnitude
+(20,359 / 23,139 ms).
+
+THE SPIKES WERE THE CLOCK. On the monotonic clock the same run has:
+
+    rows=90   spikes(>500 ms)=0   mean ffn=207 ms   max ffn=368 ms
+
+Two steps of ~20 s at a uniform ~200 ms/layer. Three sessions' worth of "bimodal layers", "first-touch
+spikes" and the ~915 ms figure were a property of /proc/uptime at per-layer granularity, and the
+"the mean is carried by spikes" conclusion in STEP 48 is WITHDRAWN.
+
+FIRST TRUSTWORTHY DECOMPOSITION of the ~20.4 s step (one run, digest=0, monotonic clock):
+
+    per layer      attn 208 ms + ffn 207 ms                  -> ~415 ms/layer x 45 = 18.7 s
+    ffn split      router 18 + experts 174 + shared 11        (SEC_MOE2 mean total 203)
+    the call IS the window: mean call= 211 vs mean ffn= 207, so the wrapper contributes ~0 and
+    STEP 49's "~580 ms gap" was the clock error, not missing code
+
+So the step is two roughly equal halves, and the expert loop is the largest single term inside the FFN
+half: 174 ms/layer for 8 experts x 3 projections x 4.19 MB = 100 MB of packed weights, i.e. ~575 MB/s
+effective against TensorFold's 208-220 GB/s. That, and attention's 208 ms/layer, are the real targets --
+and both are now measurable per layer without artefacts.
+
+WHAT TO DISTRUST FROM EARLIER STEPS: every per-layer number taken with the old clock (the stageS spikes,
+T_MOE deq=350-474, STEP 17b's bimodality, the 915 ms family). Step totals and any aggregate that spans a
+step are unaffected (they agreed within 2%).
