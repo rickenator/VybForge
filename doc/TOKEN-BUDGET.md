@@ -165,3 +165,25 @@ brings it down toward 4.23 GB.
 NOTE FOR THE NEXT CONTEXT: four measurements in this session were wrong for harness reasons (a
 `#`-in-env list, a stale /tmp snapshot, a VRAM_GB vs VYBFORGE_VRAM_GB mix-up, twice). Assert the
 knob in TP_RANK_ENV before trusting any A/B.
+
+## STEP 1c (slab VERIFIED on): residency makes it 2.8x WORSE -- the slab path walks all 288 experts
+
+    vram_gb=0    rchar  40.361 GB/token   38,524 reads/token   read_bytes 0%      steps 23.0 / 33.0 s
+    vram_gb=70   rchar 114.590 GB/token   91,454 reads/token   read_bytes 95.9%   steps 81.0 / 45.0 s
+                 (both legs verified via TP_RANK_ENV; CHAIN_OK both)
+
+114.59 GB/token is three-quarters of the whole 152.2 GB expert set. A token routes to 8 of 288
+experts. So with the slab enabled the engine reads the expert set NEARLY IN FULL PER TOKEN instead of
+reading the routed 8. That is the bug that has defeated every residency attempt in this project: the
+slab does not reduce reads, it multiplies them, because the slab path iterates over the owner's experts
+rather than over the routed experts.
+
+THE FIX IS NOW PRECISELY LOCATED: the slab/deq loop must iterate the ROUTED top-8, not the owner's
+expert range. With that, per token:
+    bytes  = 8 experts x 3 tensors x 4.19 MB = 100.7 MB/layer x 42 = 4.228 GB   (the ledger)
+    reads  = 8 x 3 x 42 = ~1,008                                             (vs 38,524 today)
+and every one of them can come from a resident slab at DRAM speed instead of NVMe.
+
+This supersedes every "residency did not help" note in the plan: residency was never exercised as
+designed. VRAM_GB>0 runs were slower for exactly this reason, and the turn of the session that
+concluded "the slab cannot coexist with bf16 attention in budget" was reading this bug.
