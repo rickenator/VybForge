@@ -2297,3 +2297,30 @@ CONSOLIDATED POSITION (all measured on the current build):
     GEMM               20 ms
 The next edit must cut host-side per-layer work or the 100 MB/layer upload; there is no bandwidth, launch,
 precision or kernel-efficiency deficit left to chase.
+
+## STEP 71: the ffn breakdown is router 15 / experts 147 / shared 3.5 per layer -- and ~90 ms of every layer is PER-UPLOAD OVERHEAD
+
+`SEC_MOE2` already existed in the engine; no new instrumentation was needed, only reading it (45 layers, t=1):
+
+    router 15.1 ms   experts 146.6 ms   shared 3.5 ms   combine+hc 0 ms   => ~165 ms/layer
+
+With the matvec measured at 5 ms per STEP (STEP 69), the expert block's 147 ms/layer is not arithmetic. It is:
+
+    24 projections/layer x 4.2 MB trellis  = 100 MB read    -> 56 ms at the measured 1,790 MB/s
+    24 uploads of the same 4.2 MB          -> ~90 ms        => 3.75 ms PER UPLOAD
+
+A 4.2 MB HtoD at line rate is ~42 µs. So ~3.7 ms of each call is FIXED OVERHEAD: pageable source (a fresh
+malloc'd String every time, which the driver stages through a bounce buffer), synchronous per-call cost, and
+FFI marshalling. 24 calls x 3.7 ms = ~90 ms of EVERY layer = ~4 s/token spent in transfer setup.
+
+THREE WAYS TO KILL IT, cheapest first:
+  1. Batch or preallocate: one transfer per layer instead of 24 (or pinned staging buffers, removing the
+     bounce copy). Pure plumbing, no numerical change, testable immediately with `experts=` and `mvnMs=`.
+  2. Device-resident trellis via the proven bfch/bf16_map_dev table -- removes the read AND the upload.
+     All 288 experts x 45 layers = 163.1 GB of 4-bit tiles, which fits only sharded across the pair
+     (242 GB), and that is the residency architecture the goal is written around.
+  3. Do not re-upload a projection whose packed bytes are unchanged within the step.
+
+This is now the largest single identified lever: `experts` 6.6 s + DSA attention 3.0 s + KDA attention 1.9 s
++ router 0.7 s + shared 0.16 s = 12.4 s of the ~16.5 s step, and the biggest slice of it is transfer setup,
+not compute, not bandwidth, not the kernels.
