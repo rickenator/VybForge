@@ -2262,3 +2262,38 @@ layers, or a Vec that is rebuilt per call (the documented deep-copy failure mode
 PROGRESS NOTE: the same instrument set also shows the fastest step yet -- 16,513 ms (t=1) -- versus ~20.5 s
 earlier in the session on an otherwise identical build. The box's state still moves absolute numbers by 20-25%,
 so every A/B must stay interleaved.
+
+## STEP 70: the per-layer split from the CURRENT build, and ecache measured HARMFUL (readMs rises, ffn rises)
+
+From mvn3's own log (90 SEC LAYER lines, no new run needed):
+
+    KDA layers (34)   attn ~55 ms    ffn ~180 ms
+    DSA layers (11)   attn ~265-276  ffn ~180 ms
+    34 x 235 + 11 x 450 = 12.9 s of the 16.5 s step
+
+So `ffn` is the largest block at ~180 ms/layer = 8.1 s/token, while its matvec launches measure 5 ms per STEP.
+~120 ms/layer inside ffn is therefore read + upload + host work over the 100 MB of expert trellis, and the DSA
+attention is the second block at ~3 s/token.
+
+ECACHE A/B WITH THE NEW INSTRUMENTS (interleaved, ecache=0 vs 48, cumulative readMs and mean ffn over t=1):
+
+    ec=0    t1=21,098   readMs=15,096   ffn_avg=230
+    ec=48   t1=41,525   readMs=19,160   ffn_avg=384
+    ec=48   t1=25,843   readMs=23,042   ffn_avg=229
+
+The host cache makes the reads SLOWER (15.1 s -> 19-23 s cumulative) and `ffn` worse. Earlier this was recorded
+as a null result inside a 12% spread; with `readMs` instrumented it is now measurably harmful -- the extra
+String copies and the memory pressure cost more than the disk reads they save. ECACHE IS CLOSED. Do not
+re-test it; it also remains a candidate for the short-read/ERR failures seen at 48 GB in earlier legs.
+
+CONSOLIDATED POSITION (all measured on the current build):
+    step               16.5-21 s
+    ffn                8.1 s   (~180 ms/layer; matvec 5 ms/step, so it is read+upload+host)
+    DSA attention      ~3.0 s  (~270 ms/layer on 11 layers)
+    KDA attention      ~1.9 s  (~55 ms/layer on 34 layers)
+    reads              2.4 s of step time (1,790 MB/s), and cumulative readMs ~15 s over two steps
+    GPU wait           0.67 s
+    launches           15 ms
+    GEMM               20 ms
+The next edit must cut host-side per-layer work or the 100 MB/layer upload; there is no bandwidth, launch,
+precision or kernel-efficiency deficit left to chase.
