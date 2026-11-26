@@ -1424,3 +1424,24 @@ VEIN CLOSED, final tally across STEPS 40/41/44/45/47:
     kv_b_proj     (16.8M params) closed     20 ms/layer total
 Only the wide-N consumer swap pays, because that is the only one where the f64 matrix is big relative to
 the launch cost it replaces.
+
+## STEP 48 (correction): the per-layer windows DO account for the step -- the mean is carried by spikes
+
+I previously wrote that SEC LAYER summed to ~1.6 s of a 15 s step, i.e. that ~90% of the step was
+unaccounted. That was read off the first four layers of a log (`head -4`, n=0..3, the fastest ones). The
+actual aggregates over the same run (45 layers x 2 steps, digest=0):
+
+    SEC LAYER rows            90
+    sum(attn + ffn)           26,982 ms over 90 rows  = 13.5 s per step of a 17.1 / 14.9 s step
+    step bounds               SEC steppre 82 + steplayers 17,054 -> SEC STEP t=0 = 17,054
+                              SEC steppre 1,976 + steplayers 14,939 -> SEC STEP t=1 = 14,939
+
+So ~90% of the step IS inside the per-layer attn+ffn windows, and there is no hidden block. What the mean
+hides is the DISTRIBUTION: mean 299 ms/layer while most layers measure 35-120 ms -- the mean is carried by
+spikes (layer 0 in one run: attn=917 ms, ffn=18 ms), which is the same first-touch bimodality as STEP 17b.
+Any optimisation aimed at "the uniform per-layer cost" is therefore aimed at the wrong half of the number;
+the next question is why a minority of layers cost ~900 ms, and the first candidate is the first
+cuMemAlloc of a large buffer in the process (STEP 20 measured exactly that at 901 ms).
+
+LESSON (second time this session): sample the WHOLE log with an aggregate, never the head of it. A window
+read from four consecutive rows produced a wrong structural conclusion and cost a detour.
