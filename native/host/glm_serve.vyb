@@ -160,6 +160,13 @@ main()<Int> -> {
     # the gate's evidence, not the product: each one walks 4k-16k floats on the host and appends a string,
     # every layer, every token. Default 1 so every existing gate keeps its evidence.
     digOn<Int> = 1
+    # P6_FFNSYNC=1: cuCtxSynchronize at the end of every FFN branch. Diagnostic only -- it converts
+    # deferred GPU cost into accounted cost, so the per-layer windows stop borrowing time from the next
+    # layer. Used to decide whether the ~915 ms FFN spikes are real work in those layers or the next
+    # layer's first readback paying for them.
+    ffnSync<Int> = 0
+    ffsv<String> = env_get("P6_FFNSYNC") else ""
+    if (ffsv == "1") { ffnSync = 1 }
     # P6_DEVRMS=1: run the device-resident norm->GEMM chain at the DSA latent-projection site, BOTH
     # paths in the same run (the host path stays authoritative), and print the two digests side by side.
     # Default 0. This is the Stage B swap done the way this repo requires: ref/A/B in one run before
@@ -2725,6 +2732,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 }
                             }
 
+                            if (ffnSync == 1) { sync() }
                             println("SEC LAYER n=" + n.to_string() + " attn=" + (secFF - secT2).to_string() +
                                     " ffn=" + (now_ms() - secFF).to_string())
                             println("step" + t.to_string() + " layer " + n.to_string() + " done")

@@ -1499,3 +1499,30 @@ spent in the next window. The check that decides it is cheap and different in ki
 `cuCtxSynchronize` immediately after the FFN branch (turning deferred cost into accounted cost) and see
 whether the SEC LAYER ffn spikes move into the previous layer's window. If they do, the remaining step is
 one queue-depth problem, not 45 layer problems -- and that is precisely what CUDA graphs fix.
+
+## STEP 51: the sync test is NEGATIVE -- the ~915 ms FFN spikes are REAL work in those layers
+
+`P6_FFNSYNC=1` puts one `cuCtxSynchronize` at the end of every FFN branch, converting deferred GPU cost
+into accounted cost. If the spikes were the next layer's first readback paying for this one, they would
+move or spread. They do not:
+
+    arm            layers with ffn>500   values            mean ffn of the rest   sum_ffn   step t=1
+    sync ON  (1)        21              908-936 ms        19 ms over 69 rows     20,737    24.9 s
+    sync OFF (0)        24              910-953 ms        20 ms over 66 rows     23,939    30.9 s
+
+The same partition survives a full device sync per layer: ~21-24 layers pay ~915-950 ms, the rest pay
+~20 ms, and nothing moves. **Hypothesis refuted** -- this is not queue depth and CUDA graphs would not
+change it. `ffnsync=` confirmed in TP_RANK_ENV for both arms; CHAIN_OK both; digest-free timing run.
+
+ALSO CORRECTED: STEP 49's "~580 ms unaccounted inside the ffn window" is UNESTABLISHED. Pairing the
+`SEC LAYER` and `SEC_MOE2` rows by position gives impossible values (ffn=16 with a MOE2 total of 132
+inside it), so the two print streams are not aligned the way that comparison assumed. The gap figure
+should not be used until the rows are aligned by an explicit layer id (the MoE print carries no n=).
+
+WHAT IS NOW SOLID about those layers: real work, ~915 ms, in a changing subset of 21-24 of the 42-45
+layers per step, and inside the FFN branch (not attention: attn for the same layers is 3-40 ms). The
+expert loop's own counters on those layers read 58-90 ms, and `SEC_MOE2` does not exceed 515 ms on any
+row. So the next step is a per-layer id in the MoE print plus stamps INSIDE moe_tail_step after the
+expert loop -- written as assignments to variables declared once before the branch split (STEP 50's bug).
+
+KEPT: the `P6_FFNSYNC` knob (default 0), because it is the tool that settles this class of question.
