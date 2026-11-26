@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# measure_reads.sh -- STEP 1 of the goal: count the bytes a decode actually reads, and the
+# effective MB/s, BEFORE optimising anything.
+#
+# Uses the kernel's own per-process accounting rather than new instrumentation:
+#   /proc/<pid>/io  rchar      = bytes requested via read syscalls (page-cache hits included)
+#                   read_bytes = bytes that actually came from storage
+#                   syscr/syscw = syscall counts
+# So one decode of 2 steps gives: bytes/token (rchar/2), disk-resident fraction
+# (read_bytes/rchar), and syscalls per tensor read -- the latency signature the goal names.
+#
+# usage: bash scripts/measure_reads.sh [NLAY] [NSTEPS]
+set -u
+NLAY="${1:-45}"; NSTEPS="${2:-2}"
+H="righty.tail62b3b3.ts.net"; PORT="${PORT:-8097}"
+IDS="785,1234,4321,111,222,333,444,555,666,777,888,999,1010,1111,1212,1313,1414,1515,1616,1717,1818,1919"
+LOG=/tmp/mr_${NLAY}.log; CH=/tmp/mr_${NLAY}_chain.txt
+
+ssh -o ConnectTimeout=8 "$H" "for p in \$(pgrep -f 'glm_serve\.vyb'); do kill -9 \$p; done; sleep 1" >/dev/null 2>&1
+
+echo "== NLAY=$NLAY NSTEPS=$NSTEPS on righty"
+ssh -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && (RANK=0 WORLD=1 NLAY=$NLAY NSTEPS=$NSTEPS \
+  VYBFORGE_SERVE_PORT=$PORT VYBFORGE_CHAIN_OUT=$CH P6_BF16_ATTN=1 P6_BFCACHE_GB=16 VRAM_GB=0 \
+  setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null &)"
+for i in $(seq 1 90); do
+  ssh -o ConnectTimeout=5 "$H" "grep -q 'glm_serve listening' $LOG 2>/dev/null" && break
+  sleep 2
+done
+echo "   listening"
+
+# snapshot BEFORE, then run, then snapshot immediately (the process must still be alive)
+ssh -o ConnectTimeout=8 "$H" "
+  PID=\$(pgrep -f 'glm_serve\.vyb' | head -1)
+  echo \"   pid=\$PID\"
+  cp /proc/\$PID/io /tmp/mr_before.txt
+  curl -s -m 1800 -X POST 'http://127.0.0.1:$PORT/v1/generate?ids=$IDS&nsteps=$NSTEPS' > /tmp/mr_resp.json
+  echo \"   curl rc=\$?\"
+  cp /proc/\$PID/io /tmp/mr_after.txt 2>/dev/null || echo '   process already exited'
+  echo '--- io delta:'
+  python3 -c \"
+b={}; a={}
+for ln in open('/tmp/mr_before.txt'):
+    k,v=ln.split(':'); b[k]=int(v)
+for ln in open('/tmp/mr_after.txt'):
+    k,v=ln.split(':'); a[k]=int(v)
+d={k:a[k]-b[k] for k in b}
+st=$NSTEPS
+print('  rchar      %14d bytes  = %.2f GB  = %.3f GB/token' % (d['rchar'], d['rchar']/1e9, d['rchar']/1e9/st))
+print('  read_bytes %14d bytes  = %.2f GB  (%.1f%% of rchar came from storage)' % (d['read_bytes'], d['read_bytes']/1e9, 100.0*d['read_bytes']/max(d['rchar'],1)))
+print('  syscr      %14d reads  = %.0f per token' % (d['syscr'], d['syscr']/st))
+print('  mean read  %14.0f bytes/read' % (d['rchar']/max(d['syscr'],1)))
+\"
+  grep -E 'SEC stageS' $LOG | tail -2
+  grep -E 'SEC STEP|CHAIN_OK|CHAIN_FAIL' $LOG | tail -3
+  for p in \$(pgrep -f 'glm_serve\.vyb'); do kill -9 \$p; done
+"

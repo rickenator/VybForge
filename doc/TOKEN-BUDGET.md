@@ -94,3 +94,32 @@ pinned in the cache while the slab streams from NVMe.
 
 (nvidia-smi and free agree; cuMemGetInfo on this part reported 58 then 4 GB free across two runs
 while host free went 63 -> 117, so it is not a reliable indicator here. Use host free + Cached.)
+
+## STEP 1 MEASURED (righty, NLAY=45, NSTEPS=2): bytes/token and where they go
+
+Kernel per-process accounting (/proc/<pid>/io), no engine instrumentation:
+                  rchar        80,721,198,756 B = 80.72 GB = 40.361 GB/token
+                  read_bytes   57,630,846,976 B = 57.63 GB  (71.4% of rchar came from STORAGE)
+                  syscr            77,047 reads = 38,524 reads/token
+                  mean read     1,047,688 B = 1.05 MB/read
+                  SEC STEP           23043 ms and 45958 ms;  CHAIN_OK
+                  => effective storage rate 57.63 GB / 69.0 s = 835 MB/s (29% of the 2.9 GB/s
+                     this NVMe delivers on 1 GB reads)
+
+THREE FACTS, each contradicting an assumption the plan was built on:
+
+1. WE READ 9.5x THE BYTES THE MATHS NEEDS. The ledger says a token needs 4.228 GB of expert
+   weights. We move 40.36 GB/token. So the problem is not just "how" the bytes are read -- we
+   are reading far more than top-8 experts per layer require.
+
+2. THE READS ARE NOT TINY. Mean read is 1.05 MB, not 4 KB. 38,524 reads/token against ~34
+   tensors/layer x 45 = ~1,530 needed => ~25x too many READS, each of ~1 MB. The defect is
+   read COUNT (re-reading tensors many times per token), not read size.
+
+3. 71.4% COMES FROM STORAGE, not from DRAM or the resident slab. That is the residency gap
+   measured directly, and it is why the step is pinned at ~23-46 s.
+
+So the target decomposes exactly:
+    40.36 GB/token / 4.23 GB needed  = 9.5x  too many bytes
+    71.4% from disk at 835 MB/s      = the whole cost
+    fix both -> 4.23 GB from DRAM at 235 GB/s = 18.0 ms/token = 55.6 tok/s, above the bar.
