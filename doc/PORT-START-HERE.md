@@ -1,4 +1,4 @@
-# PORT START HERE — GLM-5.3 TF decode port, state at commit 52d2555
+# PORT START HERE — GLM-5.3 TF decode port, state at commit fba0574
 
 Read this before touching code. It is the distillation of a long session in which most of the work was
 finding out which counters and which sites were lying. Everything here is measured, and the dead ends are
@@ -6,13 +6,19 @@ listed so they are not re-explored.
 
 ## The number
 
-    goal   22.2 ms/token  (>=45 tok/s single stream, pair)
-    now    ~20,000 ms/token
-    TF     57 ms/step on this EXL3 checkpoint, 43.8 tok/s greedy = 57 ms x ~2.5 tokens/window
+    goal    22.2 ms/token   (>=45 tok/s single stream, pair)
+    now     17,540 ms/token steady state (t=1), range 17.10-17.98, spread 5.2%   [STEP 57]
+            effective 247 MB/s (4.34 GB/step) against TF's 208-220 GB/s
+            step 0 is 21.29 s and reproducible to 0.08% -- it carries the one-time fill (~4.2 s)
+    TF      57 ms/step on this EXL3 checkpoint, 43.8 tok/s greedy = 57 ms x ~2.5 tokens/window
 
-TF is at the memory read rate (10.7 GB at 208-220 GB/s). We are ~1000x off, and the gap is structural:
-per-tensor f64 dequantise, per-call allocations, per-call launches, no graph capture. TF: weights resident,
-4-bit tiles decoded straight into mma B fragments, one step per CUDA-graph replay.
+We are ~790x off and the gap is structural: the expert loop reads 100 MB/layer at ~575 MB/s effective
+(95 ms of a 168 ms loop), attention costs ~158-208 ms/layer, and there are 7,641 launches per step with
+no graph capture. TF: weights resident, 4-bit tiles decoded straight into mma B fragments, one replay.
+
+MEASUREMENT DISCIPLINE (learned the hard way; see the gates section below): the timing clock was wrong
+until 7c7e482, so every PER-LAYER number measured before it is suspect while step totals are sound; the
+harness cannot warm up (one request per process) and has exactly two decode steps, so quote t=1.
 
 Architecture in full, with sources: `doc/TENSORFOLD-ARCHITECTURE.md`.
 
