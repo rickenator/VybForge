@@ -2131,3 +2131,46 @@ THE PROGRAM, in order, with the numbers that justify each step:
   2. mma-based attention projections (550 GFLOP per layer).
   3. grouped expert kernels + CUDA graphs: ~0.7 s (3%). Do LAST.
   4. drafting: multiplies 1-2.
+
+## STEP 66: RETRACTION of STEPS 63-65. I made a 2000x units error. The step is READ-BOUND, and the goal needs 191 GB/s.
+
+Checking my own arithmetic in code instead of in my head:
+
+    4096 x 2048            = 8,388,608 MAC = 16.78 MFLOP per expert projection  (not 34.4 GFLOP)
+    x 24 projections/layer = 0.403 GFLOP/layer         x 45 layers = 18.1 GFLOP/token
+    4-bit packed           = 4.19 MB per projection -> 100.7 MB/layer -> 4.53 GB/token
+
+So the expert arithmetic is 18 GFLOP per token, NOT 37 TFLOP. STEPS 63 and 65 are WRONG where they say
+"37 TFLOP" / "63 TFLOP" / "1.8 TFLOPS achieved": I multiplied millions of MACs as if they were billions. The
+measured `f64tflop`/`bf16tflop`/`gemmTflop` counters were right all along -- ~32 GFLOP total, which IS
+essentially the whole token's arithmetic. There is no missing 37 TFLOP anywhere; STEP 63's "the GEMM paths
+account for nothing" conclusion was an artifact of my own bad multiplication.
+
+WHAT THE STEP ACTUALLY IS (and this restores the original framing, with the numbers now exact):
+
+    4.24 GB read per token (measured)  at  208 MB/s effective  =  20.4 s   == the step time, exactly
+    4.53 GB is what 8 experts x 3 projections x 45 layers must read -- the measurement and the model agree
+    at 575 MB/s (the effective rate quoted for the expert loop) it would be 7.4 s
+    TO HIT 22.2 ms/token the reads must run at 191 GB/s
+
+191 GB/s is HBM bandwidth, not disk and not a host-cache copy. That is what "weights resident" means in
+TensorFold's row: 10.7 GB/token at 208-220 GB/s = 51 ms. The gap is 208 MB/s vs 208 GB/s -- a thousandfold,
+and it is entirely a PLACEMENT problem, not a precision, launch, sync or kernel-efficiency problem.
+
+AND IT FITS: all 288 experts x 45 layers at 4.19 MB x 3 = 163.1 GB, against 242 GB of unified memory across
+the pair (121 GB per node). The experts fit RESIDENT, sharded across lefty+righty. That is why the goal is
+specified as the dual-Spark pair and why a single node cannot reach it on its own.
+
+THE PROGRAM, corrected:
+
+  1. EXPERT RESIDENCY, SHARDED ACROSS THE PAIR: 163 GB of 4-bit expert tiles in device memory (extend the
+     proven bfch/bf16_map_dev table -- do NOT build a main-scope Vec cache, three attempts failed). Per token
+     the 8 selected experts' 4.24 GB then come from HBM at ~200 GB/s instead of a 208 MB/s page-cache path.
+     This is the whole goal; everything else is a multiplier.
+  2. The decode+matvec kernel reads those tiles where they sit (exl3mv already does this; it needs no change
+     to be fast once the bytes come from HBM rather than from disk).
+  3. Grouped expert kernels / CUDA graphs: ~0.7 s of 20.5 s. LAST.
+  4. Drafting: multiplicative afterwards.
+
+The diagnostic instruments stay: `syncs/syncMs` (barriers are 3%), `gemmn/gemmTflop` (arithmetic is 32 GFLOP),
+`GXREAD bytes` (the 4.24 GB is the real number to drive down or to serve faster).

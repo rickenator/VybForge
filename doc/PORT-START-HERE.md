@@ -12,6 +12,12 @@ listed so they are not re-explored.
             step 0 is 21.29 s and reproducible to 0.08% -- it carries the one-time fill (~4.2 s)
     TF      57 ms/step on this EXL3 checkpoint, 43.8 tok/s greedy = 57 ms x ~2.5 tokens/window
 
+RETRACTED: the paragraph below (STEPS 63-65) rests on a 2000x units error of mine -- the token's arithmetic
+is ~32 GFLOP, not 37 TFLOP, and the step time is the 4.24 GB of expert weight read at 208 MB/s (= 20.4 s,
+exactly). See TOKEN-BUDGET STEP 66. THE GAP IS BANDWIDTH/PLACEMENT: 22.2 ms/token needs 191 GB/s, i.e. the
+experts RESIDENT in unified memory (163.1 GB of 4-bit tiles fits the pair's 242 GB), sharded lefty+righty.
+The text below is kept only as the record of the wrong turn.
+
 We are ~790x off, and as of STEP 63 THE GAP IS NOT I/O AND NOT LAUNCHES -- it is FP64 ARITHMETIC. Measured
 with an instrumented sync() (whole-step accounting, first time): syncs=7,208 at syncMs=695 (3% of the step),
 7,641 launches (~0.7 s), reads 4.24 GB/step through BUFFERED reads (no O_DIRECT in the runtime) that the page
