@@ -1158,3 +1158,21 @@ which brackets the same work with tighter bounds, is the counter to trust here.
 DECISION: the per-dequantise cuCtxSynchronize is now OFF by default (DQ_NS = 0 in the engine).
 VYBFORGE_DEQ_SYNC=1 restores the historical behaviour for debugging. The knob's polarity flipped, so old
 logs reading deqns= refer to the retired VYBFORGE_DEQ_NOSYNC variable.
+
+## STEP 39: the residency budget is NOT the lever -- 16 GB and 32 GB both give exactly 276 deqs
+
+    P6_BFCACHE_GB=32 (now verified forwarded: bfgb=32, budget_gb=32 in the log)
+      deqs/step 276   (identical to the 16 GB default)      stageS 7,022   steps 21,038 / 21,006
+    default 16 GB (STEP 38 run)
+      deqs/step 276                                         stageS 5,217   steps 20,049 / 21,031
+
+Doubling the budget changes the deq count by ZERO and makes stageS worse. So the 276 are not tensors that
+would fit if given room -- they are sites that never ask bf16_dev at all. That is the missing-consumer
+problem the invariant at glm_serve:2363-2365 already implied (`d_b`, `d_fnF`, the router are tested as
+`d_X == 0` alone, with no resident twin).
+
+CONSEQUENCE FOR THE PORT: stop tuning the budget; it is dead. Item 1 of the remaining work is to ADD
+consumers -- for each of the 276 sites, a `bf16_dev(...)` residency lookup in the host path plus an
+`mm_bf16(...)`/`mm_bf16_d(...)` branch where the deq'd f64 was used. That is real implementation, per site,
+gated on CHAIN_OK + the 232 digests. The counts are in STEP 35: router 42, d_fnF 53, expert 2048x4096 93,
+dense MLP 11, the 64x4096 set 34, norms 43.
