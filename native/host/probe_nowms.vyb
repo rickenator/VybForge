@@ -1,0 +1,57 @@
+// probe_nowms.vyb -- what does the decode path's now_ms() actually cost, per call, next to the direct
+// monotonic clock? The implementation below is copied verbatim from glm_engine.now_ms (which opens
+// /proc/uptime and parses it on EVERY call); every SEC window in the decode path is built from it.
+// Self-contained on purpose: importing glm_engine drags in the whole CUDA/tensor module graph.
+import io::{open_read, read_all, close}
+import time
+
+now_ms()<Int> -> {
+    st<String> = ""
+    match (open_read("/proc/uptime")) {
+        f -> { match (read_all(f)) { s -> { st = s } ? -> { return 0 } } close(f) }
+        ? -> { return 0 }
+    }
+    v<Int> = 0
+    ms<Int> = 0
+    seenDot<Int> = 0
+    digits<Int> = 0
+    i<Int> = 0
+    while (i < st.len()) {
+        c<Int> = (st.char_at(i) as Int) & 255
+        if (c == 46) { seenDot = 1; digits = 0 }
+        if (c >= 48 && c <= 57) {
+            if (seenDot == 0) { v = v * 10 + (c - 48) }
+            if (seenDot == 1 && digits < 2) { ms = ms * 10 + (c - 48); digits = digits + 1 }
+        }
+        i = i + 1
+    }
+    return v * 1000 + ms * 10
+}
+
+main()<Int> -> {
+    n<Int> = 2000
+    t0<Int> = time_mono_millis()
+    i<Int> = 0
+    acc<Int> = 0
+    while (i < n) {
+        acc = acc + now_ms()
+        i = i + 1
+    }
+    t1<Int> = time_mono_millis()
+    d1<Int> = t1 - t0
+    t2<Int> = time_mono_millis()
+    i = 0
+    acc2<Int> = 0
+    while (i < n) {
+        acc2 = acc2 + time_mono_millis()
+        i = i + 1
+    }
+    t3<Int> = time_mono_millis()
+    d2<Int> = t3 - t2
+    p1<Int> = (d1 * 1000) / n
+    p2<Int> = (d2 * 1000) / n
+    println("PROBE n=" + n.to_string() + " now_ms_total=" + d1.to_string() + "ms per_call_us=" + p1.to_string())
+    println("PROBE n=" + n.to_string() + " mono_total=" + d2.to_string() + "ms per_call_us=" + p2.to_string())
+    println("PROBE acc_sanity=" + (acc % 7).to_string() + "/" + (acc2 % 7).to_string())
+    return 0
+}

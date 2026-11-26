@@ -1555,3 +1555,33 @@ DECISIVE TEST, one run, ~10 minutes: print BOTH clocks around the same region (f
 now_ms AND from time_mono_millis). If they disagree by ~800 ms on the spiking layers, the spikes are a
 clock artefact and most of this session's "variance" is measurement error, not the machine. If they agree,
 the cost is real and lives in three lines.
+
+## STEP 53: the two clocks agree on the STEP (2%) and disagree PER LAYER -- baseline is real, windows are not
+
+The decode path times everything with `now_ms()`, which is not a syscall -- it opens /proc/uptime and parses
+it. Probe (`native/host/probe_nowms.vyb`, 2000 calls): now_ms 6 us/call, time_mono_millis ~0 us/call. So the
+clock *function* is cheap and is not the ~915 ms.
+
+Dual-clock step totals (`SEC STEP ... ms= msMono= clockSkew=`), three runs:
+
+    20,042 / 20,420  skew -378       18,038 / 18,379  skew -341       14,005 / 14,042  skew -37
+    21,958 / 21,580  skew +378       (same run, t=1)
+
+**The ~20 s/step baseline is therefore REAL, not a clock artefact** -- that risk is excluded, which matters
+because it would have invalidated every number in this file.
+
+But the per-layer windows are NOT trustworthy on this clock: on the spiking layers `ffn` (now_ms) read
+908-935 ms while the same interval on monotonic read 220-522 ms, and the step-level skews are equal and
+opposite (-378 / +378) -- the per-layer errors cancel at step scope. That is a property of /proc/uptime
+(jiffies / boottime) that I have not characterised further; the practical rule is:
+
+    step totals   either clock (they agree; SEC STEP now prints msMono and clockSkew on every run)
+    per layer     use time_mono_millis only -- the now_ms windows must be rebuilt before any further
+                  per-layer attribution is believed
+
+The `ffnMono=` field added mid-experiment was mis-anchored (it started at the layer-start declaration, not
+at secFF) and has been removed rather than left in a misleading form.
+
+WHAT SURVIVES about the spikes: on the monotonic clock the spiking layers still cost 220-522 ms of real
+time against ~20 ms for the rest, so the phenomenon is real and ~10-25x, just not the ~45x the old windows
+claimed. That is the number the next attribution should start from.
