@@ -518,3 +518,25 @@ while every layer re-stages and re-deqs from disk: ~7.3 s of the 21 s step.
 NEXT: make the lookup use the same key the fill uses (slots 14/17, per layer type as the deq does).
 That is a small, local change with a bit-identical-chain gate, and it is worth up to 35% of the step.
 Verify by printing vfnA_hits again -- it must go from 0/68 to 68/68.
+
+## STEP 14: how to find out WHY bf16_dev reports a miss (four outcomes, one counter each)
+
+`bf16_dev(ch, st, key, lg, slot)` in glm_serve returns a device pointer or 0, and 0 has FOUR distinct
+causes. vfnA_hits=0/68 says only "always 0". Count them separately -- module-scope Ints, the same
+pattern that already works in gx.vyb:
+
+    BD_HIT      ch.get(2 + key) != 0                      cached already
+    BD_READ     gx_read returned ""                       read failed / wrong tensor
+    BD_BUDGET   used + raw.len() > st.get(0) >= st.get(1)  refused for budget
+    BD_UPLOAD   res_upload(raw) == 0                      device upload failed
+
+Print the four counters per step beside BF16_USED. That single line distinguishes:
+    * BD_BUDGET climbing -> the 11 GB is consumed by other classes and fnA never gets placed
+      (fix: reserve/priority, or place the small classes first)
+    * BD_HIT = 0 with BD_UPLOAD climbing -> the cache is being filled into a map the hits do not read
+      (fix: the key), which is what slot 0 vs 14/17 already suggests
+    * BD_READ climbing -> the resolution is wrong for this slot (a different bug, still local)
+    * BD_HIT climbing while vfnA is still 0 -> the caller is passing a different key than it checks
+
+Do this before changing the key: two of the four causes are not key-related, and the session has
+already shown three times what happens when a key theory is acted on without the counter.
