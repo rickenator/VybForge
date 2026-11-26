@@ -1526,3 +1526,32 @@ row. So the next step is a per-layer id in the MoE print plus stamps INSIDE moe_
 expert loop -- written as assignments to variables declared once before the branch split (STEP 50's bug).
 
 KEPT: the `P6_FFNSYNC` knob (default 0), because it is the tool that settles this class of question.
+
+## STEP 52: the ~915 ms FFN spike is NOT the MoE call -- four candidates dead, the clock pair is next
+
+Added permanent, behaviour-neutral instrumentation (digests still match /tmp/baseline_shbf16.txt, rc=700=0,
+deqs 183): `QNLAY` (engine prints carry the layer id, so logs are never paired by position again) and
+`call=` on the SEC LAYER line (the moe_tail_step invocation measured separately from its window).
+`P6_FFNSYNC` (sync per layer, default 0) stays as a tool.
+
+    SEC LAYER n=4  attn=20 ffn=911 call=100
+    SEC LAYER n=10 attn=19 ffn=908 call= 80
+    SEC LAYER n=44 attn=19 ffn=912 call=118
+    SEC LAYER n=23 attn=40 ffn=911 call=  0      <- DSA branch: call not measured at this site
+
+So the MoE tail invocation is 80-120 ms inside a 908-923 ms window. Five candidates are now dead, each by
+measurement: storage (read_bytes = 0), GPU deferral (P6_FFNSYNC changes nothing), the log's filesystem (a
+tmpfs log still spikes: 14/90 rows, max 930 ms), the expert loop (identical counters to fast layers), and
+the MoE call itself (call= above).
+
+WHAT REMAINS, and it is now a narrow question: the window between `secFF` and the SEC LAYER print contains
+the `bN` block, the call, `bT1` and two printlns. Those cost 908 ms on ~21 layers and 20 ms on the rest.
+Two possibilities: (a) the time is real and sits in that 3-line region (which would point at println/flush
+interaction the tmpfs test does not fully exclude), or (b) `now_ms()` and `time_mono_millis()` are not the
+same clock -- the window uses now_ms, every engine window uses time_mono_millis, and a wall-clock step
+would produce exactly this signature.
+
+DECISIVE TEST, one run, ~10 minutes: print BOTH clocks around the same region (ffn computed from
+now_ms AND from time_mono_millis). If they disagree by ~800 ms on the spiking layers, the spikes are a
+clock artefact and most of this session's "variance" is measurement error, not the machine. If they agree,
+the cost is real and lives in three lines.
