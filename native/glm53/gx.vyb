@@ -332,6 +332,37 @@ gx_read_at(path<String>, off<Int>, n<Int>)<String> -> {
     return r
 }
 
+# ---- read attribution (round 258) ------------------------------------------------------------
+# Reads measured 40.361 GB/token with the expert slab OFF and 114.590 GB/token with it ON (both
+# verified via TP_RANK_ENV): enabling residency ADDS 74.2 GB/token. Nothing in the source explains
+# that and five guesses in a row were wrong, so count instead of guessing. Module-scope Ints only;
+# it was the `extern "C"` block that broke this module, not the counters.
+# Size classes separate the suspects by SHAPE: one expert tensor is 12.58 MB / 3 = ~4.19 MB,
+# attention weights are tens of MB, norms and side vectors are small.
+share(all)
+GX_N<Int> = 0
+GX_B<Int> = 0
+GX_SMALL<Int> = 0
+GX_EXPERT<Int> = 0
+GX_BIG<Int> = 0
+
+share(all)
+gx_stats()<String> -> {
+    return "n=" + GX_N.to_string() + " bytes=" + GX_B.to_string() +
+           " small=" + GX_SMALL.to_string() + " expert4MB=" + GX_EXPERT.to_string() +
+           " big16MB=" + GX_BIG.to_string()
+}
+
+share(all)
+gx_stats_reset()<Int> -> {
+    GX_N = 0
+    GX_B = 0
+    GX_SMALL = 0
+    GX_EXPERT = 0
+    GX_BIG = 0
+    return 0
+}
+
 # Read a resolved tensor's bytes. The caller uploads or hashes immediately: a
 # multi-GB read must not be held twice.
 share(all)
@@ -346,6 +377,12 @@ gx_read(g<GxLoc>, i<Int>)<String> -> {
                 ? -> { r = "" }
             }
             close(f)
+            n<Int> = r.len()
+            GX_N = GX_N + 1
+            GX_B = GX_B + n
+            if (n > 15728640) { GX_BIG = GX_BIG + 1 }
+            if (n > 3670016) { if (n < 5242880) { GX_EXPERT = GX_EXPERT + 1 } }
+            if (n < 1048576) { GX_SMALL = GX_SMALL + 1 }
         }
         ? -> { r = "" }
     }
