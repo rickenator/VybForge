@@ -1744,3 +1744,33 @@ FIXED: measure_reads.sh now forwards P6_ECACHE_GB. The knob is still UNTESTED.
 NEXT RUN MUST (a) confirm `ecache_gb=` in TP_RANK_ENV on every leg, and (b) alternate the arm ORDER
 (0,48,48,0), because a monotonically drifting box plus a fixed order manufactures wins out of nothing --
 demonstrated here with two "significant" pairs from identical configurations.
+
+## STEP 60: P6_ECACHE_GB measured properly -- mechanism works (-45% expert reads), wall clock null, and an OPEN CORRECTNESS FLAG
+
+Re-ran with the harness fixed, arm ORDER alternated (0,48,48,0) and `ecache_gb=` verified per leg
+(0,48,48,0 -- the knob now arrives):
+
+    arm 0    t=1 34,011 / 38,122   mean 36.07 s     step-1 expert loop: loop 398/417, read 248/259 ms
+    arm 48   t=1 34,563 / 34,630   mean 34.60 s     step-1 expert loop: loop 305/308, read 140/139 ms
+
+WHAT IS REAL AND REPRODUCIBLE: the expert READ term halves, 248/259 -> 140/139 ms/layer, tightly agreed
+inside each arm. That is the mechanism working exactly as designed -- the trellis bytes come from host RAM
+instead of being re-read.
+
+WHAT IS NOT: the wall clock moves -4% (36.1 -> 34.6 s), which is inside arm 0's own 12% spread. NULL. The
+whole window also ran ~2x slower than the reference (34-38 s vs 17.5 s), so the read term was a smaller
+share of a puffed-up step; the knob needs one more interleaved run in a FAST window before its wall-clock
+value is settled either way.
+
+AND THE PART THAT STOPS IT: one of the four legs (`ec_48_32395`) produced a chain that DIFFERS from
+/tmp/baseline_shbf16.txt -- 52 of 286 lines, all MoE layers 3-4 at step 1, deltas of ~1% (e.g. sum
+-1.579e12 vs -1.342e12, max 2.66e11 vs 2.65e11). Two possibilities, both must be ruled out before the knob
+is used: (a) the host expert cache returns another expert's bytes on a key collision (would be a real
+corruption bug in the ech/est path), or (b) enabling it routes some experts around the fused device path and
+onto the f64 deq path, which changes the arithmetic by design. The digests differing in only two layers is
+more consistent with (b), but 1% is large for that explanation.
+
+STATUS: P6_ECACHE_GB = do not enable. It is a measured mechanism with no wall-clock win yet and an
+unexplained chain difference. Next: diff an ech-on chain against the same run's ech-off chain on the SAME
+box state, and check whether the differing layers are the ones whose experts took the ech path
+(`RES_EXPERT_CACHE` / FDEC counters will say).
