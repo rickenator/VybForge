@@ -565,3 +565,25 @@ it is why no step-time claim is made from it.
 NEXT (unchanged direction, corrected target): the prelude's stageS/dtal work -- 7.3 s, not a cache bug.
 Split it with the stamps already in place (SEC stageS and SEC dtal are existing windows) and size what
 they actually do, then decide. Do NOT touch bf16_dev or the cache keys.
+
+## STEP 15: the prelude window closes -- stageS 6,108 ms, dtal 0, slices 944 ms = the 7.3 s `mix`
+
+    stageS   6,108 ms  (44.9 ms/row)   136 rows = 2 steps x 68
+    dtal         0 ms
+    slices     944 ms  (13.9/row)
+
+So `mix` (7,116 ms) = stageS 6,108 + slices 944 + deq 2 + glue 6. Fully attributed, and NOT a cache
+problem: the 11 GB attention cache serves 416/416 hits (BDSTAT). stageS is the per-layer staging of the
+tensors that are deliberately NOT in that cache (norms, biases, small side tensors, the d_* device work)
+-- ~45 ms/layer for small tensors, which is the "many small operations" cost, not a miss.
+
+THE STEP, fully allocated (21 s, no double counting):
+    expert loop      10,848   (read 5,608 + deq/res 2,152 + proj 2,105 + rest)
+    stageS            6,108   small-tensor staging, 45 ms/layer
+    slices              944
+    rec (delta rule)    992
+    p2dsa / p2attn     ~1,300
+    prologue + tail   ~1,000
+TO GET TO 22 ms EVERY ONE of those must fall ~1000x. The two biggest (expert loop 10.8 s, stageS 6.1 s)
+are both "many small per-tensor operations per layer", which is the same shape: the answer is not one
+kernel, it is fewer, larger operations over resident data -- i.e. the batched device-resident pipeline.
