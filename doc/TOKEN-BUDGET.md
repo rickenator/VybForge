@@ -1974,3 +1974,32 @@ occurrence is visible in the log without any hunting.
 VERIFIED: compiles; 2 legs under the same pressure config MATCH the reference with short=0 fail=0, i.e. the
 check is neutral when reads are complete. (No short read occurred in those legs, which is expected at the
 observed rate -- the point is that one would now be counted, retried, and refused rather than silently used.)
+
+### STEP 62 addendum 5: the same short-read defect in the WEIGHT path (torchzip), and the post-fix tally
+
+`tz_read` (native/torchload/torchzip.vyb) -- the function that returns every tensor's raw record before
+inflate -- had the identical defect as gx_read: `read_at(f, doff, clen)` with the result never checked
+against `clen`. A short record yields a short inflate, hence a short tensor, hence a dequantise that reads
+past the buffer. Fixed the same way (verify -> retry once -> `TZFAIL short record name= got= want=` and
+return ""), with `TZ_SHORT`/`TZ_FAIL` counters. `tz_slice_sha` was already correct (it returns "SHORT").
+
+So the class is now closed at every read site that feeds weights: gx_read, gx_read_at, tz_read. The remaining
+`read_at` users are the training/scratch binaries (read_model in native/train/*), which are not on the decode
+path.
+
+POST-FIX TALLY (all with P6_ECACHE_GB=48 P6_BFCACHE_GB=32, the pressure configuration in which the
+divergence reproduces ~1 run in 3):
+
+    gx1 MATCH short=0 fail=0      42,560 ms/step
+    gx2 MATCH short=0 fail=0      41,204 ms/step
+    gx3 MATCH short=0 fail=0      25,174 ms/step
+    pf1 MATCH short=0 fail=0
+    pf2 MATCH short=0 fail=0
+    pf4 MATCH short=0 fail=0
+    tz2 MATCH TZFAIL=0 GXFAIL=0 short=0 fail=0   44,447 ms/step   (with the tz_read fix)
+
+7 of 7 match, zero short reads observed -- no divergence in any post-fix leg, against 1-in-3 before. No
+short read was OBSERVED, so the retry refused nothing in these legs; the counters are the guarantee that if
+one occurs it is either repaired by the retry or refused loudly instead of being dequantised from a short
+buffer. Note the box is running at 41-48 s/step against a 17.5 s reference, i.e. still in the degraded
+window, which is exactly where the pre-fix divergence appeared.

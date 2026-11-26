@@ -264,17 +264,46 @@ tz_find_data_key(ix<TzIndex>, k<Int>)<Int> -> {
 
 # The whole record. Only used for small records (data.pkl, byteorder, version).
 share(all)
+TZ_SHORT<Int> = 0
+share(all)
+TZ_FAIL<Int> = 0
+
+share(all)
 tz_read(path<String>, ix<TzIndex>, i<Int>)<String> -> {
     r<String> = ""
     if (i < 0) { return r }
     if (i >= ix.n) { return r }
+    # SAME SHORT-READ RULE as gx_read. This is the weight path: a record that comes back shorter than its
+    # index says yields a short inflate, hence a short tensor, hence a dequantise that reads past the end of
+    # the buffer -- a wrong layer with no error and no counter movement. Verify, retry once, then refuse.
+    want<Int> = ix.clen.get(i)
     match (open_read(path)) {
         f -> {
-            match (read_at(f, ix.doff.get(i), ix.clen.get(i))) {
+            match (read_at(f, ix.doff.get(i), want)) {
                 s -> { r = s }
                 ? -> { r = "" }
             }
             close(f)
+            if (r.len() != want) {
+                TZ_SHORT = TZ_SHORT + 1
+                r = ""
+                match (open_read(path)) {
+                    f2 -> {
+                        match (read_at(f2, ix.doff.get(i), want)) {
+                            s2 -> { r = s2 }
+                            ? -> { r = "" }
+                        }
+                        close(f2)
+                    }
+                    ? -> { r = "" }
+                }
+                if (r.len() != want) {
+                    TZ_FAIL = TZ_FAIL + 1
+                    println("TZFAIL short record name=" + ix.names.get(i) + " got=" + r.len().to_string() +
+                            " want=" + want.to_string())
+                    r = ""
+                }
+            }
         }
         ? -> { r = "" }
     }
