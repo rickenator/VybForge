@@ -11,16 +11,16 @@
 #
 # usage: bash scripts/measure_reads.sh [NLAY] [NSTEPS]
 set -u
-NLAY="${1:-45}"; NSTEPS="${2:-2}"
+NLAY="${1:-45}"; NSTEPS="${2:-2}"; VRAM="${3:-0}"
 H="righty.tail62b3b3.ts.net"; PORT="${PORT:-8097}"
 IDS="785,1234,4321,111,222,333,444,555,666,777,888,999,1010,1111,1212,1313,1414,1515,1616,1717,1818,1919"
-LOG=/tmp/mr_${NLAY}.log; CH=/tmp/mr_${NLAY}_chain.txt
+LOG=/tmp/mr_${NLAY}_v${VRAM}.log; CH=/tmp/mr_${NLAY}_v${VRAM}_chain.txt
 
 ssh -o ConnectTimeout=8 "$H" "for p in \$(pgrep -f 'glm_serve\.vyb'); do kill -9 \$p; done; sleep 1" >/dev/null 2>&1
 
-echo "== NLAY=$NLAY NSTEPS=$NSTEPS on righty"
+echo "== NLAY=$NLAY NSTEPS=$NSTEPS VRAM_GB=$VRAM on righty"
 ssh -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && (RANK=0 WORLD=1 NLAY=$NLAY NSTEPS=$NSTEPS \
-  VYBFORGE_SERVE_PORT=$PORT VYBFORGE_CHAIN_OUT=$CH P6_BF16_ATTN=1 P6_BFCACHE_GB=16 VRAM_GB=0 \
+  VYBFORGE_SERVE_PORT=$PORT VYBFORGE_CHAIN_OUT=$CH P6_BF16_ATTN=1 P6_BFCACHE_GB=16 VRAM_GB=$VRAM \
   setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null &)"
 for i in $(seq 1 90); do
   ssh -o ConnectTimeout=5 "$H" "grep -q 'glm_serve listening' $LOG 2>/dev/null" && break
@@ -30,12 +30,18 @@ echo "   listening"
 
 # snapshot BEFORE, then run, then snapshot immediately (the process must still be alive)
 ssh -o ConnectTimeout=8 "$H" "
+  rm -f /tmp/mr_before.txt /tmp/mr_after.txt
   PID=\$(pgrep -f 'glm_serve\.vyb' | head -1)
   echo \"   pid=\$PID\"
   cp /proc/\$PID/io /tmp/mr_before.txt
   curl -s -m 1800 -X POST 'http://127.0.0.1:$PORT/v1/generate?ids=$IDS&nsteps=$NSTEPS' > /tmp/mr_resp.json
   echo \"   curl rc=\$?\"
-  cp /proc/\$PID/io /tmp/mr_after.txt 2>/dev/null || echo '   process already exited'
+  if ! cp /proc/\$PID/io /tmp/mr_after.txt 2>/dev/null; then
+    echo '   ABORT: process exited before the after-snapshot; rchar/read_bytes UNMEASURED'
+    echo '   (a stale /tmp file from an earlier run is exactly how a bogus zero-delta happens)'
+    for p in \$(pgrep -f 'glm_serve\.vyb'); do kill -9 \$p; done
+    exit 7
+  fi
   echo '--- io delta:'
   python3 -c \"
 b={}; a={}
