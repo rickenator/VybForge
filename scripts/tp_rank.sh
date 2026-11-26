@@ -107,7 +107,7 @@ env \
   VYBFORGE_MMBF16="${VYBFORGE_MMBF16:-0}" \
   VYBFORGE_FNBF16="${VYBFORGE_FNBF16:-0}" \
   P6_FFNSYNC="${P6_FFNSYNC:-0}" \
-  P6_FUSED_DEC="${P6_FUSED_DEC:-1}"   # module default is 1 (env_get ... else "1"); a 0 here silently disabled the fused expert path and produced 106 chain diffs \
+  P6_FUSED_DEC="${P6_FUSED_DEC:-1}" \
   P6_MOEDET="${P6_MOEDET:-0}" \
   P6_BFCACHE_GB="${P6_BFCACHE_GB:-12}" \
   VYBFORGE_BF16_CHECK="${VYBFORGE_BF16_CHECK:-0}" \

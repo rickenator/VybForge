@@ -2231,3 +2231,34 @@ Also measured: `mvn=0 mvnMs=0` even with the fused path ON, so `mvnodB_det` is n
 `launch_kernel` -- `mvn_det_run` launches by another route (28 `cuda_launch4i` calls in the engine bypass
 `launch_kernel`), so the expert matvec's time is still unattributed. The per-kernel hook must move into
 `mvn_det_run` (or into all 28 direct sites) before the 19-25 s can be split by kernel.
+
+## STEP 69: THE STEP IS HOST-BOUND. ~13 s/token is Vyb host code, not GPU, not I/O, not launches.
+
+Timed the expert matvec where it actually launches (inside `mvn_det_run`, no handle comparison):
+
+    t=1  step 16,513 ms
+         mvnMs=2  mvnRedMs=3        the expert matvec + reduction: 5 ms for 1,080 launches => ~2 us/launch
+         syncMs=672                 everything the host waited for, all step, all kernels
+         readMs ~2,400              the 4.24 GB read (1,790 MB/s), measured inside gx_read
+         gemmn=152, gemmTflop=0.009 arithmetic through every GEMM entry point ~20 ms
+
+Sum of every measured component: ~3.1 s. The step is 16.5 s. THE MISSING ~13 s IS HOST-SIDE VYB CODE.
+
+This also retires the "kernel inefficiency" reading of STEP 67: `syncMs=672` is the total GPU wait, so the GPU
+is idle ~96% of the step. A slow kernel cannot hide behind 672 ms of sync time. Likewise the launch count is
+not a cost (2 us each, ~15 ms for all 7,641), so CUDA graphs are worth ~15 ms -- they were worth doing for a
+different engine, not this one.
+
+WHAT THAT MEANS: the per-token work that costs seconds is the host-side scalar path -- the Vyb loops and Vec
+operations that walk f64 activations: rms_rows, hc_apply/hc_glue, the expert combine, the DSA/KDA host maths,
+and every `bulk_dtoh` of a 16 KB vector that lands in a fresh Vec. 45 layers at ~367 ms/layer of host work.
+
+NEXT MEASUREMENT (do this before any optimisation): sub-phase host timers inside ONE layer of each type,
+at millisecond resolution, printed per layer -- the existing `SEC` per-layer split (attn 208 / ffn 207) was
+measured before this instrument set existed and is not reproducible against the current build. Then optimise
+the largest host phase: likely candidates are a per-element Vyb loop over 4096-wide vectors repeated for 45
+layers, or a Vec that is rebuilt per call (the documented deep-copy failure mode).
+
+PROGRESS NOTE: the same instrument set also shows the fastest step yet -- 16,513 ms (t=1) -- versus ~20.5 s
+earlier in the session on an otherwise identical build. The box's state still moves absolute numbers by 20-25%,
+so every A/B must stay interleaved.
