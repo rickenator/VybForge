@@ -336,3 +336,21 @@ call is one launch. Gate as always: chain file bit-identical, SEC KSTAT on both 
 
 NOTE the loop `while (zw < Bt * cw * 4) { wr_pdev(T, zw, 0) }` just before mvn_run zeroes a SEPARATE
 buffer T (buffer P's header), not the params block -- leave it alone; it is not part of this count.
+
+## STEP 7 (item 1 COMPLETE): paramWrites 38,256 -> 0. Driver calls/token 45,618 -> 7,362
+
+    wr_pblock24 (192-byte block, for the matvec's slots up to 23) + the three matvec stages collapsed
+    (mvn_run/fatomic, mvn_det_run/fdet, mvn_det_run/fred).
+
+    GATE: CHAIN_IDENTICAL -- the chain file is bit-for-bit the pre-change baseline
+          launches     7,362   (unchanged; now the ONLY driver calls in a step)
+          paramWrites      0   (was 38,256)
+          steps        21.01 / 20.92 s -- the tightest pair measured this session
+
+Every parameter now reaches the device in one bulk upload per launch. Item 1 of the work order is
+done, and it cut driver calls per token by 84% with zero numerical change.
+
+Step time moved from ~22-24 s to ~21 s, which is far less than the call reduction predicts -- so the
+remaining 7,362 launches are the wall and each is expensive (21 s / 7,362 = 2.85 ms per launch, ~500x
+a healthy 5 us launch, so the per-call path itself is also slow). **Graph capture is now the only
+lever on the launch side**, exactly as the 5-us arithmetic said it would be.
