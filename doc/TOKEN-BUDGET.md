@@ -921,3 +921,27 @@ re-taken), and it is now the specific blocker to any pair measurement at full co
 Alternative that needs no engine change and proves the same point: VRAM_GB at ~40 keeps prefill alive
 AND leaves the expert half more resident than VRAM_GB=0, which would show whether residency moves the
 decode step at all -- measured on SEC moekern (decode), never on T_MOE (prefill).
+
+## STEP 29: VRAM_GB=40 fails IDENTICALLY -- and that implicates the free list, not the slab
+
+    VRAM_GB=0    pair  -> CHAIN_OK
+    VRAM_GB=40   pair  -> DEQFAIL alloc q rc=700 len=8192, CHAIN_FAIL ffn layer 23
+    VRAM_GB=70   pair  -> same
+    VRAM_GB=76   pair  -> same
+
+Identical failure at 40, 70 and 76 GB. If slab SIZE were the binding term, 40 would behave differently
+from 76. It does not, so the term is a FIXED cost that any slab triggers -- and the most likely fixed
+cost is MY OWN free list, added at a2be61b and widened to >=1 MB at 7e9a534:
+
+    free_dev now RETAINS large buffers (up to two, each up to 268 MB) instead of returning them to the
+    driver. That is up to ~536 MB held permanently per rank, acquired during prefill, exactly when the
+    pool is tightest. Before a2be61b, pair 45 with VRAM_GB=70 completed (m4g_fullmap, round 251).
+
+So the hypothesis to test is concrete and it is about my change, not the model:
+    TEST: git revert of the free list (a2be61b + 7e9a534), then pair 45 VRAM_GB=70.
+          If it completes -> the free list is the regression; re-land it with a size cap (e.g. retain
+          only buffers <= 64 MB, or free the list when free memory drops) instead of retaining blindly.
+          If it still fails -> the fixed cost is NCCL+prefill and the sequencing fix in STEP 28 stands.
+
+This is the one place in the session where a win may have cost a capability, and it must be checked
+before anything else -- a 31% stageS win is not worth losing pair residency entirely.
