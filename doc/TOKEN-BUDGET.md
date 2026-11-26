@@ -377,3 +377,24 @@ nothing else in the step can absorb 20 s.
 NEXT MEASUREMENT (cheap, decisive): time ONE deq end-to-end in isolation (gx_read + upload + deq
 kernel + readback) at the production shape, and the matvec that consumes it. That splits "deq is 30 ms"
 from "matvec is 30 ms" and names the kernel to fix. Do NOT start kernel work before that number.
+
+## STEP 9 (current run, post-collapse): the cost is IN THE LAYER WORK, split expert / KDA / DSA
+
+From the latest v0 run's own SEC windows (2 steps, STEP=41,938 ms so 21.0 s/step):
+
+    moexpert      9,892 ms  (24%)   346 prints = 28.6 ms per expert visit
+    p2kda         7,109 ms  (17%)
+    p2dsa         5,261 ms  (13%)
+    p2attn_kda    1,162 ms  (3%)
+    p2attn_dsa       26 ms
+
+That accounts for essentially the whole step, and it is consistent with the eliminated list: not
+launches (0.04 s), not param writes (0), not host loops (<1 ms per million elements), not gx_read
+(~2 s). The time is in the expert path (28.6 ms per expert visit for 3 projections = ~9.5 ms each,
+against the ~0.5 ms this project already measured for a fused expert projection) plus the two
+attention families.
+
+NEXT AND ONLY NEXT: split `moexpert` into its deq part and its matvec part inside one layer, print both
+per expert, and compare with the 0.5 ms fused-projection figure. That decides between "the deq is 9 ms
+too slow" and "the matvec is 9 ms too slow" with no further guessing. p2kda/p2dsa get the identical
+treatment after.
