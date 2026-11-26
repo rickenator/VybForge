@@ -667,7 +667,29 @@ mapdevuild(finvk<Int>, mapd<String>)<Int> -> {
 // launch_kernel — a single-params-buffer launch for callers outside the engine
 // (the engine's own sites inline cuda_launch4i; the FFI decl is file-private).
 share(all)
+# ---- driver round-trip counters (round 259) ---------------------------------------------------
+# The v0 step is 24.0 s and only ~2.2 s of it is I/O, so ~22 s is in-step work. The two candidates
+# are kernel LAUNCHES and params-buffer WRITES: every launch_kernel() is one cuda_launch4i, and every
+# wr_pdev() is its own synchronous cuMemcpyHtoD -- mm_bf16 alone does 3 + 8 + 5 = 16 of them per
+# GEMM. Count both instead of reasoning about them; the ratio to the 22 s gives the per-call cost.
+share(all)
+K_LNCH<Int> = 0
+K_WR<Int> = 0
+
+share(all)
+k_stats()<String> -> {
+    return "launches=" + K_LNCH.to_string() + " paramWrites=" + K_WR.to_string()
+}
+
+share(all)
+k_stats_reset()<Int> -> {
+    K_LNCH = 0
+    K_WR = 0
+    return 0
+}
+
 launch_kernel(faddr<Int>, grid<Int>, pb<Int>)<Int> -> {
+    K_LNCH = K_LNCH + 1
     freedom {
         rc<Int> = cuda_launch4i(from<loc<CVoid>>(faddr), grid, 1, 1, 256, 1, 1, pb, 0, 0, 0) as Int
         return rc
@@ -813,6 +835,7 @@ mm_bf16(x<Vec<Float>>, rows<Int>, K<Int>, dB<Int>, N<Int>, fcast32<Int>, fbpp<In
 // freedom-only, so this is a fn not an inline).
 share(all)
 wr_pdev(p<Int>, off<Int>, v<Int>)<Int> -> {
+    K_WR = K_WR + 1
     rcw<Int> = 1
     freedom { rcw = cuMemcpyHtoD_v2(p + off, loc(v), 8) as Int }
     return rcw

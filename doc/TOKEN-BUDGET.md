@@ -255,3 +255,29 @@ So the ordering of work is now fixed by measurement:
    b. make the slab complete rather than partial (pair only),
    c. batching last.
 Everything about reads, read size, residency coverage and page cache is measured and closed.
+
+## STEP 4 (the answer): 45,618 synchronous driver calls per token at ~484 us each = the whole gap
+
+Counted in launch_kernel and wr_pdev (the two funnels; every launch is one cuda_launch4i and every
+wr_pdev is its own synchronous cuMemcpyHtoD):
+
+    launches      7,362 / step = 164 / layer
+    paramWrites  38,256 / step = 851 / layer  (5.2 per launch)
+    TOTAL        45,618 driver round trips per token
+    step 22.06 s / 45,618 = ~484 us per round trip
+    I/O is ~2 s of a 22 s step.
+
+So the 1000x is 45,618 synchronous calls per token, at ~0.5 ms each (a healthy driver call is 5-20 us,
+so the per-call cost is itself ~25x worse than it should be). THREE LEVERS, in order of payoff:
+
+  1. CUDA GRAPH CAPTURE of the layer sequence (Stage D in the plan). 7,362 launches and their 38,256
+     param writes collapse into one graph launch. This is the structural fix and it is the only one
+     that can reach 22 ms -- the arithmetic: even at a perfect 5 us/call, 45,618 calls is 228 ms/token
+     = 4.4 tok/s, which is still 10x short of the bar. **The calls must go, not just get faster.**
+  2. Collapse param writes (5.2 -> ~1 per launch) by writing one params block per launch. Worth ~30,000
+     of the 45,618 calls on its own, and it is a prerequisite for graphs (capture requires the params
+     to be stable).
+  3. Only after 1-2: optimise kernels. Any kernel work before this is invisible.
+
+Cf. TensorFold: ~0.5 ms/layer at the same shapes. 45 layers x 0.5 ms = 22 ms. It is not doing 45,618
+driver calls per token -- that is the entire difference.
