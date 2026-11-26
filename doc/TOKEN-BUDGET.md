@@ -1445,3 +1445,29 @@ cuMemAlloc of a large buffer in the process (STEP 20 measured exactly that at 90
 
 LESSON (second time this session): sample the WHOLE log with an aggregate, never the head of it. A window
 read from four consecutive rows produced a wrong structural conclusion and cost a detour.
+
+## STEP 49: the ~915 ms layers are NOT disk, NOT FDEC setup, and NOT the expert loop -- the gap is OPEN
+
+Snapshots of the two steps in one digest=0 run give the shape (90 SEC LAYER rows): most layers report
+attn 3-6 ms / ffn 8-19 ms in step 1, while a changing subset reports ffn 911-922 ms. Three candidates
+measured and eliminated:
+
+1. NOT storage. /proc/<pid>/io for the whole run: read_bytes = 0 -- not one byte came from the device.
+2. NOT the fused-decode setup. FDEC re-loads six PTX modules and re-allocates ~21 MB on EVERY layer call;
+   stamped: load_fn 2.8 ms + alloc 1.1 ms = 3.9 ms setup, 0.5 ms free. (Cheap, but worth hoisting one day.)
+3. NOT the expert loop. For spiking layers the loop's own counters are NORMAL:
+
+     layer  1 ffn=922   moekern loop=90  read=38 res=14 proj=22 experts=8
+     layer 26 ffn=911   moekern loop=76  read=21 res=12 proj=22 experts=8
+     layer 40 ffn=915   moekern loop=63  read=25 res=14 proj=21 experts=8
+     layer  0 ffn= 19   moekern loop=69  read=25 res=10 proj=21 experts=8     <- fast neighbour, same split
+
+THE GAP, stated exactly: `SEC LAYER ffn` reports 911-922 ms on those layers while `SEC_MOE2 total` for the
+same layers never exceeds 328 ms (max over 84 rows: router 24 + experts 300 + shared 4 + combine/hc 0).
+So ~580 ms of the ffn window is inside neither the expert loop nor the MoE tail. Layer 1 (n<3) explains
+itself -- dense branch, first touch of three 201 MB f64 matrices cached in dcacheF/G/U/D -- but the MoE
+layers with the same signature are unexplained.
+
+NEXT: stamp the FFN branch in glm_serve, not the engine -- from `secFF` to the moe_tail_step call, and from
+its return to the SEC LAYER print. One of those two windows owns ~580 ms and it is the only place left in
+the step that has never been timed.
