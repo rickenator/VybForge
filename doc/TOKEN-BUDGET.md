@@ -1666,3 +1666,24 @@ deqs 1301 in a cold step vs 183 warm). The reporting rule that actually works:
     Never quote the mean of t=0 and t=1 as "the step" -- it is ~3.5 s too slow by construction.
 
 The attempt was reverted; measure_reads.sh is unchanged and the tree is clean.
+
+## STEP 57: STEADY-STATE REFERENCE, gate mode, fixed clock -- 17.54 s/token (t=1), spread 5.2%
+
+Two identical runs on the landed tree (digest=1 so the chain gate applies, 45 layers / 2 steps, righty):
+
+    run       t=0 (s)      t=1 (s)      deqs   launches   rc=700   digests
+    ref 1     21.297       17.101       183    7,641      0        IDENTICAL to baseline_shbf16
+    ref 2     21.279       17.983       183    7,641      0        IDENTICAL to baseline_shbf16
+    spread    0.08%        5.2%
+
+    STEADY STATE (t=1): 17.54 s/token mean, range 17.10-17.98 s
+    effective rate:     4.34 GB / 17.54 s = 247 MB/s      (TensorFold: 208-220 GB/s)
+    step 0 is 21.29 s and stable to 0.08% -- it carries the one-time fill (SEC stageS 7,046 ms) plus a
+    steady step, which is a useful cross-check that the fill is ~4.2 s.
+
+This is the number to beat: 17.5 s/token at 247 MB/s. The bar is 22.2 ms/token, so ~790x.
+
+ALSO: STEP 43's conclusion that "digests are the variance" was measured with the BROKEN clock (the 2.5x
+within-arm spread was largely the /proc/uptime artefact, not the digests). On the fixed clock, gate-mode
+t=0 reproduces to 0.08% and t=1 to 5.2% -- so that A/B must be re-run before its conclusion is used again.
+It is flagged here rather than silently reused.
