@@ -207,3 +207,27 @@ in one run instead of guessing at the sixth hypothesis.
 
 LESSON, sixth time this session: a plausible mechanism read off a loop header is not evidence. The
 guard was two lines below the bound.
+
+## STEP 2 (attribution, slab verified on): STEADY STATE IS ALREADY AT THE LEDGER -- I/O IS NOT THE GAP
+
+GXREAD counters (cumulative; PRE = end of prologue, STEP = end of that step):
+
+    GXREAD_PRE  n=137,270  bytes=207.15 GB   small=91,447  expert4MB=45,296  big16MB=305
+    GXREAD      n=140,205  bytes=224.65 GB   small=93,321  expert4MB=45,820  big16MB=609   (end step 0)
+    GXREAD      n=142,332  bytes=228.87 GB   small=94,795  expert4MB=46,327  big16MB=713   (end step 1)
+
+PER STEP (step 1 minus step 0):  4.223 GB read, 2,127 reads, 507 expert-sized, 1,474 small.
+That is the ledger's 4.228 GB/token, to within 0.1%.
+
+THEREFORE: (a) the per-token read is NOT 40 or 114 GB -- those figures divided a ONE-TIME ~207 GB
+startup fill by 2 steps. Retract the "9.5x over-read" and every consequence drawn from it.
+(b) Steady state already reads what the maths needs.
+
+AND THE STEP IS STILL 41 s. 4.223 GB at NVMe's 2.9 GB/s is ~1.5 s. So ~39 of the 41 seconds are NOT
+I/O at all -- they are dequantise, kernel launches, host loops and syncs inside the layer path.
+The goal's whole framing ("we read BADLY, it is latency not bandwidth") was wrong: we read CORRECTLY,
+just once more than the bar allows, and the time is spent computing.
+
+NEW TARGET, measured: kill 39 s of in-step non-I/O work. That is where the 1000x actually is.
+The size split says where to look: 507 expert-sized reads (~4.19 MB deq each) + 1,474 small reads per
+token, i.e. the dequantise/launch path, not the file system.
