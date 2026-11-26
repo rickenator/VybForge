@@ -1071,3 +1071,34 @@ retires the 64 MB-vs-1 MB threshold question entirely: the feature is gone, so n
 WHAT SURVIVES, and it is the best number of the session: with the free list OFF, rep 1 ran
 18,000 / 15,965 ms -- 16.0 s on the second step, all digests identical. That is the new floor to beat,
 measured clean, from stock code.
+
+## STEP 35: the deqs are FFN/HC tensors, NOT the KDA small ones -- per-site attribution at last
+
+Temporary `DQSITE n=.. z=..` inside `deq_bf16`, 45 layers/2 steps, CHAIN_OK, then removed. 1,670 deqs total
+(= the 1,394 fill + 276 warm step). Top sites, n = element count, z = row length:
+
+    n         z       count   what it is
+    4096      0         267   a 1-D norm vector (sv_H)             <- d_ln / d_ln2 / d_onorm
+    393216    16384     233   24 * HC * H  = the hyper-connection mix  <- d_fnF  (UNGATED)
+    8388608   4096      208   2048 x 4096  = an expert matrix
+    32768     0         204   conv weights / small 1-D
+    1179648   4096      127   288 x 4096   = THE ROUTER           (UNGATED)
+    8388608   2048      104   2048 x 4096, other axis
+    33554432  4096      102   8192 x 4096  = dense MLP
+    262144    4096      102   64 x 4096
+    128       0          90   tiny
+    524288    4096       68   128 x 4096   = f_b / g_b
+
+So the warm-step 276 is dominated by the **hyper-connection mix (d_fnF)** and the **router**, plus the
+FFN/expert matrices -- not the KDA ln/conv tensors I twice tried to gate. That earlier work could never
+have moved the counter, which is why it measured null both times.
+
+The invariant at glm_serve:2363-2365 is the authoritative list of which tensors HAVE a resident bf16 twin:
+q, k, v, o, fa, fb, ga, gb (tested as `(d_X == 0 && v_X == 0)`). `d_b`, `d_fnF` and the router are tested
+as `d_X == 0` alone -- they have NO twin, so their deq is structural, not a budget miss.
+
+PORT ORDER, from the counts:
+    1. d_fnF (393,216 x 1) -- 233 calls; hyper-connection mix. Add resident twin + mm_bf16 consumer.
+    2. the router (1,179,648) -- 127 calls; same treatment.
+    3. dense MLP 8192x4096 (102) and the 2048x4096 expert pair (312 combined).
+    4. the 4096-vector norms (267) -- negligible bytes, fixed per-call overhead only.
