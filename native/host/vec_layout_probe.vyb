@@ -1,0 +1,87 @@
+// vec_layout_probe.vyb -- WHAT does addr(Vec<Int>) actually address?
+//
+// Observed: uploading 72 bytes from addr(v) into a device buffer and reading it back returned
+// pointer-shaped garbage in all 9 slots (values like 281474066604976 and 203787531068100, both
+// 48-bit canonical addresses). Two competing explanations:
+//   (A) a compiler bug: addr() on a Vec is simply broken;
+//   (B) documented semantics: a Vec is a struct { pointer, length, capacity } and addr() returns
+//       the ADDRESS OF THE STRUCT, so we uploaded the header -- and the header's first word IS the
+//       element data pointer, which is why every value looked like a pointer.
+//
+// This probe separates them: it reads back the first four words at addr(v) and interprets them as
+// {ptr, len, cap, <first element if inline>}; then it uploads again FROM the word-0 pointer and
+// checks whether that yields the actual elements 1000..1008.
+//
+// usage: vyb --module-path native/tensor --module-path $VYB/bindings/cuda native/host/vec_layout_probe.vyb
+extern "C" {
+    cuInit(flags<CUInt>)<CInt>
+    cuDeviceGetCount(count<loc<CInt>>)<CInt>
+    cuDeviceGet(device<loc<CInt>>, ordinal<CInt>)<CInt>
+    cuCtxCreate_v2(pctx<loc<loc<CVoid>>>, flags<CUInt>, dev<CInt>)<CInt>
+    cuMemAlloc_v2(dptr<loc<Int>>, bytesize<Int>)<CInt>
+    cuMemcpyHtoD_v2(dstDevice<Int>, srcHost<loc<CVoid>>, ByteCount<Int>)<CInt>
+    cuMemcpyDtoH_v2(dstHost<loc<CVoid>>, srcDevice<Int>, ByteCount<Int>)<CInt>
+    cuMemFree_v2(dptr<Int>)<CInt>
+    cuCtxSynchronize()<CInt>
+}
+
+main()<Int> -> {
+    v<Vec<Int>> = Vec()
+    i<Int> = 0
+    while (i < 9) {
+        v.push(1000 + i)
+        i = i + 1
+    }
+    println("vec: len=" + v.len().to_string() + "  elements should be 1000..1008")
+
+    freedom {
+        if (cuInit(0) != 0) { println("SKIP: no CUDA"); return 0 }
+        var<CInt> ndev = 0
+        if (cuDeviceGetCount(loc(ndev)) != 0 || ndev < 1) { println("SKIP: no device"); return 0 }
+        var<CInt> dev = 0
+        if (cuDeviceGet(loc(dev), 0) != 0) { return 14 }
+        ctx<loc<CVoid>> = from<loc<CVoid>>(0)
+        if (cuCtxCreate_v2(loc(ctx), 0, dev) != 0) { return 14 }
+
+        D<Int> = 0
+        if (cuMemAlloc_v2(loc(D), 256) != 0) { return 11 }
+
+        # (1) upload the 4 words AT addr(v) -- the header, under hypothesis (B)
+        if (cuMemcpyHtoD_v2(D, from<loc<CVoid>>(addr(v)), 32) != 0) { return 15 }
+        cuCtxSynchronize()
+        w0<Int> = 0
+        w1<Int> = 0
+        w2<Int> = 0
+        w3<Int> = 0
+        if (cuMemcpyDtoH_v2(loc(w0), D + 0, 8) != 0) { return 16 }
+        if (cuMemcpyDtoH_v2(loc(w1), D + 8, 8) != 0) { return 16 }
+        if (cuMemcpyDtoH_v2(loc(w2), D + 16, 8) != 0) { return 16 }
+        if (cuMemcpyDtoH_v2(loc(w3), D + 24, 8) != 0) { return 16 }
+        println("header word0 = " + w0.to_string() + "   (data pointer?)")
+        println("header word1 = " + w1.to_string() + "   (length? expected 9)")
+        println("header word2 = " + w2.to_string() + "   (capacity?)")
+        println("header word3 = " + w3.to_string() + "   (first element if inline, else unused)")
+
+        # (2) upload 32 bytes FROM the word-0 value treated as a pointer
+        if (w0 != 0) {
+            if (cuMemcpyHtoD_v2(D, from<loc<CVoid>>(w0), 32) != 0) { println("  (from-pointer copy failed)"); }
+            cuCtxSynchronize()
+            e0<Int> = 0
+            e1<Int> = 0
+            e2<Int> = 0
+            e3<Int> = 0
+            if (cuMemcpyDtoH_v2(loc(e0), D + 0, 8) != 0) { return 16 }
+            if (cuMemcpyDtoH_v2(loc(e1), D + 8, 8) != 0) { return 16 }
+            if (cuMemcpyDtoH_v2(loc(e2), D + 16, 8) != 0) { return 16 }
+            if (cuMemcpyDtoH_v2(loc(e3), D + 24, 8) != 0) { return 16 }
+            println("via word0: " + e0.to_string() + " " + e1.to_string() + " " + e2.to_string() + " " + e3.to_string())
+            if (e0 == 1000 && e1 == 1001 && e2 == 1002 && e3 == 1003) {
+                println("VERDICT: addr(Vec) = &header; word0 is the ELEMENT DATA POINTER  (documented semantics, not a bug)")
+            } else {
+                println("VERDICT: word0 is not the element pointer either -- needs compiler-side investigation")
+            }
+        }
+        cuMemFree_v2(D)
+    }
+    return 0
+}

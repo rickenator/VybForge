@@ -103,3 +103,22 @@ rmsnorm_blk (block-reduction RMSNorm, D=16384, maxabs 3.6e-15), mm_bf16_d + rmsn
 (device in/out, byte-identical chain), P6_DEVRMS dual path (proven, then flipped -- no
 speedup: 1035 vs 1033 ms), fused EXL3 matvec already in decode via fused_proj, expert slab,
 bf16 attention cache (11/16 GB), shared-expert residency.
+
+## addr(Vec) EXPLAINED (not a bug) -- verified on silicon
+
+    v<Vec<Int>> with 9 elements; upload 32 bytes from addr(v) and read back:
+        word0 = 215833818183264   <- the ELEMENT DATA POINTER
+        word1 = 9                 <- length   (equals v.len())
+        word2 = 16                <- capacity
+        uploading FROM word0 yields 1000 1001 1002 1003  <- the real elements
+
+So addr(Vec<T>) = the address of the Vec HEADER struct {ptr, len, cap, ...}, not its elements.
+That IS the documented addr() contract ("struct -> the storage address"); String is the special
+case that yields its byte buffer. My earlier note that it "returned garbage" was me uploading a
+header and reading its fields back. Nothing to fix in the compiler.
+
+Consequences for the work order:
+  - fixed-size array  -> addr(array) is the storage of the elements: one bulk HtoD works (proven,
+    vec_addr_probe: 9/9 slots correct). This is the idiom the param collapse uses.
+  - Vec               -> usable too, but you must read word0 out of addr(v) and copy from THAT
+    pointer. One extra 8-byte load; prefer the array unless the size is runtime-variable.
