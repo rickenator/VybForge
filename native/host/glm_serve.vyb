@@ -167,6 +167,12 @@ main()<Int> -> {
     ffnSync<Int> = 0
     ffsv<String> = env_get("P6_FFNSYNC") else ""
     if (ffsv == "1") { ffnSync = 1 }
+    # P6_MOEDET=1: run every MoE tail TWICE on the same inputs and print the max-abs difference.
+    # This tests determinism directly instead of waiting for a 1-in-6 rare event: if moe_tail_step is
+    # non-deterministic it shows up on demand, per layer, in one run.
+    moeDet<Int> = 0
+    mdv<String> = env_get("P6_MOEDET") else ""
+    if (mdv == "1") { moeDet = 1 }
     # P6_DEVRMS=1: run the device-resident norm->GEMM chain at the DSA latent-projection site, BOTH
     # paths in the same run (the host path stays authoritative), and print the two digests side by side.
     # Default 0. This is the Stage B swap done the way this repo requires: ref/A/B in one run before
@@ -2107,6 +2113,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 # and used neither the resident slab, the fused decode path nor the
                                 # suh/svh residency -- 11 of the 45 layers were on the oldest code.
                                 # moe_tail_step is now slot-parameterised, so both call the same tail.
+                                if (moeDet == 1) { println("MID n=" + n.to_string() + " t=" + t.to_string() + " s1=" + digest("s1", streams1)) }
                                 streams2 = moe_tail_step(streams1, lpre, tab, dir, total, mapbody, lg,
                                                          fgemm, fbf, fdeq32, fdqs, fhad132, fhad232, fcvt32, hdg32,
                                                          arA, arB, arC, arD, arG, arH, arI, mapdev, invbase,
@@ -2114,6 +2121,26 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                                          expLo, expHi, borrow(tpc), borrow(vramT),
                                                          18, 19, 20, 21,
                                                          fbpp, bfOn, borrow(bfch), borrow(bfst))
+                                if (moeDet == 1) {
+                                    # determinism self-check: same inputs, same buffers, immediately again
+                                    s2b<Vec<Float>> = moe_tail_step(streams1, lpre, tab, dir, total, mapbody, lg,
+                                                         fgemm, fbf, fdeq32, fdqs, fhad132, fhad232, fcvt32, hdg32,
+                                                         arA, arB, arC, arD, arG, arH, arI, mapdev, invbase,
+                                                         fcast32, fgp, fgr, pb32, borrow(ech), borrow(est), n * 2592,
+                                                         expLo, expHi, borrow(tpc), borrow(vramT),
+                                                         18, 19, 20, 21,
+                                                         fbpp, bfOn, borrow(bfch), borrow(bfst))
+                                    mdmax<Float> = 0.0
+                                    i = 0
+                                    while (i < s2b.len() && i < streams2.len()) {
+                                        mdd<Float> = s2b.get(i) - streams2.get(i)
+                                        if (mdd < 0.0) { mdd = 0.0 - mdd }
+                                        if (mdd > mdmax) { mdmax = mdd }
+                                        i = i + 1
+                                    }
+                                    println("MOEDET n=" + n.to_string() + " t=" + t.to_string() +
+                                            " max=" + mdmax.to_string_precise() + " len=" + s2b.len().to_string())
+                                }
                                 if (streams2.len() != sv_R * sv_HC * sv_H) {
                                     println("CHAIN_FAIL ffn dsa layer " + n.to_string())
                                     return 26

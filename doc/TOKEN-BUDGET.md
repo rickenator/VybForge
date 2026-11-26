@@ -1918,3 +1918,22 @@ silently fails) because the files are not there -- here it did both at once.
 ALSO OBSERVED: the box degraded across these runs -- t=1 went from 17.5 s (reference) to 38-45 s while running
 repeated 48 GB host-cache legs. Consecutive ecache runs leave ~48 GB of page cache behind; treat a slow window
 following a cache-heavy run as expected and re-measure the reference before comparing anything to it.
+
+### STEP 62 addendum 3: the MoE taIL IS DETERMINISTIC; its inputs are reproducible; the instrument that localises the next occurrence
+
+`P6_MOEDET=1` runs every MoE tail TWICE on the same inputs and prints the max-abs difference, and also
+digests the one activation input (h2) and the FFN input (s1) per layer.
+
+    MOEDET: 22 lines (11 DSA layers x 2 steps), max=0 on every one -- including layer 3 step 1, the layer
+            that diverged in the anomalous run. moe_tail_step is bit-reproducible given its inputs.
+    MID h2  : 106 lines identical across two independent runs
+    MID s1  : 22 lines identical across two independent runs
+
+So the divergence cannot be a non-determinism inside the MoE, and it is not drift in the MoE's inputs on a
+normal run. That leaves a RARE event that perturbs h2/s1 (i.e. inside the attention/combine that produces
+them, which no digest covers) or one of the MoE's own inputs under conditions these runs did not hit.
+
+THE INSTRUMENT IS NOW IN PLACE: with P6_MOEDET=1, the next occurrence prints whether h2 or s1 moved (and by
+how much) BEFORE the s2 digest diverges -- so the next run to hit the 1-in-6 event localises the fault
+without another hunt. Both anomalies so far occurred in slow, memory-pressured windows (34.6 s and ~45 s per
+step against a 17.5 s reference), which is the condition to reproduce under.
