@@ -945,3 +945,22 @@ So the hypothesis to test is concrete and it is about my change, not the model:
 
 This is the one place in the session where a win may have cost a capability, and it must be checked
 before anything else -- a 31% stageS win is not worth losing pair residency entirely.
+
+## STEP 30: the small-tensor residency port HUNG the engine -- reverted
+
+Attempted the first real PORT item (TF pattern: keep the ungated small per-layer tensors resident
+instead of deq'ing them every token): a flat `smc` cache in main keyed n*48+slot, guarding the
+ln/ln2/onorm deqs, frees removed. It compiled -- and the engine then hung in startup: 20 minutes,
+one log line (TP_RANK_ENV), no "glm_serve listening", process alive. Reverted; tree back to 2b3db4d
+and glm_serve compiles clean.
+
+Likely cause (untested, recorded so the next attempt starts here): the 2,160-element `smc.push` loop
+sits in main between `tpc = Vec()` and the setup that follows, and a main-local Vec built by push
+AFTER other main-local Vecs is the exact shape the module-scope `.push` bug (probe10a) produced -- a
+no-op that leaves len 0 while later `.set`/`.get` assume a size. Next attempt should size `smc` on
+first use (`while (smc.len() < n*48+48) { smc.push(0) }`) rather than in one startup loop, or reuse
+an existing sized cache.
+
+ALSO OWED: the free list needs its 64 MB cap (STEP 29) -- it is reverted to HEAD here, and HEAD's
+1 MB threshold is the version that breaks pair prefill. The 64 MB-capped build was compiled and a
+pair gate was launched; that gate is the next thing to run.

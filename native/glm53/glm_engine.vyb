@@ -336,56 +336,9 @@ alloc_dev(n<Int>)<Int> -> {
     return p
 }
 
-# ---- large-buffer free list (round 262) --------------------------------------------------------
-# MEASURED: allocO = 901 of a 902 ms deq (SEC_DEQ SLOW) -- a fresh cuMemAlloc of a 268 MB f64 output
-# costs ~0.9 s on this unified-memory part, and 8 such deqs per run = ~7 s of a 21 s step.
-#
-# This recycles buffers the decode path ALREADY frees, so it adds ZERO device memory (a preallocated
-# ring was tried and OOMed: rc=700, 1.07 GB extra on top of the 11 GB cache). Layout:
-#   FLT_* = what deq_bf16 last allocated (ptr -> size), so free_dev can recognise a large buffer
-#   FL_*  = the free list itself (2 entries), consumed by the next deq of a fitting size
-share(all)
-FL_P0<Int> = 0
-FL_S0<Int> = 0
-FL_P1<Int> = 0
-FL_S1<Int> = 0
-FLT_P0<Int> = 0
-FLT_S0<Int> = 0
-FLT_P1<Int> = 0
-FLT_S1<Int> = 0
-
-# fl_take(nbytes) -- a free-list buffer that fits, or 0
-share(all)
-fl_take(nbytes<Int>)<Int> -> {
-    if (FL_P0 != 0 && FL_S0 >= nbytes) { r<Int> = FL_P0 ; FL_P0 = 0 ; FL_S0 = 0 ; return r }
-    if (FL_P1 != 0 && FL_S1 >= nbytes) { r2<Int> = FL_P1 ; FL_P1 = 0 ; FL_S1 = 0 ; return r2 }
-    return 0
-}
-
-# fl_record(p, nbytes) -- remember a large allocation so free_dev can recognise it
-share(all)
-fl_record(p<Int>, nbytes<Int>)<Int> -> {
-    if (nbytes < 1048576) { return 0 }
-    FLT_P0 = FLT_P1
-    FLT_S0 = FLT_S1
-    FLT_P1 = p
-    FLT_S1 = nbytes
-    return 1
-}
-
 share(all)
 free_dev(p<Int>)<Int> -> {
     if (p == 0) { return 0 }
-    # a large buffer goes to the free list instead of back to the driver: the next deq of a fitting
-    # size reuses it with no first-touch cost. Memory-neutral -- these bytes already exist.
-    if (p == FLT_P0 && FLT_S0 >= 1048576) {
-        if (FL_P0 == 0) { FL_P0 = p ; FL_S0 = FLT_S0 ; FLT_P0 = 0 ; FLT_S0 = 0 ; return 0 }
-        if (FL_P1 == 0) { FL_P1 = p ; FL_S1 = FLT_S0 ; FLT_P1 = 0 ; FLT_S0 = 0 ; return 0 }
-    }
-    if (p == FLT_P1 && FLT_S1 >= 1048576) {
-        if (FL_P0 == 0) { FL_P0 = p ; FL_S0 = FLT_S1 ; FLT_P1 = 0 ; FLT_S1 = 0 ; return 0 }
-        if (FL_P1 == 0) { FL_P1 = p ; FL_S1 = FLT_S1 ; FLT_P1 = 0 ; FLT_S1 = 0 ; return 0 }
-    }
     freedom {
         cuMemFree_v2(p)
     }
@@ -406,14 +359,7 @@ deq_bf16(faddr<Int>, raw<String>, n<Int>, z<Int>)<Int> -> {
         qrc<Int> = cuMemAlloc_v2(loc(q), raw.len()) as Int
         if (qrc != 0) { println("DEQFAIL alloc q rc=" + qrc.to_string() + " len=" + raw.len().to_string()); return 0 }
         dqA<Int> = now_ms() - dq0
-        flb<Int> = fl_take(n * 8)
-        orc<Int> = 0
-        if (flb != 0) {
-            o = flb
-        } else {
-            orc = cuMemAlloc_v2(loc(o), n * 8) as Int
-            fl_record(o, n * 8)
-        }
+        orc<Int> = cuMemAlloc_v2(loc(o), n * 8) as Int
         if (orc != 0) { println("DEQFAIL alloc o rc=" + orc.to_string() + " n=" + n.to_string()); return 0 }
         dqB<Int> = now_ms() - dq0 - dqA
         hrc<Int> = cuMemcpyHtoD_v2(q, raw, raw.len()) as Int
