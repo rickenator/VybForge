@@ -792,9 +792,13 @@ fnb_set_on()<Int> -> {
 
 share(all)
 k_stats()<String> -> {
+    fl<Float> = (F64FLOP + BF16FLOP) / 1000000000000.0
     return "launches=" + K_LNCH.to_string() + " paramWrites=" + K_WR.to_string() +
            " deqs=" + K_DQ.to_string() +
-           " dqread=" + K_DQRD.to_string() + " dqres=" + K_DQRS.to_string()
+           " dqread=" + K_DQRD.to_string() + " dqres=" + K_DQRS.to_string() +
+           " f64tflop=" + ((F64FLOP / 1000000000000.0).to_string_precise()) +
+           " bf16tflop=" + ((BF16FLOP / 1000000000000.0).to_string_precise()) +
+           " f64calls=" + F64CALLS.to_string() + " bf16calls=" + BF16CALLS.to_string()
 }
 
 share(all)
@@ -804,6 +808,10 @@ k_stats_reset()<Int> -> {
     K_DQ = 0
     K_DQRD = 0
     K_DQRS = 0
+    F64FLOP = 0.0
+    BF16FLOP = 0.0
+    F64CALLS = 0
+    BF16CALLS = 0
     return 0
 }
 
@@ -852,7 +860,18 @@ mm_dev(A<Int>, B<Int>, M<Int>, N<Int>, K<Int>, faddr<Int>)<Int> -> {
 }
 
 share(all)
+// F64FLOP / BF16FLOP: the arithmetic volume that goes down each path, accumulated per call. STEP 63 showed
+// the step is fp64-bound (1.8 TFLOPS achieved = GB10's fp64 peak) by ARITHMETIC, so the decisive question is
+// no longer "how many calls" but "how many FLOPs are still on the f64 path". Measured, not inferred.
+share(all) F64FLOP<Float> = 0.0
+share(all) BF16FLOP<Float> = 0.0
+share(all) F64CALLS<Int> = 0
+share(all) BF16CALLS<Int> = 0
+
+share(all)
 mm_host(x<Vec<Float>>, rows<Int>, K<Int>, B<Int>, N<Int>, faddr<Int>)<Vec<Float>> -> {
+    F64CALLS = F64CALLS + 1
+    F64FLOP = F64FLOP + 2.0 * ((rows * K * N) as Float)
     out<Vec<Float>> = Vec()
     var<Int> dA = 0
     dA = alloc_dev(rows * K * 8)
@@ -918,6 +937,8 @@ mb16_setup(capK<Int>, capN<Int>)<Int> -> {
 // mm_bf16 — returns the host f64 result, or an empty Vec on any refusal (caller falls back).
 share(all)
 mm_bf16(x<Vec<Float>>, rows<Int>, K<Int>, dB<Int>, N<Int>, fcast32<Int>, fbpp<Int>, fr<Int>)<Vec<Float>> -> {
+    BF16CALLS = BF16CALLS + 1
+    BF16FLOP = BF16FLOP + 2.0 * ((rows * K * N) as Float)
     nonev<Vec<Float>> = Vec()
     if (gbA64 == 0 || gbPB == 0 || GBK == 0 || GBN == 0) { return nonev }
     if (rows <= 0 || K <= 0 || N <= 0 || dB == 0) { return nonev }

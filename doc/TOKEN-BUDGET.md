@@ -2071,3 +2071,27 @@ the node, so tz2's MATCH validated the OLD code, and the sync instrumentation in
 import ("sync_reset is not exported"). Every module the engine imports is now staged. Any fix touching
 native/tensor, native/torchload, native/json or native/kernels needs this; before it, such a fix silently
 did not run.
+
+## STEP 64: the FLOP counters CORRECT STEP 63 -- mm_host is 9 GFLOP, the experts are f32 (not f64), and attention's 208 ms is somewhere else
+
+Instrumented both GEMM entry points (`F64FLOP`/`BF16FLOP`/`F64CALLS`/`BF16CALLS`, printed in SEC KSTAT):
+
+    t=1  f64tflop=0.00914  bf16tflop=0.01387  f64calls=107  bf16calls=531   step 22,996 ms
+    t=0  f64tflop=0.31333  bf16tflop=0.01387  f64calls=701                  step 20,378 ms
+
+TOTAL arithmetic through `mm_host` + `mm_bf16` is 23 GFLOP = 0.023 TFLOP, i.e. 13 ms at fp64 peak. Therefore:
+
+  CORRECTION to STEP 63: the expert path is NOT f64. It runs the fused exl3mv kernels (`mvnodB_det` with
+  f32 partials, `pb32`), and it never calls mm_host -- which is why the counter does not see its 37 TFLOP.
+  Its measured 174 ms/layer over 24 matvecs of 34.4 GFLOP is 4.7 TFLOP/s of SCALAR f32 SIMT, not fp64
+  throughput. The remaining 10x there needs TENSOR CORES (tiles into mma), exactly as TensorFold does --
+  the target is unchanged, the reason is different.
+
+  AND: attention costs 208 ms/layer (9.4 s/token) while contributing essentially no counted FLOPs. So it is
+  not arithmetic through mm_host/mm_bf16 at all. Two candidates, one measurement apart: (a) the raw
+  `gemm()` exported by native/tensor/tensor.vyb, which the attention site calls DIRECTLY and which therefore
+  bypasses both counters; (b) host-side scalar (non-kernel) work in the attention site.
+
+NEXT EDIT: instrument `gemm()` (and `gemm32`) in native/tensor/tensor.vyb with the same FLOP counters. That
+closes the accounting for the 9.4 s attention block and says whether the fix is "move the projection to
+mm_bf16" (cheap) or "replace a host loop with a kernel" (bigger). Do not guess between them.
