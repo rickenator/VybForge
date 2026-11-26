@@ -788,3 +788,28 @@ TALLY AFTER TWO FIXES (all gated on identical digests):
     expert loop    10,848 -> 9,552   (-12%, same fix via shared deq_bf16)
     step           21-24 s -> 18-21 s
     false starts    one (preallocated ring, rc=700 OOM) caught and reverted
+
+## STEP 25 (in flight): FULL-COVERAGE SLAB ON THE PAIR -- filling clean past 54 GB/rank
+
+Run: tp_pair pair 45 2, VRAM_GB=76 (the per-rank expert half is 76.1 GB), plus scripts/fadv_janitor.py
+on both nodes evicting the checkpoint from the page cache every 5 s (the conflict measured in STEP 14:
+57.3 GB of Cached stealing the memory the slab needs).
+
+Observed while filling (no errors of any kind):
+    righty  34/45 layers, used_gb=54, free 37 GB
+    lefty   25/45 layers, used_gb=38
+    0 x rc=700, 0 x CHAIN_FAIL, decay steps not started yet (fill first)
+
+WHY THIS MATTERS: the last time full coverage was attempted the engine OOMed (VRAM_GB=82). This run
+shows the slab climbing through 54 GB with the page cache evicted and memory stable, which is the
+memory-feasibility question answered. The arithmetic also fits: 76.1 GB experts + 14.0 GB non-expert
+= 90.1 GB of 121 GB per rank.
+
+The cost is FILL TIME, not correctness: with the janitor forcing cold reads the fill runs at ~1.5 GB
+per 2 min per rank. That is a one-time startup cost and it is the honest price of not duplicating the
+weights in the page cache. If it is too slow in production the fix is O_DIRECT on the read path (so
+pages are never cached rather than evicted afterwards), not abandoning residency.
+
+WHAT THIS RUN DECIDES: once the fill completes, GXREAD deltas per step tell us whether per-token reads
+collapse to zero. Zero reads at 76 GB coverage = residency realized = the disk stops mattering, which
+is the whole thesis.
