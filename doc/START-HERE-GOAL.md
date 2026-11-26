@@ -122,3 +122,13 @@ Consequences for the work order:
     vec_addr_probe: 9/9 slots correct). This is the idiom the param collapse uses.
   - Vec               -> usable too, but you must read word0 out of addr(v) and copy from THAT
     pointer. One extra 8-byte load; prefer the array unless the size is runtime-variable.
+
+## HARNESS TRAP (5th false signal, same root cause): shared /tmp paths + async readers
+
+A poller left over from an earlier run read a HALF-WRITTEN chain file from the run in flight and
+reported CHAIN_DIFFERS on a change that is bit-identical. The real gate, run to completion, said
+CHAIN_IDENTICAL. measure_reads.sh now writes per-run log/chain paths (STAMP) and prints them.
+
+RULE: never diff or grep a chain/log while a run is in flight, and never compare against a path that a
+newer run may have overwritten. Snapshot the baseline under its own name (as /tmp/baseline_pre_pblock.txt
+was) and only trust a diff taken after the run's own CHAIN_OK line appears.
