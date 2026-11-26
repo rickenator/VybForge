@@ -665,3 +665,23 @@ guard. So either those four lookups are returning 0 (and BDSTAT shows the cache 
 would be a key/slot mismatch at exactly these four sites) or the deq is unconditional ahead of the
 guard. Reading those four call sites is the entire remaining question -- 4 x 268 MB per layer is ~1 GB
 of f64 materialisation per layer, per token, and it is 29% of the step.
+
+## STEP 19 (CORRECTION): the four 268 MB deqs are correctly gated and DO NOT FIRE. The cost is the SMALL ones.
+
+    d_q = 0 ; if (vq == 0) { g_lg_0 = res_get_host(...) ; d_q = deq_bf16(...) }   same for k, v, o
+
+All four are gated on their bf16 twin, and BDSTAT proves the twins hit 416/416. So q/k/v/o are NOT the
+deqs that fire -- STEP 18's "the four 268 MB matrices dominate the mixture" is WRONG and is withdrawn.
+
+What actually fires per layer is the SMALL ungated set: d_b (2174, no guard at all), d_ln, d_ln2,
+d_cq, d_ck, d_cv, d_onorm, and the fa/fb/ga/gb pair. Sizes 32 KB to 25 MB, and they are paid every
+token because they have no resident path.
+
+WHICH REFRAMES THE COST: 276 deqs/step at ~11 ms each is NOT 24 GB/s on 268 MB objects. For 2-32 MB
+objects it is ~0.2-3 GB/s -- i.e. these are dominated by PER-CALL FIXED COST (gx_read open/seek/read +
+htod + kernel + sync), roughly 10 ms of overhead per dequantise regardless of size.
+
+THE FIX IS THEREFORE THE OPPOSITE OF WHAT STEP 18 SAID: not "route the big four to bf16" (already done
+and working) but "stop paying 10 ms of fixed overhead per small tensor" -- i.e. hold the small per-layer
+set resident (it is KB to MB, trivially fits) or batch all of a layer's small deqs into one read/upload
+with one sync. ~276 calls x ~10 ms is the 3 s of stageS, and none of it is bytes.
