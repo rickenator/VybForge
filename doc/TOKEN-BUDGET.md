@@ -187,3 +187,23 @@ and every one of them can come from a resident slab at DRAM speed instead of NVM
 This supersedes every "residency did not help" note in the plan: residency was never exercised as
 designed. VRAM_GB>0 runs were slower for exactly this reason, and the turn of the session that
 concluded "the slab cannot coexist with bf16 attention in budget" was reading this bug.
+
+## CORRECTION to STEP 1c: the expert loop IS gated -- the +74 GB/token is unexplained, not located
+
+glm_engine:5001 `while (e < expHi)` iterates the owner's expert range, but its body is gated
+`if (nt > 0)` where nt = the number of rows routed to that expert (collected at 5005-5017). So the
+engine does NOT compute or read all 288 experts: unwrapped experts are skipped. My STEP 1c conclusion
+("the slab path iterates the owner's experts rather than the routed top-8") is WITHDRAWN.
+
+What stands, measured and verified twice via TP_RANK_ENV:
+    slab off  40.361 GB/token  38,524 reads/token  steps 23.0/33.0 s
+    slab on  114.590 GB/token  91,454 reads/token  steps 81.0/45.0 s   (95.9% from disk)
+Enabling the slab ADDS 74.2 GB/token and 52,930 reads/token. Where those come from is NOT yet located.
+
+Next diagnostic (unavoidable now): attribute the reads by call site. Add a counter to gx_read keyed by
+(g.off of the tensor) accumulated into module-scope Ints -- counters are safe, it was the `extern "C"`
+block that broke the module -- print a top-20 histogram per step, slab on vs off. That names the caller
+in one run instead of guessing at the sixth hypothesis.
+
+LESSON, sixth time this session: a plausible mechanism read off a loop header is not evidence. The
+guard was two lines below the bound.
