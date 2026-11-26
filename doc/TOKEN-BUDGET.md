@@ -2353,3 +2353,32 @@ freshly read String and prints the rc, before touching the engine; (b) the drive
 or non-round length (4.2 MB is fine, but `n` is the String length, not the allocation size); (c) registering
 memory the Vyb allocator owns and then hitting a GC/allocator assumption. A standalone probe that prints rc
 and isolates (a) from (b) is the correct first move -- do not debug it inside the engine.
+
+## STEP 73: CORRECTION -- the htpin=1 "crash" was probably the OOM killer, because htpin=0 dies the same way. The box is exhausted.
+
+The gate run of the REVERTED build (htpin=0, the original synchronous copy) was also SIGKILLed:
+
+    htpin=0  ... Killed (signal 9) at "SEC preS 6"   <- during prefill/setup, before any step
+    htpin=1  ... Killed (signal 9) at "SEC preS 6"   <- the same death, same place
+    pinfix   ... Killed (signal 9), no chain file
+
+So STEP 72's conclusion ("the pin-and-async path crashes the engine") is NOT established. Both arms die at the
+same point in setup, so the cause is environmental: the box is out of memory. Consistent with the earlier
+kernel log (NVRM NV_ERR_NO_MEMORY 0x51 from _memdescAllocInternal at 21:16 and twice at 21:30) and with
+`free -g` showing ~49 GB in buff/cache after a long series of 4.2 GB/step runs and 48 GB ecache legs. On this
+part "device" memory is unified DRAM, so every cuMemAlloc is host RAM: page-cache pressure and the engine's
+own allocations compete, and the OOM killer takes the engine during prefill.
+
+WHAT THIS DOES AND DOES NOT CHANGE:
+  - Unchanged: the htpin pin/async path has NOT been shown to work, and it has NOT been shown to crash. It is
+    untested. The call site stays reverted to the synchronous copy.
+  - Changed: do not debug it as a crash. The next measurement needs a box reset first (drop page cache, and
+    confirm `free -g` shows the cache down) or every leg -- including htpin=0 -- will keep dying at preS 6 and
+    every conclusion drawn from this window is suspect.
+  - The ecache A/B from this same window is still valid as a RANKING (ec=0 21.1/23.8 s vs ec=48 25.8/41.5 s,
+    readMs 15.1-19.1 vs 19.2-23.0, ffn 230/264 vs 229/384): ecache is worse on every axis in every leg. But its
+    absolute numbers come from an exhausted box.
+
+TRAP TO ADD TO THE LIST: "Killed" in a tp_rank.sh line is the OOM killer, not a code fault. Check `free -g`
+and the NVRM lines before believing that a change crashed the engine -- I nearly recorded a real regression
+that was the environment.
