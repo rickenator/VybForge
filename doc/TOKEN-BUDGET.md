@@ -1010,3 +1010,19 @@ every earlier "read" measurement was stable -- the cache was a no-op, never a re
 THE REAL PORT ITEM, now precisely located: `sized=34` is computed wrong. Residency needs capacity =
 layers*slots (2,160), a per-key size ledger, and eviction only on genuine budget exhaustion. Until that
 arithmetic is fixed, P6_HCACHE_GB must stay 0 -- it is not a tuning knob, it is a broken cache.
+
+## CORRECTION to STEP 32: the missing working set is EXPERTS (~98k keys), not attention (2,160)
+
+The raw miss keys are 98117, 98116, ... 97811 -- far above `layer*48+slot` (max 2,159), so they are
+`ekey + e*9 + s` expert keys. The working set that thrashes is the expert set: ~98,000 tensors, 152 GB,
+against 121 GB of RAM. A 20 GB cache holds ~5,000 of them (4 MB each) = ~5% hit rate, which is exactly
+why enabling it cost 40-70% and cut no reads.
+
+So STEP 32's remedy ("size the cache to layers*slots = 2,160") is WRONG as the main fix: 2,160 covers
+only the attention/dense keys. The expert working set cannot be cached in host RAM by any sizing.
+
+That is the TF premise restated in our own numbers, and it is where the port has to go:
+    host LRU over 152 GB experts   -> hopeless by arithmetic (~5% hit, measured slower)
+    DEVICE slab for the routed top-8 only -> ~4.2 GB/token, and only those bytes are needed
+So: host cache sized for the 2,160 dense keys (cheap, correct, small), and experts resident on device
+for the routed set -- which is what VRAM_GB was doing, except that prefill workspace blocks it (STEP 28).
