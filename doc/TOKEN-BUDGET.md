@@ -1471,3 +1471,31 @@ layers with the same signature are unexplained.
 NEXT: stamp the FFN branch in glm_serve, not the engine -- from `secFF` to the moe_tail_step call, and from
 its return to the SEC LAYER print. One of those two windows owns ~580 ms and it is the only place left in
 the step that has never been timed.
+
+## STEP 50: FFN-wrapper probe INCONCLUSIVE (stamping bug) -- but the shape points at deferred GPU cost
+
+Two attempts at stamping the FFN branch wrapper in glm_serve (secFF -> moe_tail_step, return -> SEC LAYER
+print) produced unusable numbers, and the reason is worth recording so nobody repeats it:
+
+  * `ff0<Int> = secFF` inside the branch DECLARES A NEW LOCAL that shadows the outer `ff0<Int> = 0`
+    declared before the branch split. The print site saw the outer 0 and reported epoch-sized "pre".
+    (Same class as the module-scope shadowing bugs already in this file's history.)
+  * ff1/ff2 were assigned only in some branches, so untouched layers inherited the previous layer's
+    values and produced negative windows.
+
+Both stamp sets are REVERTED; the tree is back to the committed state. The probe needs per-branch
+initialisation written as ASSIGNMENTS (`ff0 = secFF`) and all three declared once before the split.
+
+WHAT THE BROKEN NUMBERS STILL SHOWED, as a hypothesis and not a result: in the one view where the
+post-call window was computed against a fresh value, spiking layers carried ~920-930 ms in the window
+that starts at `moe_tail_step`'s return -- i.e. AFTER the call, in code that contains only a println and a
+timestamp. That is not plausible as host work, which leaves the pattern this session has already measured
+twice (STEP 42, STEP 44): the host returns before the GPU has finished, and the cost is charged to the
+next operation that synchronises. `mm_bf16`/`mm_host` end in `bulk_dtoh`, so the NEXT layer's first
+readback absorbs the wait.
+
+IF THAT IS WHAT IS HAPPENING, no per-window attribution will ever find it, because the time is genuinely
+spent in the next window. The check that decides it is cheap and different in kind: put one
+`cuCtxSynchronize` immediately after the FFN branch (turning deferred cost into accounted cost) and see
+whether the SEC LAYER ffn spikes move into the previous layer's window. If they do, the remaining step is
+one queue-depth problem, not 45 layer problems -- and that is precisely what CUDA graphs fix.
