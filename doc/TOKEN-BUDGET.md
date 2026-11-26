@@ -1894,3 +1894,27 @@ baseline_shbf16, rc=700 = 0, zero BDFAIL/FDEC_FAIL lines.
 NO KNOB WAS DISABLED. P6_ECACHE_GB keeps its original default (0) and its full function; VYBFORGE_DEQ_RES,
 VYBFORGE_SHBF16, VYBFORGE_MMBF16, VYBFORGE_FNBF16, P6_FFNSYNC and P6_FUSED_DEC are all untouched. What
 changed is that a failed transfer is now a visible failure instead of a wrong number.
+
+### STEP 62 addendum 2: repro attempts classified ON THE NODE, plus a harness fault in the wrappers
+
+Two background wrappers reported "No such file or directory" for every log AND for baseline_shbf16.txt: they
+ran their `grep`/`diff` in the LOCAL shell, where neither the logs nor the baseline exist. The runs themselves
+were fine; the classification step never executed. Re-run on righty:
+
+    rep1  ecache_gb=48  t=1 44,442 ms  MATCH
+    rep2  ecache_gb=48  t=1 43,103 ms  MATCH
+    rep3  ecache_gb=48  t=1 44,083 ms  MATCH
+    rep4  NO_CHAIN        (that leg never completed; the loop was displaced by later work)
+    chk1/chk2            FDEC_FAIL=0, MATCH   (the checked-transfer build, confirmed neutral twice more)
+
+So the intermittent divergence is 1 in 6 runs of this config, not 1 in 4 -- and it did not reproduce in the
+three fresh attempts. That is consistent with STEP 61's ~4-8% estimate and with a rare event rather than a
+deterministic defect.
+
+HARNESS RULE (sixth instance of the same family): a background wrapper must run its classification step over
+ssh, on the node where the logs live. A local `diff` against a node-side baseline silently "passes" (or
+silently fails) because the files are not there -- here it did both at once.
+
+ALSO OBSERVED: the box degraded across these runs -- t=1 went from 17.5 s (reference) to 38-45 s while running
+repeated 48 GB host-cache legs. Consecutive ecache runs leave ~48 GB of page cache behind; treat a slow window
+following a cache-heavy run as expected and re-measure the reference before comparing anything to it.
