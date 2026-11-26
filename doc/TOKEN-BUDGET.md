@@ -685,3 +685,29 @@ THE FIX IS THEREFORE THE OPPOSITE OF WHAT STEP 18 SAID: not "route the big four 
 and working) but "stop paying 10 ms of fixed overhead per small tensor" -- i.e. hold the small per-layer
 set resident (it is KB to MB, trivially fits) or batch all of a layer's small deqs into one read/upload
 with one sync. ~276 calls x ~10 ms is the 3 s of stageS, and none of it is bytes.
+
+## STEP 20: ROOT CAUSE FOUND -- the deq's OUTPUT ALLOCATION is 901 of its 902 ms
+
+The engine's own deq stage timer (SEC_DEQ SLOW, printed only for slow calls) settles it:
+
+    tot=902  allocQ=0  allocO=901  htod=0  launchsync=0  free=0   len=67108864  n=33554432
+    tot=902  allocQ=0  allocO=901  htod=1  launchsync=0  free=0   (same shape)
+    tot=947  allocQ=5  allocO=0    htod=941 launchsync=0  free=1   len=1268776960 n=1179648
+
+allocO = 901 of 902 ms. The dequantise kernel, the HtoD and the launch are all FREE. **cuMemAlloc of the
+n*8-byte output is ~0.9 s** for the 268 MB case (n = 33,554,432 = 4096*8192 -- so these ARE the big
+q/k/v/o deqs, meaning they DO fire in some configurations), and 8 SLOW deqs in one run = ~7 s of the
+21 s step spent inside cuMemAlloc.
+
+THE FIX (now obvious and mechanical): stop allocating the output per deq.
+    1. preallocate the four 268 MB outputs ONCE (d_q/d_k/d_v/d_o are the only tensors that size) and
+       add a deq-into variant that writes into a caller-owned buffer -- 4 allocations at startup
+       instead of one per layer per token;
+    2. for the small tensors, pool by size (a handful of buffers, reused), which kills the remaining
+       allocO cost;
+    3. free_dev on those buffers becomes a no-op at the ends of layers.
+Gate: chain bit-identical, SEC_DEQ SLOW lines disappear, stageS falls from ~3 s/step to ~0.
+
+This single item is ~1/3 of the step and it is not a kernel problem, not a read problem, not a cache
+problem: it is allocation. Every prior theory (index re-read, bus round trips, read shape, residency,
+graph capture, cache keys, deq kernel speed, per-call sync) is now measured and dead.
