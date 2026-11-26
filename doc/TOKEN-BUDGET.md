@@ -753,3 +753,22 @@ So this change captures the recurring cost and leaves the one-time cost alone, w
 split: 1/3 of stageS was recurring, and it is gone.
 
 Cumulative, all gated bit-identical: driver calls 45,618 -> 7,362; stageS -30%; step 21-24 s -> 18-20 s.
+
+## STEP 23 (post-fix allocation): expert loop 10,848 -> 9,552, stageS 6,108 -> 4,243, step 18-20 s
+
+    84 rows (2 steps x 42 MoE layers)                 before      after
+      expert loop                                      10,848      9,552
+        read                                            5,608      4,574
+        res (deq)                                       2,152      2,072
+        proj                                            2,105      1,953
+      stageS                                            6,108      4,243
+    step (t=0 / t=1)                                21.0 / 22.0  20.0 / 18.0
+
+The expert loop fell 1.3 s with no change of its own -- it shares deq_bf16, so the free list helped it
+too. `read` also fell 1.0 s, which is most likely page-cache state rather than the fix (gx_read is
+untouched), so it is not claimed.
+
+THE FLOOR ON THIS NODE, stated plainly: 4.23 GB/token must come off NVMe at 2.9 GB/s = 1.46 s/token
+minimum, and the expert read is already 2.29 s/step -- within 1.6x of that floor. So single-node reads
+cannot fall much further; the next real gains are residency (which needs the PAIR) and the remaining
+non-read terms: stageS 4.2 s, res 2.1 s, proj 1.95 s.
