@@ -214,6 +214,13 @@ as "the step".
 
 ## Harness traps that cost hours (all now fixed, do not regress them)
 
+- THE DIGEST GATE HAS A ~8% FALSE-FAILURE RATE. 2 of the 24 runs that should reproduce the reference chain
+  produced a SMALL difference (52 and 62 of 286 lines, MoE layers at step 1, ~1% deltas, counters
+  unchanged, different layers each time). Reading rule: a small difference means RE-RUN before accusing the
+  change; a large or structural difference (100+ lines, or a different line count) means the change did it.
+  Accept a change only on repeated identical legs. Cause not yet found; the leading hypothesis is an
+  uninitialised device read in the fused expert scratch (STEP 61).
+
 - `tp_rank.sh` builds the engine env **explicitly**: a new variable must be added there or it is silently
   dropped. `TP_RANK_ENV` in the log is the authority for what actually ran.
 - `measure_reads.sh` also builds its ssh env explicitly: pass the variable through its own line too.
