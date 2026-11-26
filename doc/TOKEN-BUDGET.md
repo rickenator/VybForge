@@ -1720,3 +1720,27 @@ slab's blocker is prefill workspace (STEP 28).
 ALSO EVIDENCED HERE: the box can be 2.4x slower than an hour earlier with identical code and identical
 digests. Any A/B that is not interleaved inside a single window is worthless -- this pair is the cleanest
 demonstration of it in the file.
+
+## STEP 59: FALSE POSITIVE CAUGHT -- the P6_ECACHE_GB "win" was a knob that never arrived, plus arm order
+
+The expert-read term has an obvious existing lever: `P6_ECACHE_GB` caches expert trellis bytes in host RAM so
+`gx_read` is skipped entirely (the reads are already page-cache hits, so this removes the syscall + copy).
+Ran it 0 vs 48 GB, interleaved, digest=1:
+
+    ec_0_1   t=1 27,431        ec_48_1  t=1 19,869      -> "-27%"
+    ec_0_2   t=1 22,010        ec_48_2  t=1 18,678      -> "-15%"
+
+That looks like a real -22% and it is NOT. Checking the field, as the rules demand:
+
+    ecache_gb=0 in ALL FOUR LEGS
+
+measure_reads.sh builds its remote env explicitly and did not forward P6_ECACHE_GB (tp_rank.sh did). Both
+arms therefore ran the SAME configuration, and both pairs happened to put the slower leg first -- i.e. the
+"win" is machine drift plus arm order, nothing else. This is the FIFTH instance of the same harness trap in
+this file, and the first one that produced a plausible-looking speedup.
+
+FIXED: measure_reads.sh now forwards P6_ECACHE_GB. The knob is still UNTESTED.
+
+NEXT RUN MUST (a) confirm `ecache_gb=` in TP_RANK_ENV on every leg, and (b) alternate the arm ORDER
+(0,48,48,0), because a monotonically drifting box plus a fixed order manufactures wins out of nothing --
+demonstrated here with two "significant" pairs from identical configurations.
