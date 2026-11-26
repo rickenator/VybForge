@@ -750,6 +750,25 @@ shb_set_off()<Int> -> {
     SHBF = 0
     return 0
 }
+# MMBF -- router consumer swap. DEFAULT 0 (OFF), and that is a MEASURED decision, not an oversight:
+# 3 interleaved pairs in timing mode gave router 13.0/9.5/24.1 ms per layer (on) against 24.7/19.3/14.1
+# (off) -- two pairs favour the swap by ~50%, the third inverts in BOTH windows at once (its whole leg
+# was ~1.8x slower), so the within-arm spread is larger than the effect. Per the repo's rule that is
+# NOISE, and the swap is numerically visible (it would re-baseline the chain), so it stays opt-in until
+# it can be measured on a quiet box or after the step is small enough for a 4-10 ms/layer effect to
+# show. Set VYBFORGE_MMBF16=1 to enable; the code path is complete and gated (CHAIN_OK, rc=700=0).
+share(all)
+MMBF<Int> = 0
+share(all)
+mmb_set_off()<Int> -> {
+    MMBF = 0
+    return 0
+}
+share(all)
+mmb_set_on()<Int> -> {
+    MMBF = 1
+    return 0
+}
 
 share(all)
 k_stats()<String> -> {
@@ -5021,10 +5040,20 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     want.push(lpre + "mlp.gate.weight")
     want.push(lpre + "mlp.gate.e_score_correction_bias")
     g<GxLoc> = gx_resolve_tab(tab, dir, total, want)
-    g_g_0 = gx_read(g, 0)
-    d_gw<Int> = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 47, g, 0, NE * H, H)
-    if (d_gw == 0) { return nonev }
-    logits<Vec<Float>> = mm_host(h2, R, H, d_gw, NE, fgemm)
+    # The router is 288 x 4096 bf16-native (2.36 MB packed). Same treatment as the shared expert:
+    # keep the packed bytes resident (key lkey*48+47) and consume them as bf16, so the f64 matrix
+    # (9.4 MB per layer per token) is never formed. mm_bf16 refuses a shape past its capacity and
+    # this falls back to the f64 path, so the knob can never over-commit.
+    vgw<Int> = 0
+    if (bfOn == 1 && MMBF == 1) { vgw = bf16_map_dev(bfch, bfst, lkey * 48 + 47, g, 0) }
+    d_gw<Int> = 0
+    if (vgw == 0) {
+        d_gw = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 47, g, 0, NE * H, H)
+        if (d_gw == 0) { return nonev }
+    }
+    logits<Vec<Float>> = vecf()
+    if (vgw != 0) { logits = mm_bf16(h2, R, H, vgw, NE, fcast32, fbpp, fgr) }
+    if (logits.len() == 0) { logits = mm_host(h2, R, H, d_gw, NE, fgemm) }
     mR2<Int> = time_mono_millis()      # end of router (moe_tail_step)
     freedom {
         cuMemFree_v2(d_gw)

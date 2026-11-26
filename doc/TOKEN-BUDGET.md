@@ -1349,3 +1349,34 @@ gs slots 0/1/2 (the KDA want-list has no slots 24-26, which is why this site NEV
 fallback is the plain read path again (the packed residency it used would compete for the same 2.1 GB);
 `SHBF` / `VYBFORGE_SHBF16=0` is the A/B arm, forwarded through tp_rank.sh and measure_reads.sh.
 Device cost: BF16_USED 11 -> 13 GB of 16 GB (the shared expert's 2.1 GB replaces the f64 residency's 2.1 GB).
+
+## STEP 45: the router consumer swap -- mechanism works, timing NOT separable, landed DEFAULT OFF
+
+Same recipe as item 2 (resident bf16 weights, mm_bf16 consumer, no f64 matrix), at the router: 288 x 4096
+bf16-native, 2.36 MB packed, which was dequantised to a 9.4 MB f64 matrix on every MoE layer of every
+token (42 x 9.4 MB = 396 MB/step of writes). `VYBFORGE_MMBF16=1` enables it; `MMBF` defaults to 0.
+
+3 interleaved pairs, timing mode (digest=0), one binary, `mmbf=`/`digest=` confirmed in TP_RANK_ENV:
+
+    router ms/layer (SEC_MOE2 router=, 84 rows)   on (mm_bf16)      off (f64 deq + mm_host)
+      rep 1                                       13.01             24.73     (-47%)
+      rep 2                                        9.45             19.29     (-51%)
+      rep 3                                       24.08             14.13     (+70%)
+      mean                                        15.51             19.38
+    warm step t=1 (s)                             17.0/12.9/36.1    35.1/27.1/21.0   (means 22.0 vs 27.7)
+    counters                                      deqs 141, launches 7767   deqs 183, launches 7641
+    rc=700 = 0 x6, CHAIN_OK x6, chain md5 stable per arm
+      (off arm = f348c844..., byte-identical to the landed item-2 baseline; on arm = 3bee3a68...)
+
+VERDICT: two clean pairs favour the swap by ~50% of the window, and the third inverts in BOTH windows at
+once -- its whole leg ran ~1.8x slower (moe_total 300 vs 167 ms/layer) -- so in one of three pairs the
+within-arm spread is larger than the effect. By this repo's rule that is NOISE, and since the swap is
+numerically visible (it re-baselines the chain), it stays OPT-IN with the code path complete and gated.
+
+The mechanism itself is not in doubt and it is cheap to re-test: with the knob on, the router's f64 matrix
+is never formed and 42 deqs/step disappear. What is missing is timing evidence on a quiet box (or after
+graphs make a 4-10 ms/layer effect visible above the machine's 2.5x variance).
+
+HARNESS: `mmbf=` in TP_RANK_ENV now reports 0, matching the engine default. Note the polarity trap this
+created: a module default of 0 plus an env default of 1 echoed `mmbf=1` while the engine ran 0 -- the
+echo must be built from the SAME default as the module, which is why both are 0 now and only "1" enables.
