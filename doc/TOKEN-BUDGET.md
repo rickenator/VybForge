@@ -627,3 +627,16 @@ precision, which the fusion already tolerates elsewhere), and deqs/step must fal
 stageS falls from 3.05 s to ~0.
 
 This is now the single highest-value change available and it has a one-line gate: deqs=276 -> 0.
+
+## STEP 17b: stageS is BIMODAL -- ~20 ms/layer typical, with spikes that carry the average
+
+First rows of the deq run: SEC stageS = 21, 22, 17, 21, 16, 18 ms per layer. The aggregate is 6,108 ms
+over 136 rows = 44.9 ms/row, so the mean is carried by a minority of much larger rows, not by a uniform
+45 ms cost. Same bimodality the machine has shown all session (cache/first-touch state), but here it is
+inside a single run over layers.
+
+Consequence for the fix in STEP 17: the target is not "make a uniform 45 ms faster" -- it is the spiky
+rows, which are most likely the deqs whose weight is not yet touched in that process (first touch of a
+268 MB f64 materialisation). That is consistent with deqs/step dropping 1,394 -> 276 between steps and
+with the bf16 hits being 416/416 afterwards. So the 6-deq-per-layer fix remains right, and the expected
+win should be measured as a DISTRIBUTION (median and max per layer), not as a mean.
