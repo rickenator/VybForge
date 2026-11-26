@@ -832,3 +832,27 @@ The earlier conclusion "VRAM_GB>0 is slower, so residency does not help" (STEP 3
 WHAT REMAINS TO CLOSE THIS: lefty finishes its fill, the decode runs, and GXREAD per step tells us
 whether per-token reads collapse toward zero at full coverage. That is the last measurement between
 here and a real tok/s number.
+
+## STEP 27: RESIDENCY IS REAL, AND IT DOES NOT FIX THE DEQ -- T_MOE deq=350-474 ms/layer at FULL slab
+
+Both ranks filled their complete expert half (45/45 layers, 71 GB each, zero rc=700, zero CHAIN_FAIL)
+with the page cache evicted. Then the decode ran, and the per-layer breakdown says:
+
+    T_MOE layer resolve=4 deq=474 mm=0 host=0 | mmG=0 mmU=0 mmD=0 ...
+    T_MOE layer resolve=5 deq=350 mm=1 host=0 | mmG=0 ...
+
+**deq is still 350-474 ms per layer with the slab completely full.** So the slab holding the PACKED
+4-bit weights does not remove the dequantise: the engine still materialises f64 (up to 268 MB per
+tensor) per token, and that work is independent of where the packed bytes live.
+
+This closes the residency question three ways at once:
+  1. the memory fits (71 GB/rank, 31 GB spare) -- the OOM was the page cache, not a ceiling;
+  2. residency alone does NOT move the step, because the step is the DEQ, not the read;
+  3. therefore the win is the deq path itself -- either dequantise ONCE per (layer, tensor) and keep
+     the f64 resident (4.23 GB/token of f64 would be ~34 GB, which does not fit), or never materialise
+     f64 at all and run the matvec on the packed weights (mvn_run, which the expert path already uses
+     via fused_proj -- so the question is why mmG/mmU/mmD read 0 here while deq reads 474).
+
+THE NEXT MEASUREMENT IS ONE LINE OF ALREADY-PRINTED OUTPUT: mmG/mmU/mmD are all 0 while deq is 474,
+i.e. the fused-matvec path took ZERO time because it was NOT TAKEN. That is the bug to chase, and it is
+the same shape as everything else this session: the fast path exists, is gated, and is not selected.
