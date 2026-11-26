@@ -1176,3 +1176,41 @@ consumers -- for each of the 276 sites, a `bf16_dev(...)` residency lookup in th
 `mm_bf16(...)`/`mm_bf16_d(...)` branch where the deq'd f64 was used. That is real implementation, per site,
 gated on CHAIN_OK + the 232 digests. The counts are in STEP 35: router 42, d_fnF 53, expert 2048x4096 93,
 dense MLP 11, the 64x4096 set 34, norms 43.
+
+## STEP 40 (2026-11-26): the 276 per-step deqs ATTRIBUTED PER SITE, and item 1 landed (identity-gated)
+
+Per-region tags in `deq_bf16` (`dq_tag`), sliced between `SEC STEP t=0` and `t=1`, 45 layers / 2 steps:
+
+    93  shared-expert gate/up/down, KDA layers only   (8388608 elem; bf16_map_dev never hit)
+    42  router                                         (1179648)
+    42  hc_ffn_fn  +  42 post_attention_layernorm       (393216 / 4096)  [moe_tail_step]
+    34  b_proj, KDA decode                             (262144)
+    11  DSA hc_attn_fn  +  11 DSA kv_b_proj             (393216 / 16777216)
+
+The engine tail functions named by the previous "ANSWER" (`dsa_attn_site_c`, `kda_attn_site_c`) fire 88 and
+748 times in PREFILL and **zero times inside a step**. STEP 35's histogram, mapped by shape, does not
+distinguish them from the decode sites with the same shapes -- that is what the tags fixed.
+
+Root cause of the 93: the KDA layer want-list has 23 entries, so `gt` carries no slots 24-26 and the shared
+expert's `bf16_map_dev` lookup read an empty String every time; the 11 DSA layers (27-entry want-list) hit
+and were already on mm_bf16. Not a cache, key or budget defect -- a slot-map asymmetry.
+
+LANDED (commit 0d27c1f): `deq_cached` = bf16_map_dev -> deq_bf16_res on a hit -> else read+upload, at those
+eight decode sites (keys 43/44/45/46/47/34 and 31/32/33 for the shared-expert f64 path). `SEC KSTAT` now
+prints `dqread=`/`dqres=`; `VYBFORGE_DEQ_RES=0` is the A/B arm.
+
+4 interleaved legs, one binary, righty, CHAIN_OK x4, 232/232 digests IDENTICAL x4, rc=700 = 0 x4:
+
+    arm on   dqread=1   dqres=275  reads/step 3403  stageS 10,635 | 7,053  steps 20.0/21.0 | 21.9/21.0
+    arm off  dqread=276 dqres=0    reads/step 3678  stageS  8,849 | 9,047  steps 21.0/17.9 | 25.0/45.0
+
+The read path leaves the step (exactly -1 read per converted site) and the wall clock does NOT separate
+from the spread. read_bytes was 0 in these legs, so those reads were page-cache hits; each converted site
+still materialises the same f64 matrix. NO SPEED CLAIMED -- this removes ~2.1 GB/step of read traffic and
+275 uploads, and it is the prerequisite for the consumer swap below.
+
+NEXT (item 2, numerically visible, needs a new digest baseline + VYBFORGE_BF16_CHECK deltas): give the KDA
+shared expert the consumer the DSA layers already use -- resolve `w3` into `gs`, look keys 40/41/42 up
+through `gs` slots 0/1/2 instead of `gt` slots 24-26, and call mm_bf16. That drops 93 deqs and ~6.2 GB/step
+of f64 writes at once. Then the router (key 47) and the two hc weights. DSA kv_b (16777216) has no twin and
+stays f64 at 369 MB/step of packed reads.

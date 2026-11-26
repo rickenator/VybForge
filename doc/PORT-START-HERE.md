@@ -35,27 +35,76 @@ Architecture in full, with sources: `doc/TENSORFOLD-ARCHITECTURE.md`.
 | per-token index re-read, activation round trips, fine-grained SEC windows | measured free / 0.05% / unstable (earlier sessions) |
 | page-cache dropping (fadv_janitor) | TF measured it as harmful too; it triggers page migration |
 
-## The one thing that is NOT yet explained
+## The 276 per-step deqs, ATTRIBUTED PER SITE (resolved 2026-11-26, commit 0d27c1f)
 
-`deqs=276` on the warm step, attributed by shape (STEP 35):
+The shape histogram below was resolved by tagging each region before its deq (`dq_tag`) and slicing the
+log between the two `SEC STEP` markers. Warm step, 45 layers/2 steps, one run:
 
-    62  n=8388608  z=4096    2048x4096 expert matrix
-    53  n=393216   z=16384   24*HC*H  -- but the site at 2621 is inside dcacheOK, so NOT that one
-    43  n=4096     z=0       a norm vector
-    42  n=1179648  z=4096    288x4096 router
-    34  n=262144   z=4096    64x4096
-    31  n=8388608  z=2048
-    11  n=16777216 z=0       4096x4096
+    93  tg=22 n=8388608   shared-expert gate/up/down, KDA layers only  <-- bf16_map_dev never hit
+    42  tg=21 n=1179648   router (moe_tail_step:4975 area)
+    42  tg=20 n=393216    hc_ffn_fn (moe_tail_step, first deq)
+    42  tg=20 n=4096      post_attention_layernorm (moe_tail_step)
+    34  tg=30 n=262144    b_proj, KDA decode branch
+    11  tg=10 n=393216    DSA inline hc_attn_fn (glm_serve:1509) -- looked up key 0, never filled
+    11  tg=10 n=16777216  DSA kv_b_proj (glm_serve:1549)
+     1  tg=22 n=4096      one small vector in the shared-expert region
 
-Three of my attempts to map these to source lines were wrong because the obvious site was cached and the
-real one was elsewhere. **Before editing anything, re-add the temporary `DQSITE n= z=` print in
-`deq_bf16` (glm_engine) and slice the log between the two `SEC STEP` markers** -- that gives the per-step
-attribution directly instead of by inference:
+`tg=50` (dsa_attn_site_c) and `tg=60` (kda_attn_site_c) fire 88 and 748 times in PREFILL and **zero times
+inside a step window**. So the earlier "the 276 are the engine tail fns at 2898/2915/3079/3086/3208/3225-
+3229" was WRONG for decode: those eight sites are prefill-only and are untouched by any decode-port item.
 
-    awk '/SEC STEP t=0/{f=1;next} /SEC STEP t=1/{f=0} f && /DQSITE/{print $2, $3}' $LOG | sort | uniq -c
+**Why the shared expert missed 93 times while the DSA layers hit:** the KDA layer want-list has 23 entries,
+so its `GxLoc` has no slots 24-26 at all; `bf16_map_dev(..., gt, 24)` read an empty String and returned 0
+every layer. The 11 DSA layers (27-entry want-list) hit and took the bf16 consumer. That asymmetry, not a
+cache or budget bug, was the largest single block of per-step dequantising.
 
-Then grep for that exact shape at each site and confirm with `dcacheOK`/`sv_dcOK`/`dcq` whether it runs
-per step or once per layer. That check would have saved three false starts.
+## What landed for item 1 (commit 0d27c1f)
+
+`deq_cached(faddr, onc, ch, st, key, lg, slot, n, z)` in glm_engine: `bf16_map_dev` first, then
+`deq_bf16_res` on a hit (same kernel and n/z -> bit-identical f64, no read, no upload), else the plain
+read+upload path. Wired at the eight measured decode sites, with new per-(layer,tensor) keys:
+
+    43 hc_attn_fn   44 hc_ffn_fn   45 post_attn_ln   46 b_proj   47 router
+    34 kv_b_proj    31/32/33 shared expert (f64 path)
+
+The shared expert's f64 fallback deliberately does NOT use keys 40/41/42: those are the mm_bf16 consumer
+keys, and filling them would make the next layer's `vsh*` lookup hit and switch KDA layers from f64 to
+bf16 mid-run -- a numerically-visible change (item 2), not an identity-preserving one.
+
+Counters: `SEC KSTAT` now reports `dqread=` / `dqres=` as well as `deqs=`. `VYBFORGE_DEQ_RES=0` forces every
+`deq_cached` site back to the read path (interleaved A/B, same binary; plumbed through `tp_rank.sh` and
+`measure_reads.sh`, echoed as `dqres=` in `TP_RANK_ENV`).
+
+Measured, 4 interleaved legs, CHAIN_OK x4, 232/232 digests IDENTICAL x4, rc=700 = 0 x4:
+
+    arm on   dqread=1   dqres=275   reads/step 3403   stageS 10,635 | 7,053   steps 20.0/21.0 | 21.9/21.0
+    arm off  dqread=276 dqres=0     reads/step 3678   stageS  8,849 | 9,047   steps 21.0/17.9 | 25.0/45.0
+
+So the read path is gone from the step (exactly one fewer read per converted site) and **stageS and step
+time do not separate from the spread**. No speedup is claimed: `read_bytes` was 0, so those reads were
+page-cache hits, and every converted site still materialises the same f64 matrix. Device cost 11 -> 13 GB
+of the 16 GB budget; a refusal falls back to the old path.
+
+## THE NEXT EDIT (item 2), precisely located
+
+Same eight sites, same keys, resident bytes already in hand: replace the f64 consumer with the bf16 one
+where it exists, which removes the f64 materialisation (~6.2 GB/step for the shared expert alone) rather
+than just the read.
+
+1. Shared expert: resolve `w3` into `gs` once and look the resident copy up through `gs` (slots 0/1/2)
+   into keys 40/41/42 instead of through `gt` slots 24-26. KDA layers then take the SAME mm_bf16 path the
+   11 DSA layers already take. This is numerically VISIBLE (bbox 5e-06 class), so it needs a new digest
+   baseline plus `VYBFORGE_BF16_CHECK=1` deltas -- not identity.
+2. Router (`mm_host` -> `mm_bf16`, key 47) and `hc_ffn_fn`/`hc_attn_fn` (gemm -> `mm_bf16`).
+3. DSA `kv_b_proj` (16777216) stays f64 unless a bf16 twin is added; it is 369 MB/step of packed reads.
+
+Order matters: 1 is 93 of the 276 deqs and ~6 GB/step of f64 writes; do it first and re-baseline.
+
+## Superseded attribution note (kept for the record)
+
+The old shape-only histogram (STEP 35) and the `awk` recipe it suggested are what the tags above
+implemented; keep using `dq_tag`-style region tags for any new site, they resolved in one run what three
+shape-based inferences got wrong.
 
 ## The build, in order
 
@@ -111,31 +160,17 @@ cover these slots -- it is proven and its budget is not the limit (STEP 39) -- o
 directly: upload the weights as BF16 once at load and consume them with `mm_bf16`, with no f64 matrix and
 no pointer cache at all.
 
-## THE ANSWER: the 276 deqs are ENGINE-side, not in glm_serve
+## SUPERSEDED: "the 276 deqs are ENGINE-side" -- measured FALSE for decode
 
-Chased to the end. `BF16_ATTN on: budget_gb=16` is in the log, `BD_HIT=416` and every other bf16 counter
-is zero -- so `bfOn = 1`, `bf16_dev` is called, and it HITS. All the host-side consumers exist already:
-`mm_bf16` is used for `vq/vk/vv` (glm_serve:2448-2456, each with an `mm_host` fallback), `vfnA` (1744,
-2387), and the DSA set `vqa/vqb/vkva/vwqb/vwk/vga/vwproj/vdo` (1801-2058).
+`BF16_ATTN on: budget_gb=16`, `BD_HIT=416` and `bfOn = 1` are all true, and every host consumer named here
+does exist. But the inference that the per-step deqs therefore live in the engine tail functions is wrong:
+per-region tags (see "The 276 per-step deqs, ATTRIBUTED PER SITE" above) show those eight lines fire only
+in prefill -- `kda_attn_site_c` 748 times and `dsa_attn_site_c` 88 times before `SEC STEP t=0`, and ZERO
+times inside either step window. The step's 276 are eight DIFFERENT sites (93 of them the shared expert on
+KDA layers, whose `GxLoc` has no slots 24-26). Fixing the eight prefill lines would have moved the counter
+by zero and cost another revert.
 
-So the deqs are not in the host path at all. They are in `native/glm53/glm_engine.vyb`, in the tail
-functions that own their own tensors:
+What survives from this section and is still worth knowing: the engine owns both halves of the TF pattern
+(`bf16_map_dev` at ~418 and `mm_bf16` at ~809) and already uses them for the shared expert under keys
+`layer*48+40/41/42` -- which is exactly why the DSA layers hit and the KDA layers could not.
 
-    2898  d_fnA = deq_bf16(fbf, g_g_0,  24 * HC * H, HC * H)     <- shape 393216 / 16384
-    2915  d_lnA = deq_bf16(fbf, g_g_3,  H, 0)                   <- shape 4096 / 0
-    3079  d_fnA = deq_bf16(fbf, g_g_14, 24 * HC * H, HC * H)
-    3086  d_fnF = deq_bf16(fbf, g_g_17, 24 * HC * H, HC * H)
-    3208  d_ln  = deq_bf16(fbf, g_g_12, H, 0)
-    3225  d_q   = deq_bf16(fbf, g_g_0,  H * HEADS * KD, H)      <- shape 16777216 / 4096
-    3227  d_k   = deq_bf16(fbf, g_g_1,  H * HEADS * KD, H)
-    3229  d_v   = deq_bf16(fbf, g_g_2,  H * HEADS * KD, H)
-
-These are the histogram's 53 (fnA/fnF), 43 (ln), and 11 (4096x4096) entries; the expert-shaped
-8388608/262144 entries come from `deq_auto` (502) in the same file.
-
-WHY THIS IS GOOD NEWS: the engine already possesses both halves of the TF pattern --
-`bf16_map_dev` (418, the same contract as `bf16_dev`) and `mm_bf16` (809) -- and already uses them for the
-shared expert (keys layer*48+40/41/42). The remaining work is to give these eight engine sites the same
-treatment, which is the port's item 1 and is now precisely located instead of inferred.
-
-So every earlier attempt in the host path was aiming at code that was already correct.
