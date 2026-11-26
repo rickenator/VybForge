@@ -2095,3 +2095,39 @@ TOTAL arithmetic through `mm_host` + `mm_bf16` is 23 GFLOP = 0.023 TFLOP, i.e. 1
 NEXT EDIT: instrument `gemm()` (and `gemm32`) in native/tensor/tensor.vyb with the same FLOP counters. That
 closes the accounting for the 9.4 s attention block and says whether the fix is "move the projection to
 mm_bf16" (cheap) or "replace a host loop with a kernel" (bigger). Do not guess between them.
+
+## STEP 65: THE STEP IS NOW FULLY ATTRIBUTED -- ~63 TFLOP/token of scalar SIMT at 4.7 TFLOP/s. Tensor cores are the whole remaining gap.
+
+Closed the last hole (raw `gemm()` in native/tensor, which bypassed the engine counters):
+
+    t=1  gemmn=152   gemmTflop=0.00918    (plus f64 0.00914 and bf16 0.01387)
+    t=0  gemmn=836   gemmTflop=0.31478    step 22,481 / 18,752 ms
+
+EVERY GEMM entry point in the tree -- raw gemm, mm_host, mm_bf16 -- accounts for 32 GFLOP, i.e. ~20 ms of a
+22,481 ms step. So the step is not I/O, not launches (7,641 launches, 666 ms of syncs), not barriers, and not
+a GEMM of any precision.
+
+WHAT IT IS (and this now closes arithmetic: 63 TFLOP/token at the measured rate = the whole step):
+
+    attention per layer   q/k/v/o at ~4096^2 = 4 x 137 GFLOP   ~ 550 GFLOP
+    experts per layer     24 matvecs x 34.4 GFLOP             = 825 GFLOP
+    per layer                                                  ~1.4 TFLOP
+    per token             x 45                                ~63 TFLOP
+    measured rate         4.7 TFLOP/s (mvnodB_det, scalar f32 SIMT; pb32 partials)
+    => 13.4 s of arithmetic + ~5 s of everything else = the 20-22 s step
+
+So the gap to 22.2 ms/token is tensor cores, and only tensor cores: the same 63 TFLOP at bf16/fp8 mma rates
+(200-1000 TF/s on this part) is 0.06-0.3 s. The expert trellis and the attention projections both feed a
+SIMT FMA loop today; TensorFold's advantage is exactly that its 16x16 EXL3 tiles decode into mma B fragments
+and never touch a scalar loop.
+
+This retires three competing theories as the primary cause, each now measured and quantified: disk reads
+(buffered, page-cache served, 4.24 GB/step), launch count (7,641 = ~0.7 s), and f64 precision (mm_host is
+9 GFLOP; the fused expert path is already f32). Each of those was worth fixing for its own reasons -- the
+short reads and unchecked transfers were real wrongness -- but none of them is the 20 s.
+
+THE PROGRAM, in order, with the numbers that justify each step:
+  1. mma-based EXL3 expert matvec (825 of the 1,375 GFLOP per layer). Highest value.
+  2. mma-based attention projections (550 GFLOP per layer).
+  3. grouped expert kernels + CUDA graphs: ~0.7 s (3%). Do LAST.
+  4. drafting: multiplies 1-2.

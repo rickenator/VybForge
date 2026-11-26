@@ -223,6 +223,12 @@ share(all) sync_reset()<Int> -> {
 share(all) sync_report()<String> -> {
     return "syncs=" + SYNC_N.to_string() + " syncMs=" + (SYNC_US / 1000).to_string()
 }
+share(all) gemm_report()<String> -> {
+    r<String> = "gemmn=" + GEMM_N.to_string() + " gemmTflop=" + ((GEMM_FLOP / 1000000000000.0).to_string_precise())
+    GEMM_N = 0
+    GEMM_FLOP = 0.0
+    return r
+}
 
 // Launch a single-8-byte-arg kernel (the params-buffer pattern): grid blocks of
 // `threads` threads, function handle `hfunc`, kernel arg = device pointer `arg`.
@@ -254,8 +260,16 @@ share(all) dtoh_i(p<Int>)<Int> -> {
 // `params` is a caller-owned 64-byte device scratch buffer (dev_alloc(64)).
 // Packs the 8-word params buffer (A,B,C,M,N,K,alpha,beta at byte 0..56) and
 // launches the `gemm` CUfunction `hfunc`. Returns the CUresult (0 = OK).
-share(all) gemm(hfunc<Int>, params<Int>, A<Int>, B<Int>, C<Int>,
+// GEMMFLOP counts the arithmetic launched through this raw GEMM. STEP 64 showed the attention's 9.4 s/token
+// contributes no FLOPs to the engine's mm_host/mm_bf16 counters, i.e. it calls THIS function directly -- so
+// this counter closes the accounting for the largest block in the step.
+share(all) GEMM_N<Int> = 0
+share(all) GEMM_FLOP<Float> = 0.0
+share(all)
+gemm(hfunc<Int>, params<Int>, A<Int>, B<Int>, C<Int>,
                 M<Int>, N<Int>, K<Int>, alpha<Float>, beta<Float>)<CInt> -> {
+    GEMM_N = GEMM_N + 1
+    GEMM_FLOP = GEMM_FLOP + 2.0 * ((M * N * K) as Float)
     if (htod_i(params + 0, A) != 0) { return 1 }
     if (htod_i(params + 8, B) != 0) { return 2 }
     if (htod_i(params + 16, C) != 0) { return 3 }
