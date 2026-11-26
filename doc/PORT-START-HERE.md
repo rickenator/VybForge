@@ -199,10 +199,12 @@ them on the warm step measures 16.0-39.9 s (2.5x within-arm spread), with them o
 reads are bit-identical either way (4.34 GB/step, 3,403 reads). Gate on digests, TIME without them, and
 report ms/token + effective MB/s + the spread together (STEP 43).
 
-USE `NSTEPS=3` AND REPORT THE **LAST** STEP. Step 0 pays the one-time flat-cache fill (SEC stageS:
-7,046 ms over the 34 KDA layers, step 1: 726 ms), so every two-step number in this file — every A/B
-included — carries ~3.5 s of amortised first-touch. The steady-state token is the last step, and the fill
-belongs in a sentence of its own (STEP 55).
+USE NSTEPS=2 AND REPORT **t=1** AS THE STEADY STATE. Step 0 pays the one-time flat-cache fill (SEC
+stageS: 7,046 ms over the 34 KDA layers, deqs 1301 cold vs 183 warm); so every two-step number in this
+file — every A/B included — carries ~3.5 s of amortised first-touch in its mean. NSTEPS=3 is impossible
+(`tid = ids.get(20 + t)`, 22 ids) and a warm-up request is impossible too (the engine serves ONE request
+per process and exits — measured, STEP 56). State the fill once, separately, and never quote mean(t0,t1)
+as "the step".
 
 ## Harness traps that cost hours (all now fixed, do not regress them)
 
