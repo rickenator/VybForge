@@ -2464,3 +2464,30 @@ And the useful part: across these five legs `t1` tracks `experts` almost linearl
   - a single `t1` without `experts` is uninterpretable, and vice versa;
   - the best observed configuration in this window is 140 ms/layer and 14.9 s/step -- worth chasing as the
     "what makes experts cheap" question rather than as a lucky run.
+
+## STEP 77: P6_FPROJ_NOSYNC removes 70% of the step's barriers, chain-identical -- and changes nothing. Barriers are not the cost.
+
+`fused_proj` performs FIVE blocking `sync()` calls per projection (24 projections/layer = 120/layer, ~5,400/step).
+The knob for removing them (`P6_FPROJ_NOSYNC`) existed but `measure_reads.sh` never forwarded it, so it could not
+be enabled from a run; that gap is now closed. Interleaved A/B, digest=1:
+
+    nosync=0   t1 18,183  experts 168  syncs 7,208  syncMs  859  MATCH
+    nosync=1   t1 21,760  experts 226  syncs 2,168  syncMs  972  MATCH
+    nosync=1   t1 17,153  experts 151  syncs 2,168  syncMs  662  MATCH
+
+`syncs` falls 7,208 -> 2,168 (a 70% cut) with a BIT-IDENTICAL chain, and the step does not improve: normalising
+through the measured `t1 ~= 2,600 + 88 x experts` relation gives predictions of 17.4 / 22.5 / 15.9 s for experts
+168 / 226 / 151, against 18.2 / 21.8 / 17.2 s measured. The arms are indistinguishable, and `syncMs` is
+0.7-1.0 s of an 18 s step.
+
+So barriers join the list of measured non-causes: I/O (2.4 s, buffered), launches (15 ms at 2 us each),
+precision (32 GFLOP total), kernel slowness (GPU wait 0.67 s), and now barrier serialisation (70% removed, no
+change). The knob stays at 0 by default (no benefit proven, and the default path is the gated one).
+
+WHAT IS LEFT, stated plainly: `experts` at 140-424 ms/layer dominates the step and the matvec inside it is 5 ms
+per STEP. Everything measurable from outside the loop has been measured and eliminated. The remaining ~140 ms
+per layer is inside the expert loop itself and is NOT attributable with the instruments present: the kernels are
+async, so wrap-timers read launch cost (2 us), and the binding has no CUDA events. THE NEXT INSTRUMENT IS
+`cuEventCreate`/`cuEventRecord`/`cuEventElapsedTime` in the binding, so the xhat kernel, the mvn pair, the yhat
+kernel and the DtoH can each be timed on the GPU. Without events every further attribution attempt inside this
+loop will be another inference -- and three of those in this session were wrong.
