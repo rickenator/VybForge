@@ -14,7 +14,8 @@ WHAT IT MEASURED (carry these four numbers, and the correction to STEP 86 with t
   * 2 decode steps: NO GAIN (median t1 20.8 s baseline vs 25.8 s at 12 GB, 10 vs 5 interleaved legs,
     spreads 1.5x/2.6x). A fill read costs what the miss it replaces costs -- same gx_read, same page cache --
     so only a SECOND read of the same group pays, and only 30% of step 1's groups were routed in step 0.
-  * 6 decode steps, 16 GB: 210.7 -> 182.2 s (-13.5%, digests off); 235.2 -> 178.0 s (-24.3%, digests on).
+  * 6 decode steps, 16 GB: pooled over 3 baselines and 5 on-demand legs, median 221.1 -> 182.2 s = -17.6%
+    (best-vs-best -22.3%, worst-vs-worst -5.0%); digests on, one leg per arm: 235.2 -> 178.0 s (-24.3%).
     The BASELINE degrades: after one token its weight page cache is gone (moekern read 4.1 -> 11.6 s/step).
   * 12 decode steps, 24 GB: 525.0 -> 398.7 s (-24.1%). Expert reads 0 ms/step (baseline 10.6-11.8 s/step),
     FFN 479 -> 301 ms/layer, attention unchanged. rshit=336/336 every step.

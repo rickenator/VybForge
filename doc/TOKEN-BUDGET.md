@@ -2860,6 +2860,11 @@ Same binary, 45 layers, digests off, one leg per arm (baseline first, then 24 GB
     FFN (holds the expert loop), steps 1-11: 479 ms/layer baseline -> 301 ms/layer (-37%)
     attention, same window:                  180 ms/layer        -> 169 ms/layer   (unchanged, as expected)
 
+POOLED 6-STEP RESULT (digests off, one binary, interleaved, all legs in /tmp/ab_s88_summary.txt):
+3 baseline legs 210.7 / 221.1 / 224.9 s and 5 on-demand-16 GB legs 171.8 / 175.7 / 182.2 / 192.0 / 213.6 s
+-> median 221.1 vs 182.2 s = -17.6%, best-vs-best -22.3%, worst-vs-worst -5.0%. The two late baselines
+agree to 1.7%, so the 6-step gain is no longer a single-pair claim.
+
 THE PLATEAU IS THE FINDING. The union of routes does NOT saturate: ~95-195 new groups per step keep appearing
 at step 11 (30% of each token's set is genuinely new), and the slab was still growing at 22 of 24 GB. So the
 hit rate tops out near 70% at this size and the fill (~3.5 s/step) is a PERMANENT term, not a warm-up cost. The
