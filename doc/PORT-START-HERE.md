@@ -1,6 +1,55 @@
-# PORT START HERE — GLM-5.3 TF decode port, state at commit fba0574
+# PORT START HERE — GLM-5.3 TF decode port
 
-Read this before touching code. It is the distillation of a long session in which most of the work was
+## HANDOFF (state at 27bba44) — READ THIS FIRST
+
+DECISION TAKEN: Rick chose OPTION 1, the TF-shaped restructure (resident weights -> tiles into mma -> graph
+replay -> multi-token windows), over the incremental tuning route. STEP 83 in TOKEN-BUDGET records why the
+incremental route cannot reach the goal: host work is ~8 ms per expert projection against ~20 us needed.
+
+WHERE THE STEP GOES (all measured on the current build; `P6_EVT=1` events are healthy, rcc=rcr=rce=0):
+
+    step t1              16.9-43 s depending on page-cache state   (target 22.2 ms)
+    expert block         139-411 ms/layer = 6-18 s/step; router 24, shared 5
+      of which kernels   xhat 14 + mvn 722 + yhat 12 + prep 430  (ms per STEP, 1,080 projections)
+      of which reads     ~2.4 s/step (readMs, timer inside gx_read; box does 25 GB/s warm)
+    GPU wait (syncMs)    642-1,004 ms/step
+    launches             7,641 at ~2 us = ~15 ms
+    all GEMM paths       32 GFLOP total = ~20 ms
+    t1 ~= 2,600 + 88 x experts_ms   (five legs, one binary — quote `experts` with every `t1`)
+
+THE ONE THING TO DO NEXT: `vram_slab_experts(layer, routed_ids)` in glm_engine + its call site in glm_serve.
+The resident expert path EXISTS and, as of STEP 85, EXECUTES for the first time (rshit=78/336) and is
+CHAIN-IDENTICAL (MATCH). It was dead code because the slab only builds when VYBFORGE_VRAM_GB > 0 and every run
+had passed `45 2 0`. The slab (`vram_slab_layer`) spreads a global budget across ALL 45x288 = 12,960 groups
+(~2.5 MB each at 32 GB = partial slabs = 23% coverage); uniform full coverage needs 163.1 GB, which is why the
+goal is the pair. Fixed shape: one run's working set is 336 groups x ~12.6 MB = 4.2 GB, so 8-16 GB of
+ON-DEMAND device residency covers 100% of what a token routes to. Fill at routing time through the proven
+`bfch`-style table -- NOT the host `ech` cache (HARMFUL, STEP 70) and NOT a new main-scope Vec (three failures).
+
+GATES for that edit: `rshit` -> `rshit+rsmiss`, `experts` DOWN at matched cache state, `readMs` down,
+chain MATCH. Report `rshit`, `experts`, `readMs` and `t1` together; the slab competes with page cache on a
+unified-memory box, so arms must be interleaved (STEP 86: t1 moved 16.9 -> 43.1 s from eviction alone).
+
+TRAPS THAT COST TIME THIS SESSION (all in TOKEN-BUDGET):
+  * cross-module knob assignment is a NO-OP in Vyb (STEP 78) -- imported globals are COPIES; use a setter in the
+    owning module, and prove a knob is on by its COUNTER, never by the TP_RANK_ENV echo.
+  * `loc(global)` inside `freedom` does not write storage a later read sees (STEP 80) -- the event handle
+    problem; use a host buffer + `at(from<loc<Int>>(p))`.
+  * "Killed" in a tp_rank.sh line is the harness reaping by PID (STEP 76); the real death signal is a missing
+    SEC STEP / chain file. OOM kills do happen at prefill when page cache is full (drop it: sudo works).
+  * measure_reads.sh stages EVERY imported module -- a fix in native/tensor or native/torchload that is not
+    staged silently never runs; and Vyb's cuda_binding lives in the Vyb checkout on the node, rsync it.
+  * a `#` comment inside a backslash-continued env list in tp_rank.sh swallows the rest of the command.
+  * cold vs warm page cache moves `experts` 139 -> 424 (STEP 74): no comparison is valid across cache states.
+
+INSTRUMENTS IN THE TREE (all chain-neutral, all documented): `readMs` (inside gx_read), `syncs/syncMs`,
+`f64tflop/bf16tflop/gemmn/gemmTflop`, the event pair `xhat/mvn/yhat/prep` (P6_EVT=1), `rshit/rsmiss`,
+`GX_SHORT/GX_FAIL`, `TZ_SHORT/TZ_FAIL`, `P6_MOEDET` determinism self-check, `SEC_MOE2` router/experts/shared.
+
+DEFECTS FIXED THIS SESSION (verified neutral): short reads returned as tensors in gx_read/gx_read_at/tz_read;
+unchecked HtoD in fused_proj; unchecked DtoH in bulk_dtoh (silently all-zero); arena alloc failure now aborts.
+
+## The number It is the distillation of a long session in which most of the work was
 finding out which counters and which sites were lying. Everything here is measured, and the dead ends are
 listed so they are not re-explored.
 
