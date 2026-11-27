@@ -3357,3 +3357,37 @@ MEASURED, AND WHY IT IS NOT A VERDICT:
 
 NEXT: scripts/pair_ab.sh alternates P1 O1 O2 P2 at 6 steps each and reports the last step plus rshit/rsmiss per
 rank, so the table is judged at one cache state instead of across two.
+
+## STEP 101: the census ownership table is a NEGATIVE result -- 1.9x SLOWER at matched cache state, reproducibly. The knob stays off.
+
+`scripts/pair_ab.sh P1 O1 O2 P2`, full coverage (71 GB/rank), 6 steps, digests off, alternating arms:
+
+    last step   P1 parity  5,466 / 5,470 ms
+                O1 table  10,691 / 10,688 ms
+                O2 table  10,204 / 10,198 ms
+                P2 parity  6,493 / 6,493 ms
+
+    P1 and P2 bracket the two owner legs in time, so this is not the cold-cache artefact of STEP 100 (which drove
+    every compartment up together with rshit unchanged). rshit=170 rsmiss=0 on every leg: residency is identical.
+
+WHERE THE EXTRA TIME GOES (step 5, per rank):
+    P1  rank0 experts 1,207  attn 2,288  ar   380 |  rank1 experts 1,020  attn 2,440  ar    15
+    O2  rank0 experts 1,259  attn 2,633  ar 4,462 |  rank1 experts 2,090  attn 4,724  ar    15
+    rank0 waits in 42 of 42 layers (ar 4,462 ms, payload n=4096 unchanged) while rank1 waits in none -- and
+    rank1's own windows are inflated too (experts 2.1x, ATTENTION 1.9x, which the table cannot touch).
+
+READING: the table does not merely re-balance work -- it desynchronises the two ranks layer by layer, so one
+rank's whole pipeline (attention included) runs slow and the other blocks at every collective. The candidate
+mechanism, unproven: a rank that owns scattered experts issues its per-layer work in a different order/queue
+depth than its peer and the loop now walks all 288 experts per layer (12,096 skip-tests/step) instead of 144.
+Whatever the mechanism, the measurement is unambiguous and the direction is the same in both treated legs.
+
+DECISION: `VYBFORGE_OWNER_FILE` stays unset by default (parity split, unchanged), the code stays in place behind
+the knob, and the doc records this as a NEGATIVE so no later session re-derives it. The parity split's 1.0-1.5 s
+of `ar` on the light rank is smaller than the 4-5 s the table costs, and STEP 99's imbalance was already
+intermittent (P1 shows ar 380 / 290 ms, i.e. nearly balanced at this cache state).
+
+WHAT THIS LEAVES AS THE LEVERS, unchanged and in order: (1) attention is duplicated on both ranks (1.7-2.4 s/step
+of a ~5.5 s step) -- splitting it is the remaining factor of two and the collectives are free (STEP 99);
+(2) the FFN's unaccounted ~1.3 s; (3) rebalancing, only if a future split introduces a mechanism that keeps the
+ranks in lock-step.
