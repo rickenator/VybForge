@@ -38,7 +38,7 @@ import time::{time_mono_millis}
 import json_parse
 import deq_cache::{cache_save, cache_load, deq_cache_dir}
 import glm_engine
-import glm_engine::{mb16_setup, mm_bf16, res_upload, ev_report, ev_enable, tp_share_rows}
+import glm_engine::{mb16_setup, mm_bf16, res_upload, ev_report, ev_enable, tp_share_rows, sh_split_set}
 import cuda_binding::{cuMemFree_v2, cuMemAlloc_v2, cuMemcpyHtoD_v2, cuMemcpyDtoH_v2, cuCtxSynchronize, cuModuleLoadData, cuModuleGetFunction}
 
 
@@ -964,6 +964,12 @@ main()<Int> -> {
     asS<String> = env_get("VYBFORGE_ATTN_SPLIT") else "0"
     attnSplit<Int> = 0
     if (asS == "1" && tpWorld > 1) { attnSplit = 1 }
+    # STEP 105: same treatment for the shared expert (SETTER: writing an imported global is a no-op).
+    shS<String> = env_get("VYBFORGE_SH_SPLIT") else "0"
+    if (shS == "1" && tpWorld > 1) {
+        shR0<Int> = sh_split_set(1)
+        println("SH_SPLIT on world=" + tpWorld.to_string())
+    }
     smc<Vec<Int>> = Vec()
     smi<Int> = 0
     while (smi < 45 * 48) { smc.push(0); smi = smi + 1 }
@@ -978,6 +984,7 @@ main()<Int> -> {
     # in the loop (compile error "Undefined identifier: adbuf").
     atp<Vec<Int>> = Vec()
     atp.push(0)
+    tpc.push(0)
     tpc.push(0)
     tpc.push(tpWorld)
     tpc.push(0)
@@ -1045,6 +1052,7 @@ main()<Int> -> {
         adbuf<Int> = dev_alloc(sv_R * sv_HC * sv_H * 8)
         if (adbuf == 0) { println("TP_FAIL adbuf"); return 99 }
         atp.set(0, adbuf)
+        tpc.set(4, adbuf)
         println("TP_ADBUF bytes=" + (sv_R * sv_HC * sv_H * 8).to_string() + " floats=" + (sv_R * sv_HC * sv_H).to_string())
         println("TP_COMM ready rank=" + tpRank.to_string() + " comm=" + commh.to_string() + " dbuf=" + tdbuf.to_string() + " bytes=" + (sv_R * sv_H * 8).to_string())
     }

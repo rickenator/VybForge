@@ -5964,8 +5964,18 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         i = i + 1
     }
     shared<Vec<Float>> = vecf()
-    if (vshd != 0) { shared = mm_bf16(sact, R, EINTER, vshd, H, fcast32, fbpp, fgr) }
-    if (shared.len() == 0) { shared = mm_host(sact, R, EINTER, d_sd, H, fgemm) }
+    smine<Int> = 1
+    if (SH_SPLIT == 1 && tpc.len() >= 5) {
+        sw<Int> = tpc.get(1)
+        if (sw > 1) { if (lkey % sw != myr) { smine = 0 } }
+    }
+    if (smine == 1) {
+        if (vshd != 0) { shared = mm_bf16(sact, R, EINTER, vshd, H, fcast32, fbpp, fgr) }
+        if (shared.len() == 0) { shared = mm_host(sact, R, EINTER, d_sd, H, fgemm) }
+    }
+    if (SH_SPLIT == 1 && tpc.len() >= 5 && tpc.get(1) > 1) {
+        sRc<Int> = tp_share_rows(borrow(shared), tpc.get(0), tpc.get(4), smine, R * H)
+    }
 
     freedom {
         cuMemFree_v2(d_sg)
@@ -6835,6 +6845,12 @@ arI<Int> = 0
 # and the other receive the result. `mine == 1` contributes the values, `mine == 0` contributes zeros; a sum of
 # x + 0 in f64 is exact, so the receiving rank gets bit-identical data and the chain is unchanged.
 # `db` is the existing TP buffer (sv_R*sv_H*8 bytes, created once by the caller) and must cover n*8 bytes.
+# STEP 105: the shared expert is computed on BOTH ranks every layer (it is duplicated work, and it is the
+# window that reads 5,289 ms on one rank against 322 on the other -- i.e. most of it is the desync). With this
+# flag set, the shared expert of layer n runs only on rank (n % world) and the result is exchanged exactly.
+share(all) SH_SPLIT<Int> = 0
+share(all) sh_split_set(vv<Int>)<Int> -> { SH_SPLIT = vv ; return 0 }
+
 share(all)
 tp_share_rows(v<their<Vec<Float>>>, comm<Int>, db<Int>, mine<Int>, nwant<Int>)<Int> -> {
     n<Int> = v.len()

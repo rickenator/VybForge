@@ -24,11 +24,20 @@ say() { echo "$@" | tee -a "$OUT"; }
 last_step() { grep "SEC STEP" "$1" 2>/dev/null | tail -1 | sed 's/ syncs.*//'; }
 for LEG in "$@"; do
   # S* = attention split ON (STEP 102), P* = attention split off (both ranks compute it), O* = owner table.
-  ASPLIT=0
-  case "$LEG" in O*) OF="$OWNER" ;; P*) OF="" ;; S*) OF=""; ASPLIT=1 ;; *) echo "skip $LEG"; continue ;; esac
-  say "=== LEG $LEG owner=${OF:-none} attn_split=$ASPLIT start=$(date +%H:%M:%S)"
+  ASPLIT=0; HSPLIT=0; OF=""
+  # P* = both ranks compute attention and shared (control); S* = attention split; H* = shared split;
+  # B* = both splits; O* = expert ownership table (STEP 100, negative).
+  case "$LEG" in
+    O*) OF="$OWNER" ;;
+    P*) ;;
+    S*) ASPLIT=1 ;;
+    H*) HSPLIT=1 ;;
+    B*) ASPLIT=1; HSPLIT=1 ;;
+    *) echo "skip $LEG"; continue ;;
+  esac
+  say "=== LEG $LEG owner=${OF:-none} attn_split=$ASPLIT shared_split=$HSPLIT start=$(date +%H:%M:%S)"
   VRAM_GB=78 P6_BF16_ATTN=1 P6_BFCACHE_GB=16 DIGEST=0 SERVE_DUMP=0 \
-    GX_DIR=/srv/models/glm53-checkpoint OWNER_FILE="$OF" ATTN_SPLIT="$ASPLIT" \
+    GX_DIR=/srv/models/glm53-checkpoint OWNER_FILE="$OF" ATTN_SPLIT="$ASPLIT" SH_SPLIT="$HSPLIT" \
     bash scripts/tp_pair.sh pair 45 "$NSTEPS" "ab_$LEG" >>"$OUT" 2>&1
   for R in rank0 rank1; do
     L="artifacts/tp2/ab_$LEG/$R.log"
