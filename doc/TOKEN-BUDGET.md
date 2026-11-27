@@ -2684,3 +2684,36 @@ NEXT EDIT (concrete, in glm_serve): populate `vram` for the experts this rank ho
 main-scope Vec cache; three attempts failed and it is in PORT-START-HERE). Start with a budget that fits one node
 and verify `rshit > 0` with `rshit/rsmiss` moving, `experts` falling, and the chain unchanged. That single change
 is the measurable beginning of the restructure, and the counters for it are now in place.
+
+## STEP 85: residency TURNED ON for the first time (rshit=78) -- and at 32 GB it is a net LOSS because the slab evicts the page cache it competes with
+
+The resident path was never enabled because the slab is only built when the VRAM budget is non-zero, and every
+run in this session passed `45 2 0` (the third argument is VYBFORGE_VRAM_GB). First A/B with it on:
+
+    vram=0    t1 16,873   experts 139   rshit=0   rsmiss=336
+    vram=32   t1 43,119   experts 387   rshit=78  rsmiss=258   VRAM_READY gb=32 buf_gb=32
+    vram=32   (second leg died before its step -- OOM killer, as before)
+
+    rshit=78 of 336 groups = 23% coverage, so the slab holds only part of the working set.
+
+READ IT AGAINST THE MEASURED RELATION (t1 ~= 2,600 + 88 x experts):
+    experts 139 -> predicted 14.8 s, measured 16.9 s
+    experts 387 -> predicted 36.7 s, measured 43.1 s
+Both legs are consistent with their own cache state, which means residency did NOT make the work cheaper -- it
+MOVED the cost: the 32 GB slab displaces page cache, so `experts` rises from 139 to 387 and eats the gain.
+
+CONCLUSIONS FOR THE RESTRUCTURE (each measured or derived from measurement):
+  1. The mechanism works: VRAM_READY builds, rshit>0, the resident branch executes. That is a real milestone --
+     for the whole session this path was dead code.
+  2. On THIS box, memory is a single pool (unified DRAM). A device slab is not free memory; it is the SAME
+     memory the page cache was using. Residency only wins if it replaces something more expensive, and at 23%
+     coverage it replaces cache hits with slab space.
+  3. Therefore residency must be COMPLETE for the working set, or it must be combined with a path that does not
+     need the rest from disk -- i.e. sharded across the pair (163 GB total, 81.5 GB/node), which is the
+     architecture the goal is written around.
+  4. And the measurement must be made on `experts` (a direct time), not `t1` alone, with the cache state matched.
+
+NEXT: size the slab to the FULL expert working set on one node (all 336 groups is 163 GB total; per node with
+sharding ~81.5 GB) and re-measure `experts` with `rshit == rsmiss + rshit` (100% coverage). If `experts` does
+not fall with full coverage, residency is not the lever and the restructure must start from the mma kernel
+instead -- and that is a decisive, cheap test to run before writing any more machinery.
