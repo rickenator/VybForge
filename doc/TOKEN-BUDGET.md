@@ -3632,3 +3632,24 @@ earlier). That is the first item for the next session.
 
 INSTRUMENTS THAT DID WORK AND SHOULD BE KEPT: `asplit=0|1|alt` per-request arm control (STEP 110) so an A/B runs
 in ONE process, and `RTDG` for the router input. Both are exact-digest tools that do not depend on the box's drift.
+
+## STEP 112: the same-session gate SETTLES it -- ATTN_SPLIT is numerically EXACT (x aggregate bit-identical, logits identical, only rank-local rows differ). The STEP 111 "1000x" was the RTDG comparison, not the model.
+
+`scripts/pair_same_gate.sh`: three processes in one window, digests ON, all comparisons made live from those runs
+(no saved reference): gssingle (world=1, VRAM_GB=0), gsctl (pair, ATTN_SPLIT=0), gsspl (pair, ATTN_SPLIT=1).
+
+    logits:  single vs ctl   PASS, 0 argmax mismatches, 0.000e+00 top1/top2/margin
+             single vs spl   PASS, 0 argmax mismatches, 0.000e+00
+             ctl    vs spl   PASS, 0 argmax mismatches, 0.000e+00
+    chain:   97 rows compared ctl-vs-spl, 26 differ: 22 `attn` + 4 `mlp` -- the rank-local diagnostics, exactly
+             the layers whose attention that rank did not compute.
+             THE `x` AGGREGATE (81,920 values, the whole final state) IS BIT-IDENTICAL:
+                 (n=81920, sum=-41566101504, abs=624723725139968, sq=7080949497475, max=46170898432)
+             same five numbers in ctl and spl.
+    (The script's "max relative deviation 1.27e+00" line is misleading by construction: it is the max over ALL
+     chain rows, and the attn/mlp rows are rank-local now. Read the row breakdown, not that line.)
+
+So STEP 111's "1000x apart" was NOT the model: with the x aggregate identical and the logits identical, the model
+state cannot differ. The RTDG comparison was the artefact -- both runs print 84 RT_IN lines (42 layers x 2 steps) but
+the digests do not line up the way the script compares them, and the RTDG path needs its own control before it is
+quoted again. ATTN_SPLIT stands as numerically exact; it is the SPEED that is still unknown.
