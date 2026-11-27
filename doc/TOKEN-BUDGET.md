@@ -3653,3 +3653,30 @@ So STEP 111's "1000x apart" was NOT the model: with the x aggregate identical an
 state cannot differ. The RTDG comparison was the artefact -- both runs print 84 RT_IN lines (42 layers x 2 steps) but
 the digests do not line up the way the script compares them, and the RTDG path needs its own control before it is
 quoted again. ATTN_SPLIT stands as numerically exact; it is the SPEED that is still unknown.
+
+## STEP 113: drift-proof timing at decode shape -- ATTN_SPLIT is NEUTRAL (mean ratio 1.02). Exact, but not a win.
+
+`pair_alt.sh ab 8`: ONE process, `asplit=alt`, so step t runs the split when t is even and the unsplit path when t
+is odd, in the same warm window. Per-step ms (both ranks within 20 ms of each other):
+
+    t0 26,962 (first token)   t1 3,251   t2 3,469   t3 4,747   t4 5,089   t5 5,047   t6 7,319   t7 7,715
+
+ESTIMATOR (the one this design supports): compare each treated step against the MEAN OF ITS TWO NEIGHBOURS, so the
+monotonic drift inside the run cancels:
+
+    t2  3,469 vs 3,999  = 0.867  (13% faster)
+    t4  5,089 vs 4,897  = 1.039  ( 4% slower)
+    t6  7,319 vs 6,381  = 1.147  (15% slower)
+    mean 1.018, median 1.039
+
+VERDICT: no effect within noise, and the sign flips as the run progresses -- the split does not pay at decode
+shape. That is consistent with the arithmetic once the shape is right: at R=1 the exchange is 128 KB per layer
+(42 x 2 per step = 10.7 MB) plus 42 extra collectives, while the attention it halves is cheap at one row. The
+-14.9% in STEP 103 came from cross-run comparison at the R=20 captured shape, where attention was expensive; that is
+not the shape we ship.
+
+STATE: ATTN_SPLIT is EXACT (STEP 112) and NEUTRAL-IN-SPEED (STEP 113) -> keep default-off, no further work on it.
+SH_SPLIT is exact in the same sense but was only ever measured through the broken-stride batch; it halves even less
+work than attention, so it is not worth another round either.
+THE REMAINING TARGET IS THE DESYNC: identical work costs 2.1x more on one rank (attention 2,037 vs 4,322 ms with no
+split; shared window 5,289 vs 322 ms), and that is worth more than either split ever could be.

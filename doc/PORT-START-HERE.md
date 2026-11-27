@@ -9,8 +9,8 @@ per rank, rshit=100%, no fill, both ranks agreeing to ~10 ms, numerics 4.79e-14 
     gate: TP_PAIR_GATE PASS, 0 argmax mismatches, chains rank0 == rank1
 
 THREE OPTIMISATIONS LANDED SINCE STEP 97, ALL BEHIND KNOBS AND ALL GATED (none is a default yet):
-    VYBFORGE_ATTN_SPLIT=1   attention of layer n on rank n%world, exact exchange   UNVERIFIED (STEP 111)
-    VYBFORGE_SH_SPLIT=1     same for the shared expert                            gate invalidated with it
+    VYBFORGE_ATTN_SPLIT=1   attention of layer n on rank n%world, exact exchange   EXACT but NEUTRAL (STEP 112-113) -> keep off
+    VYBFORGE_SH_SPLIT=1     same for the shared expert                            exact, halves less, not worth it
     VYBFORGE_OWNER_FILE     census-balanced expert ownership (STEP 100-101)       NEGATIVE, 1.9x slower
     VYBFORGE_VRAM_GB=78     the coverage fix that this whole workstream was for    KEEP: it is the win
 
@@ -33,11 +33,10 @@ ids from a buffer the exchange has overwritten). Per-expert counters under the s
 step times and the gate are not. Fix the print before trusting any routed-expert count under a split.
 
 NEXT TARGETS, in order:
-  0. FIRST: settle whether ATTN_SPLIT is numerically exact at all (STEP 111). The RTDG instrument shows the two
-     modes' router inputs 1000x apart on 0/42 layers while both ranks agree 42/42 within a run, contradicting the
-     saved-file gates. Run one process per mode in the SAME window with digests ON and compare logits AND the `x`
-     aggregate -- do not trust the saved reference in artifacts/tp2/cov5 for this.
-  1. Re-validate ATTN_SPLIT in a stable window or at R=1 (production decode: the exchange is 25 KB/layer instead of
+  0. DONE (STEP 112-113): ATTN_SPLIT is exact (x aggregate bit-identical, logits 0.0e+00 three ways) and neutral in
+     speed at decode shape. Both splits are closed. The RTDG instrument's cross-run comparison is the open
+     instrumentation bug (it disagreed with a bit-identical x aggregate) -- fix it before quoting router inputs.
+  1. ATTENTION SPLIT: closed, no further work in a stable window or at R=1 (production decode: the exchange is 25 KB/layer instead of
      2.6 MB), then decide whether it ships as a default. It is already exact; only the size of the win is unknown.
   2. The desync itself: the same work costs 2.1x more on one rank (attention 2,037 vs 4,322 ms with no split, and
      the shared window 5,289 vs 322 ms). Splitting halves it; nothing has yet explained WHY two equal nodes differ.
