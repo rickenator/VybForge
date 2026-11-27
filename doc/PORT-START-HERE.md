@@ -1,6 +1,29 @@
 # PORT START HERE — GLM-5.3 TF decode port
 
-## HANDOFF (state at STEP 94) — READ THIS FIRST
+## HANDOFF (state at STEP 97) — READ THIS FIRST
+
+THE PAIR WITH FULL COVERAGE WORKS AND IS GATED. This is the architecture the goal is written around, and the
+memory/coverage problem the project was created for is CLOSED.
+
+    lefty + righty, VRAM_GB=78 each -> VRAM_READY gb=71 per rank (every owned expert trellis resident)
+    steady decode step   rank0 4.42-4.59 s   rank1 4.42-4.58 s   (agree to ~10 ms), FLAT with token count
+                         single node streaming (VRAM_GB=0)        21.6 s          -> 4.7x
+    rshit=100% of used groups, rsmiss=0, vffill=0 -- there is nothing left to fill
+    gate: TP_PAIR_GATE PASS, 90 layer rows, 57 bit-identical, worst rel dev 4.79e-14 (tol 1e-6)
+          chains: single md5 9c48a63c (unchanged baseline), rank0 == rank1 md5 9b68b010
+
+REPRODUCE (each run needs ~2 min staging + 1-2 min fill per rank):
+    VRAM_GB=78 P6_BF16_ATTN=1 P6_BFCACHE_GB=16 DIGEST=0 SERVE_DUMP=0 \
+      GX_DIR=/srv/models/glm53-checkpoint bash scripts/tp_pair.sh pair 45 6 <stamp>
+    # gate: run MODE=single with the same stamp and knobs at VRAM_GB=0, then MODE=gate
+ONE PAIR JOB AT A TIME (tp_pair.sh now holds a flock; its cleanup kills both nodes' ranks by PID).
+Stage EVERY module to BOTH nodes -- a stale native/tensor on lefty and an old cuda_binding.vyb there each cost a run.
+
+WHERE THE TIME IS NOW: a 4.5 s step, dominated by attention (the windows that used to be hidden behind the fill).
+The single-node ladder below (STEPS 87-96) still applies to the one-node shape and is the evidence for the knobs;
+its absolute times are one-node numbers.
+
+## HANDOFF (state at STEP 94) — superseded, kept for the one-node ladder
 
 STEP 94 RE-BASED EVERY ABSOLUTE NUMBER IN THIS FILE. Three `dumps()` calls in the per-token prologue were
 UNCONDITIONAL and cost 12.9 s of every decode step (44% of it); they ran in every timing leg regardless of
