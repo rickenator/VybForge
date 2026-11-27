@@ -3322,3 +3322,38 @@ TWO STRUCTURAL LEVERS THIS EXPOSES, both bigger than any kernel work left:
      remaining factor-of-two in the step, and it is the hard version of this problem: attention needs the whole
      activation, so it costs more collectives -- but at 32 KB per layer those are free (above), which is exactly
      what makes it worth attempting now.
+
+## STEP 100: cost-balanced expert ownership is implemented (census -> table -> fill + loop), and the first comparison was invalid because the page cache was cold
+
+WHAT LANDED (all behind `VYBFORGE_OWNER_FILE`, empty = the old parity split, so every earlier result stays reproducible):
+  * `moe_tail_step(..., own<their<Vec<Int>>>, myr<Int>)` -- when the table covers the layer, the expert loop walks
+    0..NE with step 1 and skips `own[lkey*NE + e] != myr` (one Vec.get + compare against a ~5 ms expert).
+  * `vram_slab_layer(..., own, myr)` -- the eager fill walks the SAME owned set. This is not cosmetic: leaving the
+    parity stride on visits only even indices and silently fills HALF of each rank's half.
+  * `glm_serve` reads the file into `ownT` (nlay*NE chars of '0'/'1'), prints `OWNER_READY entries=...` or
+    `OWNER_FAIL ... (parity split stays)`, and passes `borrow(ownT), tpRank` at all four `moe_tail_step` sites
+    and at the `vram_slab_layer` site.
+  * `tp_rank.sh` forwards `VYBFORGE_OWNER_FILE` and echoes `owner=` in `TP_RANK_ENV`; `tp_pair.sh` forwards
+    `OWNER_FILE`. (Same knob-in-two-env-lists rule that cost a null A/B at STEP 91.)
+
+THE CENSUS (free, parsed from the cov6 logs' `SEC moexpert` lines -- 6 steps x 336 groups = 2,016 uses over 26 tokens):
+    parity per layer: sum|even-odd| = 306, worst layer 19 = 38 vs 10, then 18 = 14 vs 34, 37 = 16 vs 32
+    a greedy LPT assignment over that census: sum|even-odd| = 0, exactly 144 experts per rank per layer
+    table: 45 x 288 chars = 12,960, 6,480 owned per rank; layers 42-44 keep parity (no experts there)
+
+MEASURED, AND WHY IT IS NOT A VERDICT:
+    own2 (table, full coverage, 6 steps)  step 1..5 = 11.0 / 8.16 / 7.98 / 8.05 / 8.04 s, both ranks within 10 ms
+    cov6 (parity, full coverage, 6 steps) step 1..5 =  3.26 / 3.99 / 4.43 / 4.42 / 4.59 s
+    8.0 s is NOT the ownership effect: every compartment slowed together (attn 1,716 -> 3,733, moepre 721 ->
+    1,791, experts 626 -> 1,695) with rshit=175 rsmiss=0 unchanged, and both nodes showed buff/cache=2 GB
+    afterwards -- the page cache was COLD. The 71 GB-per-rank slab and the page cache are the same memory here
+    (STEP 85), so a pair run started after a cold start is up to 2x slower end to end. This is the same trap as
+    STEP 85/86, now on the pair: an A/B must alternate arms at the same cache state.
+
+    Also visible and important: the WAIT MOVED rather than vanished. cov6 had rank0 waiting (ar 1,035 ms) and
+    rank1 not (30); own2 has rank0 at 6 and rank1 at 3,514. Step wall times are identical (8.037/8.038) and both
+    ranks now own the same ROUTING MASS, so the residual asymmetry is no longer expert count -- it is which rank
+    does the heavier per-group work (rank0 owns the heavy experts and its expert window is 1,695 vs rank1's 1,135).
+
+NEXT: scripts/pair_ab.sh alternates P1 O1 O2 P2 at 6 steps each and reports the last step plus rshit/rsmiss per
+rank, so the table is judged at one cache state instead of across two.

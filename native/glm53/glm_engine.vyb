@@ -5214,8 +5214,18 @@ vram_slab_seal()<Int> -> {
 }
 share(vram_slab_seal)
 
-vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int>, expHi<Int>, stp<Int>, budget<Int>, tbl<their<Vec<Int>>>) -> {
+vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int>, expHi<Int>, stp<Int>, budget<Int>, tbl<their<Vec<Int>>>,
+                 own<their<Vec<Int>>>, myr<Int>) -> {
     if (tbl.len() < 4 || budget <= 0) { return }
+    # STEP 100: with an ownership table the eager fill must cover the SAME experts the loop will use, so it
+    # walks 0..ne and skips the peer's half instead of walking the parity stride.
+    ownOn<Int> = 0
+    if (own.len() >= (l + 1) * ne) { ownOn = 1 }
+    # A table needs a full walk: leaving the parity stride on visits only even indices and silently fills
+    # HALF of each rank's half (measured: gb=38 / gb=32 per rank instead of ~35 each of a 70 GB need, and the
+    # un-filled half then streams -- the expert window went 626 -> 5,687 ms). ownOn forces step 1.
+    stepF<Int> = stp
+    if (ownOn == 1) { stepF = 1 }
     base<Int> = vram_slab_alloc(budget, tbl)
     if (base == 0) { return }
     used<Int> = tbl.get(1)
@@ -5229,7 +5239,12 @@ vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int
     lpre<String> = "model.language_model.layers." + l.to_string() + "."
     e = expLo
     if (e < 0) { e = 0 }
+    if (ownOn == 1) { e = 0 }
     while (e < expHi) {
+        owned<Int> = 1
+        if (ownOn == 1) {
+            if (own.get(l * ne + e) != myr) { owned = 0 }
+        }
         epre<String> = lpre + "mlp.experts." + e.to_string() + "."
         w<Vec<String>> = Vec()
         w.push(epre + "gate_proj.trellis")
@@ -5245,12 +5260,12 @@ vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int
         nf<Int> = 0
         j<Int> = 0
         while (j < 3) { if (ge.found.get(j * 3) == 1) { nf = nf + 1 }; j = j + 1 }
-        seenE = seenE + 1
+        if (owned == 1) { seenE = seenE + 1 }
         # STRIDE 18 (round 247): nine tensors per expert -- trellis, su, sv for gate/up/down. The su/sv
         # pair used to stay on the String path and cost SIX res_get_host returns per expert per token
         # (36,288 per token over 42 layers, ~3 s of pure lookup+copy). They are a few KB each, so keeping
         # them resident next to their trellis costs almost nothing and removes the whole String round trip.
-        if (nf == 3) {
+        if (nf == 3 && owned == 1) {
             fullE = fullE + 1
             k<Int> = 0
             while (k < 9) {
@@ -5269,7 +5284,7 @@ vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int
                 k = k + 1
             }
         }
-        e = e + stp
+        e = e + stepF
     }
     println("VRAM_LAY l=" + l.to_string() + " seen=" + seenE.to_string() + " full=" + fullE.to_string() +
             " copied=" + ncopy.to_string() + " used_gb=" + (used / 1073741824).to_string())
@@ -5283,7 +5298,8 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
               fcast32<Int>, fgp<Int>, fgr<Int>, pb32<Int>,
               ech<their<Vec<String>>>, est<their<Vec<Int>>>, ekey<Int>, expLo<Int>, expHi<Int>,
               tpc<their<Vec<Int>>>, vram<their<Vec<Int>>>, sfn<Int>, sbase<Int>, sscale<Int>, sln2<Int>,
-              fbpp<Int>, bfOn<Int>, bfch<their<Vec<Int>>>, bfst<their<Vec<Int>>>, vramB<Int>)<Vec<Float>> -> {
+              fbpp<Int>, bfOn<Int>, bfch<their<Vec<Int>>>, bfst<their<Vec<Int>>>, vramB<Int>,
+              own<their<Vec<Int>>>, myr<Int>)<Vec<Float>> -> {
     ms0<Int> = time_mono_millis()
     nonev<Vec<Float>> = Vec()
     best<Int> = 0
@@ -5578,6 +5594,15 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     if (tpc.len() >= 4) {
         if (tpc.get(3) == 1 && tpc.get(1) > 1) { stp = tpc.get(1) }
     }
+    # STEP 100: cost-balanced ownership. `own` carries a per-(layer, expert) owner rank built from a measured
+    # routing census. Parity (stp = world) equalises the COUNT of owned experts, not their routing mass: the
+    # census shows single layers where one rank owns 38 of the 48 routed groups and the other 10, and the
+    # per-layer all-reduce turns that into idle time on the light rank (rank0 measured 1.0-1.5 s/step waiting).
+    # With a table, both ranks scan all NE experts and skip what they do not own (one Vec.get + compare, ~nothing
+    # beside the ~5 ms an owned expert costs), so the loop stays a plain sequential walk.
+    ownOn<Int> = 0
+    if (own.len() >= (lkey + 1) * NE && NE > 0) { ownOn = 1 }
+    if (ownOn == 1) { stp = 1 }
     # ---- ON-DEMAND residency (STEP 87): fill the slab with the experts THIS token routed to ----
     # DECODE ONLY (R == 1). A prefill routes most experts in the layer, so a fill there would spend the
     # whole slab on groups the decode never touches again -- which is exactly the eager-slab failure of
@@ -5595,6 +5620,13 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     e = expLo
     if (e < 0) { e = 0 }
     while (e < expHi) {
+        skipped<Int> = 0
+        if (ownOn == 1) {
+            if (own.get(lkey * NE + e) != myr) { skipped = 1 }
+        }
+        if (skipped == 1) {
+            e = e + 1
+        } else {
         toks<Vec<Int>> = Vec()
         lanes<Vec<Int>> = Vec()
         r = 0
@@ -5861,6 +5893,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             println("SEC moexpert ms=" + (time_mono_millis() - msA).to_string() + " e=" + e.to_string())
         }
         e = e + stp
+        }
     }
     println("SEC moestage loop=" + (time_mono_millis() - msT).to_string() + " pre=" + (msT - ms0).to_string() +
             " p1=" + (msP1 - ms0).to_string() + " p2=" + (msP2 - msP1).to_string() +
