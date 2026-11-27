@@ -163,7 +163,7 @@ do_single() {
   start_rank "$TS_L" 0 1 "$HTTP0" /tmp/tp2_single.log
   wait_listen "$TS_L" /tmp/tp2_single.log rank0 || { cleanup_ranks; exit 1; }
   say "request: nlayers=$NLAY nsteps=$NSTEPS (this is the whole 45-layer pass)"
-  ssh -o ConnectTimeout=8 "$TS_L" "curl -s -m 2400 -X POST 'http://127.0.0.1:$HTTP0/v1/generate?ids=$IDS&nsteps=$NSTEPS' > /tmp/tp2_single_resp.json; echo \"   rc=\$? resp=\$(head -c 100 /tmp/tp2_single_resp.json)\""
+  ssh -o ConnectTimeout=8 "$TS_L" "curl -s -m 2400 -X POST 'http://127.0.0.1:$HTTP0/v1/generate?ids=$IDS&nsteps=$NSTEPS${EXTRA_Q:+&$EXTRA_Q}' > /tmp/tp2_single_resp.json; echo \"   rc=\$? resp=\$(head -c 100 /tmp/tp2_single_resp.json)\""
   ssh -o ConnectTimeout=8 "$TS_L" 'grep -E "^LOGITS |LOGITS_SUM|CHAIN_OK|CHAIN_FAIL|TP_RANK|TP_COMM" /tmp/tp2_single.log > /tmp/tp2_single_logits.txt; wc -l < /tmp/tp2_single_logits.txt'
   scp -q "$TS_L":/tmp/tp2_single_logits.txt "$OUT/single_logits.txt"
   scp -q "$TS_L":/tmp/tp2_single.log "$OUT/single.log"
@@ -206,7 +206,7 @@ do_pair() {
   wait_listen "$TS_L"  /tmp/tp2_rank0.log rank0 || true
   wait_listen "$TS_R" /tmp/tp2_rank1.log rank1 || true
   say "curling ONLY rank 0 on lefty -- lefty is the endpoint; rank 0 pushes the request to rank 1 itself"
-  ssh -o ConnectTimeout=8 "$TS_L" "curl -s -m 2400 -X POST 'http://127.0.0.1:$HTTP0/v1/generate?ids=$IDS&nsteps=$NSTEPS' > /tmp/tp2_r0_resp.json; echo \"   rank0 rc=\$? resp=\$(head -c 100 /tmp/tp2_r0_resp.json)\""
+  ssh -o ConnectTimeout=8 "$TS_L" "curl -s -m 2400 -X POST 'http://127.0.0.1:$HTTP0/v1/generate?ids=$IDS&nsteps=$NSTEPS${EXTRA_Q:+&$EXTRA_Q}' > /tmp/tp2_r0_resp.json; echo \"   rank0 rc=\$? resp=\$(head -c 100 /tmp/tp2_r0_resp.json)\""
   for RK in 0 1; do
     H="$TS_L"; [ "$RK" = "1" ] && H="$TS_R"
     ssh -o ConnectTimeout=8 "$H" "grep -E '^LOGITS |LOGITS_SUM|CHAIN_OK|CHAIN_FAIL|TP_RANK|TP_COMM|TP_PUSH' /tmp/tp2_rank$RK.log > /tmp/tp2_r${RK}_logits.txt 2>/dev/null; echo \"   rank$RK logits lines: \$(wc -l < /tmp/tp2_r${RK}_logits.txt)\""

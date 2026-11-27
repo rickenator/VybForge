@@ -38,7 +38,7 @@ import time::{time_mono_millis}
 import json_parse
 import deq_cache::{cache_save, cache_load, deq_cache_dir}
 import glm_engine
-import glm_engine::{mb16_setup, mm_bf16, res_upload, ev_report, ev_enable, tp_share_rows, sh_split_set}
+import glm_engine::{mb16_setup, mm_bf16, res_upload, ev_report, ev_enable, tp_share_rows, sh_split_set, rt_dg_set}
 import cuda_binding::{cuMemFree_v2, cuMemAlloc_v2, cuMemcpyHtoD_v2, cuMemcpyDtoH_v2, cuCtxSynchronize, cuModuleLoadData, cuModuleGetFunction}
 
 
@@ -792,6 +792,20 @@ main()<Int> -> {
         }
         if (d.len() > 0) { ns = d.to_int() }
     }
+    # STEP 110: per-request ARM CONTROL, so an A/B can run inside ONE process and the box's 1.9x drift
+    # between separate runs cancels. asplit=0 (off) | 1 (on) | alt (flip every decode step).
+    asAlt<Int> = 0
+    asFor<Int> = 0
+    ak<Int> = q.index_of("asplit=")
+    if (ak >= 0) {
+        av<String> = ""
+        if (ak + 7 < q.len()) {
+            aEnd<Int> = ak + 10
+            if (aEnd > q.len()) { aEnd = q.len() }
+            av = q.substring(ak + 7, aEnd)
+        }
+        if (av == "alt") { asAlt = 1 } else { if (av.substring(0, 1) == "1") { asFor = 1 } }
+    }
     idtxt<String> = q_ids
                     cur<String> = ""
                     i = 0
@@ -965,6 +979,8 @@ main()<Int> -> {
     attnSplit<Int> = 0
     if (asS == "1" && tpWorld > 1) { attnSplit = 1 }
     # STEP 105: same treatment for the shared expert (SETTER: writing an imported global is a no-op).
+    rtS<String> = env_get("VYBFORGE_RTDG") else "0"
+    if (rtS == "1") { rtR0<Int> = rt_dg_set(1) }
     shS<String> = env_get("VYBFORGE_SH_SPLIT") else "0"
     if (shS == "1" && tpWorld > 1) {
         shR0<Int> = sh_split_set(1)
@@ -1699,7 +1715,11 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             # STEP 102: does THIS rank compute layer n's attention? Alternating by layer keeps the
                             # two ranks' attention work exactly balanced (even/odd halves of 45 layers).
                             attnMineS<Int> = 1
-                            if (attnSplit == 1) {
+                            aOnNow<Int> = attnSplit
+                            if (asAlt == 1) { aOnNow = t % 2 }
+                            if (asFor == 1) { aOnNow = 1 }
+                            if (attnSplit == 0 && asFor == 0 && asAlt == 0) { aOnNow = 0 }
+                            if (aOnNow == 1) {
                                 if (n % tpWorld != tpRank) { attnMineS = 0 }
                             }
                             # STEP 102: post_ln3 is declared in the KDA attention block but READ by the dense MLP
@@ -2303,7 +2323,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 secFF = now_ms()
                                 }
                                 # STEP 102: hand the post-attention state to the rank that did not compute it.
-                                if (attnSplit == 1) {
+                                if (aOnNow == 1) {
                                     aRc<Int> = tp_share_rows(borrow(streams1), tpc.get(0), atp.get(0), attnMineS, sv_R * sv_HC * sv_H)
                                     println("SEC attnshare n=" + n.to_string() + " mine=" + attnMineS.to_string() + " rc=" + aRc.to_string())
                                 }
@@ -2896,7 +2916,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                         " mixNorm=" + (secP1 - secM3).to_string())
                                 }
                                 # STEP 102: same exchange as the DSA branch -- the peer's post-attention state.
-                                if (attnSplit == 1) {
+                                if (aOnNow == 1) {
                                     aRc<Int> = tp_share_rows(borrow(streams1), tpc.get(0), atp.get(0), attnMineS, sv_R * sv_HC * sv_H)
                                     println("SEC attnshare n=" + n.to_string() + " mine=" + attnMineS.to_string() + " rc=" + aRc.to_string())
                                 }
