@@ -3006,3 +3006,12 @@ difference is INSIDE this box's spread (one hc=0 leg ran a 19.2 s step where eve
 the cleanest window -- the last step, where every arm sits on the same floor -- it is -3.4% (29.2/29.6 vs
 30.4/30.5 s). Recorded as a small win with the counters as its evidence, not as a headline. Enable it in the
 harness invocation; it costs ~2 MB of host RAM.
+
+HARNESS FAILURE FOUND IN STEP 91's RUNS (preserved, not hidden): two legs ended `rc=7 "process exited before the
+after-snapshot; rchar/read_bytes UNMEASURED"` (H0c died at step 4 of 6, H1c before its first step). Cause was
+mine: a second job was launched on righty while the first was mid-leg, and measure_reads.sh kills every
+glm_serve at the start of every leg -- so the overlap destroyed the running legs and poisoned both jobs' cache
+state. `ab_vram_od.sh` now takes a per-node flock and exits 3 with a named message instead, verified by holding
+the lock and running the driver. Also from the same batch: the E3 regression leg read 156.45 GB (68.2% of its
+229 GB) from storage -- the eager 32 GB fill pulls the whole model, which is why the eager shape measures as it
+does.

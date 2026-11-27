@@ -10,7 +10,18 @@
 # sequential A,B compares two cache states (STEP 86: t1 moved 16.9 -> 43.1 s from eviction alone).
 # Every leg writes its own node log and chain; the summary file collects rshit/experts/readMs/t1 so the
 # four numbers are always read together.
+#
+# ONE JOB PER NODE. measure_reads.sh kills every glm_serve at the start of every leg, so a second runner
+# started while a first is mid-leg destroys that leg: measured 2026-11-27, an overlapping job's legs ended
+# rc=7 "process exited before the after-snapshot" (one died at step 4 of 6, the other before its first step)
+# and both jobs' cache state was garbage. The lock below makes that impossible instead of something to remember.
 set -u
+LOCK=/tmp/vybforge_ab_node.lock
+exec 9>"$LOCK"
+if ! flock -n 9; then
+  echo "ABORT: another ab_vram_od.sh job holds $LOCK (one job per node -- legs kill each other's engines)"
+  exit 3
+fi
 OUT="${OUT:-/tmp/ab_od_summary.txt}"
 H=righty.tail62b3b3.ts.net
 SUM_PY=scripts/ab_od_extract.py
