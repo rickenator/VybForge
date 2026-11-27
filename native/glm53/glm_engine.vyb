@@ -43,7 +43,7 @@ import time::{time_mono_millis}
 # rather than re-declared: a second declaration in this file makes any module that imports
 # BOTH fail with "Duplicate symbol after splice: 'cuModuleLoadData'". Only the four
 # functions the binding does not carry are declared here.
-import cuda_binding::{cuEventCreate, cuEventRecord, cuEventSynchronize, cuEventElapsedTime, cuMemFree_v2, cuMemAlloc_v2, cuMemcpyHtoD_v2, cuCtxSynchronize,
+import cuda_binding::{cuMemHostAlloc, cuEventCreate, cuEventRecord, cuEventSynchronize, cuEventElapsedTime, cuMemFree_v2, cuMemAlloc_v2, cuMemcpyHtoD_v2, cuCtxSynchronize,
                       cuModuleLoadData, cuModuleGetFunction}
 
 extern "C" {
@@ -847,13 +847,33 @@ share(all) ev_enable()<Int> -> {
     return 0
 }
 
+# The handles live in a 16-byte HOST BUFFER, not in module globals: STEP 80 proved that `loc(global)` inside a
+# `freedom` block does not write storage a later read sees (rcc=0 but eva=0 -> every elapsed returned 400
+# CUDA_ERROR_INVALID_HANDLE). A LOCAL out-param is the pattern that works everywhere else in this tree; the
+# pointer is kept in EVBUF and the handles are dereferenced with the same `at(from<loc<Int>>(p))` idiom
+# bulk_htod uses for Vec/String data pointers.
+share(all) EVBUF<Int> = 0
+
 share(all) ev_open()<Int> -> {
-    if (EV_A == 0) {
+    if (EVBUF == 0) {
+        var<Int> hb = 0
+        var<Int> ra = 0
+        var<Int> rb = 0
+        var<Int> rc2 = 0
         freedom {
-            EV_RCC = (cuEventCreate(loc(EV_A), 0) as Int) + (cuEventCreate(loc(EV_B), 0) as Int)
+            ra = cuMemHostAlloc(loc(hb), 16, 3) as Int
+            rb = cuEventCreate(from<loc<Int>>(hb), 0) as Int
+            rc2 = cuEventCreate(from<loc<Int>>(hb + 8), 0) as Int
         }
+        EVBUF = hb
+        EV_RCC = ra + rb + rc2
     }
-    freedom { EV_RCR = cuEventRecord(EV_A, from<loc<CVoid>>(0)) as Int }
+    var<Int> hA = 0
+    freedom { hA = at(from<loc<Int>>(EVBUF)) }
+    EV_A = hA
+    var<Int> rr = 0
+    freedom { rr = cuEventRecord(hA, from<loc<CVoid>>(0)) as Int }
+    EV_RCR = rr
     return 0
 }
 # IEEE-754 single bits -> f64. cuEventElapsedTime writes a 4-BYTE float; handing it a Vyb Float (f64) put the
@@ -883,11 +903,18 @@ share(all) f32bits_to_f64(b<Int>)<Float> -> {
 share(all) ev_close(kind<Int>)<Int> -> {
     var<Float> ms = 0.0
     var<Int> mw = 0
+    var<Int> hA = 0
+    var<Int> hB = 0
+    var<Int> re = 0
+    var<Int> rl = 0
     freedom {
-        EV_RCR = EV_RCR + (cuEventRecord(EV_B, from<loc<CVoid>>(0)) as Int)
-        dummyS<Int> = cuEventSynchronize(EV_B) as Int
-        EV_RCE = EV_RCE + (cuEventElapsedTime(loc(mw), EV_A, EV_B) as Int)
+        hA = at(from<loc<Int>>(EVBUF))
+        hB = at(from<loc<Int>>(EVBUF + 8))
+        EV_RCR = EV_RCR + (cuEventRecord(hB, from<loc<CVoid>>(0)) as Int)
+        dummyS<Int> = cuEventSynchronize(hB) as Int
+        re = cuEventElapsedTime(loc(mw), hA, hB) as Int
     }
+    EV_RCE = EV_RCE + re
     ms = f32bits_to_f64(mw)
     if (kind == 1) { EV_XHAT = EV_XHAT + ms }
     if (kind == 2) { EV_MVN = EV_MVN + ms }

@@ -2561,3 +2561,34 @@ anywhere in this path.
 WHY IT MATTERS: this is the last instrument between the tree and the only unexplained block in the step. The
 xhat / mvn / yhat split is the difference between "optimise a kernel" and "optimise the host glue", and every
 non-event attempt to get it has either measured the launch (2 us) or perturbed the thing it was measuring.
+
+## STEP 81: THE EVENT INSTRUMENT WORKS -- and the expert block's three kernels are 467 ms of a ~9 s block. The ~8.5 s is host/IO.
+
+Fix applied per STEP 80 (16-byte host buffer, handles dereferenced with `at(from<loc<Int>>(p))`, no
+`loc(global)`). First working read:
+
+    evn=3024   rcc=0   rcr=0   rce=0   eva=218152678632464
+    xhatMs = 13.98      mvnMs = 441.52      yhatMs = 12.03      dtohMs = 0 (kind 4 never wired)
+    step t1 = 32,503 ms
+
+So per STEP: xhat 14 ms + the mvn pair 442 ms + yhat 12 ms = ~467 ms of GPU time for 1,080 projections.
+(fused_proj is called 24x per layer over 42 MoE layers; the bracket fired 3,024 times.)
+
+Against that, the expert block is ~200 ms/layer = ~9 s/step at today's cache state. THEREFORE:
+
+    the three expert kernels            ~0.47 s/step      5%
+    everything else in the expert block ~8.5 s/step     95%   <- host + I/O
+
+This is the first GPU-side attribution in the whole investigation, and it retires the last standing hypothesis:
+the expert block is NOT compute. It is the host path around the kernels -- the per-expert gather of
+su/sv/LUT/base/scale, the per-projection String handling, the dequantise bookkeeping, the DtoH, and whatever
+else 1,080 calls per step each do outside the launches.
+
+WHY IT TOOK THIS LONG: every previous attempt measured either the launch (2 us), or a wrap-timer around an async
+launch, or -- twice -- a knob that was silently inert (imported-global copy, STEP 78; loc(global) in freedom,
+STEP 80). The event pair is the first instrument that reads what the GPU actually did.
+
+NEXT: wire kind 4 (the DtoH) so that is timed too, then instrument the host side of fused_proj the same way the
+kernels now are -- around the gather/prep before the first launch, per projection. The target is the ~8.5 s, and
+it is host code, which means it is ordinary optimisation work (avoid per-call String copies, hoist per-layer
+invariants out of the 24-call loop, batch the gathers) rather than kernel work.
