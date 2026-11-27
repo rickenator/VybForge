@@ -3574,3 +3574,28 @@ VERDICT: neither split can be sized from this run. What it does establish:
     DEFAULT-OFF. The 2x expert regression that made STEP 105/106 meaningless is gone.
 NEXT MEASUREMENT must be drift-proof: run the arms at R=1 (decode-shaped, 25 KB exchanges instead of 2.6 MB) and
 interleave A/B/A/B within a single warm window, or accept only same-window pairs whose controls agree within 15%.
+
+## STEP 109: CORRECTION to STEP 107 -- the moexpert anomaly is NOT the tpc bug, and it survives the fix
+
+STEP 107 said the split's differing `SEC moexpert` ids were the shifted-tpc artefact. That is wrong, and the fixed
+binary proves it: on the corrected legs the exchange demonstrably RUNS (`SEC attnshare ... rc=0` on 270 of 270
+layer-visits = 45 layers x 6 steps, and TP_COMM prints a nonzero comm), `rsmiss=0` everywhere, and yet
+
+    ab_P1 vs ab_P2 (both control):  identical routed sets on 42/42 layers
+    ab_S1 vs ab_S2 (both split):    identical routed sets on 42/42 layers
+    ab_P2 vs ab_S2 (control/split): identical routed sets on  0/42 layers
+
+Both modes are perfectly reproducible and they disagree completely. The same split legs also split `rshit`
+differently (182/154 vs the control's 170/166, sums equal at 336 and rsmiss=0 in every leg), i.e. each rank is
+visiting a different set of ROUTED experts.
+
+So the open question is real and now precise: **the attention split changes which experts get routed, while the
+logits stay bit-identical to the single-node reference (0.000e+00 on all 20 rows) and the `x` chain aggregate is
+unchanged.** Two candidate mechanisms, neither tested:
+  * the non-owner rank's KV/carry state is not updated for layers it does not compute (it skips the attention
+    block, caches included), and something in its router path reads that stale state;
+  * the exchange is exact for the hidden state but the ROUTER sees a rank-local buffer that the skip leaves
+    uninitialised for that layer.
+Either would be confined to the non-owner rank and to a diagnostic/cache path -- but a routing difference that
+does not change the output is not a property anyone should rely on. The split stays DEFAULT-OFF until this is
+explained, independent of how much speed it might buy.
