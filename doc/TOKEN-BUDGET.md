@@ -2787,7 +2787,7 @@ and at two steps only 30% of step 1's groups had been routed in step 0 (vffill=2
 
 CORRECTION TO STEP 86: "one run's working set is 336 groups x 12.6 MB = 4.2 GB, so 8-16 GB covers 100% of what
 a token routes to" is true of ONE token and false of the next: 70% of the following token's groups are new, so
-the union grows ~3.1x in six tokens (fills 336, 235, 190, 143, 167, 123 -> ~1,194 groups, ~15 GB). The slab
+the union grows ~3.1x in six tokens (fills 336, 235, 190, 143, 167, 123 -> ~1,194 groups; used_gb=3,6,8,10,12,14 at step 5 in a 16 GB slab, no latch). The slab
 holds a growing HISTORY of routes, not the working set; that is why the hit rate climbs instead of jumping to 1.
 
 ### Six decode steps: it pays, and the baseline is what changes
