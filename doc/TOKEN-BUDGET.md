@@ -3416,3 +3416,30 @@ aggregate (R*H values) is identical.
 
 COST: 42 exchanges/step of R*HC*H floats. At R=20 that is 220 MB/step (~0.2 s); at production decode R=1 it is
 25 KB per layer (~nothing). The measurement below decides.
+
+## STEP 103: the attention split is a MEASURED WIN (~15% at the last step, attention balanced) but nowhere near the 2x the window said
+
+`scripts/pair_ab.sh P1 S1 S2 P2`, full coverage 71 GB/rank, 6 steps, digests off, alternating:
+
+    last step   P1 parity  9,370 / 9,363 ms      attn  2,037 / 4,322 ms
+                S1 split   7,927 / 7,934 ms
+                S2 split   6,124 / 6,134 ms      attn  2,701 / 2,538 ms
+                P2 parity  7,143 / 7,160 ms
+
+    median split 7,026 vs median parity 8,257 = **-14.9%**, and the sign is the same in both treated legs
+    against BOTH control legs for S2 (the box drifts: P1 9.37 -> P2 7.14 over 16 minutes).
+
+WHAT IT FIXED: attention is now balanced (2,701 / 2,538 ms) where parity was 2,037 / 4,322 -- and that 2.1x
+asymmetry on IDENTICAL work is the desync effect STEP 101 saw with the ownership table, visible here without any
+table. Two equal workloads on two equal nodes differ 2.1x in the same step; the split halves the per-rank work and
+therefore halves that variance.
+
+WHAT IT DID NOT DELIVER: the attention WINDOW said 2 of ~5.5 s was duplicated, so the split should have taken
+~1.1 s off a 5.5 s step (20%) and closer to half of the window per rank. The per-rank attention total only fell
+from 6,359 ms (sum of both ranks) to 5,239 ms (-18%): each rank now computes 22-23 layers instead of 45, so the
+compute halved, but two things still cost as much as before:
+  * 42 exchanges/step of R*HC*H floats = 220 MB/step at the benchmark's R=20 (25 KB/layer at production R=1, so
+    this cost is an artefact of the 20-row capture and will largely vanish in decode);
+  * the per-layer work OUTSIDE the guard -- slot resolve, the hc_apply, the prints -- still runs on both ranks.
+NEXT ATTRIBUTION on this knob: stamp the exchange (`SEC attnshare` currently has no ms) and stamp the
+pre-guard per-layer setup, which is the same "unaccounted per-layer gap" STEP 94b/95 chased from the other side.
