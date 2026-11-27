@@ -3015,3 +3015,36 @@ state. `ab_vram_od.sh` now takes a per-node flock and exits 3 with a named messa
 the lock and running the driver. Also from the same batch: the E3 regression leg read 156.45 GB (68.2% of its
 229 GB) from storage -- the eager 32 GB fill pulls the whole model, which is why the eager shape measures as it
 does.
+
+## STEP 92: the KDA prelude attributed (preA/preB) -- and the answer was already in STEP 91: with the host cache on, preS is 9.4 ms/layer, not 63; latency-overlap halves what the counters promise
+
+Stamps at the KDA branch entry and after the hc-mix bf16 lookup (`SEC preS <total> preA= preB=`) split the
+window that STEP 91 had planned to attack. Measured over 68 layer-samples of a 2-step run with the host cache
+ON (`RES_HOST_CACHE gb=1 keys=2160`):
+
+    SEC preS     mean  9.4 ms/layer (median 8, max 18)      <- was 63 in every pre-STEP-91 log
+      preA        5.1   layer-start housekeeping (the per-layer want-list resolve, qn_set, stamps)
+      preB        0.9   kslot + the hc-mix bf16_dev lookup
+      d_fnA       0.0   hc-mix weight deq -- resident, so never taken
+      slices      3.3   the four res_get_host calls (base/scale) -- was 25.0 / 19.1 without the cache
+
+So the KDA prelude STEP 91 planned to cache is ALREADY 9.4 ms: P6_HCACHE_GB=1 removed ~54 ms/layer of it, not
+the ~10 ms STEP 91 credited. Combined with the DSA side (mx1 161 -> 127 ms/layer) the counters say ~2.2 s/step
+of host window time removed. THE WALL CLOCK MOVES LESS: on the cleanest window (last step, where every arm sits
+on the floor) it is -3.4% (~1 s), i.e. roughly half of the removed host time was already overlapped with queued
+GPU work. That is the useful planning fact from this step: further pure-host removal in these preludes has a
+diminishing wall-clock return, and the counters will keep overstating it.
+
+STEP 91's verdict ("small win, inside noise") therefore UNDERSTATED the change but was right about the number to
+quote. Corrected here with the per-layer evidence, and the knob is now the harness default.
+
+DEFAULTS CHANGED: `P6_HCACHE_GB` now defaults to 1 in measure_reads.sh / tp_rank.sh and in ab_vram_od.sh's spec
+default (HC), so every leg gets it unless asked otherwise. ~2 MB of host RAM.
+
+CURRENT FLOOR, all one binary, 6+ decode steps, digests off, last step of each arm:
+    baseline (vram=0)                45.0 - 45.9 s
+    + on-demand residency (87)       36.2 - 38.0
+    + resolve skip (89)              33.7 - 33.8
+    + absorbed kv_b (90)             30.0
+    + host cache (91)                29.2 / 29.6 / 29.5
+    => -35% from baseline at the steady step, chain-identical (9c48a63c at 2 steps, ba0687bb at 6) throughout.

@@ -32,7 +32,7 @@ for spec in "$@"; do
   CP="${CP:-0}"
   RF="${RF:-1}"
   UK="${UK:-1}"
-  HC="${HC:-0}"
+  HC="${HC:-1}"
   LEGLOG=/tmp/leg_${NAME}.txt
   echo "=== LEG $NAME vram_gb=$VGB od=$OD digest=$DIG nsteps=$NS copy=$CP rfskip=$RF ukmcache=$UK hcache_gb=$HC start=$(date +%H:%M:%S)" | tee -a "$OUT"
   P6_HCACHE_GB="$HC" VYBFORGE_VRAM_OD="$OD" VYBFORGE_VRAM_COPY="$CP" VYBFORGE_RFSKIP="$RF" VYBFORGE_UKMCACHE="$UK" VYBFORGE_DIGEST="$DIG" bash scripts/measure_reads.sh 45 "$NS" "$VGB" > "$LEGLOG" 2>&1
