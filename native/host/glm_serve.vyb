@@ -140,12 +140,18 @@ BD_BUD<Int> = 0
 BD_RD<Int> = 0
 BD_UP<Int> = 0
 BD_PUT<Int> = 0
+# STEP 93: the KDA beta projection (key n*48+46) was deq'd on EVERY layer of EVERY token -- it is a weight.
+# smc already holds per-(layer,slot) device pointers for the norms, so it holds this one too; the counters
+# prove the cache is real (the documented failure mode of these store-by-push tables is `get` returning 0).
+DBC_HIT<Int> = 0
+DBC_MISS<Int> = 0
 
 share(all)
 bd_stats()<String> -> {
     return "hit=" + BD_HIT.to_string() + " put=" + BD_PUT.to_string() +
            " read0=" + BD_RD.to_string() + " budget=" + BD_BUD.to_string() +
-           " upload0=" + BD_UP.to_string() + " keybad=" + BD_KEY.to_string()
+           " upload0=" + BD_UP.to_string() + " keybad=" + BD_KEY.to_string() +
+           " dbchit=" + DBC_HIT.to_string() + " dbcmiss=" + DBC_MISS.to_string()
 }
 
 main()<Int> -> {
@@ -1580,6 +1586,13 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             # the hc-mix bf16 lookup: preA = layer-start housekeeping, preB = kslot+bf16_dev.
                             secK1<Int> = secT2
                             secK2<Int> = secT2
+                            # STEP 93: stageS (40 ms/layer) split at the weight block, the slot cache fill and
+                            # the host Vec copies; bfres counts how many of the eight weights came from
+                            # bf16_dev (a miss means a deq + upload per layer per token).
+                            secS1<Int> = secT2
+                            secS2<Int> = secT2
+                            secS0<Int> = secT2
+                            sres<Int> = 0
                             secD2<Int> = secT2
                             if (is_dsa == 1) {
                                 # ------------------------------------------------ DSA layer step
@@ -2305,7 +2318,17 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     g_lg_3 = res_get_host(borrow(hch), borrow(hst), n * 48 + 3, lg, 3)
                                     d_o = deq_bf16(fbf, g_lg_3, sv_HEADS * sv_KD * sv_H, sv_HEADS * sv_KD)
                                 }
-                                d_b = deq_cached(fbf, bfOn, borrow(bfch), borrow(bfst), n * 48 + 46, lg, 4, sv_H * sv_HEADS, sv_H)
+                                dbh<Int> = 0
+                                d_b = smc.get(n * 48 + 46)
+                                if (d_b != 0) {
+                                    dbh = 1
+                                    DBC_HIT = DBC_HIT + 1
+                                } else {
+                                    d_b = deq_cached(fbf, bfOn, borrow(bfch), borrow(bfst), n * 48 + 46, lg, 4, sv_H * sv_HEADS, sv_H)
+                                    if (d_b != 0) { smc.set(n * 48 + 46, d_b) }
+                                    DBC_MISS = DBC_MISS + 1
+                                }
+                                secS0 = now_ms()
                                 # M1b: the four small KDA GEMM inputs are bf16 weights as well, so they
                                 # get the same treatment as q/k/v/o -- resident bf16 + mm_bf16 (the f64
                                 # mm_host twin), with the deq path as the budget-exhausted fallback.
@@ -2341,6 +2364,16 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     d_gb = deq_bf16(fbf, g_lg_8, 128 * sv_HEADS * sv_KD, 128)
                                 }
 
+                                secS1 = now_ms()
+                                sres = 0
+                                if (vq != 0) { sres = sres + 1 }
+                                if (vk != 0) { sres = sres + 1 }
+                                if (vv != 0) { sres = sres + 1 }
+                                if (vo != 0) { sres = sres + 1 }
+                                if (vfa != 0) { sres = sres + 1 }
+                                if (vfb != 0) { sres = sres + 1 }
+                                if (vga != 0) { sres = sres + 1 }
+                                if (vgb != 0) { sres = sres + 1 }
                                 # ---- stageS: fill THIS slot's flat host cache, once per process ----
                                 # 12-14 deq calls per layer on ~5 MB of tensors measured as CALL overhead
                                 # (~17 ms each: alloc + launch + sync + DtoH), not bytes. These six vectors
@@ -2459,6 +2492,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     println("CHAIN_FAIL weight deq kda " + n.to_string())
                                     return 15
                                 }
+                                secS2 = now_ms()
                                 # the per-layer vectors come out of the flat cache: host copies only, no
                                 # device call per token (the callees take Vec<Float> by value and copy
                                 # anyway, so this adds no copy the old path did not already pay).
@@ -2490,7 +2524,10 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 i = 0
                                 while (i < sv_KD) { onorm.push(sv_hcOn.get(kslot * sv_KD + i)); i = i + 1 }
 
-                                println("SEC stageS " + (now_ms() - secT).to_string())
+                                println("SEC stageS " + (now_ms() - secT).to_string() +
+                                        " sA=" + (secS1 - secT).to_string() + " sB=" + (secS2 - secS1).to_string() +
+                                        " sC=" + (now_ms() - secS2).to_string() + " bfres=" + sres.to_string() +
+                                        " w1=" + (secS0 - secT).to_string() + " w2=" + (secS1 - secS0).to_string())
                                 secT = now_ms()
                                 dt<Vec<Float>> = Vec()
                                 i = 0
@@ -2711,7 +2748,10 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 free_dev(d_k)
                                 free_dev(d_v)
                                 free_dev(d_o)
-                                free_dev(d_b)
+                                # d_b is CACHED in smc (STEP 93): it must NOT be freed here, or the cached pointer
+                                # becomes a dangling device address and step 1 dies with rc=700 (measured: the
+                                # first attempt freed it on the miss path and kept the pointer -- illegal
+                                # address on the first KDA layer of step 1).
                                 free_dev(d_fa)
                                 free_dev(d_fb)
                                 free_dev(d_ga)

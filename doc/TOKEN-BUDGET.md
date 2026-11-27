@@ -3048,3 +3048,39 @@ CURRENT FLOOR, all one binary, 6+ decode steps, digests off, last step of each a
     + absorbed kv_b (90)             30.0
     + host cache (91)                29.2 / 29.6 / 29.5
     => -35% from baseline at the steady step, chain-identical (9c48a63c at 2 steps, ba0687bb at 6) throughout.
+
+## STEP 93: stageS attributed (sA/sB/sC, w1/w2) -- the KDA beta projection was dequantised on every layer of every token; caching it in `smc` removes 55 ms/layer, and a dangling pointer proved the cache had to own the buffer
+
+Stamps inside stageS (the 40-116 ms/layer KDA weight-staging window) split it at the weight block, the slot
+cache fill and the host Vec copies, and the weight block again at the beta projection. 204 layer-samples over a
+6-step run, host cache on:
+
+    stageS  median 82 -> 26 ms/layer        (mean 117 -> 57)
+      w1 (q/k/v/o + d_b)   63.5 -> 12       <- the finding: d_b alone was ~60
+      w2 (fa/fb/ga/gb)      6              (bfres = 8/8: every one is a bf16_dev HIT, so no deq fallback)
+      sB (slot cache fill)  5 -> 0          (one-time, medians 0 after the first token)
+      sC (Vec copies)       1
+
+`d_b = deq_cached(..., n*48+46, ...)` ran UNCONDITIONALLY for all 34 KDA layers on every token: the beta
+projection (H x HEADS = 131,072 f64 = 1 MB) was re-dequantised and re-uploaded per layer per token, ~60 ms each,
+~2.0 s/step. It is a WEIGHT. It now lives in `smc` (the same per-(layer,slot) device-pointer table the KVA norms
+already use, sized 45x48), is never freed, and the counters say so:
+
+    SEC BDSTAT dbchit/dbcmiss:  step0 0/34  ->  step1 34/34  ->  step2 68/34  ...  step5 170/34
+
+i.e. 34 misses on the first token and HITS ONLY after that -- the failure mode documented for these
+store-by-push tables (`get` returning 0 forever) would have shown dbchit=0 and a leak; the counter rules it out.
+
+THE CRASH THIS CAUSED FIRST (kept, because the shape recurs): version 1 cached the pointer AND kept the
+`free_dev(d_b)` on the miss path, so `smc` held a device address that had been returned to the allocator. Step 0
+ran to completion (dbchit=0 dbcmiss=34), then step 1 died on its FIRST KDA layer with
+`MMSYNC rc=700` and `BDFAIL dtoh rc=700` (CUDA_ERROR_ILLEGAL_ADDRESS) -- two legs lost (rc=7, no chain file). A
+cache that outlives the call must own the buffer: removing the free fixed it, and the chain gate then passed.
+
+WALL CLOCK vs COUNTERS (sharpens the STEP 92 rule): the counters say ~2.0 s/step removed; the last-step floor
+says 29.1 s against 29.4/29.5 before, i.e. ~0.4 s (1.4%). So overlap varies by site: host READS in a prelude are
+~50% hidden behind queued GPU work (STEP 92), an unconditional device DEQ+upload is ~80% hidden. Neither is
+worth predicting -- measure the last step, keep the counters as the proof of what was removed.
+
+FLOOR NOW: baseline 45.0-45.9 -> 29.1 s at the steady step, chain-identical (9c48a63c at 2 steps, ba0687bb at 6)
+throughout = -36%.
