@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# ab_vram_od.sh -- STEP 87: interleaved A/B for ON-DEMAND device residency of routed experts.
+#
+# usage: bash scripts/ab_vram_od.sh  name:vram_gb:od:digest [name:vram_gb:od:digest ...]
+#   e.g. bash scripts/ab_vram_od.sh A1:0:0:0 B1:12:1:0 A2:0:0:0 B2:12:1:0 Ga:0:0:1 Gb:12:1:1
+#
+# Arms are interleaved on purpose: the slab competes with the page cache on this unified-memory box, so a
+# sequential A,B compares two cache states (STEP 86: t1 moved 16.9 -> 43.1 s from eviction alone).
+# Every leg writes its own node log and chain; the summary file collects rshit/experts/readMs/t1 so the
+# four numbers are always read together.
+set -u
+OUT="${OUT:-/tmp/ab_od_summary.txt}"
+H=righty.tail62b3b3.ts.net
+SUM_PY=scripts/ab_od_extract.py
+
+for spec in "$@"; do
+  IFS=: read -r NAME VGB OD DIG NS <<< "$spec"
+  NS="${NS:-2}"
+  LEGLOG=/tmp/leg_${NAME}.txt
+  echo "=== LEG $NAME vram_gb=$VGB od=$OD digest=$DIG nsteps=$NS start=$(date +%H:%M:%S)" | tee -a "$OUT"
+  VYBFORGE_VRAM_OD="$OD" VYBFORGE_DIGEST="$DIG" bash scripts/measure_reads.sh 45 "$NS" "$VGB" > "$LEGLOG" 2>&1
+  RC=$?
+  echo "    rc=$RC  end=$(date +%H:%M:%S)" | tee -a "$OUT"
+  LOGF=$(grep -o 'log=[^ ]*' "$LEGLOG" | head -1 | cut -d= -f2 | tr -d ')')
+  CH=$(grep -o 'chain=[^ ]*' "$LEGLOG" | head -1 | cut -d= -f2 | tr -d ')')
+  echo "    node_log=$LOGF chain=$CH" | tee -a "$OUT"
+  grep -E 'rchar|read_bytes|syscr|engine vram' "$LEGLOG" | sed 's/^/    /' | tee -a "$OUT"
+  LOC=/home/rick/.hermes/cache/scratch/leg_${NAME}.log
+  if [ -n "${LOGF:-}" ] && ssh -o ConnectTimeout=8 "$H" "cp $LOGF /tmp/pull_${NAME}.log" && \
+     scp -q "$H:/tmp/pull_${NAME}.log" "$LOC"; then
+    python3 "$SUM_PY" "$NAME" "$VGB" "$OD" "$DIG" "$LOC" | tee -a "$OUT"
+    if [ "$DIG" = "1" ]; then
+      scp -q "$H:$CH" "/home/rick/.hermes/cache/scratch/chain_${NAME}.txt" && \
+        echo "    chain_lines=$(wc -l < /home/rick/.hermes/cache/scratch/chain_${NAME}.txt) chain_md5=$(md5sum < /home/rick/.hermes/cache/scratch/chain_${NAME}.txt | cut -c1-8)" | tee -a "$OUT"
+    fi
+  else
+    echo "    PULL FAILED (log not fetched)" | tee -a "$OUT"
+  fi
+  echo "" | tee -a "$OUT"
+done
+echo "ALL LEGS DONE $(date +%H:%M:%S) -> $OUT" | tee -a "$OUT"

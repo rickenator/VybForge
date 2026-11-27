@@ -843,6 +843,15 @@ share(all) EV_PREP<Int> = 0
 # pointer plus a VRAM copy -- the precondition for tiles-into-mma and for graph replay.
 share(all) RS_HIT<Int> = 0
 share(all) RS_MISS<Int> = 0
+# STEP 87 (on-demand residency): groups uploaded DURING a step by vram_slab_experts, and groups it refused
+# because the slab had no room left. VF_FULL is a SPACE condition, not a per-step counter: it latches once the
+# slab is exhausted so the fill does not re-read the same 12.6 MB on every token. RS_HIT/RS_MISS keep their
+# meaning (a hit is a group the expert loop found resident), so after a fill rshit == groups used and
+# rsmiss == 0 in that step; the fill's own cost shows as vffill/vfms and inside tkRead.
+share(all) VF_FILL<Int> = 0
+share(all) VF_REFUSE<Int> = 0
+share(all) VF_FULL<Int> = 0
+share(all) VF_MS<Int> = 0
 
 # SETTERS, not assignments: writing to a global imported from another module does NOT change that module's
 # state (it is a copy), which is why P6_EVT and P6_HTPIN both read as enabled in TP_RANK_ENV while the engine
@@ -929,7 +938,7 @@ share(all) ev_close(kind<Int>)<Int> -> {
     return 0
 }
 share(all) ev_report()<String> -> {
-    r<String> = "evn=" + EV_N.to_string() + " xhatMs=" + EV_XHAT.to_string_precise() + " mvnMs=" + EV_MVN.to_string_precise() + " yhatMs=" + EV_YHAT.to_string_precise() + " dtohMs=" + EV_DTOH.to_string_precise() + " prepMs=" + EV_PREP.to_string() + " rshit=" + RS_HIT.to_string() + " rsmiss=" + RS_MISS.to_string() + " rcc=" + EV_RCC.to_string() + " rcr=" + EV_RCR.to_string() + " rce=" + EV_RCE.to_string() + " eva=" + EV_A.to_string()
+    r<String> = "evn=" + EV_N.to_string() + " xhatMs=" + EV_XHAT.to_string_precise() + " mvnMs=" + EV_MVN.to_string_precise() + " yhatMs=" + EV_YHAT.to_string_precise() + " dtohMs=" + EV_DTOH.to_string_precise() + " prepMs=" + EV_PREP.to_string() + " rshit=" + RS_HIT.to_string() + " rsmiss=" + RS_MISS.to_string() + " rcc=" + EV_RCC.to_string() + " rcr=" + EV_RCR.to_string() + " rce=" + EV_RCE.to_string() + " eva=" + EV_A.to_string() + " vffill=" + VF_FILL.to_string() + " vfrefuse=" + VF_REFUSE.to_string() + " vffull=" + VF_FULL.to_string() + " vfms=" + VF_MS.to_string()
     EV_N = 0
     EV_XHAT = 0.0
     EV_MVN = 0.0
@@ -941,6 +950,9 @@ share(all) ev_report()<String> -> {
     EV_PREP = 0
     RS_HIT = 0
     RS_MISS = 0
+    VF_FILL = 0
+    VF_REFUSE = 0
+    VF_MS = 0
     return r
 }
 
@@ -5046,17 +5058,147 @@ share(all)
 #   [3] = experts per layer (NE)
 #   [4 + (layer*NE + e)*6 + k*2]     = ABSOLUTE device pointer for projection k (0=gate 1=up 2=down), 0 = not resident
 #   [4 + (layer*NE + e)*6 + k*2 + 1] = its byte length
-vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int>, expHi<Int>, stp<Int>, budget<Int>, tbl<their<Vec<Int>>>) -> {
-    if (tbl.len() < 4 || budget <= 0) { return }
+#
+# vram_slab_alloc -- allocate the slab if the table has none yet, return its device base (0 = nothing).
+# Split out of vram_slab_layer so the ON-DEMAND path (vram_slab_experts) can allocate without also
+# uploading the whole model: STEP 86 measured that an eager slab spreads its budget over all 12,960
+# (layer, expert) candidates (~2.5 MB each at 32 GB = partial slabs = 23% coverage), while the experts one
+# token actually routes to are 336 groups = ~4.2 GB. Same allocation, filled at routing time instead.
+vram_slab_alloc(budget<Int>, tbl<their<Vec<Int>>>)<Int> -> {
+    if (tbl.len() < 4 || budget <= 0) { return 0 }
     base<Int> = tbl.get(0)
     if (base == 0) {
         var<Int> b2 = 0
         var<Int> arc = 1
         freedom { arc = cuMemAlloc_v2(loc(b2), budget) as Int }
-        if (arc != 0) { println("VRAM_FAIL alloc " + budget.to_string()); return }
+        if (arc != 0) { println("VRAM_FAIL alloc " + budget.to_string()); return 0 }
         base = b2
         tbl.set(0, base)
     }
+    return base
+}
+share(vram_slab_alloc)
+
+# vram_slab_experts -- fill the slab for the experts ONE TOKEN routed to, at routing time (STEP 87).
+# `ids` is the flat route selection for this layer (rsel, [R*ROUTE_TOPK]); ownership (expLo..expHi step
+# `stp`) is the same partition moe_tail_step's expert loop walks, so every id filled here is one that loop
+# will look up. A group is committed ATOMICALLY (all nine tensors, exactly the stride-18 layout the reader
+# uses) or not at all, so a partial slab can never hand the resident path a half-populated group; the
+# streaming path stays as the fallback for anything that did not fit.
+#
+# NOT AN LRU YET, and deliberately so: the whole working set (336 groups) is 4.2 GB, so an 8-16 GB slab
+# holds the run's experts with room for the next token's too, and eviction would only matter once the union
+# of routes exceeds the slab. When it does, the fill latches (VF_FULL) instead of re-reading the same
+# 12.6 MB every token -- that latch is the sign to add eviction (or the pair, which is the real shape).
+vram_slab_experts(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, ids<their<Vec<Int>>>,
+                  expLo<Int>, expHi<Int>, stp<Int>, budget<Int>, tbl<their<Vec<Int>>>)<Int> -> {
+    if (tbl.len() < 4 || budget <= 0) { return 0 }
+    if (VF_FULL == 1) { return 0 }
+    base<Int> = vram_slab_alloc(budget, tbl)
+    if (base == 0) { return 0 }
+    used<Int> = tbl.get(1)
+    lpre<String> = "model.language_model.layers." + l.to_string() + "."
+    t0<Int> = time_mono_millis()
+    nfill<Int> = 0
+    n<Int> = ids.len()
+    j<Int> = 0
+    while (j < n) {
+        e<Int> = ids.get(j)
+        j = j + 1
+        owned<Int> = 0
+        if (e >= expLo && e < expHi) {
+            if (((e - expLo) % stp) == 0) { owned = 1 }
+        }
+        if (owned == 1) {
+            vix<Int> = 4 + (l * ne + e) * 18
+            if (tbl.get(vix) == 0) {
+                epre<String> = lpre + "mlp.experts." + e.to_string() + "."
+                w<Vec<String>> = Vec()
+                w.push(epre + "gate_proj.trellis")
+                w.push(epre + "gate_proj.suh")
+                w.push(epre + "gate_proj.svh")
+                w.push(epre + "up_proj.trellis")
+                w.push(epre + "up_proj.suh")
+                w.push(epre + "up_proj.svh")
+                w.push(epre + "down_proj.trellis")
+                w.push(epre + "down_proj.suh")
+                w.push(epre + "down_proj.svh")
+                ge<GxLoc> = gx_resolve_tab(tab, dir, total, w)
+                nf<Int> = 0
+                k<Int> = 0
+                while (k < w.len()) { if (ge.found.get(k) == 1) { nf = nf + 1 }; k = k + 1 }
+                if (nf != w.len()) {
+                    println("VRAM_OD_FAIL resolve expert " + e.to_string() + " found=" + nf.to_string())
+                    VF_REFUSE = VF_REFUSE + 1
+                } else {
+                    # Pass 1: read all nine and price the padded upload. Reading first keeps the commit
+                    # all-or-nothing; it costs nothing extra in reads because a group is priced once.
+                    raws<Vec<String>> = Vec()
+                    need<Int> = 0
+                    bad<Int> = 0
+                    k = 0
+                    while (k < 9) {
+                        raw<String> = gx_read(ge, k)
+                        raws.push(raw)
+                        if (raw.len() == 0) { bad = 1 }
+                        pad<Int> = ((used + need + 255) / 256) * 256
+                        need = pad + raw.len() - used
+                        k = k + 1
+                    }
+                    if (bad == 1) {
+                        println("VRAM_OD_FAIL read expert " + e.to_string())
+                        VF_REFUSE = VF_REFUSE + 1
+                    } else {
+                        if (used + need <= budget) {
+                            k = 0
+                            while (k < 9) {
+                                raw2<String> = raws.get(k)
+                                pad2<Int> = ((used + 255) / 256) * 256
+                                used = pad2
+                                cuMemcpyHtoD_v2(base + used, raw2, raw2.len())
+                                tbl.set(vix + k * 2, base + used)
+                                tbl.set(vix + 1 + k * 2, raw2.len())
+                                used = used + raw2.len()
+                                k = k + 1
+                            }
+                            tbl.set(1, used)
+                            nfill = nfill + 1
+                        } else {
+                            # No room for a whole group: stop filling this process. Retrying here would
+                            # re-read 12.6 MB on every token to learn the same thing.
+                            VF_FULL = 1
+                            VF_REFUSE = VF_REFUSE + 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ms<Int> = time_mono_millis() - t0
+    VF_MS = VF_MS + ms
+    VF_FILL = VF_FILL + nfill
+    if (nfill > 0) {
+        println("SEC vramfill l=" + l.to_string() + " ms=" + ms.to_string() + " n=" + nfill.to_string() +
+                " used_gb=" + (used / 1073741824).to_string())
+    }
+    return nfill
+}
+share(vram_slab_experts)
+
+# vram_slab_seal -- close the slab to on-demand fills. Called after an EAGER fill (vram_slab_layer loop, the
+# VYBFORGE_VRAM_GB>0 + VYBFORGE_VRAM_OD=0 shape): the eager pass already spent the whole budget, so an
+# on-demand fill can only re-read a group it will refuse for space. Measured as vfrefuse=3 in step 0 of the
+# eager control leg (E1) before this existed. A SETTER because writing an imported global is a no-op.
+vram_slab_seal()<Int> -> {
+    VF_FULL = 1
+    return 0
+}
+share(vram_slab_seal)
+
+vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int>, expHi<Int>, stp<Int>, budget<Int>, tbl<their<Vec<Int>>>) -> {
+    if (tbl.len() < 4 || budget <= 0) { return }
+    base<Int> = vram_slab_alloc(budget, tbl)
+    if (base == 0) { return }
     used<Int> = tbl.get(1)
     # COVERAGE COUNTERS (M1): "VRAM_READY gb=10" at NLAY=6 with a 24 GB budget means only ~46% of the
     # 6 x 288 x 12.6 MB that residency could hold was actually uploaded, and the same ~50% appeared at
@@ -5122,7 +5264,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
               fcast32<Int>, fgp<Int>, fgr<Int>, pb32<Int>,
               ech<their<Vec<String>>>, est<their<Vec<Int>>>, ekey<Int>, expLo<Int>, expHi<Int>,
               tpc<their<Vec<Int>>>, vram<their<Vec<Int>>>, sfn<Int>, sbase<Int>, sscale<Int>, sln2<Int>,
-              fbpp<Int>, bfOn<Int>, bfch<their<Vec<Int>>>, bfst<their<Vec<Int>>>)<Vec<Float>> -> {
+              fbpp<Int>, bfOn<Int>, bfch<their<Vec<Int>>>, bfst<their<Vec<Int>>>, vramB<Int>)<Vec<Float>> -> {
     ms0<Int> = time_mono_millis()
     nonev<Vec<Float>> = Vec()
     best<Int> = 0
@@ -5389,7 +5531,6 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     tkProj<Int> = 0
     tkAcc<Int> = 0
     tkCpy<Int> = 0
-    msT<Int> = time_mono_millis()
     # EXPERT-PARALLEL: this rank processes only the experts it owns. glm_serve passes [0,NE) for
     # single-node (unchanged behaviour) and [rank*NE/2, (rank+1)*NE/2) at TP=2.
     # STRIDED OWNERSHIP (round 231): a CONTIGUOUS half is the worst partition for this model -- the
@@ -5402,6 +5543,20 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     if (tpc.len() >= 4) {
         if (tpc.get(3) == 1 && tpc.get(1) > 1) { stp = tpc.get(1) }
     }
+    # ---- ON-DEMAND residency (STEP 87): fill the slab with the experts THIS token routed to ----
+    # DECODE ONLY (R == 1). A prefill routes most experts in the layer, so a fill there would spend the
+    # whole slab on groups the decode never touches again -- which is exactly the eager-slab failure of
+    # STEP 85/86 (23% coverage, page cache eaten). Filling BEFORE the loop means the loop itself is all
+    # hits, so rshit/rsmiss and `experts` measure the resident path rather than the fill.
+    # vramB == 0 (the default) makes this block unreachable, so the build is unchanged unless asked.
+    if (vramB > 0) {
+        if (R == 1) {
+            if (vram.len() >= 4) {
+                vfN<Int> = vram_slab_experts(dir, tab, total, lkey, NE, borrow(rsel), expLo, expHi, stp, vramB, vram)
+            }
+        }
+    }
+    msT<Int> = time_mono_millis()
     e = expLo
     if (e < 0) { e = 0 }
     while (e < expHi) {

@@ -1008,18 +1008,35 @@ main()<Int> -> {
     vramT.push(sv_NE)
     i = 0
     while (i < nlay * sv_NE * 18) { vramT.push(0); i = i + 1 }
+    odS<String> = env_get("VYBFORGE_VRAM_OD") else "0"
+    odOn<Int> = 0
+    if (odS == "1") { odOn = 1 }
     if (vramB > 0) {
-        vrT0<Int> = now_ms()
-        stpV<Int> = 1
-        if (epStride == 1 && tpWorld > 1) { stpV = tpWorld }
-        vrl<Int> = 0
-        while (vrl < nlay) {
-            vram_slab_layer(dir, tabs.get(vrl), total, vrl, sv_NE, expLo, expHi, stpV, vramB, borrow(vramT))
-            vrl = vrl + 1
+        if (odOn == 1) {
+            # ON-DEMAND (STEP 87): allocate the slab and fill NOTHING here. The fill happens at routing
+            # time in moe_tail_step, for the experts the token actually chose (4.2 GB working set), which
+            # is the shape STEP 86 proved is the only one that fits one node with full coverage. The eager
+            # loop below spreads the same budget over all 45x288 groups (~2.5 MB each at 32 GB = 23%).
+            vb<Int> = vram_slab_alloc(vramB, borrow(vramT))
+            if (vb == 0) { println("VRAM_FAIL od alloc " + vramB.to_string()) }
+            println("VRAM_OD_READY gb=0 buf_gb=" + (vramB / 1073741824).to_string() + " base=" + vb.to_string() +
+                    " (fill at routing time)")
+        } else {
+            vrT0<Int> = now_ms()
+            stpV<Int> = 1
+            if (epStride == 1 && tpWorld > 1) { stpV = tpWorld }
+            vrl<Int> = 0
+            while (vrl < nlay) {
+                vram_slab_layer(dir, tabs.get(vrl), total, vrl, sv_NE, expLo, expHi, stpV, vramB, borrow(vramT))
+                vrl = vrl + 1
+            }
+            sync()
+            println("VRAM_READY gb=" + (vramT.get(1) / 1073741824).to_string() + " buf_gb=" + (vramB / 1073741824).to_string() +
+                    " base=" + vramT.get(0).to_string() + " ms=" + (now_ms() - vrT0).to_string())
+            # The eager pass spent the budget: seal the slab so the per-token fill does not re-read a group it
+            # would only refuse for space (measured: 3 futile groups in step 0 of the eager control leg).
+            sealRc<Int> = vram_slab_seal()
         }
-        sync()
-        println("VRAM_READY gb=" + (vramT.get(1) / 1073741824).to_string() + " buf_gb=" + (vramB / 1073741824).to_string() +
-                " base=" + vramT.get(0).to_string() + " ms=" + (now_ms() - vrT0).to_string())
     }
 
     # ---- rank 0 pushes the request to rank 1 (the single front-end, round 229) ----
@@ -2136,7 +2153,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                                          fcast32, fgp, fgr, pb32, borrow(ech), borrow(est), n * 2592,
                                                          expLo, expHi, borrow(tpc), borrow(vramT),
                                                          18, 19, 20, 21,
-                                                         fbpp, bfOn, borrow(bfch), borrow(bfst))
+                                                         fbpp, bfOn, borrow(bfch), borrow(bfst), vramB)
                                 if (moeDet == 1) {
                                     # determinism self-check: same inputs, same buffers, immediately again
                                     s2b<Vec<Float>> = moe_tail_step(streams1, lpre, tab, dir, total, mapbody, lg,
@@ -2145,7 +2162,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                                          fcast32, fgp, fgr, pb32, borrow(ech), borrow(est), n * 2592,
                                                          expLo, expHi, borrow(tpc), borrow(vramT),
                                                          18, 19, 20, 21,
-                                                         fbpp, bfOn, borrow(bfch), borrow(bfst))
+                                                         fbpp, bfOn, borrow(bfch), borrow(bfst), vramB)
                                     mdmax<Float> = 0.0
                                     i = 0
                                     while (i < s2b.len() && i < streams2.len()) {
@@ -2761,7 +2778,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                                              arA, arB, arC, arD, arG, arH, arI, mapdev, invbase,
                                                              fcast32, fgp, fgr, pb32, borrow(ech), borrow(est), n * 2592, expLo, expHi, borrow(tpc), borrow(vramT),
                                                          17, 18, 19, 13,
-                                                         fbpp, bfOn, borrow(bfch), borrow(bfst))
+                                                         fbpp, bfOn, borrow(bfch), borrow(bfst), vramB)
                                     ffC1<Int> = time_mono_millis()
                                     ffC = ffC1 - ffC0
                                     if (bN > 1) {
@@ -2772,7 +2789,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                                                      arA, arB, arC, arD, arG, arH, arI, mapdev, invbase,
                                                                      fcast32, fgp, fgr, pb32, borrow(ech), borrow(est), n * 2592, expLo, expHi, borrow(tpc), borrow(vramT),
                                                                      17, 18, 19, 13,
-                                                                     fbpp, bfOn, borrow(bfch), borrow(bfst))
+                                                                     fbpp, bfOn, borrow(bfch), borrow(bfst), vramB)
                                             bRep = bRep + 1
                                         }
                                     }

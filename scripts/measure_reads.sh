@@ -13,7 +13,9 @@
 set -u
 NLAY="${1:-45}"; NSTEPS="${2:-2}"; VRAM="${3:-0}"
 H="righty.tail62b3b3.ts.net"; PORT="${PORT:-8097}"
-IDS="785,1234,4321,111,222,333,444,555,666,777,888,999,1010,1111,1212,1313,1414,1515,1616,1717,1818,1919"
+IDS="${IDS:-785,1234,4321,111,222,333,444,555,666,777,888,999,1010,1111,1212,1313,1414,1515,1616,1717,1818,1919,2020,2121,2323,2424,2525,2626}"
+# Step t decodes id = ids[20 + t], and prefill is always ids[0..19], so NSTEPS needs 20+NSTEPS ids.
+# The KV caches are sized sv_CAPT=40 (40 rows), so NSTEPS <= 20 is structurally safe.
 # PER-RUN paths. Fixed /tmp names meant a poller left over from an earlier run could read a HALF-WRITTEN
 # chain file from the run in flight and report CHAIN_DIFFERS on a bit-identical change (it happened).
 # Every run now writes its own log and chain; the script prints them so callers can name them.
@@ -33,9 +35,9 @@ for d in native/host native/glm53 native/tensor native/torchload native/json nat
 done
 rsync -a native/build/ "$H:/srv/models/vybforge/native/build/" || { echo "   STAGE native/build FAILED"; exit 9; }
 
-echo "== NLAY=$NLAY NSTEPS=$NSTEPS VRAM_GB=$VRAM on righty (log=$LOG chain=$CH)"
+echo "== NLAY=$NLAY NSTEPS=$NSTEPS VRAM_GB=$VRAM VRAM_OD=${VYBFORGE_VRAM_OD:-0} on righty (log=$LOG chain=$CH)"
 ssh -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && (RANK=0 WORLD=1 NLAY=$NLAY NSTEPS=$NSTEPS \
-  VYBFORGE_SERVE_PORT=$PORT VYBFORGE_CHAIN_OUT=$CH P6_BF16_ATTN=1 P6_BFCACHE_GB="${P6_BFCACHE_GB:-16}" VYBFORGE_DEQ_NOSYNC="${VYBFORGE_DEQ_NOSYNC:-0}" VYBFORGE_DEQ_RES="${VYBFORGE_DEQ_RES:-1}" VYBFORGE_BF16_CHECK="${VYBFORGE_BF16_CHECK:-0}" VYBFORGE_DIGEST="${VYBFORGE_DIGEST:-1}" VYBFORGE_SHBF16="${VYBFORGE_SHBF16:-1}" VYBFORGE_MMBF16="${VYBFORGE_MMBF16:-0}" VYBFORGE_FNBF16="${VYBFORGE_FNBF16:-0}" P6_ECACHE_GB="${P6_ECACHE_GB:-0}" P6_FFNSYNC="${P6_FFNSYNC:-0}" P6_MOEDET="${P6_MOEDET:-0}" P6_FUSED_DEC="${P6_FUSED_DEC:-1}" P6_HTPIN="${P6_HTPIN:-0}" P6_EVT="${P6_EVT:-0}" P6_FPROJ_NOSYNC="${P6_FPROJ_NOSYNC:-0}" VYBFORGE_VRAM_GB=$VRAM \
+  VYBFORGE_SERVE_PORT=$PORT VYBFORGE_CHAIN_OUT=$CH P6_BF16_ATTN=1 P6_BFCACHE_GB="${P6_BFCACHE_GB:-16}" VYBFORGE_DEQ_NOSYNC="${VYBFORGE_DEQ_NOSYNC:-0}" VYBFORGE_DEQ_RES="${VYBFORGE_DEQ_RES:-1}" VYBFORGE_BF16_CHECK="${VYBFORGE_BF16_CHECK:-0}" VYBFORGE_DIGEST="${VYBFORGE_DIGEST:-1}" VYBFORGE_SHBF16="${VYBFORGE_SHBF16:-1}" VYBFORGE_MMBF16="${VYBFORGE_MMBF16:-0}" VYBFORGE_FNBF16="${VYBFORGE_FNBF16:-0}" P6_ECACHE_GB="${P6_ECACHE_GB:-0}" P6_FFNSYNC="${P6_FFNSYNC:-0}" P6_MOEDET="${P6_MOEDET:-0}" P6_FUSED_DEC="${P6_FUSED_DEC:-1}" P6_HTPIN="${P6_HTPIN:-0}" P6_EVT="${P6_EVT:-0}" P6_FPROJ_NOSYNC="${P6_FPROJ_NOSYNC:-0}" VYBFORGE_VRAM_GB=$VRAM VYBFORGE_VRAM_OD="${VYBFORGE_VRAM_OD:-0}" \
   setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null &)"
 for i in $(seq 1 90); do
   ssh -o ConnectTimeout=5 "$H" "grep -q 'glm_serve listening' $LOG 2>/dev/null" && break
@@ -51,6 +53,13 @@ if [ "${GOTV:-none}" != "$VRAM" ]; then
   exit 8
 fi
 echo "   engine vram_gb=$GOTV (verified in TP_RANK_ENV)"
+GOTOD=$(ssh -o ConnectTimeout=8 "$H" "grep -m1 TP_RANK_ENV $LOG | grep -o 'vram_od=[0-9]*' | cut -d= -f2")
+if [ "${GOTOD:-none}" != "${VYBFORGE_VRAM_OD:-0}" ]; then
+  echo "   ABORT: asked for vram_od=${VYBFORGE_VRAM_OD:-0}, engine got '${GOTOD:-none}'"
+  ssh -o ConnectTimeout=5 "$H" "for p in \$(pgrep -f 'glm_serve\.vyb'); do kill -9 \$p; done" >/dev/null 2>&1
+  exit 6
+fi
+echo "   engine vram_od=$GOTOD (verified in TP_RANK_ENV)"
 
 # snapshot BEFORE, then run, then snapshot immediately (the process must still be alive)
 ssh -o ConnectTimeout=8 "$H" "

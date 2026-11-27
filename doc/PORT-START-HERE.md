@@ -1,6 +1,38 @@
 # PORT START HERE — GLM-5.3 TF decode port
 
-## HANDOFF (state at 27bba44) — READ THIS FIRST
+## HANDOFF (state at STEP 87) — READ THIS FIRST
+
+ON-DEMAND RESIDENCY IS LANDED AND GATED (TOKEN-BUDGET STEP 87). `vram_slab_experts` fills the slab for the
+experts a token routed to, once per layer, right after top-8 selection; `VYBFORGE_VRAM_GB=N VYBFORGE_VRAM_OD=1`
+turns it on, `OD=0` keeps the eager fill unchanged, `VRAM_GB=0` (default) is untouched. Chain is IDENTICAL to
+the landed baseline (2 steps: 286 lines md5 9c48a63c; 6 steps: 670 lines md5 ba0687bb both arms).
+
+WHAT IT MEASURED (the number to carry forward, and it corrects STEP 86):
+  * at 2 decode steps: NO GAIN (median t1 20.8 s baseline vs 25.8 s at 12 GB, 10 vs 5 interleaved legs,
+    spreads 1.5x/2.6x). A fill read costs what the miss it replaces costs -- same gx_read, same page cache --
+    so only a SECOND read of the same group pays, and only 30% of step 1's groups were routed in step 0.
+  * the working set is not the next token's: 70% of groups are new per step; the union grows ~3.1x in 6 tokens
+    (~15 GB of slab for 6 steps), so the hit rate climbs 0 -> 63% instead of jumping to 1.
+  * at 6 decode steps it pays: 210.7 -> 182.2 s (-13.5%, digests off) and 235.2 -> 178.0 s (-24.3%, digests on).
+    The BASELINE is what changes: after one token its weight page cache is gone and it reads 4.3 GB of different
+    experts per step (moekern read 4.1 -> 11.6 s/step, read_bytes 3.47 GB from storage); the on-demand arm keeps
+    read at ~0 and pays only for new groups (vffill 336,235,190,143,167,123).
+  => residency on this box does not speed up a warm step; it stops the step getting 2.5x slower. It earns its
+     space only against reads that are expensive.
+
+NEXT STEP, in this order (STEP 87's "what that means"):
+  1. make the slab pointer the operand: tiles decoded in place, no per-projection DtoD copy into dQd. That is
+     "the projection is a pointer", and it makes the gain proportional to the hit rate (63% at step 5, 16 GB).
+  2. raise the hit rate: fill during PREFILL (free -- prefill reads those groups anyway) and add eviction over
+     routed groups. Full coverage of the churn needs 163 GB, i.e. the pair.
+  3. never value this mechanism on a 2-step run; 6 steps minimum, with both arms' chains compared (there is no
+     recorded 6-step baseline, so the 6-step gate is arm-vs-arm).
+
+MEASUREMENT KNOBS THAT MATTER NOW: `nsteps` is NOT capped at 2 -- step t decodes `ids.get(20+t)` and the KV
+caches are sv_CAPT=40, so pass 20+n ids (measure_reads.sh defaults to 27 ids) and 6+ steps work. A second
+`share(all)` in a Vyb module suppresses the exports of everything after it (use `share(name)` after the body).
+
+## HANDOFF (state at 27bba44) — superseded by the section above, kept for the measurement table
 
 DECISION TAKEN: Rick chose OPTION 1, the TF-shaped restructure (resident weights -> tiles into mma -> graph
 replay -> multi-token windows), over the incremental tuning route. STEP 83 in TOKEN-BUDGET records why the
@@ -17,7 +49,8 @@ WHERE THE STEP GOES (all measured on the current build; `P6_EVT=1` events are he
     all GEMM paths       32 GFLOP total = ~20 ms
     t1 ~= 2,600 + 88 x experts_ms   (five legs, one binary — quote `experts` with every `t1`)
 
-THE ONE THING TO DO NEXT: `vram_slab_experts(layer, routed_ids)` in glm_engine + its call site in glm_serve.
+THE ONE THING TO DO NEXT (DONE in STEP 87 -- `vram_slab_experts` exists and is gated; see the section at the
+top of this file for what it measured): `vram_slab_experts(layer, routed_ids)` in glm_engine + its call site in glm_serve.
 The resident expert path EXISTS and, as of STEP 85, EXECUTES for the first time (rshit=78/336) and is
 CHAIN-IDENTICAL (MATCH). It was dead code because the slab only builds when VYBFORGE_VRAM_GB > 0 and every run
 had passed `45 2 0`. The slab (`vram_slab_layer`) spreads a global budget across ALL 45x288 = 12,960 groups

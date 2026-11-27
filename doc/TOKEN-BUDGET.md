@@ -2746,3 +2746,79 @@ node, and the counters to prove it (`rshit/rsmiss`, `experts`) are already in th
 MEASUREMENT DISCIPLINE for the next test, learned from this A/B: the slab competes with page cache on a unified
 box, so `experts` must be compared at equal cache state -- run the arms interleaved AND report `rshit`, `experts`
 and `readMs` together. `t1` alone moved 16.9 -> 43.1 s here purely because 32 GB of slab evicted cache.
+
+## STEP 87: ON-DEMAND residency LANDED and it is chain-identical -- but a 2-step run cannot see its value; over 6 steps it is -14% (digests off) / -24% (digests on)
+
+The edit STEP 86 asked for exists and runs. `vram_slab_experts(dir, tab, total, layer, NE, routed_ids, expLo,
+expHi, stp, budget, tbl)` in glm_engine fills the slab at ROUTING TIME for the experts the token chose, and
+moe_tail_step calls it once per layer right after the top-8 selection, before the expert loop -- so the loop
+itself is all hits. `vram_slab_alloc` was split out of `vram_slab_layer` so both shapes share one allocator.
+Knobs: `VYBFORGE_VRAM_GB=N` sizes the slab, `VYBFORGE_VRAM_OD=1` selects on-demand (allocate only at startup,
+fill per token); `OD=0` keeps the eager per-layer fill exactly as it was. A group is committed atomically (nine
+tensors, the stride-18 layout the reader already uses) or not at all, so a partial slab can never hand the
+resident path a half-populated group; `VF_FULL` latches when no whole group fits so the same 12.6 MB is not
+re-read every token, and an eager fill seals the slab through `vram_slab_seal()`.
+
+COUNTERS (new, in the `SEC STEP` line): `vffill=` groups uploaded that step, `vfrefuse=`, `vffull=`, `vfms=`
+milliseconds inside the fill; `SEC vramfill l=<layer> ms= n= used_gb=` per layer that filled anything.
+
+GATES, all five of them:
+  chain 2 steps   vram=0           286 lines md5 9c48a63c    (matches the recorded baseline)
+  chain 2 steps   vram=12 OD=1     286 lines md5 9c48a63c    IDENTICAL
+  chain 2 steps   vram=32 eager    286 lines md5 9c48a63c    IDENTICAL, rshit=77/78 rsmiss=259/258 (= STEP 85,
+                                                             i.e. the alloc refactor is neutral)
+  chain 6 steps   vram=0 vs 16 OD  670 lines md5 ba0687bb x2 IDENTICAL
+  control         vram=0 OD=1      vffill=0 vffull=0, chain 9c48a63c -- the knob alone does nothing
+6 GB latches as designed (vffull=1, vfrefuse=2, rshit=275 rsmiss=61) and degrades to the streaming path
+(moekern read 658/1999 ms) with the chain unchanged.
+
+### Two decode steps: NO GAIN, and the reason is arithmetic, not noise
+
+10 baseline legs vs 5 on-demand 12 GB legs, one binary, interleaved (digest off except the two marked *):
+
+    baseline t1   22,235  20,548  16,568*  21,766  22,718  15,970  24,338  19,781  21,086  19,692*   median 20.8 s
+    vram=12 OD    13,300  34,635  14,532*  25,838  26,770  15,851                                    median 25.8 s
+
+Within-arm spread is 1.5x (baseline) and 2.6x (on-demand), which is STEP 86's warning reproduced: 3 of 6 pairs
+favour residency (one by -40%), 3 disfavour it. NO SPEEDUP IS CLAIMED AT 2 STEPS. The mechanism is not in doubt
+-- rshit=336/336, rsmiss=0, moekern read=0 in every on-demand step -- but a fill read costs exactly what the miss
+it replaces costs: same `gx_read`, same bytes, same page cache. The only saving is a group read a SECOND time,
+and at two steps only 30% of step 1's groups had been routed in step 0 (vffill=235 of 336).
+
+CORRECTION TO STEP 86: "one run's working set is 336 groups x 12.6 MB = 4.2 GB, so 8-16 GB covers 100% of what
+a token routes to" is true of ONE token and false of the next: 70% of the following token's groups are new, so
+the union grows ~3.1x in six tokens (fills 336, 235, 190, 143, 167, 123 -> ~1,194 groups, ~15 GB). The slab
+holds a growing HISTORY of routes, not the working set; that is why the hit rate climbs instead of jumping to 1.
+
+### Six decode steps: it pays, and the baseline is what changes
+
+`nsteps` is not capped at 2 -- step t decodes `ids.get(20+t)` and the KV caches are `sv_CAPT=40`, so 20 steps
+fit; pass 20+n ids (measure_reads.sh now defaults to 27). Same binary, one leg each, interleaved by arm:
+
+    step        0        1        2        3        4        5      total     (digest OFF)
+    vram=0  17,750   18,257   38,593   44,667   45,798   45,591   210,656 ms
+    16 GB   19,325   17,551   28,962   38,637   39,659   38,027   182,161 ms   -13.5%
+
+    vram=0  20,340   36,330   44,541   44,708   44,742   44,501   235,162 ms   (digest ON, chain-gated)
+    16 GB   19,684   22,441   24,795   33,457   39,593   38,029   177,999 ms   -24.3%
+
+The baseline is not steady at 18 s: after the first token its weight page cache is mostly gone and it reads
+4.3 GB of DIFFERENT experts per step (moekern read 4,051 -> 11,577 ms/step; read_bytes 3.47 GB actually came from
+storage over the run). The on-demand arm keeps read at ~0 and pays only for new groups: vffill 336 -> 235 -> 190
+-> 143 -> 167 -> 123, fill ms 1.9-6.0 s/step, rshit=336 every step. So residency on this box does not make a warm
+step faster -- it stops the step getting 2.5x slower once the cache is thrashed. That is the same finding as STEP
+85 (memory is one pool), seen from the other side: the slab only earns its space against reads that are EXPENSIVE.
+
+### What that means for the restructure (option 1 unchanged, next step sharpened)
+
+1. A hit still costs a 4.2 MB `cuMemcpyDtoD` per projection (the loop copies slab -> dQd for each of gate/up/down).
+   Making the slab pointer the operand -- tiles decoded in place, no dQd copy -- is exactly "the projection is a
+   pointer", and it makes the gain proportional to the hit rate instead of dependent on the cache being cold.
+2. The hit rate is the other half: 63% by step 5 at 16 GB with no eviction. Fill during PREFILL (free: prefill
+   reads those groups anyway) and add eviction over routed groups; full coverage of the churn is the pair (163 GB).
+3. MEASUREMENT: a 2-step run cannot value residency -- it must be run at 6+ steps, and the 6-step run must carry
+   its own chain gate (both arms md5-identical), because there is no recorded 6-step baseline.
+
+TRAP FOUND, in Vyb: a SECOND `share(all)` in a module suppresses the exports of everything declared after it --
+`vram_slab_layer` became "Undefined identifier" at the call site with the module parsing cleanly. Declare the
+function normally and write `share(name)` after its body.
