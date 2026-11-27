@@ -1,6 +1,17 @@
 # PORT START HERE — GLM-5.3 TF decode port
 
-## HANDOFF (state at STEP 92) — READ THIS FIRST
+## HANDOFF (state at STEP 94) — READ THIS FIRST
+
+STEP 94 RE-BASED EVERY ABSOLUTE NUMBER IN THIS FILE. Three `dumps()` calls in the per-token prologue were
+UNCONDITIONAL and cost 12.9 s of every decode step (44% of it); they ran in every timing leg regardless of
+VYBFORGE_DIGEST. Gated like their siblings, the steady step is 8-14 s at 6 steps, not 29. The per-step deltas
+of STEPS 87-93 were all measured inside one protocol, so their ORDERING stands; only the absolute floor moved.
+Fresh, both arms dumps-gated, 6 steps, digests off:
+    step      0     1      2      3      4      5     total
+    vram=0  16.2   7.2   13.5   15.6   23.3   26.9   102.6 s
+    16 GB   16.6   5.4    6.6    7.3    9.9   14.4    60.1 s   (-41.4% total, -46.5% at step 5)
+Both arms still slow down with the token index (page cache); residency halves the growth rate too.
+GREP THE SERVING PATH FOR ITS OWN INSTRUMENTATION BEFORE OPTIMISING ANYTHING ELSE.
 
 STEADY-STATE DECODE IS -35% FROM BASELINE AND STILL CHAIN-IDENTICAL. Five changes have landed since the
 residency question closed; each was measured at 6+ decode steps (the 2-step harness can see none of them) and
@@ -27,13 +38,13 @@ WHERE THE TIME IS NOW (steady step ~29.4 s):
     clock, because it overlapped queued GPU work. Counters in these preludes overstate wall-clock gains ~2x.
 
 NEXT, in this order:
-  1. The fill hit rate (~4.9 s/step): prefill-time warming makes decode step 0 free, eviction raises the cap,
-     or the pair gives full coverage. Last I/O term, no kernel needed -- start here.
-  2. The ~16 s/step outside the per-layer windows -- a step-level stamp pair first, then attribute.
-  3. DSA `p2attn`/`ATTN2` (~100 ms on each KDA layer) and the rest of the DSA mix (mx1 127 ms/layer after the
-     host cache).
+  1. RE-MEASURE THE LADDER under the dumps-gated protocol (the numbers above are the new reference): every
+     step's share of the 8-14 s step has to be re-derived before another target is chosen. The instruments all
+     still exist; nothing else needs building to do it.
+  2. The fill hit rate (now the dominant term at 1.5-3.7 s/step): prefill warming, eviction, or the pair.
+  3. The rest of attention with the new baseline: DSA mix mx1 127 ms/layer, KDA p2attn/ATTN2 ~100 ms/layer.
   4. Then EXL3 tiles into mma off the slab pointer, and graphs.
-  DONE as targets: expert host work (88-89), KDA prelude (92), KDA weight staging (93).
+  DONE as targets: expert host work (88-89), KDA prelude (92), KDA weight staging (93), per-token prologue (94).
 
 CHAIN GATES IN FORCE: 2 steps md5 9c48a63c (286 lines), 6 steps md5 ba0687bb (670 lines). Any change that
 moves either is a numerics change, not a speed change.
