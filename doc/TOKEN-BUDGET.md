@@ -3250,3 +3250,19 @@ TWO STAGING FAILURES FIXED TO GET HERE (both cost a run, both were mine):
     died the same way; the binding is copied from righty (backup kept on lefty as cuda_binding.vyb.bak-*).
   * tp_pair.sh now takes the same per-node flock as the single-node driver: two overlapping pair runs each
     ended "a rank log lacks CHAIN_OK" because the other job's cleanup killed their ranks.
+
+### STEP 97b: the pair gate PASSES -- 4.8e-14 against the single-node reference, and the pair is 4.7x the streaming single
+
+`scripts/tp_pair.sh gate 45 2 cov5` (single reference run with the SAME knobs and VRAM_GB=0):
+
+    TP_PAIR_GATE: PASS (rel tol 1e-06)
+    90 layer rows, 57 bit-identical, worst 4.79e-14 at l22s1, max relative deviation 4.79e-14
+    chains: single md5 9c48a63c (the long-standing baseline), rank0 == rank1 md5 9b68b010
+
+    steady step:  single streaming (1 node, VRAM_GB=0)  21.6 s
+                  pair, full coverage (71 GB/rank)      4.4-4.6 s      -> 4.7x
+
+So the hardest configuration is now the DEFAULT-SHAPED one: full expert residency sharded over the pair, both
+ranks agreeing to ~10 ms, numerics inside 5e-14 of the single-node reference, and no fill to pay. The remaining
+steps (anything that used to be hidden behind the fill, and the attention windows now being 50% of a 4.5 s step)
+are what the port continues on; the memory/coverage problem this project was written around is closed.
