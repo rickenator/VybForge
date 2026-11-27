@@ -1,6 +1,48 @@
 # PORT START HERE — GLM-5.3 TF decode port
 
-## HANDOFF (state at STEP 97) — READ THIS FIRST
+## HANDOFF (state at STEP 106) — READ THIS FIRST
+
+THE PAIR WITH FULL COVERAGE IS THE DEFAULT-SHAPED CONFIGURATION AND IT IS GATED. 71 GB of owned experts resident
+per rank, rshit=100%, no fill, both ranks agreeing to ~10 ms, numerics 4.79e-14 against the single reference.
+
+    steady decode step   ~4.4-6.1 s (best measured window)     vs 45.5 s baseline at the start of this work
+    gate: TP_PAIR_GATE PASS, 0 argmax mismatches, chains rank0 == rank1
+
+THREE OPTIMISATIONS LANDED SINCE STEP 97, ALL BEHIND KNOBS AND ALL GATED (none is a default yet):
+    VYBFORGE_ATTN_SPLIT=1   attention of layer n on rank n%world, exact exchange   gated 0.0e+00, -6..-15%
+    VYBFORGE_SH_SPLIT=1     same for the shared expert                            gated 0.0e+00, NEUTRAL/+5.6% worse with both
+    VYBFORGE_OWNER_FILE     census-balanced expert ownership (STEP 100-101)       NEGATIVE, 1.9x slower
+    VYBFORGE_VRAM_GB=78     the coverage fix that this whole workstream was for    KEEP: it is the win
+
+REPRODUCE:
+    VRAM_GB=78 P6_BF16_ATTN=1 P6_BFCACHE_GB=16 DIGEST=0 SERVE_DUMP=0 \
+      GX_DIR=/srv/models/glm53-checkpoint bash scripts/tp_pair.sh pair 45 6 <stamp>
+    # A/B arms: OUT=/tmp/x.txt bash scripts/pair_ab.sh P1 S1 H1 B1 B2 H2 S2 P2   (P control, S attn, H shared, B both)
+    # gate:  MODE=single with the same stamp at VRAM_GB=0, then MODE=gate (or tp_gate.py against a saved reference)
+    ONE PAIR JOB AT A TIME (flock inside tp_pair.sh); stage EVERY module to BOTH nodes.
+
+MEASUREMENT LAW LEARNED THIS SESSION (cost: a wasted 8-leg run): the box moved **1.9x on an identical control
+inside 35 minutes** (18.4 s -> 9.9 s -> 18.4 s). Bracket every treated leg with a control on BOTH sides in the
+SAME window and discard any leg whose bracket disagrees by more than ~15%. Absolute step times across hours are
+meaningless; only the last step of a same-window pair is admissible.
+
+OPEN ANOMALY (recorded, do not mistake for a regression): under ATTN_SPLIT the `SEC moexpert` ids differ from the
+parity run on all 42 layers while the logits (0.0e+00 to the single reference) and the `x` chain aggregate are
+identical. Different routing cannot produce identical logits, so the PRINT is the artefact (the skipping rank logs
+ids from a buffer the exchange has overwritten). Per-expert counters under the split are therefore unreliable;
+step times and the gate are not. Fix the print before trusting any routed-expert count under a split.
+
+NEXT TARGETS, in order:
+  1. Re-validate ATTN_SPLIT in a stable window or at R=1 (production decode: the exchange is 25 KB/layer instead of
+     2.6 MB), then decide whether it ships as a default. It is already exact; only the size of the win is unknown.
+  2. The desync itself: the same work costs 2.1x more on one rank (attention 2,037 vs 4,322 ms with no split, and
+     the shared window 5,289 vs 322 ms). Splitting halves it; nothing has yet explained WHY two equal nodes differ.
+     A per-layer arrival-time stamp on both ranks is the instrument that would answer it.
+  3. Only after 1-2: tiles-into-mma / graph replay off the slab pointer, which the projection change (STEP 88)
+     already made possible.
+
+## HANDOFF (state at STEP 97) — superseded, kept for the reproduce commands
+
 
 THE PAIR WITH FULL COVERAGE WORKS AND IS GATED. This is the architecture the goal is written around, and the
 memory/coverage problem the project was created for is CLOSED.
