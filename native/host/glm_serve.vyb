@@ -1378,6 +1378,12 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     while (t < nsteps) {
                         stT<Int> = now_ms()
                         stTm<Int> = time_mono_millis()
+                        # STEP 94: the per-token PROLOGUE is 13 s/step of the steady 29 s step and has never
+                        # been attributed. pA = the exl3 map re-read, pB = the per-step index re-read + the
+                        # three p1* carries with their dumps, pC = the embedding read/deq and the stream copy.
+                        prA<Int> = stT
+                        prB<Int> = stT
+                        prC<Int> = stT
                         # Refresh the long-lived index/map strings. Phase 1's 45 layers of String
                         # churn corrupt a buffer held across it (the 12-layer debug run showed every
                         # EXL3 dequant in phase 2 reading the same wrong map: mlp max bit-identical
@@ -1388,6 +1394,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             ? -> { return 5 }
                         }
                         mapbody = mapd.substring(16, mapd.len())
+                        prA = now_ms()
                         # `idxtext` is never READ (four assignments, zero uses) and gx_read_index is a pure
                         # read, so this line looks like dead I/O. VYBFORGE_IDX_REFRESH=0 skips it, and the
                         # INTERLEAVED A/B (scripts/ab_idx_read.sh, one binary, 3 pairs, 6 layers) says:
@@ -1400,9 +1407,16 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         tid = ids.get(20 + t)
                         i = 0
                         while (i < sv_CAPT * sv_KV_LORA) { p1ckv.set(i, ckvAll.get(i)); p1ik.set(i, ikAll.get(i)); p1gsc.set(i, gscAll.get(i)); i = i + 1 }
-                        lines = lines + dumps("p2ckvF" + t.to_string(), p1ckv) + "\n"
-                        lines = lines + dumps("p2ikF" + t.to_string(), p1ik) + "\n"
-                        lines = lines + dumps("p2gscF" + t.to_string(), p1gsc) + "\n"
+                        # STEP 94: these three were UNCONDITIONAL, so they ran in every timing leg even with
+                        # VYBFORGE_DIGEST=0 and SERVE mode on: 12.9 s of EVERY decode step (pB above), 44% of
+                        # the steady step, for three chain-artifact rows. Gated like every other dumps site:
+                        # the gate keeps them (digOn=1 or dump_on=1), a serving/timing run does not pay.
+                        if (dump_on == 1 || digOn == 1) {
+                            lines = lines + dumps("p2ckvF" + t.to_string(), p1ckv) + "\n"
+                            lines = lines + dumps("p2ikF" + t.to_string(), p1ik) + "\n"
+                            lines = lines + dumps("p2gscF" + t.to_string(), p1gsc) + "\n"
+                        }
+                        prB = now_ms()
                         raw_emb<String> = ""
                         match (open_read(emb_path)) {
                             f -> {
@@ -1432,7 +1446,10 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         # STEP PROLOGUE END: everything between stT and here is per-token setup that is not
                         # a layer -- the resident-cache bookkeeping and the long-lived String refresh. It
                         # measured as a large share of the step, so it is timed rather than assumed cheap.
-                        println("SEC steppre " + (now_ms() - stT).to_string())
+                        prC = now_ms()
+                        println("SEC steppre " + (now_ms() - stT).to_string() +
+                                " pA=" + (prA - stT).to_string() + " pB=" + (prB - prA).to_string() +
+                                " pC=" + (prC - prB).to_string())
                         println("SEC GXREAD_PRE " + gx_stats())
                         n = 0
                         println("SEC P1b " + (now_ms() - secT).to_string())

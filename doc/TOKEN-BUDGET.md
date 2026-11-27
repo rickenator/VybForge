@@ -3084,3 +3084,42 @@ worth predicting -- measure the last step, keep the counters as the proof of wha
 
 FLOOR NOW: baseline 45.0-45.9 -> 29.1 s at the steady step, chain-identical (9c48a63c at 2 steps, ba0687bb at 6)
 throughout = -36%.
+
+## STEP 94: THE STEP WAS 20 s OF VERIFICATION DUMP -- three unconditional `dumps()` in the per-token prologue; gating them takes the steady step from 29.1 s to 8-14 s, and the whole ladder below is re-based
+
+STEP 93's handoff said "the ~16 s/step outside the per-layer windows needs a step-level stamp pair". Done, and the
+answer was not in the model at all:
+
+    SEC STEP 29,057 | steppre 12,968 | per-layer attn+ffn 13,790 | loop+post overhead 2,294   (step 5, old build)
+    prologue split by three new stamps:  pA (exl3 map re-read) 0 ms | pB 12,907 | pC (embedding) 1 ms
+
+pB is the per-step index re-read PLUS three `dumps("p2ckvF" / "p2ikF" / "p2gscF", ...)` calls on the carried KV
+/ index / gate vectors. An interleaved A/B of `VYBFORGE_IDX_REFRESH=0` vs 1 (6 steps, one binary) showed NO
+difference (last step 28.8 vs 28.9 s), so the 15.6 MB index re-read is free here -- consistent with the old note
+that it only appears when the weights compete for the page cache. The three dumps are the 12.9 s.
+
+They were UNCONDITIONAL. Every other `dumps` site in this file is inside `if (dump_on == 1)`, which is itself off
+in serve mode; these three ran in every timing leg regardless of `VYBFORGE_DIGEST` and regardless of serve mode,
+appending three chain rows per token. Gated the same way as their siblings (`dump_on == 1 || digOn == 1`):
+the gate keeps them, a serving or timing run does not pay.
+
+GATES: 2 steps, digests ON, chain 286 lines md5 9c48a63c -- unchanged, because digOn=1 keeps the dumps.
+
+MEASURED AFTER THE FIX (6 steps, digests off, one binary, dumps gated, same box state):
+
+    step      0      1      2      3      4      5     total
+    vram=0  16.2    7.2   13.5   15.6   23.3   26.9   102.6 s
+    16 GB   16.6    5.4    6.6    7.3    9.9   14.4    60.1 s
+    delta   +2.2%  -25.6% -51.1% -52.9% -57.4% -46.5%   -41.4%
+
+Both arms still grow with the token index (the box's weight page cache degrades as more distinct experts are
+touched); residency cuts the growth rate roughly in half as well as the level.
+
+WHAT THIS INVALIDATES, and it invalidates the absolute numbers of STEPS 87-93, not their directions: every
+"steady step" quoted before this step (45.5 baseline, 29.1 after STEP 93) carried ~20 s of dump. The ladder's
+PER-STEP deltas were measured consistently within one protocol, so its ORDERING stands, but the absolute floor
+is 8-14 s at 6 steps, not 29, and the STEP 92/93 "overlap" conclusions were computed against a step that was
+mostly dump -- re-derive them only if something downstream depends on the ratio, which nothing does yet.
+
+THE LESSON: an unconditional diagnostic in the hot path is a 20 s/step bug that no counter reports, because it is
+not a counter. Grep the serving path for its own instrumentation before optimising anything else.
