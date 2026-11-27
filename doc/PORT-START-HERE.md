@@ -11,8 +11,9 @@ each moves the SAME knob set, all defaulted and plumbed:
     STEP 89  resident groups skip gx_resolve_tab (VYBFORGE_RFSKIP=0)                  -> 33.7 s
     STEP 90  absorbed kv_b device-resident/layer (VYBFORGE_UKMCACHE=0)                -> 30.0 s
     STEP 91  P6_HCACHE_GB=1 -- now the DEFAULT in the launchers                       -> 29.4 s
+    STEP 93  KDA beta projection cached in smc (was deq'd every layer every token)   -> 29.1 s
 
-  last-step floor per arm (one binary, 6+ steps, digests off): 45.0-45.9 / 36.2-38.0 / 33.7 / 30.0 / 29.4
+  last-step floor per arm (one binary, 6+ steps, digests off): 45.0-45.9 / 36.2-38.0 / 33.7 / 30.0 / 29.4 / 29.1
   chain gates: 2 steps 286 lines md5 9c48a63c; 6 steps 670 lines md5 ba0687bb.
 
 WHERE THE TIME IS NOW (steady step ~29.4 s):
@@ -26,11 +27,13 @@ WHERE THE TIME IS NOW (steady step ~29.4 s):
     clock, because it overlapped queued GPU work. Counters in these preludes overstate wall-clock gains ~2x.
 
 NEXT, in this order:
-  1. KDA `stageS` (40 ms/layer x 34 = 1.4 s/step of per-token weight staging) -- needs stamps like preA/preB
-     before any edit, and remember the overlap factor when judging it.
-  2. The fill hit rate: prefill-time warming (decode step 0 for free) and eviction, or the pair for coverage.
-  3. The ~16 s/step outside the per-layer windows -- attribute with a step-level stamp pair before touching it.
+  1. The fill hit rate (~4.9 s/step): prefill-time warming makes decode step 0 free, eviction raises the cap,
+     or the pair gives full coverage. Last I/O term, no kernel needed -- start here.
+  2. The ~16 s/step outside the per-layer windows -- a step-level stamp pair first, then attribute.
+  3. DSA `p2attn`/`ATTN2` (~100 ms on each KDA layer) and the rest of the DSA mix (mx1 127 ms/layer after the
+     host cache).
   4. Then EXL3 tiles into mma off the slab pointer, and graphs.
+  DONE as targets: expert host work (88-89), KDA prelude (92), KDA weight staging (93).
 
 CHAIN GATES IN FORCE: 2 steps md5 9c48a63c (286 lines), 6 steps md5 ba0687bb (670 lines). Any change that
 moves either is a numerics change, not a speed change.
