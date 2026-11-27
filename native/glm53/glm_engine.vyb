@@ -852,6 +852,10 @@ share(all) VF_FILL<Int> = 0
 share(all) VF_REFUSE<Int> = 0
 share(all) VF_FULL<Int> = 0
 share(all) VF_MS<Int> = 0
+# STEP 89: fully-resident expert groups that skipped gx_resolve_tab entirely (the ~11 ms/expert String work).
+# A hit in the old code still resolved all nine names before looking at the slab table, so this is the
+# counter that says the skip is exercised; `rsmiss` alone cannot tell you that.
+share(all) RF_SKIP<Int> = 0
 
 # SETTERS, not assignments: writing to a global imported from another module does NOT change that module's
 # state (it is a copy), which is why P6_EVT and P6_HTPIN both read as enabled in TP_RANK_ENV while the engine
@@ -938,7 +942,7 @@ share(all) ev_close(kind<Int>)<Int> -> {
     return 0
 }
 share(all) ev_report()<String> -> {
-    r<String> = "evn=" + EV_N.to_string() + " xhatMs=" + EV_XHAT.to_string_precise() + " mvnMs=" + EV_MVN.to_string_precise() + " yhatMs=" + EV_YHAT.to_string_precise() + " dtohMs=" + EV_DTOH.to_string_precise() + " prepMs=" + EV_PREP.to_string() + " rshit=" + RS_HIT.to_string() + " rsmiss=" + RS_MISS.to_string() + " rcc=" + EV_RCC.to_string() + " rcr=" + EV_RCR.to_string() + " rce=" + EV_RCE.to_string() + " eva=" + EV_A.to_string() + " vffill=" + VF_FILL.to_string() + " vfrefuse=" + VF_REFUSE.to_string() + " vffull=" + VF_FULL.to_string() + " vfms=" + VF_MS.to_string()
+    r<String> = "evn=" + EV_N.to_string() + " xhatMs=" + EV_XHAT.to_string_precise() + " mvnMs=" + EV_MVN.to_string_precise() + " yhatMs=" + EV_YHAT.to_string_precise() + " dtohMs=" + EV_DTOH.to_string_precise() + " prepMs=" + EV_PREP.to_string() + " rshit=" + RS_HIT.to_string() + " rsmiss=" + RS_MISS.to_string() + " rcc=" + EV_RCC.to_string() + " rcr=" + EV_RCR.to_string() + " rce=" + EV_RCE.to_string() + " eva=" + EV_A.to_string() + " vffill=" + VF_FILL.to_string() + " vfrefuse=" + VF_REFUSE.to_string() + " vffull=" + VF_FULL.to_string() + " vfms=" + VF_MS.to_string() + " rfskip=" + RF_SKIP.to_string()
     EV_N = 0
     EV_XHAT = 0.0
     EV_MVN = 0.0
@@ -953,6 +957,7 @@ share(all) ev_report()<String> -> {
     VF_FILL = 0
     VF_REFUSE = 0
     VF_MS = 0
+    RF_SKIP = 0
     return r
 }
 
@@ -5295,6 +5300,11 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     vcpS<String> = env_get("VYBFORGE_VRAM_COPY") else "0"
     vcpy<Int> = 0
     if (vcpS == "1") { vcpy = 1 }
+    # VYBFORGE_RFSKIP=0 disables the STEP 89 resident-first skip (resolve every name even when the whole group
+    # is in the slab); default 1. Read once per moe_tail_step call, like the two knobs above.
+    rfsS<String> = env_get("VYBFORGE_RFSKIP") else "1"
+    rfsk<Int> = 0
+    if (rfsS == "1") { rfsk = 1 }
     fxbd<Int> = 0
     fybd<Int> = 0
     fmbDd<Int> = 0
@@ -5583,29 +5593,12 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         if (nt > 0) {
             nex = nex + 1
             msA<Int> = time_mono_millis()
-            epre = lpre + "mlp.experts." + e.to_string() + "."
-            w2<Vec<String>> = Vec()
-            w2.push(epre + "gate_proj.trellis")
-            w2.push(epre + "gate_proj.suh")
-            w2.push(epre + "gate_proj.svh")
-            w2.push(epre + "up_proj.trellis")
-            w2.push(epre + "up_proj.suh")
-            w2.push(epre + "up_proj.svh")
-            w2.push(epre + "down_proj.trellis")
-            w2.push(epre + "down_proj.suh")
-            w2.push(epre + "down_proj.svh")
-            ge<GxLoc> = gx_resolve_tab(tab, dir, total, w2)
-            nfound = 0
-            j = 0
-            while (j < w2.len()) {
-                if (ge.found.get(j) == 1) { nfound = nfound + 1 }
-                j = j + 1
-            }
-            if (nfound != w2.len()) { println("CHAIN_FAIL resolve expert " + e.to_string()); return nonev }
-
-            msKres<Int> = time_mono_millis()
-            # VRAM residency (round 234): when this (layer, expert) trellis lives in the slab the packed
-            # weights never leave the device -- no read and no HtoD. su/sv stay on the string path.
+            # ---- RESIDENT-FIRST (STEP 89): read the slab table BEFORE resolving any name ----
+            # `gx_resolve_tab` is ~11 ms per expert of String work (nine 8 KB-window scans of the 7 MB index
+            # plus nine concatenated keys) and it is 90 ms/layer -- the largest pure-host block left in the
+            # expert loop. It exists ONLY to find raw bytes: a group whose nine tensors are all in the slab
+            # needs no lookup at all, so the fully-resident case skips the want list, the resolve and the nine
+            # res_get_host calls. A partially resident group falls through to exactly the old path.
             vqg<Int> = 0
             vqu<Int> = 0
             vqd<Int> = 0
@@ -5639,6 +5632,42 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
                 vsd2 = vram.get(vix + 14)
                 vvd2 = vram.get(vix + 16)
             }
+            # All nine resident => the three projections can run straight off the slab pointers (STEP 88) and
+            # the scale vectors are addressed in place (qss=1), so nothing needs the index at all.
+            fullR<Int> = 0
+            if (vqg != 0 && vlg > 0 && vqu != 0 && vlu > 0 && vqd != 0 && vld > 0) {
+                if (vsg != 0 && vvg != 0 && vsu2 != 0 && vvu2 != 0 && vsd2 != 0 && vvd2 != 0) { fullR = 1 }
+            }
+            # the deq path (P6_FUSED_DEC=0) consumes the raw Strings, not the slab pointers: it must always
+            # resolve, so residency can never skip its reads.
+            if (fdecOn == 0) { fullR = 0 }
+            # VYBFORGE_RFSKIP=0 forces the old always-resolve behaviour (one-binary A/B for STEP 89).
+            if (rfsk == 0) { fullR = 0 }
+            if (fullR == 1) { RF_SKIP = RF_SKIP + 1 }
+            epre = lpre + "mlp.experts." + e.to_string() + "."
+            ge<GxLoc> = GxLoc { found = Vec(), shard = Vec(), tix = Vec(), off = Vec(), nbytes = Vec(),
+                                dts = Vec(), paths = Vec() }
+            if (fullR == 0) {
+                w2<Vec<String>> = Vec()
+                w2.push(epre + "gate_proj.trellis")
+                w2.push(epre + "gate_proj.suh")
+                w2.push(epre + "gate_proj.svh")
+                w2.push(epre + "up_proj.trellis")
+                w2.push(epre + "up_proj.suh")
+                w2.push(epre + "up_proj.svh")
+                w2.push(epre + "down_proj.trellis")
+                w2.push(epre + "down_proj.suh")
+                w2.push(epre + "down_proj.svh")
+                ge = gx_resolve_tab(tab, dir, total, w2)
+                nfound = 0
+                j = 0
+                while (j < w2.len()) {
+                    if (ge.found.get(j) == 1) { nfound = nfound + 1 }
+                    j = j + 1
+                }
+                if (nfound != w2.len()) { println("CHAIN_FAIL resolve expert " + e.to_string()); return nonev }
+            }
+            msKres<Int> = time_mono_millis()
             g_ge_2 = ""
             if (fdecOn == 0 || vvg == 0) { g_ge_2 = res_get_host(ech, est, ekey + e * 9 + 2, ge, 2) }
             g_ge_1 = ""

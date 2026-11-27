@@ -2877,3 +2877,36 @@ served from the slab). What is left at 36 s/step is host and compute: attention 
 FFN path (~13 s), and the ~16 s the per-layer windows do not account for. That is STEP 83's finding again --
 ~8 ms of host work per expert projection against ~20 us needed -- and it is the mma/host-path restructure, not
 another residency or cache knob.
+
+## STEP 89: RESIDENT-FIRST -- a fully resident group skips the name resolve entirely, and that removes the largest host block in the expert loop (-4.5 s/step, chain-identical)
+
+STEP 88 made the operand a pointer, which exposed what the resolve was still doing: `gx_resolve_tab` ran for
+every used expert BEFORE the slab table was even read, ~11 ms per expert (nine concatenated keys plus nine
+windowed scans of the 7 MB index) = 90 ms/layer, 3.8 s/step -- bigger than the projections themselves. It only
+exists to find raw bytes, and a group whose nine tensors are all in the slab needs no lookup at all.
+
+THE EDIT (moe_tail_step): the slab lookup moved ABOVE the want list. `fullR` = all nine (three trellises with
+lengths > 0, six su/sv pointers). When `fullR == 1` the want list, `gx_resolve_tab`, the nfound check and the
+nine `res_get_host` calls are all skipped; a partially resident group falls through to the old path unchanged.
+Two guards keep it honest: `fdecOn == 0` forces fullR = 0 (the deq path consumes the raw Strings, not the
+slab), and `VYBFORGE_RFSKIP=0` restores always-resolve for a one-binary A/B. `rfskip=` joins the ev counters
+and counts groups that took the skip.
+
+GATES: 2 steps digests ON, rfskip=1 and rfskip=0 both 286 lines md5 9c48a63c -- identical to each other and to
+the recorded baseline. The skip is behaviour-preserving by construction (same pointers, same bytes).
+
+MEASURED (6 steps, digests off, one binary, interleaved, 16 GB slab):
+
+    rfskip=1   18.5 15.2 21.1 34.4 35.4 33.7 s = 158.3     | 20.8 28.2 36.1 34.4 35.4 33.8 s = 188.7
+    rfskip=0   23.5 18.1 25.4 39.0 40.0 38.3 s = 184.3     | 20.8 22.7 23.8 35.6 39.8 38.1 s = 180.8
+    steady tail (steps 3-5): rfskip=1 103.5 / 103.6 s  vs  rfskip=0 117.3 / 113.5 s   ->  -10.3%
+    resolve window: 16,835 + 16,822 ms over six steps (rfskip=0)  ->  379 + 483 ms (rfskip=1)
+    `experts` ms/layer: mean 223.0 / 226.1  ->  145.5 / 192.6   (the window `res` lives in shrank with it)
+
+The whole-run medians differ by only -5% because steps 0-2 carry the fill and the box's early-run variance;
+the steady tail is the number to quote, and it is reproducible to 0.1% between the two rfskip=1 legs.
+
+WHAT IS LEFT IN THE EXPERT PATH: `SEC moestage pre=` is now the biggest term (~128 ms/layer) -- the block
+between function entry and the expert loop: hc_ffn_fn (deq_cached or bf16_map_dev), post_ln dtoh, the two
+gx_reads of base/scale, two rms_rows, the hc_glue, and the mm_bf16 launch train. None of it is the projections
+any more; it needs its own stamps before any edit (the res number above was found exactly this way).
