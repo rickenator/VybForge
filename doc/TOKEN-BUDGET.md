@@ -2491,3 +2491,26 @@ async, so wrap-timers read launch cost (2 us), and the binding has no CUDA event
 `cuEventCreate`/`cuEventRecord`/`cuEventElapsedTime` in the binding, so the xhat kernel, the mvn pair, the yhat
 kernel and the DtoH can each be timed on the GPU. Without events every further attribution attempt inside this
 loop will be another inference -- and three of those in this session were wrong.
+
+## STEP 78: cross-module knob assignment is a NO-OP in Vyb (HTPIN and EVT were both inert), and the event brackets now run (evn=3024) but read 0 because CUDA writes a 4-byte float
+
+Two findings, the first one is a trap that has been silently costing measurements:
+
+1. WRITING AN IMPORTED GLOBAL DOES NOT CHANGE THE OWNING MODULE. `import tensor::{HTPIN}` then `HTPIN = 1` in
+   glm_serve binds a COPY; the engine's `tensor.HTPIN` stayed 0. Same for `import glm_engine::{EVT}`. That is why
+   `hpin=0` in every leg (STEP 75's "the site is cold" may be true, but the knob was never on) and why the first
+   EVT run printed `evn=0`. Fixed with SETTERS in the owning module -- `ev_enable()` in glm_engine,
+   `htpin_enable()` in tensor -- called from glm_serve. RULE: any cross-module knob needs a setter; assigning to
+   an imported global silently does nothing. Every knob wired that way in this port must be re-checked the same
+   way -- the counter, not the echo, is the proof it is on.
+
+2. THE EVENT INSTRUMENTATION WORKS AND IS CHAIN-NEUTRAL: with the setter in place,
+   `evn=3024` event pairs fire per step (3 per projection x 24 x 42 layers), chain MATCH, t1 21,992 / experts 219
+   on the t1 ~= 2,600 + 88*experts relation. But all four accumulators read 0:
+   `xhatMs=0 mvnMs=0 yhatMs=0 dtohMs=0`.
+
+   CAUSE: `cuEventElapsedTime(pMilliseconds<loc<CFloat>>, ...)` writes a 4-BYTE float, and it was handed
+   `loc(ms)` where `ms` is a Vyb `Float` (8-byte f64). The float lands in the low half and the f64 reads ~0
+   (denormal). FIX: pass a genuinely 4-byte destination -- a small Int word whose bits are then converted, or a
+   Vyb F32 if one exists -- and check the kernel-side conversion before trusting any number. The bracket,
+   the knob, the counters and the chain-safety are all verified; only the 4-byte read is wrong.

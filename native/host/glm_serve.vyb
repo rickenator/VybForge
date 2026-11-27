@@ -24,7 +24,7 @@ import io::{open_read, read_all, read_at, open_write, open_append, write_str, cl
 import env::{env_get}
 import safetensors
 import gx
-import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod, bulk_dtoh, sync, gemm, sync_report, sync_reset, gemm_report, hpin_report, HTPIN}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod, bulk_dtoh, sync, gemm, sync_report, sync_reset, gemm_report, hpin_report, htpin_enable}
 
 # TP=2 rendezvous + collective (round 226). ncclFloat64 = 8 (4 is ncclInt64 and sums bit patterns).
 extern "C" {
@@ -38,7 +38,7 @@ import time::{time_mono_millis}
 import json_parse
 import deq_cache::{cache_save, cache_load, deq_cache_dir}
 import glm_engine
-import glm_engine::{mb16_setup, mm_bf16, res_upload}
+import glm_engine::{mb16_setup, mm_bf16, res_upload, ev_report, ev_enable}
 import cuda_binding::{cuMemFree_v2, cuMemAlloc_v2, cuMemcpyHtoD_v2, cuMemcpyDtoH_v2, cuCtxSynchronize, cuModuleLoadData, cuModuleGetFunction}
 
 
@@ -176,7 +176,11 @@ main()<Int> -> {
     # P6_HTPIN=1: pin the trellis String and DMAs out of it instead of letting the driver stage 4.2 MB
     # through a bounce buffer (~3.7 ms/call measured, ~90 ms/layer). Off = the plain synchronous copy.
     htpv<String> = env_get("P6_HTPIN") else ""
-    if (htpv == "1") { HTPIN = 1 }
+    if (htpv == "1") { dummyH<Int> = htpin_enable() }
+    # P6_EVT=1: event-time the three async kernels in fused_proj (xhat / mvn pair / yhat). The elapsed read
+    # costs a sync per projection, which STEP 77 measured as free here.
+    evtv<String> = env_get("P6_EVT") else ""
+    if (evtv == "1") { dummyE<Int> = ev_enable() }
     # P6_DEVRMS=1: run the device-resident norm->GEMM chain at the DSA latent-projection site, BOTH
     # paths in the same run (the host path stays authoritative), and print the two digests side by side.
     # Default 0. This is the Stage B swap done the way this repo requires: ref/A/B in one run before
@@ -2931,7 +2935,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         stMon<Int> = time_mono_millis() - stTm
                         println("SEC STEP t=" + t.to_string() + " ms=" + stNow.to_string() +
                                 " msMono=" + stMon.to_string() +                                " clockSkew=" + (stNow - stMon).to_string() +
-                                " " + sync_report() + " " + gemm_report() + " " + hpin_report())
+                                " " + sync_report() + " " + gemm_report() + " " + hpin_report() + " " + ev_report())
                         sync_reset()
                         if (hchMax > 0) {
                             println("RES_HOST_STATS used_mb=" + (hst.get(1) / 1048576).to_string() + " budget_mb=" + (hchMax / 1048576).to_string())

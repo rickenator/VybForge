@@ -43,7 +43,7 @@ import time::{time_mono_millis}
 # rather than re-declared: a second declaration in this file makes any module that imports
 # BOTH fail with "Duplicate symbol after splice: 'cuModuleLoadData'". Only the four
 # functions the binding does not carry are declared here.
-import cuda_binding::{cuMemFree_v2, cuMemAlloc_v2, cuMemcpyHtoD_v2, cuCtxSynchronize,
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventSynchronize, cuEventElapsedTime, cuMemFree_v2, cuMemAlloc_v2, cuMemcpyHtoD_v2, cuCtxSynchronize,
                       cuModuleLoadData, cuModuleGetFunction}
 
 extern "C" {
@@ -823,6 +823,61 @@ k_stats_reset()<Int> -> {
 // own it are the expert fused matvec and the attention site. Timing ONE kernel -- mvnodB_det, the expert
 // matvec -- needs no table and no module Vec (a Vec read from here on every launch would deep-copy and leak,
 // the documented 83 GB failure). Its launches are ~7 ms each, so the millisecond clock resolves them.
+# ---- event timers for the fused expert projection (P6_EVT=1) ----
+# The three kernels in fused_proj are async, so a host clock around them reads the launch (2 us). An event
+# pair brackets the GPU work; the elapsed read costs a sync, which STEP 77 proved is free here (70% of the
+# step's barriers were removed with no change in step time).
+share(all) EVT<Int> = 0
+share(all) EV_A<Int> = 0
+share(all) EV_B<Int> = 0
+share(all) EV_XHAT<Float> = 0.0
+share(all) EV_MVN<Float> = 0.0
+share(all) EV_YHAT<Float> = 0.0
+share(all) EV_DTOH<Float> = 0.0
+share(all) EV_N<Int> = 0
+
+# SETTERS, not assignments: writing to a global imported from another module does NOT change that module's
+# state (it is a copy), which is why P6_EVT and P6_HTPIN both read as enabled in TP_RANK_ENV while the engine
+# counters stayed at 0. Any cross-module knob needs a setter inside the owning module.
+share(all) ev_enable()<Int> -> {
+    EVT = 1
+    return 0
+}
+
+share(all) ev_open()<Int> -> {
+    if (EV_A == 0) {
+        freedom {
+            r1<Int> = cuEventCreate(loc(EV_A), 0) as Int
+            r2<Int> = cuEventCreate(loc(EV_B), 0) as Int
+        }
+    }
+    freedom { r3<Int> = cuEventRecord(EV_A, from<loc<CVoid>>(0)) as Int }
+    return 0
+}
+share(all) ev_close(kind<Int>)<Int> -> {
+    var<Float> ms = 0.0
+    freedom {
+        r4<Int> = cuEventRecord(EV_B, from<loc<CVoid>>(0)) as Int
+        r5<Int> = cuEventSynchronize(EV_B) as Int
+        r6<Int> = cuEventElapsedTime(loc(ms), EV_A, EV_B) as Int
+    }
+    if (kind == 1) { EV_XHAT = EV_XHAT + ms }
+    if (kind == 2) { EV_MVN = EV_MVN + ms }
+    if (kind == 3) { EV_YHAT = EV_YHAT + ms }
+    if (kind == 4) { EV_DTOH = EV_DTOH + ms }
+    EV_N = EV_N + 1
+    return 0
+}
+share(all) ev_report()<String> -> {
+    r<String> = "evn=" + EV_N.to_string() + " xhatMs=" + EV_XHAT.to_string_precise() + " mvnMs=" + EV_MVN.to_string_precise() + " yhatMs=" + EV_YHAT.to_string_precise() + " dtohMs=" + EV_DTOH.to_string_precise()
+    EV_N = 0
+    EV_XHAT = 0.0
+    EV_MVN = 0.0
+    EV_YHAT = 0.0
+    EV_DTOH = 0.0
+    return r
+}
+
 share(all) FMB_DET<Int> = 0
 share(all) KMB_N<Int> = 0
 share(all) KMB_MS<Int> = 0
@@ -4763,17 +4818,23 @@ fused_proj(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, fmb<Int>, flt<Int>,
     if (nsyc == 0) { sync() }
     # xhat: +0 x, +8 out, +16 H(hadamard), +24 su, +32 nin, +40 B
     wr_pblock9(pb, dxf, dxh, hdg32, dsu, nin, nt, 0, 0, 0)
+    if (EVT == 1) { ev_open() }
     launch_kernel(fxb, nt * (nin / 128), pb)
+    if (EVT == 1) { ev_close(1) }
     if (nsyc == 0) { sync() }
     # the matvec itself (deterministic: per-split partials + fixed-order reduce)
+    if (EVT == 1) { ev_open() }
     mvr<Int> = mvn_run(fmbDet, fmbRed, fmb, (nin / 64) * (cw / 128) * 8, dyr, dxh, cw, dqh, mapdev, invbase, dLUT, nt, nin, pb, pP)
+    if (EVT == 1) { ev_close(2) }
     if (mvr != 0) {
         println("FDEC_FAIL matvec rc=" + mvr.to_string() + " nin=" + nin.to_string() + " cw=" + cw.to_string())
         return nonev
     }
     # yhat: +0 YR, +8 Y, +16 H, +24 cw, +32 SV, +40 B
     wr_pblock9(pb, dyr, dyp, hdg32, cw, dsv, nt, 0, 0, 0)
+    if (EVT == 1) { ev_open() }
     launch_kernel(fyb, nt * (cw / 128), pb)
+    if (EVT == 1) { ev_close(3) }
     if (nsyc == 0) { sync() }
     return bulk_dtoh(dyp, nt * nout)
 }
