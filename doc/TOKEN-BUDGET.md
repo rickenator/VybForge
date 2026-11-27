@@ -2995,7 +2995,14 @@ MEASURED with it really engaged (`RES_HOST_CACHE gb=1 keys=2160` in the log, abs
     whole 6-step runs (digests off)   hc=1 18.1 11.5 26.0 29.8 30.7 29.2 | 26.1 33.0 31.9 30.2 31.2 29.6
                                       hc=0 18.6  9.5 17.7 19.2 28.7 30.4 | 20.3 20.5 32.8 31.1 32.1 30.5
 
-VERDICT: the knob provably engages and removes ~8-14 ms/layer of per-token checkpoint reads (34 KDA + 11 DSA
-layers => ~0.5-1.0 s/step of real work), but the step-level difference is INSIDE this box's spread (one hc=0 leg
-ran a 19.2 s step where every other leg is 28-33 s). Recorded as a small win with the counter as its evidence,
-not as a headline. Enable it in the harness invocation; it costs ~2 MB of host RAM.
+Both layer types move, measured over 66 samples each (11 DSA x 6 steps):
+
+    DSA mx1 (the STEP 90 stamp)      hc=0 161.0 ms/layer   hc=1 127.2 / 152.5 ms/layer
+    KDA SEC PREL slices              hc=0  25.0 / 19.1     hc=1  13.8 /  11.1
+    => ~11 x 25 ms + 34 x 10 ms = ~0.6 s/step of real per-token reads removed.
+
+VERDICT: the knob provably engages and removes ~0.6 s/step of per-token checkpoint reads, but the STEP-level
+difference is INSIDE this box's spread (one hc=0 leg ran a 19.2 s step where every other leg is 28-33 s), and on
+the cleanest window -- the last step, where every arm sits on the same floor -- it is -3.4% (29.2/29.6 vs
+30.4/30.5 s). Recorded as a small win with the counters as its evidence, not as a headline. Enable it in the
+harness invocation; it costs ~2 MB of host RAM.
