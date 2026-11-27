@@ -3487,3 +3487,29 @@ GATE (pair, 2 steps, digests ON, SH_SPLIT=1): `tp_gate.py` vs the single referen
 TIMING: `pair_ab.sh P1 S1 H1 B1 B2 H2 S2 P2` (the driver now drives P/S/H/B arms). Absolute times on the box this
 hour are 18.5 s for the control where the same control measured 9.4 s an hour earlier, so only the pairing
 inside this run is admissible.
+
+## STEP 106: shared split is NEUTRAL alone and WORSE combined; and this run is dominated by box instability (1.9x on an identical control)
+
+`pair_ab.sh P1 S1 H1 B1 B2 H2 S2 P2`, full coverage, 6 steps, last step, mean of the two ranks:
+
+    P1 control        18,392 ms        S1 attn split     17,322 ms
+    H1 shared split   18,370 ms        B1 both splits    19,360 ms
+    B2 both splits    19,542 ms        H2 shared split   18,504 ms
+    S2 attn split      9,874 ms  <-- OUTLIER    P2 control 18,377 ms
+
+READ, in order of confidence:
+  1. `VYBFORGE_SH_SPLIT` does not pay: H1/H2 (18,370 / 18,504) sit on the controls (18,392 / 18,377), and BOTH
+     splits together are consistently WORSE (19,360 / 19,542, +5.6%). The shared expert is small, so halving it
+     saves little while adding 42 collectives to a pipeline that is already waiting on them. Keep it default-off.
+  2. S2 at 9,874 ms is an OUTLIER, not a result: the identical control measured 18.5 s seventeen minutes before
+     and 18.4 s four minutes after. Only S1 (17,322 vs 18,392 = -5.8%) is bracketed, and it is much smaller than
+     STEP 103's -14.9% (which WAS bracketed on both sides). Report ATTN_SPLIT as "-6% to -15%, do not ship on".
+  3. THE BOX MOVED 1.9x on an IDENTICAL config inside 35 minutes (18.4 s -> 9.9 s -> 18.4 s). Every absolute number
+     in this hour is unusable; only same-window pairing is. Any future A/B here must bracket the treated leg with
+     a control on BOTH sides in the same window and reject a leg whose control disagrees with its bracket by more
+     than ~15%.
+
+STATE OF THE KNOBS: `VYBFORGE_ATTN_SPLIT` gated exact, measured -6..-15%, still default-off until a stable window
+(or a decode-shaped R=1 run, where the exchange cost is 40x smaller) confirms it. `VYBFORGE_SH_SPLIT` gated exact,
+measured neutral-to-negative: keep off. `VYBFORGE_OWNER_FILE` negative (STEP 101). The default path is unchanged
+from STEP 97 and still gates at 9b68b010 / 9c48a63c.
