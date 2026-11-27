@@ -24,16 +24,22 @@ WHAT IT MEASURED (carry these four numbers, and the correction to STEP 86 with t
   * "the projection is a pointer" is measurably FREE on this box (the DtoD was already 0 ms/layer): it is a
     structural precondition for tiles-into-mma, not a speedup. Do not re-litigate it as a timing knob.
 
-=> RESIDENCY IS DONE. The read term of the decode step is solved at 24 GB. What is left at 36 s/step is host
-   and compute work: attention ~7 s, the expert FFN path ~13 s, and ~16 s the per-layer windows do not
-   account for. That is STEP 83 again (~8 ms of host work per projection against ~20 us needed).
+=> RESIDENCY IS DONE, AND SO IS THE EXPERT PATH'S HOST WORK (STEP 89 removed the last big block: the name
+   resolve, 3.8 s/step). The expert path per layer is now fill ~116 ms (real reads, 70% miss) + host ~32 ms +
+   loop ~35 ms (projections 19). What is left at ~34 s/step is ATTENTION (DSA p2dsa mix 386 ms x 11 layers,
+   KDA mix+proj ~160 ms x 34 = ~9.6 s/step together) and the fill's miss rate (~4.9 s/step). The earlier
+   "~16 s the per-layer windows do not account for" was mostly the on-demand fill, which `SEC moestage pre=`
+   silently includes -- stamp before attributing, as STEP 89's p1..p4 did.
 
-NEXT STEP: the mma/host-path restructure, in this order:
-  1. EXL3 tiles decoded straight into mma B fragments off the resident slab pointer (STEP 83 item 2). The
-     operand is an address now; there is no dequantised matrix and no per-projection assembly to keep.
-  2. Collapse the per-projection host work: one params block per launch, then CUDA graphs per (rows, KDA
-     parity). 7,641 launches and the 8 ms/projection assembly are the target, not the kernels.
-  3. Only after those: the pair for full coverage (163 GB of experts), unless the churn is re-cut by then.
+NEXT STEP: attention is the largest block left (DSA `p2dsa mix` 386 ms on each of the 11 DSA layers; KDA
+mix+proj ~160 ms on each of the 34), then the fill's 70% miss rate. The expert path's host work is now ~32
+ms/layer (~1.3 s/step) and its projections ~19 ms/layer -- so an mma rewrite of the expert matvec has little
+headroom until those two move. In order:
+  1. attribute `p2dsa mix` (386 ms/layer, 11 layers, 4.2 s/step) the same way `res` and `pre` were attributed
+     -- stamps before an edit, never a guess.
+  2. the KDA `mix`/`proj` pair (~160 ms/layer x 34) and the ~100 ms of p2attn/ATTN2 per KDA layer.
+  3. raise the fill hit rate on one node (prefill warm-up, eviction) or take the pair for full coverage.
+  4. Only after 1-3: EXL3 tiles into mma B fragments (the operand is already an address) and graphs.
 
 MEASUREMENT KNOBS THAT MATTER NOW: `nsteps` is NOT capped at 2 -- step t decodes `ids.get(20+t)` and the KV
 caches are sv_CAPT=40, so pass 20+n ids (measure_reads.sh carries 40) and 6-12 steps work; anything

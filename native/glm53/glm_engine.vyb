@@ -5400,6 +5400,10 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     if (d_ln2 == 0) { return nonev }
     post_ln<Vec<Float>> = bulk_dtoh(d_ln2, H)
     free_dev(d_ln2)
+    # STEP 89 attribution: the prelude between function entry and the expert loop is now the largest term in
+    # the expert path (~128 ms/layer). Three stamps split it: p1 = hn_ffn/post_ln residency + 2 reads,
+    # p2 = flat rms + the 24-row GEMM, p3 = hc_glue + the post-LN rms, p4 = the router (already in SEC_MOE2).
+    msP1<Int> = time_mono_millis()
 
     flat<Vec<Float>> = rms_rows(borrow(streams1), R, HC * H, vecf())
     mv2<Vec<Float>> = vecf()
@@ -5418,6 +5422,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         free_dev(d_scr2)
     }
     free_dev(d_fnF)
+    msP2<Int> = time_mono_millis()
 
     res2<Vec<Float>> = hc_glue(mv2, baseF, scaleF, streams1)
     collapsed2<Vec<Float>> = Vec()
@@ -5439,6 +5444,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         i = i + 1
     }
     h2<Vec<Float>> = rms_rows(borrow(collapsed2), R, H, post_ln)
+    msP3<Int> = time_mono_millis()
     # P6_MOEDET=1: the MoE is proven bit-identical when re-run on the same inputs (max=0 over all 22
     # DSA layer-steps), so a divergence must come from an INPUT. This digests the one activation input,
     # keyed by layer, so the next occurrence localises without another hunt.
@@ -5842,7 +5848,9 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         }
         e = e + stp
     }
-    println("SEC moestage loop=" + (time_mono_millis() - msT).to_string() + " pre=" + (msT - ms0).to_string())
+    println("SEC moestage loop=" + (time_mono_millis() - msT).to_string() + " pre=" + (msT - ms0).to_string() +
+            " p1=" + (msP1 - ms0).to_string() + " p2=" + (msP2 - msP1).to_string() +
+            " p3=" + (msP3 - msP2).to_string() + " p4=" + (mR2 - msP3).to_string())
     println("SEC moekern experts=" + nex.to_string() + " res=" + tkRes.to_string() + " read=" + tkRead.to_string()
         + " sub=" + tkSub.to_string() + " proj=" + tkProj.to_string()
         + " acc=" + tkAcc.to_string()

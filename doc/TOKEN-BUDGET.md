@@ -2906,7 +2906,23 @@ MEASURED (6 steps, digests off, one binary, interleaved, 16 GB slab):
 The whole-run medians differ by only -5% because steps 0-2 carry the fill and the box's early-run variance;
 the steady tail is the number to quote, and it is reproducible to 0.1% between the two rfskip=1 legs.
 
-WHAT IS LEFT IN THE EXPERT PATH: `SEC moestage pre=` is now the biggest term (~128 ms/layer) -- the block
-between function entry and the expert loop: hc_ffn_fn (deq_cached or bf16_map_dev), post_ln dtoh, the two
-gx_reads of base/scale, two rms_rows, the hc_glue, and the mm_bf16 launch train. None of it is the projections
-any more; it needs its own stamps before any edit (the res number above was found exactly this way).
+WHAT IS LEFT IN THE EXPERT PATH -- attributed, and it is smaller than `pre=` suggests (CORRECTION to the
+paragraph this replaced: `SEC moestage pre=` INCLUDES the on-demand fill, because `msT` was moved below the
+fill in STEP 87, so `pre` was never the prelude alone). Three new stamps (p1..p4, chain-neutral: 9c48a63c
+still) split it at step 1, mean ms/layer over 42 MoE layers:
+
+    SEC moestage pre=148.1  =  vffill 115.8  +  p1 15.9  +  p2 2.2  +  p3 0.2  +  p4 3.1  +  post-router ~10.9
+    p1  hc_ffn_fn residency (deq_cached/bf16_map_dev) + post_ln dtoh + the two gx_reads of base/scale
+    p2  flat rms (R x HC*H) + the 24-row GEMM (mm_bf16 or gemm+htod+dtoh)
+    p3  hc_glue + the post-LN rms -- 0.2 ms, not worth touching
+    p4  the router up to its logits; the ~11 ms after it is cuMemFree(d_gw) + the per-layer gx_read of
+        e_score_correction_bias + the sigmoid/top-8 selection
+
+So the expert path per layer is now: fill 116 (real reads, 70% miss) + host work ~32 + expert loop 35
+(res 1, proj 19). Host work in the expert path has fallen from ~125 ms/layer to ~32 ms/layer across STEPS
+88-89, i.e. ~1.3 s of a 34 s step. WHAT REMAINS IS NOT HOST WORK IN THIS PATH:
+  1. attention -- DSA `p2dsa mix` 386 ms x 11 layers = 4.2 s/step, KDA mix+proj ~160 ms x 34 = 5.4 s/step;
+  2. the fill itself -- 70% of each token's groups are still new, so ~4.9 s/step of real weight reads; that is
+     the hit-rate problem (prefill warm-up / eviction / the pair), not a host or kernel problem;
+  3. the projections at ~19 ms/layer (0.8 s/step) -- already the smallest term, and the reason an mma rewrite
+     has little headroom until 1 and 2 move.
