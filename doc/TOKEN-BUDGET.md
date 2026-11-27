@@ -2717,3 +2717,32 @@ NEXT: size the slab to the FULL expert working set on one node (all 336 groups i
 sharding ~81.5 GB) and re-measure `experts` with `rshit == rsmiss + rshit` (100% coverage). If `experts` does
 not fall with full coverage, residency is not the lever and the restructure must start from the mma kernel
 instead -- and that is a decisive, cheap test to run before writing any more machinery.
+
+## STEP 86: why 32 GB gave only 23% -- the slab is spread over ALL 45x288 groups, and the one-node-feasible fix is ON-DEMAND residency
+
+Arithmetic that the A/B exposed:
+
+    one run's working set        336 groups x ~12.6 MB          = ~4.2 GB
+    32 GB budget, 45x288 groups  32 GB / 12,960 candidates       = ~2.5 MB per group  -> PARTIAL slabs
+    observed coverage            78 of 336 groups                = 23%
+
+So `vram_slab_layer` distributes the budget uniformly across every (layer, expert) in the model rather than
+holding the ones a token actually routes to. Uniform FULL coverage needs 163.1 GB -- more than one node has,
+which is why the goal is written as the pair. The "full coverage on one node" test of STEP 85 therefore cannot
+be run as written.
+
+THE ONE-NODE-FEASIBLE VERSION, and it is the right shape anyway: fill the slab ON DEMAND for the experts a token
+routes to, keeping device-resident the groups that have been used recently. The working set is 4.2 GB, so an
+8-16 GB slab holds ALL of one run's experts; with stable routing across consecutive tokens it holds the next
+token's too. That is a device-resident LRU over routed experts, NOT the host `ech` cache (which was measured
+HARMFUL in STEP 70 because it copies Strings and competes with the page cache) and NOT a new main-scope Vec
+(three attempts failed -- the table must be the proven `bfch`-style one filled in its own block and read through
+a function).
+
+WHY THIS IS STILL OPTION 1 AND NOT A DETOUR: a projection that becomes "here is the pointer" is the precondition
+for tiles-into-mma and for graph replay. On-demand residency delivers that at 4-16 GB instead of 163 GB, on one
+node, and the counters to prove it (`rshit/rsmiss`, `experts`) are already in the tree.
+
+MEASUREMENT DISCIPLINE for the next test, learned from this A/B: the slab competes with page cache on a unified
+box, so `experts` must be compared at equal cache state -- run the arms interleaved AND report `rshit`, `experts`
+and `readMs` together. `t1` alone moved 16.9 -> 43.1 s here purely because 32 GB of slab evicted cache.
