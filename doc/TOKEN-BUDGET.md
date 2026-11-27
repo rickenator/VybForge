@@ -2657,3 +2657,30 @@ what makes such a rewrite measurable: `experts`, `readMs`, `syncs/syncMs`, `gemm
 
 This is the honest position: the goal is not reachable by continuing to tune the existing loop, and the measured
 decomposition is the evidence. The next unit of work should be a design decision, not another edit.
+
+## STEP 84: OPTION 1 STARTED -- the resident expert path exists, is never used (0 hits / 336), and the table that drives it is empty
+
+Instrumented the resident branch: `rshit=0 rsmiss=336` at t=1. EVERY expert-projection group re-fetches its
+operand; the resident path has never executed in a measured run.
+
+THE MECHANISM (source, exact):
+  glm_engine ~5449-5480: `vqg/vlg/vsg/vvg/...` are read out of a stride-18 side table `vram`:
+      4 + (ekey/9 + e) * 18      -> per (layer, expert), 18 Ints = (ptr,len) for
+      0,1 gate trellis | 2,3 gate su | 4,5 gate sv | 6,7 up trellis | ... | 16,17 down sv
+  A non-zero `vqg` switches the projection to the RESIDENT path: a VRAM->VRAM copy (`cuMemcpyDtoD_v2`) into
+  dQd, no disk read, no HtoD, and `dsu_gv/dsv_gv` point straight at the resident su/sv.
+  `vram` is a parameter of moe_tail_step, built by the caller in glm_serve -- and it arrives EMPTY, so every
+  lookup is 0 and the String path runs. The code comment says as much: "0 = not resident, and the String path
+  stays as the fallback -- so a partial slab is still correct, just slower."
+
+WHY THIS IS THE RIGHT FIRST EDIT OF THE RESTRUCTURE: everything else in TF's shape depends on it.
+  - tiles-into-mma needs the tile to already be in VRAM at a known address -- that address is `vqg`;
+  - graph replay needs the step to have no host fetching and no per-call assembly -- residency removes both;
+  - and the measured 8.7 s of per-projection host work is precisely the cost of the String path that residency
+    bypasses.
+
+NEXT EDIT (concrete, in glm_serve): populate `vram` for the experts this rank holds -- stride 18 per
+(layer, expert), device pointers from the existing `bfch`/`bf16_map_dev` residency table (do NOT build a new
+main-scope Vec cache; three attempts failed and it is in PORT-START-HERE). Start with a budget that fits one node
+and verify `rshit > 0` with `rshit/rsmiss` moving, `experts` falling, and the chain unchanged. That single change
+is the measurable beginning of the restructure, and the counters for it are now in place.
