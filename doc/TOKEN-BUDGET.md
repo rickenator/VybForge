@@ -3199,3 +3199,20 @@ remaining per-group overhead is a micro-win of at most ~0.7 s/step.
 
 Also recorded: this leg ran 4.8 / 5.6 / 6.4 / 7.2 / 6.8 s per step (fill 1.4-2.3 s), the best state seen so far,
 which is the same binary as STEP 95 -- the box, not the code, sets the level inside a 2x band.
+
+### STEP 96b: attention split at the new floor (free analysis of the STEP 96 leg) -- KDA `proj` is the largest single sub-term
+
+Same leg as STEP 96 (FL1, 6 steps, digests off, 16 GB slab), attention broken by its existing instruments:
+
+    step  STEP  attn | DSA mix  DSA mla | KDA pre  ATTN2 proj
+       1  4820  1453 |     170        5 |     140          582
+       3  6362  1941 |     426        2 |     398          833
+       5  6845  2171 |     513        4 |     489          943
+
+At step 5 attention is 2,171 ms of a 6,845 ms step (32%), and the three named parts are the KDA latent
+projections (943 ms, 28 ms/layer over 34 layers), the DSA hc-mix window (513 ms, 47 ms/layer over 11) and the
+KDA prelude (489 ms, 14 ms/layer). The DSA MLA itself is 4 ms.
+
+So the next one-node targets are, in order: KDA `ATTN2 proj` 943 ms, DSA `mix` 513 ms, KDA `preS` 489 ms -- all
+three are host/launch-bound windows around mm_bf16 or hc_glue, none needs the pair. The expert fill (1.7 s) is
+still the single largest term in the step and the only one whose fix is memory.
