@@ -3290,3 +3290,35 @@ was for.
 
 Ranking on the pair now: 1) cross-node sync ~1.5 s (rank0) / 0.66 s (rank1), 2) FFN compute ~2.5 s, 3) attention
 1.7 s, 4) post-token 0.38 s. Nothing here needs memory; the coverage problem stays closed.
+
+## STEP 99: the pair's collective is FREE (0.02 ms/layer) -- the 1.0-1.5 s on rank0 is a WAIT, and the cause is that the two expert halves do not cost the same
+
+`SEC_TPRED` already stamps every layer's (htod, all-reduce, dtoh). Summed per step on the cov6 pair run:
+
+    step   rank0 ar   rank1 ar        (ms/step, 42 collectives each)
+      0       66       4544            (first-token fill)
+      1      460         20
+      3     1510          6
+      5     1035         30
+
+So the collective ITSELF is ~0.02 ms/layer on rank1 -- exactly the historical "free" measurement -- while rank0
+sits in it for 25-36 ms/layer. That is a wait, not a transfer.
+
+WHY: the expert halves are not equal in cost. Per step 5, both ranks own 144 experts, use almost the same number
+(rank0 170 groups, rank1 166), yet:
+
+    rank0  experts 626 ms   proj 335 ms    = 3.7 ms per used group
+    rank1  experts 958 ms   proj 488 ms    = 5.8 ms per used group
+
+rank1's half is 1.6x more expensive per used expert, and both steps still end at the same wall time (4,586 vs
+4,578 ms) because rank0 idles at the barrier while rank1 works. The parity split (`e % world`) equalises the COUNT
+of owned experts, not their routing mass -- the routed tokens skew toward high expert indices, which is the same
+skew the strided split was introduced to reduce (round 231), so it reduced it without removing it.
+
+TWO STRUCTURAL LEVERS THIS EXPOSES, both bigger than any kernel work left:
+  1. Balance by MEASURED cost, not parity: own experts by a per-expert routing histogram (a one-time census over
+     the prompt set), so both ranks finish a layer at the same moment. ~0.3-1.0 s/step.
+  2. BOTH RANKS COMPUTE THE FULL ATTENTION (1.7 s/step duplicated). Splitting attention across the pair is the
+     remaining factor-of-two in the step, and it is the hard version of this problem: attention needs the whole
+     activation, so it costs more collectives -- but at 32 KB per layer those are free (above), which is exactly
+     what makes it worth attempting now.
