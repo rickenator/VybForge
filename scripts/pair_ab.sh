@@ -23,10 +23,12 @@ if ! flock -n 9; then echo "ABORT: another pair_ab.sh holds $LOCK"; exit 3; fi
 say() { echo "$@" | tee -a "$OUT"; }
 last_step() { grep "SEC STEP" "$1" 2>/dev/null | tail -1 | sed 's/ syncs.*//'; }
 for LEG in "$@"; do
-  case "$LEG" in O*) OF="$OWNER" ;; P*) OF="" ;; *) echo "skip $LEG"; continue ;; esac
-  say "=== LEG $LEG owner=${OF:-none} start=$(date +%H:%M:%S)"
+  # S* = attention split ON (STEP 102), P* = attention split off (both ranks compute it), O* = owner table.
+  ASPLIT=0
+  case "$LEG" in O*) OF="$OWNER" ;; P*) OF="" ;; S*) OF=""; ASPLIT=1 ;; *) echo "skip $LEG"; continue ;; esac
+  say "=== LEG $LEG owner=${OF:-none} attn_split=$ASPLIT start=$(date +%H:%M:%S)"
   VRAM_GB=78 P6_BF16_ATTN=1 P6_BFCACHE_GB=16 DIGEST=0 SERVE_DUMP=0 \
-    GX_DIR=/srv/models/glm53-checkpoint OWNER_FILE="$OF" \
+    GX_DIR=/srv/models/glm53-checkpoint OWNER_FILE="$OF" ATTN_SPLIT="$ASPLIT" \
     bash scripts/tp_pair.sh pair 45 "$NSTEPS" "ab_$LEG" >>"$OUT" 2>&1
   for R in rank0 rank1; do
     L="artifacts/tp2/ab_$LEG/$R.log"

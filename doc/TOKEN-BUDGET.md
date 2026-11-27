@@ -3391,3 +3391,28 @@ WHAT THIS LEAVES AS THE LEVERS, unchanged and in order: (1) attention is duplica
 of a ~5.5 s step) -- splitting it is the remaining factor of two and the collectives are free (STEP 99);
 (2) the FFN's unaccounted ~1.3 s; (3) rebalancing, only if a future split introduces a mechanism that keeps the
 ranks in lock-step.
+
+## STEP 102: attention split across the pair -- IMPLEMENTED and numerically EXACT (logits rel dev 0.0), timing pending
+
+Both ranks computed the full attention on every layer (1,716-2,288 ms/step of a 5.5 s step, duplicated work).
+With `VYBFORGE_ATTN_SPLIT=1` layer n's attention runs only on rank `n % world`, and the post-attention hidden
+state is handed to the other rank before the FFN:
+
+  * `glm_engine.tp_share_rows(v, comm, db, mine, nwant)` -- an all-reduce SUM where the owner contributes its
+    values and the other rank contributes zeros. x + 0 in f64 is exact, so the receiver gets BIT-IDENTICAL data.
+    It takes `nwant` explicitly because the non-owner's Vec is EMPTY (its attention block was skipped).
+  * a dedicated device buffer `adbuf` of R*HC*H*8 bytes (2.6 MB at R=20, HC=4): the post-attention state is
+    R*HC*H floats, FOUR times the expert-reduce buffer, so tdbuf would have been overrun (the first attempt
+    returned rc=4 from a `n > R*H` guard and transferred nothing while still reporting CHAIN_OK -- the harness
+    only counts chain lines, so an unexchanged state reads as success).
+  * both attention branches are wrapped in `if (attnMineS == 1) { ... }` with the guard closing at `secFF`, so
+    the FFN still runs on both ranks; `post_ln3` had to be hoisted out of the KDA block (it is declared in the
+    attention block and read by the dense MLP tail -- the compiler said `Undefined identifier: post_ln3`).
+
+GATE: `tp_gate.py` split-vs-single, both ranks, 20 rows: **every deviation 0.000e+00, TP_PAIR_GATE PASS**. The
+`attn` chain digests differ on exactly the 22 rows (11 layers x 2 steps) whose attention this rank did not
+compute, and 4 `mlp` rows -- both are rank-local diagnostics now, not the model output. The single `x`
+aggregate (R*H values) is identical.
+
+COST: 42 exchanges/step of R*HC*H floats. At R=20 that is 220 MB/step (~0.2 s); at production decode R=1 it is
+25 KB per layer (~nothing). The measurement below decides.

@@ -6831,7 +6831,32 @@ arH<Int> = 0
 share(all)
 arI<Int> = 0
 
-
-
-
-
+# STEP 102: exchange a row block between the two ranks with a SUM, so ONE rank can compute a layer's attention
+# and the other receive the result. `mine == 1` contributes the values, `mine == 0` contributes zeros; a sum of
+# x + 0 in f64 is exact, so the receiving rank gets bit-identical data and the chain is unchanged.
+# `db` is the existing TP buffer (sv_R*sv_H*8 bytes, created once by the caller) and must cover n*8 bytes.
+share(all)
+tp_share_rows(v<their<Vec<Float>>>, comm<Int>, db<Int>, mine<Int>, nwant<Int>)<Int> -> {
+    n<Int> = v.len()
+    if (comm == 0 || db == 0 || nwant <= 0) { return 1 }
+    # The rank that did NOT compute the layer has an EMPTY Vec (its attention block was skipped), so the length
+    # cannot come from the caller's Vec -- it comes from nwant, which both ranks compute identically. A short
+    # Vec is padded with zeros, which is exactly the contribution a non-owner makes anyway.
+    if (n > nwant) { return 5 }
+    while (v.len() < nwant) { v.push(0.0) }
+    n = nwant
+    acc<Vec<Float>> = Vec()
+    i<Int> = 0
+    while (i < n) {
+        if (mine == 1) { acc.push(v.get(i)) } else { acc.push(0.0) }
+        i = i + 1
+    }
+    if (bulk_htod(db, view(acc)) != 0) { return 2 }
+    freedom { ncclAllReduce(db, db, n, 8, 0, comm, 0) }
+    sync()
+    acc = bulk_dtoh(db, n)
+    if (acc.len() != n) { return 3 }
+    i = 0
+    while (i < n) { v.set(i, acc.get(i)) ; i = i + 1 }
+    return 0
+}

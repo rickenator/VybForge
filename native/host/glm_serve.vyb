@@ -38,7 +38,7 @@ import time::{time_mono_millis}
 import json_parse
 import deq_cache::{cache_save, cache_load, deq_cache_dir}
 import glm_engine
-import glm_engine::{mb16_setup, mm_bf16, res_upload, ev_report, ev_enable}
+import glm_engine::{mb16_setup, mm_bf16, res_upload, ev_report, ev_enable, tp_share_rows}
 import cuda_binding::{cuMemFree_v2, cuMemAlloc_v2, cuMemcpyHtoD_v2, cuMemcpyDtoH_v2, cuCtxSynchronize, cuModuleLoadData, cuModuleGetFunction}
 
 
@@ -957,6 +957,13 @@ main()<Int> -> {
     lgS<String> = env_get("VYBFORGE_LGCACHE") else "1"
     lgcOn<Int> = 0
     if (lgS == "1") { lgcOn = 1 }
+    # STEP 102: split the ATTENTION work across the pair by layer. Both ranks compute the full attention today,
+    # so half of a 2.3 s/step window is duplicated work: with the knob on, layer n's attention runs only on
+    # rank (n % world) and the post-attention hidden state is exchanged (tp_share_rows, exact sum-with-zeros)
+    # before the FFN. Default 0: the unchanged path, and every earlier number stays reproducible.
+    asS<String> = env_get("VYBFORGE_ATTN_SPLIT") else "0"
+    attnSplit<Int> = 0
+    if (asS == "1" && tpWorld > 1) { attnSplit = 1 }
     smc<Vec<Int>> = Vec()
     smi<Int> = 0
     while (smi < 45 * 48) { smc.push(0); smi = smi + 1 }
@@ -966,6 +973,11 @@ main()<Int> -> {
         lgOK.push(0)
         lgi = lgi + 1
     }
+    # STEP 102: the attention-exchange buffer is created inside the TP setup block, but the layer loop needs it,
+    # so its pointer travels in a Vec like the comm handle does (tpc slot 0) -- a block-scoped Int is invisible
+    # in the loop (compile error "Undefined identifier: adbuf").
+    atp<Vec<Int>> = Vec()
+    atp.push(0)
     tpc.push(0)
     tpc.push(tpWorld)
     tpc.push(0)
@@ -1027,6 +1039,13 @@ main()<Int> -> {
         tdbuf<Int> = dev_alloc(sv_R * sv_H * 8)
         if (tdbuf == 0) { println("TP_FAIL dev_alloc"); return 99 }
         tpc.set(2, tdbuf)
+        # STEP 102: a SEPARATE buffer for the attention exchange. It must hold one layer's whole post-attention
+        # state, which is R*HC*H floats (HC=4: the hidden-carry blocks ride in the same Vec), i.e. 4x the expert
+        # reduce buffer. Reusing tdbuf would overrun it.
+        adbuf<Int> = dev_alloc(sv_R * sv_HC * sv_H * 8)
+        if (adbuf == 0) { println("TP_FAIL adbuf"); return 99 }
+        atp.set(0, adbuf)
+        println("TP_ADBUF bytes=" + (sv_R * sv_HC * sv_H * 8).to_string() + " floats=" + (sv_R * sv_HC * sv_H).to_string())
         println("TP_COMM ready rank=" + tpRank.to_string() + " comm=" + commh.to_string() + " dbuf=" + tdbuf.to_string() + " bytes=" + (sv_R * sv_H * 8).to_string())
     }
     # ---- VRAM residency of the owned expert trellises (round 234) ----
@@ -1665,7 +1684,20 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             secS0<Int> = secT2
                             sres<Int> = 0
                             secD2<Int> = secT2
+                            # STEP 102: does THIS rank compute layer n's attention? Alternating by layer keeps the
+                            # two ranks' attention work exactly balanced (even/odd halves of 45 layers).
+                            attnMineS<Int> = 1
+                            if (attnSplit == 1) {
+                                if (n % tpWorld != tpRank) { attnMineS = 0 }
+                            }
+                            # STEP 102: post_ln3 is declared in the KDA attention block but READ by the dense MLP
+                            # tail after it, so it must live outside the attention guard (compile error 2937
+                            # "Undefined identifier: post_ln3" is what proved it).
+                            post_ln3<Vec<Float>> = Vec()
                             if (is_dsa == 1) {
+                                # STEP 102: only the owning rank computes this layer's attention; the rest of
+                                # the branch (the FFN) runs on BOTH ranks, so the guard closes at secFF.
+                                if (attnMineS == 1) {
                                 # ------------------------------------------------ DSA layer step
                                 # (glm_decode_l3.vyb's step body; caches ride in ckvAll/ikAll/gscAll)
                                 dslot = (n - 3) / 4
@@ -2257,6 +2289,13 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 streams1 = hc_apply(streams, attn, postA, combA)
                                 println("SEC p2attn n=" + n.to_string() + " dsa=" + (now_ms() - secM).to_string())
                                 secFF = now_ms()
+                                }
+                                # STEP 102: hand the post-attention state to the rank that did not compute it.
+                                if (attnSplit == 1) {
+                                    aRc<Int> = tp_share_rows(borrow(streams1), tpc.get(0), atp.get(0), attnMineS, sv_R * sv_HC * sv_H)
+                                    println("SEC attnshare n=" + n.to_string() + " mine=" + attnMineS.to_string() + " rc=" + aRc.to_string())
+                                }
+                                if (attnMineS == 0) { secFF = now_ms() }
 
                                 # ---- ffn site: the SAME verified tail the KDA path uses, with the DSA
                                 # layer's own slot map. The two layer types number their tensors
@@ -2301,6 +2340,8 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     return 26
                                 }
                             } else {
+                                # STEP 102: same guard as the DSA branch -- attention on the owning rank only.
+                                if (attnMineS == 1) {
                                 # ------------------------------------------------ KDA layer step
                                 secK1 = now_ms()
                                 kslot = n - ((n + 1) / 4)
@@ -2570,7 +2611,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 in_ln<Vec<Float>> = Vec()
                                 i = 0
                                 while (i < sv_H) { in_ln.push(sv_hcLn.get(kslot * sv_H + i)); i = i + 1 }
-                                post_ln3<Vec<Float>> = Vec()
+                                post_ln3 = vecf()
                                 i = 0
                                 while (i < sv_H) { post_ln3.push(sv_hcLn3.get(kslot * sv_H + i)); i = i + 1 }
                                 convq<Vec<Float>> = Vec()
@@ -2841,6 +2882,13 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                         " mixGemm=" + (secM2 - secM1).to_string() +
                                         " mixGlue=" + (secM3 - secM2).to_string() +
                                         " mixNorm=" + (secP1 - secM3).to_string())
+                                }
+                                # STEP 102: same exchange as the DSA branch -- the peer's post-attention state.
+                                if (attnSplit == 1) {
+                                    aRc<Int> = tp_share_rows(borrow(streams1), tpc.get(0), atp.get(0), attnMineS, sv_R * sv_HC * sv_H)
+                                    println("SEC attnshare n=" + n.to_string() + " mine=" + attnMineS.to_string() + " rc=" + aRc.to_string())
+                                }
+                                if (attnMineS == 0) { secFF = now_ms() }
 
                                 println("SEC attnC n=" + n.to_string() + " " + (now_ms() - secT).to_string())
                                 secT = now_ms()
