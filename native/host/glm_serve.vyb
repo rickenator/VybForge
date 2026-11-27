@@ -140,6 +140,10 @@ BD_BUD<Int> = 0
 BD_RD<Int> = 0
 BD_UP<Int> = 0
 BD_PUT<Int> = 0
+# STEP 95: per-layer want-list resolve cache hits/misses (proves the branch is taken; a store-by-push
+# Vec<GxLoc> that silently returns an empty struct would show hit growth with a CHAIN_FAIL, not a speedup).
+LGC_HIT<Int> = 0
+LGC_MISS<Int> = 0
 # STEP 93: the KDA beta projection (key n*48+46) was deq'd on EVERY layer of EVERY token -- it is a weight.
 # smc already holds per-(layer,slot) device pointers for the norms, so it holds this one too; the counters
 # prove the cache is real (the documented failure mode of these store-by-push tables is `get` returning 0).
@@ -151,7 +155,8 @@ bd_stats()<String> -> {
     return "hit=" + BD_HIT.to_string() + " put=" + BD_PUT.to_string() +
            " read0=" + BD_RD.to_string() + " budget=" + BD_BUD.to_string() +
            " upload0=" + BD_UP.to_string() + " keybad=" + BD_KEY.to_string() +
-           " dbchit=" + DBC_HIT.to_string() + " dbcmiss=" + DBC_MISS.to_string()
+           " dbchit=" + DBC_HIT.to_string() + " dbcmiss=" + DBC_MISS.to_string() +
+           " lgchit=" + LGC_HIT.to_string() + " lgcmiss=" + LGC_MISS.to_string()
 }
 
 main()<Int> -> {
@@ -943,9 +948,24 @@ main()<Int> -> {
     # PORT (TF residency): small per-layer tensors with no bf16 twin (ln, ln2, onorm) stay on the
     # device after first touch instead of being re-dequantised every token. push() at main scope is
     # verified working (len=2160, set/get correct), so a flat sized cache is safe. Key n*48+slot.
+    # STEP 95: per-layer want-list resolve cache. The layer table (27 names) is a pure function of the
+    # layer index and its type, but it was rebuilt and re-resolved on every layer of every token: 27 String
+    # concatenations plus 27 windowed scans of the 7 MB index, ~43 ms/layer at step 5 -- the whole per-layer
+    # gap outside the attn/ffn windows. VYBFORGE_LGCACHE=0 restores the per-token resolve.
+    lgc<Vec<GxLoc>> = Vec()
+    lgOK<Vec<Int>> = Vec()
+    lgS<String> = env_get("VYBFORGE_LGCACHE") else "1"
+    lgcOn<Int> = 0
+    if (lgS == "1") { lgcOn = 1 }
     smc<Vec<Int>> = Vec()
     smi<Int> = 0
     while (smi < 45 * 48) { smc.push(0); smi = smi + 1 }
+    lgi<Int> = 0
+    while (lgi < 64) {
+        lgc.push(GxLoc { found = Vec(), shard = Vec(), tix = Vec(), off = Vec(), nbytes = Vec(), dts = Vec(), paths = Vec() })
+        lgOK.push(0)
+        lgi = lgi + 1
+    }
     tpc.push(0)
     tpc.push(tpWorld)
     tpc.push(0)
@@ -1464,6 +1484,8 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             # GxLoc paths did not survive the surrounding String churn)
                             wantL<Vec<String>> = Vec()
                             streams1<Vec<Float>> = Vec()
+                            lgskip<Int> = 0
+                            if (lgcOn == 1 && lgOK.get(n) == 1) { lgskip = 1 }
                             # NOTE: streams2 is intentionally NOT re-declared here. Declaring
                             # it shadows the main-level variable, so the layer assignments
                             # below would write the shadow while the MTP block (a sibling
@@ -1472,6 +1494,11 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             # the phase-1 trunk state instead of their own layer-44 output).
                             attn<Vec<Float>> = Vec()
                             mlp<Vec<Float>> = Vec()
+                            if (lgskip == 1) {
+                                # STEP 95: cached -- no want-list, no index scan.
+                                lg = lgc.get(n)
+                                LGC_HIT = LGC_HIT + 1
+                            } else {
                             if (is_dsa == 1) {
                                 wantL.push(lpre + "hc_attn_fn")
                                 wantL.push(lpre + "hc_attn_base")
@@ -1555,6 +1582,9 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 return 12
                             }
                             lg = gL2
+                            if (lgcOn == 1) { lgc.set(n, lg) ; lgOK.set(n, 1) }
+                            LGC_MISS = LGC_MISS + 1
+                            }
 
                             i = qn_set(n)
                             secT2<Int> = now_ms()

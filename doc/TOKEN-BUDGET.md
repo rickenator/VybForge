@@ -3144,3 +3144,34 @@ token index as the weight page cache degrades), 2) attention 3.9 s, 3) the exper
 The fill's per-group cost at step 5 is ~30 ms for 12.6 MB (~420 MB/s) against 8 ms (~1.5 GB/s) when the same
 groups were page-cache warm at step 0 -- that is the churn, and it is now the dominant term. Nothing in the host
 path can fix it: only fewer new groups per token (coverage) or a cheaper read can.
+
+## STEP 95: the per-layer want-list resolve cached (lgchit/lgcmiss) -- the 43 ms/layer gap outside attn/ffn is that resolve, and caching it halves it and stops it growing
+
+STEP 94b left ~1.9 s of the 14.4 s step outside the per-layer attn/ffn windows, growing with the token index
+(20 -> 43 ms/layer from step 0 to step 5). The gap is exactly the block before `secT2`: 27 String concatenations
+for the layer's want list plus `gx_resolve_tab` over them (27 windowed scans of the 7 MB index). It is a pure
+function of (layer index, layer type), recomputed for every layer of every token.
+
+THE EDIT: `lgc`/`lgOK` (64 GxLoc slots + flags), filled on the first token and reused; the want list and the
+resolve are skipped when the layer is already cached. `VYBFORGE_LGCACHE=0` restores the per-token resolve.
+
+GATES: 2 steps, digests ON, cache ON: 286 lines md5 9c48a63c. (The first gate attempt died on a syntax error in
+measure_reads.sh -- I edited the harness scripts while the job was mid-flight and the leg re-staged them;
+`lgcache` then had to be re-checked after the scripts were complete.)
+
+MEASURED, same-binary A/B, 6 steps, digests off (LGT cache on / LGT0 cache off):
+    seconds/step          on  16.9  5.5  6.2  5.8  7.0 10.6
+                          off  16.2  5.2  6.7  8.3  9.0  9.0
+    the resolve window, = (loop - sum(attn+ffn)) / 45 layers, ms/layer:
+                          on  21.0  8.4  9.6  9.6 10.6 12.9
+                          off  20.5 12.4 18.3 25.1 26.2 28.6
+    counters: lgchit 45/step, lgcmiss frozen at 45 (on)  |  lgcmiss 45/step, lgchit 0 (off)
+
+So the cache removes 16 ms/layer at step 5 (-55% of that window) and, more important, removes its GROWTH: the
+uncached resolve gets slower every token as the index text leaves the cache (12.4 -> 28.6 ms/layer) while the
+cached one stays at 9-13 ms. Step-level effect is inside the box spread at 6 steps (the two legs cross), so the
+counter is the evidence and the per-layer window is the measurement.
+
+WHAT REMAINS IN THAT WINDOW: 9-13 ms/layer of layer-loop work that is not the resolve and not attn/ffn -- the
+`streams` carry, the ioF probes and the layerbody bookkeeping. That is the next stamp pair if this window is ever
+worth another look; it is ~0.5 s/step.
