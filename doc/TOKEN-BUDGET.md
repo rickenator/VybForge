@@ -3545,3 +3545,32 @@ prints both halves and the ids differ from a parity run. Nothing was wrong with 
 RULE ADDED: `tpc`-style positional vectors get a `println` of their length AND of every field at TP_COMM time, and
 any leg whose rshit+rsmiss != the number of routed groups, or whose rsmiss != 0 under full coverage, is rejected
 before its timing is read.
+
+## STEP 108: corrected A/B after the tpc fix -- rsmiss=0 on every leg, but the drift (9.2 -> 4.8 s on the controls) still makes both splits unresolvable
+
+`pair_ab.sh P1 S1 H1 B1 B2 H2 S2 P2` on the FIXED binary; last step, both ranks within 5 ms of each other;
+`rsmiss=0` on all eight legs (rshit 154-170) so the stride is correct everywhere:
+
+    leg  start     rank0  rank1   mean
+    P1   14:00    9,205  9,200   9,202   control
+    S1   14:05    9,477  9,479   9,478   attn split
+    H1   14:10    6,443  6,450   6,446   shared split
+    B1   14:15    6,268  6,268   6,268   both
+    B2   14:20    6,600  6,604   6,602   both
+    H2   14:25    6,063  6,061   6,062   shared split
+    S2   14:30    7,951  7,954   7,952   attn split
+    P2   14:35    4,838  4,842   4,840   control
+
+The two CONTROLS bracket the run at 9,202 and 4,840 -- a 1.9x drift in 35 minutes, the same law as STEP 106.
+Against a linear drift the control at H1's time would be ~7.5 s and at H2's ~5.5 s, so H1 (-14%) and H2 (+10%)
+contradict each other: the treated legs are INSIDE the drift, not outside it. S1 (9,478 vs 9,202 = +3%) and
+S2 (+64% vs the 4,840 end control) likewise point in both directions.
+
+VERDICT: neither split can be sized from this run. What it does establish:
+  * the fixed binary is healthy on every leg (rsmiss=0, ranks within 5 ms);
+  * the fastest step measured all session, 4,838 ms, is the same configuration as STEP 97's 4.4-4.6 s -- the
+    full-coverage pair really does run at ~4.8 s when the box is in its good state;
+  * both split knobs are gated exact (STEP 102's gate is still valid: it ran with rsmiss=0) and both remain
+    DEFAULT-OFF. The 2x expert regression that made STEP 105/106 meaningless is gone.
+NEXT MEASUREMENT must be drift-proof: run the arms at R=1 (decode-shaped, 25 KB exchanges instead of 2.6 MB) and
+interleave A/B/A/B within a single warm window, or accept only same-window pairs whose controls agree within 15%.
