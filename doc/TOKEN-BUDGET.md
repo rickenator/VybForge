@@ -3620,6 +3620,11 @@ One of those two sets of measurements must be wrong, and the contradiction is it
   * the `x` comparison likewise came from different runs.
 The RTDG digests, by contrast, are printed by the two paths in the SAME hour with the same binary.
 
+CONTROL-FOR-THE-CONTROL (added after the batch): BOTH modes are internally consistent -- control rank0 vs rank1
+identical on 42/42, split rank0 vs rank1 identical on 42/42, and the ekey sequences match (7776, 10368, 12960...),
+so this is not a misalignment artefact. The two modes really do feed the router different states, by ~3 orders of
+magnitude, in the same hour with the same binary.
+
 WHAT THIS MEANS: `VYBFORGE_ATTN_SPLIT` is UNVERIFIED, not "gated exact". It stays default-off, and no claim about
 its speed is usable until a same-session gate is run: one process per mode, digests ON, logits AND the `x`
 aggregate compared inside the same window (MODE=single reference run just before, not a saved file from an hour
