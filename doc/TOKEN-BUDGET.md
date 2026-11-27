@@ -3599,3 +3599,31 @@ unchanged.** Two candidate mechanisms, neither tested:
 Either would be confined to the non-owner rank and to a diagnostic/cache path -- but a routing difference that
 does not change the output is not a property anyone should rely on. The split stays DEFAULT-OFF until this is
 explained, independent of how much speed it might buy.
+
+## STEP 111: the router-input instrument says the two modes are NOT numerically equivalent -- 1000x apart -- and that contradicts the exact gates. ATTN_SPLIT is UNVERIFIED until a same-session gate settles it.
+
+`VYBFORGE_RTDG=1` digests `streams1` at moe_tail_step entry (the router's input), per layer, on both ranks.
+
+    within a split run:  42/42 layers BIT-IDENTICAL between rank0 and rank1   (the exchange is symmetric)
+    split vs control:     0/42 layers, and the magnitudes are three orders apart
+        ekey 7776  split: sum= 1932302261900399  abs= 104008718106564704
+                   ctl:   sum=     -857092905344  abs=    219231958635257
+
+So: the exchange gives both ranks the same state (good), but that state is NOT the state the unsplit path
+produces. This directly contradicts the earlier evidence that the split is exact:
+  * STEP 102's gate: logits vs the single reference, 0.0e+00 on all 20 rows, both ranks;
+  * STEP 109: the `x` chain aggregate identical (sum=-41566101504) between split and control runs.
+
+One of those two sets of measurements must be wrong, and the contradiction is itself the finding:
+  * the 0.0e+00 gate compared SAVED FILES from different runs (cov5's single reference against split2), so it
+    cannot rule out the two files having been produced by the same effective path;
+  * the `x` comparison likewise came from different runs.
+The RTDG digests, by contrast, are printed by the two paths in the SAME hour with the same binary.
+
+WHAT THIS MEANS: `VYBFORGE_ATTN_SPLIT` is UNVERIFIED, not "gated exact". It stays default-off, and no claim about
+its speed is usable until a same-session gate is run: one process per mode, digests ON, logits AND the `x`
+aggregate compared inside the same window (MODE=single reference run just before, not a saved file from an hour
+earlier). That is the first item for the next session.
+
+INSTRUMENTS THAT DID WORK AND SHOULD BE KEPT: `asplit=0|1|alt` per-request arm control (STEP 110) so an A/B runs
+in ONE process, and `RTDG` for the router input. Both are exact-digest tools that do not depend on the box's drift.
