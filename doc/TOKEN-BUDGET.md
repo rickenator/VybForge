@@ -3443,3 +3443,29 @@ compute halved, but two things still cost as much as before:
   * the per-layer work OUTSIDE the guard -- slot resolve, the hc_apply, the prints -- still runs on both ranks.
 NEXT ATTRIBUTION on this knob: stamp the exchange (`SEC attnshare` currently has no ms) and stamp the
 pre-guard per-layer setup, which is the same "unaccounted per-layer gap" STEP 94b/95 chased from the other side.
+
+## STEP 104: item (2) is NOT independently actionable -- and an open diagnostic anomaly under the split
+
+WHY (2) IS CLOSED AS A TARGET (step 5 of the same P1/S2 legs):
+
+    P1 rank0: attn 2,037  ffn 6,933   inside ffn: router 675, experts 762, SHARED 5,289
+    P1 rank1: attn 4,322  ffn 4,376   inside ffn: router 1,609, experts 1,922, shared 322
+    S2 rank0: attn 2,701  ffn 3,084   inside ffn: router 670, experts 820, shared 1,378
+    S2 rank1: attn 2,538  ffn 3,212   inside ffn: router 1,096, experts 1,488, shared 275
+
+The FFN's "residual" is the `shared` window, and it is 5,289 ms on one rank against 322 ms on the other in the SAME
+step, for the SAME computation. That is not work, it is the rank that arrives first billing its idle time inside the
+block it is standing in. So there is no independent FFN kernel to hunt: the residual is the desync, and the desync
+is the target. STEP 102's split already halved it on the attention side (2,037/4,322 -> 2,701/2,538); the same
+treatment on the FFN side (split the shared expert by layer) is the logical continuation, and it is the only
+remaining item on the list that acts on a measured 5 s.
+
+OPEN ANOMALY, recorded so it is not mistaken for a regression:
+  under `VYBFORGE_ATTN_SPLIT=1` the `SEC moexpert` ids are completely different from the parity run on 42/42 layers
+  (P1==P2 and S1==S2, so each mode is perfectly reproducible; the two modes share 0 layers). If those prints were
+  the real routing, the model would be computing a different function -- yet the SAME runs have (a) identical
+  logits to the single reference at 0.000e+00 on all 20 rows, and (b) an identical `x` aggregate (R*H values,
+  sum=-41566101504) in the chain. Both cannot hold with different routing, so the PRINT is the artefact: on the
+  skipping rank the ids are logged from a buffer the exchange has since overwritten. Until that is fixed, per-expert
+  counters under the split (`rshit` reads 182/154 split vs 170/166 parity for the same 336 groups) are unreliable;
+  step TIMES and the gate are not affected.
