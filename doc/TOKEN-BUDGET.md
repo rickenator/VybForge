@@ -3216,3 +3216,37 @@ KDA prelude (489 ms, 14 ms/layer). The DSA MLA itself is 4 ms.
 So the next one-node targets are, in order: KDA `ATTN2 proj` 943 ms, DSA `mix` 513 ms, KDA `preS` 489 ms -- all
 three are host/launch-bound windows around mm_bf16 or hc_glue, none needs the pair. The expert fill (1.7 s) is
 still the single largest term in the step and the only one whose fix is memory.
+
+## STEP 97: THE PAIR WITH FULL COVERAGE RUNS -- 71 GB of owned experts resident per rank, rshit=100%, no fill at all, steady step 4.4-4.6 s on BOTH ranks and flat with token count
+
+The architecture the goal is written around, executed on the current binary for the first time since the dumps
+gate and STEPS 88-96:
+
+    lefty  VRAM_GB=78 -> VRAM_READY gb=71 buf_gb=78 ms=111723   (every owned expert trellis resident)
+    righty VRAM_GB=78 -> VRAM_READY gb=71 buf_gb=78 ms=66161
+    P6_BF16_ATTN=1 P6_BFCACHE_GB=16, DIGEST off, SERVE_DUMP=0, NSTEPS=6, GX_DIR=/srv/models/glm53-checkpoint
+
+    SEC STEP t=  0      1      2      3      4      5
+      rank0   26.7   3.26   3.99   4.43   4.42   4.59   s
+      rank1   26.8   3.27   3.99   4.43   4.42   4.58   s
+    rshit = 167..179 of ~170 used groups per rank per step, rsmiss = 0, vffill = 0  (NOTHING to fill)
+    the two ranks agree to ~10 ms every step, i.e. the strided expert split is balanced
+
+THE FILL IS GONE AND SO IS ITS GROWTH: the single-node on-demand arm (STEP 96) ran 4.8-14.4 s per step and CLIMBED
+with the token index because 30% of each token's groups were new; the pair is flat at 4.4-4.6 s because every
+group it needs is already resident. That is the difference between 16 GB and full coverage, measured on the same
+binary.
+
+CHAIN: pair rank0 and rank1 chains are IDENTICAL to each other (286 lines, md5 9b68b010 on both) at 2 steps with
+digests on. They are NOT md5-equal to the single-node chain (9c48a63c): a split sums the expert contributions from
+two devices, so the floating-point order differs -- the pair gate is "both ranks agree" plus "logits within 1e-6
+of the single reference", which is what scripts/tp_gate.py implements.
+
+TWO STAGING FAILURES FIXED TO GET HERE (both cost a run, both were mine):
+  * tp_pair.sh staged only native/host + native/glm53, so lefty's native/tensor was months old and the rank died
+    at import with "Imported symbol 'hpin_report' is not exported" -- it now stages every module the engine
+    imports (tensor, json, torchload, kernels, scripts) to BOTH nodes.
+  * lefty's Vyb checkout carried a cuda_binding.vyb without cuMemHostUnregister (1590 B vs righty's 3542 B) and
+    died the same way; the binding is copied from righty (backup kept on lefty as cuda_binding.vyb.bak-*).
+  * tp_pair.sh now takes the same per-node flock as the single-node driver: two overlapping pair runs each
+    ended "a rank log lacks CHAIN_OK" because the other job's cleanup killed their ranks.

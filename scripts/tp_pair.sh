@@ -22,11 +22,22 @@
 # Usage:  scripts/tp_pair.sh single|pair|gate [NLAY] [NSTEPS] [STAMP]
 set -u
 
+# ONE JOB PER NODE, enforced: cleanup_ranks kills every glm_serve by PID on BOTH nodes, so a second pair
+# job started while a first is in flight destroys it. Measured 2026-11-27: two overlapping pair runs each
+# ended "a rank log lacks CHAIN_OK" because the other job's cleanup killed their ranks mid-flight.
+LOCK=/tmp/vybforge_tppair.lock
+exec 8>"$LOCK"
+if ! flock -n 8; then
+  echo "ABORT: another tp_pair.sh job holds $LOCK (one pair job at a time -- cleanup_ranks kills both nodes' ranks)"
+  exit 3
+fi
+
 MODE="${1:-pair}"
 NLAY="${2:-45}"
 NSTEPS="${3:-2}"
 STAMP="${4:-$(date +%Y%m%d-%H%M%S)}"
-IDS="785,1234,4321,111,222,333,444,555,666,777,888,999,1010,1111,1212,1313,1414,1515,1616,1717,1818,1919"
+# Step t decodes ids[20+t] and prefill is always ids[0..19], so NSTEPS needs 20+N ids (KV caches: 40 rows).
+IDS="${IDS:-785,1234,4321,111,222,333,444,555,666,777,888,999,1010,1111,1212,1313,1414,1515,1616,1717,1818,1919,2020,2121,2323,2424,2525,2626,2727,2828,2929,3030,3131,3232,3333,3434,3535,3636,3737,3838,3939}"
 HTTP0=18660
 HTTP1=18661
 TPPORT=18460
@@ -65,8 +76,8 @@ stage() {
   scp -q "$ROOT/scripts/tp_rank.sh" "$TS_R":/srv/models/vybforge/scripts/tp_rank.sh || echo "   STAGE tp_rank righty FAILED"
   ssh -o ConnectTimeout=8 "$TS_L"  'chmod +x /srv/models/vybforge/scripts/tp_rank.sh'
   ssh -o ConnectTimeout=8 "$TS_R" 'chmod +x /srv/models/vybforge/scripts/tp_rank.sh'
-  say "staging glm_serve.vyb + glm53 modules to BOTH ranks (the engine must be the same binary on each)"
-  for d in native/host native/glm53; do
+  say "staging EVERY module the engine imports to BOTH ranks (a stale native/tensor is the trap: lefty once had a tensor.vyb without hpin_report and the rank died at import with 'Imported symbol not exported')"
+  for d in native/host native/glm53 native/tensor native/json native/torchload native/kernels scripts; do
     rsync -a "$ROOT/$d/" "$TS_L:/srv/models/vybforge/$d/" || echo "   STAGE lefty $d FAILED"
     rsync -a "$ROOT/$d/" "$TS_R:/srv/models/vybforge/$d/" || echo "   STAGE righty $d FAILED"
   done
@@ -115,6 +126,9 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   # per-layer digests. BOTH are gate artifacts, not product -- but the chain gate needs them, so a timing run
   # with them off is not gateable and must be reported as a serving-mode number only.
   local DO="VYBFORGE_SERVE_DUMP=${SERVE_DUMP:-1} VYBFORGE_DIGEST=${DIGEST:-1} VYBFORGE_IDX_REFRESH=${IDX_REFRESH:-1}"
+  # Post-STEP-87 knobs. Full coverage on the pair is the EAGER slab (VRAM_OD=0); the rest default on in
+  # tp_rank.sh and are forwarded so a pair A/B can turn any of them off.
+  local OD="VYBFORGE_VRAM_OD=${VRAM_OD:-0} VYBFORGE_VRAM_COPY=${VRAM_COPY:-0} VYBFORGE_RFSKIP=${RFSKIP:-1} VYBFORGE_UKMCACHE=${UKMCACHE:-1} P6_HCACHE_GB=${HCACHE_GB:-1} VYBFORGE_LGCACHE=${LGCACHE:-1}"
   # WHERE THE WEIGHTS COME FROM. Default is the engine's own default, an NFS4 export at 45 MB/s
   # (192.168.1.253:/usr/export -> /mnt/apex) that the 164 GB checkpoint lives on. That is the single
   # biggest performance variable in this project: measured 20 s steps when the slab's pages are cached
@@ -123,7 +137,7 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   # rsynced over the 192.168.192.x rail at ~280 MB/s); set GX_DIR to it to take the network out.
   local GD=""
   if [ -n "${GX_DIR:-}" ]; then GD="VYBFORGE_GX_DIR=$GX_DIR"; fi
-  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/tp2_chain$R.txt $PUSH $EC $CT $VR $NS $BF $BC $DO $GD setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null & echo launched" >/dev/null 2>&1
+  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/tp2_chain$R.txt $PUSH $EC $CT $VR $NS $BF $BC $DO $OD $GD setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null & echo launched" >/dev/null 2>&1
   echo "   rank $R ($H) launched, log $LOG"
 }
 
