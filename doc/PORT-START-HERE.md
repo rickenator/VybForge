@@ -1,6 +1,48 @@
 # PORT START HERE — GLM-5.3 TF decode port
 
-## HANDOFF (state at STEP 88) — READ THIS FIRST
+## HANDOFF (state at STEP 90) — READ THIS FIRST
+
+ATTENTION IS NOW THE TARGET, AND ITS DSA HALF IS ALREADY -57% (STEP 90). Three steps have landed since the
+residency question closed, each chain-identical and each measured at 6 decode steps (the 2-step harness cannot
+see any of them):
+
+    STEP 88  projection operand = the slab address (VYBFORGE_VRAM_COPY=1 restores the old DtoD)  [free; a
+             structural precondition for tiles-into-mma, not a speedup]
+    STEP 89  resident-first: a fully resident group skips gx_resolve_tab   (VYBFORGE_RFSKIP=0)  -10.3% steady
+    STEP 90  absorbed kv_b (ukm/uvm) device-resident per DSA layer        (VYBFORGE_UKMCACHE=0) -10.6% steady
+
+Under one 6-step protocol (digests off, 16 GB slab, interleaved): baseline 221.1 s median -> on-demand 182.2 s
+(-17.6%) -> +STEP 89 ~173 s -> +STEP 90 172.7 / 163.0 s. Steady per-step: baseline ~45.9 s -> 30.6 s.
+
+WHERE THE TIME IS NOW (step 11 of the 12-step OD run, and the STEP 90 stamps):
+  * attention  ~9.6 s/step.  DSA mix was 386 ms/layer x 11 = 4.2 s, now 165 ms x 11 = 1.8 s (mx1 68 is the
+    whole remainder: per-layer host Vec rebuilds + 4 res_get_host calls). KDA mix 75 + proj 87 ms x 34 layers
+    is untouched. `p2attn`/`ATTN2` add ~100 ms on each KDA layer.
+  * the on-demand fill  ~4.9 s/step -- 70% of each token's groups are still new; that is the hit-rate problem
+    (prefill warm-up / eviction / the pair), not host or kernel work.
+  * expert path  fill 116 ms/layer + host ~32 + loop 35 (projections 19, resolve 1). This path is DONE: STEPS
+    88-89 removed 3.8 s/step of resolve and the last copy; what is left is the fill's miss rate.
+  * projections ~19 ms/layer (0.8 s/step): the smallest term, which is why an mma rewrite of the expert matvec
+    has little headroom until attention and the hit rate move.
+
+NEXT, in this order:
+  1. mx1 (68 ms/layer, 0.75 s/step): the per-layer host Vec rebuilds and the four res_get_host calls in the DSA
+     mix -- cache them per layer exactly as ukm/uvm now are.
+  2. KDA attention (mix 75 + proj 87 ms x 34 layers ~ 5.4 s/step), with the existing mixRms/mixGemm/mixGlue/
+     mixNorm split already instrumented -- read those before editing.
+  3. the fill hit rate (prefill warm-up, eviction) or the pair for full coverage.
+  4. Only after 1-3: EXL3 tiles into mma B fragments (the operand is already an address) and graphs.
+
+CHAIN GATES IN FORCE: 2 steps md5 9c48a63c (286 lines), 6 steps md5 ba0687bb (670 lines). Any change that
+moves either is a numerics change, not a speed change.
+
+MEASUREMENT KNOBS: `nsteps` is NOT capped at 2 (step t decodes ids[20+t], KV caches sv_CAPT=40); anything
+warm-up-dependent MUST be measured at 6+ steps, steady tail (steps 3-5) quoted, not the whole-run mean. A second
+`share(all)` in a Vyb module suppresses the exports of everything after it (use `share(name)` after the body).
+A prelude timer that starts at function entry includes whatever was inserted above its window -- STEP 89's
+`pre=` was read as 128 ms of prelude when 116 of it was the fill.
+
+## HANDOFF (state at STEP 87, then 27bba44) — superseded, kept for the measurement tables
 
 ON-DEMAND RESIDENCY IS LANDED, GATED AND NOW FINISHED AS A LEVER (TOKEN-BUDGET STEP 87 + 88).
 `vram_slab_experts` fills the slab for the experts a token routed to, once per layer, right after top-8
