@@ -2623,3 +2623,37 @@ then "the kernels", then "inside fused_proj", and each time it moved because a N
 inference. The four instruments that made the difference are `readMs` (timer inside gx_read), `syncMs`,
 `gemmn/gemmTflop`, and the event pair (`xhat/mvn/yhat/prep`). Everything they displaced was reasoning from
 proxies.
+
+## STEP 83: THE ARITHMETIC OF THE GOAL -- the incremental route cannot reach 22.2 ms/token; only the TF-shaped route can
+
+Measured state (`ev6x`, P6_EVT=1, events healthy):
+
+    SEC_MOE2   router 24.1   experts 276.1   shared 5.0   (ms/layer, mean of 45; layer spread 415-459 at the top)
+    evn=3024   xhat 14.0  mvn 721.8  yhat 12.1  prep 430   (ms/step, inside fused_proj)
+    step t1 24.6-32.5 s depending on page-cache state
+
+THE DIVISION THAT MATTERS:
+
+    22.2 ms/token is the target; the reference (TF) does a 57 ms step serving ~2.5 tokens/window.
+    Our step is ~20-30 s. That is ~350-500x.
+    Per expert projection we spend ~8 ms of HOST work (8.7 s / 1,080 projections).
+    At a 22 ms step the whole 45-layer step has 22 ms, i.e. ~20 us per projection.
+    => the host path alone is ~400x too slow, before any kernel, any barrier, any transfer.
+
+Hoisting per-layer invariants out of the inner loop is worth perhaps 2x. Even a perfect execution of the port's
+item list (bf16 consumers, grouped expert kernels, graphs, drafting) does not close 400x of per-projection host
+work, because that work EXISTS BY DESIGN: each call re-derives keys, re-reads want lists, re-gathers su/sv/LUT/
+base/scale and rebuilds the operands.
+
+WHAT TF'S NUMBER ACTUALLY REQUIRES (and therefore what this port must become):
+  1. weights resident so a projection is a pointer, not a fetch + assemble;
+  2. EXL3 tiles decoded straight into mma so there is no dequantised matrix and no per-projection matrix work;
+  3. one replay per step (graph) so per-call host overhead disappears;
+  4. multi-token windows (~2.5) so the remaining per-step cost is amortised.
+
+That is a rewrite of the decode loop's structure, not an optimisation of it. The instruments now in the tree are
+what makes such a rewrite measurable: `experts`, `readMs`, `syncs/syncMs`, `gemmn/gemmTflop`, and the event pair
+(`xhat/mvn/yhat/prep`) -- all verified chain-neutral.
+
+This is the honest position: the goal is not reachable by continuing to tune the existing loop, and the measured
+decomposition is the evidence. The next unit of work should be a design decision, not another edit.
