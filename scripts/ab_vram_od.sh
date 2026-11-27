@@ -16,13 +16,14 @@ H=righty.tail62b3b3.ts.net
 SUM_PY=scripts/ab_od_extract.py
 
 for spec in "$@"; do
-  IFS=: read -r NAME VGB OD DIG NS CP RF <<< "$spec"
+  IFS=: read -r NAME VGB OD DIG NS CP RF UK <<< "$spec"
   NS="${NS:-2}"
   CP="${CP:-0}"
   RF="${RF:-1}"
+  UK="${UK:-1}"
   LEGLOG=/tmp/leg_${NAME}.txt
-  echo "=== LEG $NAME vram_gb=$VGB od=$OD digest=$DIG nsteps=$NS copy=$CP rfskip=$RF start=$(date +%H:%M:%S)" | tee -a "$OUT"
-  VYBFORGE_VRAM_OD="$OD" VYBFORGE_VRAM_COPY="$CP" VYBFORGE_RFSKIP="$RF" VYBFORGE_DIGEST="$DIG" bash scripts/measure_reads.sh 45 "$NS" "$VGB" > "$LEGLOG" 2>&1
+  echo "=== LEG $NAME vram_gb=$VGB od=$OD digest=$DIG nsteps=$NS copy=$CP rfskip=$RF ukmcache=$UK start=$(date +%H:%M:%S)" | tee -a "$OUT"
+  VYBFORGE_VRAM_OD="$OD" VYBFORGE_VRAM_COPY="$CP" VYBFORGE_RFSKIP="$RF" VYBFORGE_UKMCACHE="$UK" VYBFORGE_DIGEST="$DIG" bash scripts/measure_reads.sh 45 "$NS" "$VGB" > "$LEGLOG" 2>&1
   RC=$?
   echo "    rc=$RC  end=$(date +%H:%M:%S)" | tee -a "$OUT"
   LOGF=$(grep -o 'log=[^ ]*' "$LEGLOG" | head -1 | cut -d= -f2 | tr -d ')')

@@ -257,9 +257,18 @@ main()<Int> -> {
     dsaCacheOn<Int> = 0
     dsaCOn<String> = env_get("P6_DSA_CACHE") else "0"
     if (dsaCOn == "1") { dsaCacheOn = 1 }
+    # STEP 90: keep each DSA layer's absorbed kv_b (ukm/uvm) DEVICE-resident. They are a function of the
+    # layer's kv_b weights only, yet they were rebuilt every token: a 25 MB DtoH, a 3.1M-element host
+    # transform and a 25 MB HtoD per layer per token = 209 ms/layer measured, 2.3 s/step over 11 layers.
+    # Default ON (277 MB of device memory for -2.3 s/step); VYBFORGE_UKMCACHE=0 restores the rebuild.
+    ukmS<String> = env_get("VYBFORGE_UKMCACHE") else "1"
+    ukmOn<Int> = 0
+    if (ukmS == "1") { ukmOn = 1 }
     dsaQB<Vec<Int>> = Vec()
     dsaKVB<Vec<Int>> = Vec()
     dsaO<Vec<Int>> = Vec()
+    dsaUK<Vec<Int>> = Vec()          # STEP 90: per-(DSA layer) device-resident ukm, built once
+    dsaUV<Vec<Int>> = Vec()          #            (the absorbed kv_b form the mix GEMM consumes)
     dsaOK<Vec<Int>> = Vec()
     tnb<String> = ""
     tnb2<String> = ""
@@ -1319,6 +1328,8 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         dsaKVB.push(0)
                         dsaO.push(0)
                         dsaOK.push(0)
+                        dsaUK.push(0)
+                        dsaUV.push(0)
                         dci = dci + 1
                     }
                     println("DCACHE sized=" + dcacheOK.len().to_string())
@@ -1525,6 +1536,12 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             i = qn_set(n)
                             secT2<Int> = now_ms()
                             secM<Int> = now_ms()
+                            # STEP 90 attribution: the DSA `mix` window (386 ms/layer, 11 layers, 4.2 s/step) is
+                            # split three ways here -- mx1 = the per-layer cache copies + res_get_host + the
+                            # hc_ffn_fn deq, mx2 = the kv_b DtoH, mx3 = the ukm/uvm rebuild + upload. All
+                            # chain-neutral stamps.
+                            secB1<Int> = now_ms()
+                            secB2<Int> = now_ms()
                             # layer-level time budget: attn = layer start -> end of the attention site,
                             # ffn = the rest. Those two must sum to SEC STEP minus the per-layer tail
                             # (digests/io), which is what makes the step's cost attributable at all --
@@ -1763,6 +1780,19 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 i = 0
                                 while (i < sv_NE) { bias.push(f32_at(raw_bias, i)); i = i + 1 }
 
+                                ucache<Int> = 0
+                                if (ukmOn == 1 && dsaUK.get(n) != 0) { ucache = 1 }
+                                if (ucache == 1) {
+                                    # STEP 90: already resident -- no DtoH, no host transform, no HtoD.
+                                    d_ukm = dsaUK.get(n)
+                                    d_uvm = dsaUV.get(n)
+                                    # d_kvb was still produced above (the guard at the top of the site needs it);
+                                    # release it under exactly the condition that produced it.
+                                    if (dsaCacheOn == 0 || dsaOK.get(n) == 0) { free_dev(d_kvb) }
+                                    secB1 = now_ms()
+                                    secB2 = secB1
+                                } else {
+                                secB1 = now_ms()
                                 # absorbed per-head keys/values from kv_b
                                 kvb<Vec<Float>> = bulk_dtoh(d_kvb, sv_HEADS * (sv_NOPE + sv_VDIM) * sv_KV_LORA)
                                 free_dev(d_kvb)
@@ -1790,13 +1820,18 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     }
                                     hh = hh + 1
                                 }
+                                secB2 = now_ms()
                                 d_ukm = alloc_dev(sv_KV_LORA * sv_HEADS * sv_NOPE * 8)
                                 d_uvm = alloc_dev(sv_KV_LORA * sv_HEADS * sv_VDIM * 8)
                                 if (d_ukm == 0 || d_uvm == 0) { return 13 }
                                 bulk_htod(d_ukm, view(ukm))
                                 bulk_htod(d_uvm, view(uvm))
+                                if (ukmOn == 1) { dsaUK.set(n, d_ukm) ; dsaUV.set(n, d_uvm) }
+                                }
 
-                                println("SEC p2dsa ph=mix ms=" + (now_ms() - secM).to_string())
+                                println("SEC p2dsa ph=mix ms=" + (now_ms() - secM).to_string() +
+                                        " mx1=" + (secB1 - secM).to_string() + " mx2=" + (secB2 - secB1).to_string() +
+                                        " mx3=" + (now_ms() - secB2).to_string())
                                 secM = now_ms()
                                 # ---- hc_attn mix -> input_layernorm -> h_a
                                 flat<Vec<Float>> = rms_rows(borrow(streams), sv_R, sv_HC * sv_H, Vec())
@@ -2121,8 +2156,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 attn = vecf()
                                 if (vdo != 0) { attn = mm_bf16(ao, sv_R, sv_HEADS * sv_VDIM, vdo, sv_H, fcast32, fbpp, fgr) }
                                 if (attn.len() == 0) { attn = mm_host(ao, sv_R, sv_HEADS * sv_VDIM, d_o, sv_H, fgemm) }
-                                free_dev(d_ukm)
-                                free_dev(d_uvm)
+                                if (ukmOn == 0) { free_dev(d_ukm) ; free_dev(d_uvm) }
                                 free_dev(d_qa)
                                 free_dev(d_qb)
                                 free_dev(d_kva)

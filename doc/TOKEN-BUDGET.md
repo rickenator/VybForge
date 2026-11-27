@@ -2926,3 +2926,44 @@ So the expert path per layer is now: fill 116 (real reads, 70% miss) + host work
      the hit-rate problem (prefill warm-up / eviction / the pair), not a host or kernel problem;
   3. the projections at ~19 ms/layer (0.8 s/step) -- already the smallest term, and the reason an mma rewrite
      has little headroom until 1 and 2 move.
+
+## STEP 90: the DSA mix window attributed (mx1/mx2/mx3) -- the absorbed kv_b was rebuilt every token; making it device-resident removes 209 ms/layer, -10.6% at steady state
+
+STEP 89's attribution left attention as the largest block, with `SEC p2dsa ph=mix` at 284-386 ms on each of the
+11 DSA layers. Three chain-neutral stamps inside the window (`mx1/mx2/mx3`, printed on the mix line) split it at
+step 1:
+
+    mix 3,122 ms/step over 11 layers = 284/layer
+      mx1  68 ms/layer   the per-layer sv_dc* cache copies + res_get_host(ape/base/scale/bias) + the hc_ffn_fn deq
+      mx2 209 ms/layer   bulk_dtoh of the deq'd kv_b: 32 x (64+128) x 512 f64 = 25.2 MB, then free_dev
+      mx3   7 ms/layer   the ukm/uvm rebuild (3.1M-element host loops) + 2 allocs + 24 MB of HtoD
+
+mx2 is 2.3 s/step and it is pure repetition: `ukm`/`uvm` are the ABSORBED form of this layer's kv_b weights
+(`km = kv_b[:, :NOPE]` per head, `vm = kv_b[:, NOPE:]`), a function of the layer's weights only, yet the path
+dequantised kv_b, pulled 25 MB to the host, re-derived the 3.1M elements and pushed 24 MB back -- eleven times
+per token.
+
+THE EDIT: per-(DSA layer) device-resident `dsaUK`/`dsaUV` pointers, built on first use and reused thereafter; the
+deq, the DtoH, the host transform and the HtoD all disappear on every later token. d_kvb is still produced for
+the site's weight guard and released under exactly the condition that produced it. Default ON (277 MB of device
+memory for the win); `VYBFORGE_UKMCACHE=0` restores the rebuild, plumbed through tp_rank.sh / measure_reads.sh /
+ab_vram_od.sh (8th spec field) and echoed in TP_RANK_ENV.
+
+GATES: 2 steps, digests ON, ukmcache=1 and ukmcache=0 both 286 lines md5 9c48a63c.
+
+MEASURED, 6 steps, digests off, one binary, 16 GB slab, rfskip=1:
+
+    ukmcache=1  mix 165 ms/layer constant, mx2=0, mx3=0
+    ukmcache=0  mix 305-390 ms/layer, mx2 ~200
+    steady tail (steps 3-5)  on  30.6/31.5/30.0 s = 92.1   and 30.6/31.5/30.0 s = 92.1   (two legs, 0.0% apart)
+                             off 34.5/35.3/33.6 s = 103.4  and 33.9/35.0/33.7 s = 102.5
+    -> -10.6% at steady state. Whole 6-step runs: 172.7 / 163.0 s (on) vs ~183 / ~180 s (off); the baseline
+    under the same protocol is 221.1 s (STEP 88), so the two host-work steps together are -24%.
+
+The gain is larger than the 2.4 s/step the window explains (3.7 s/step measured); the 25 MB DtoH + 24 MB HtoD
+per layer also perturb page-cache/memory state, so removing them pays beyond their own timers. Stated as
+measured, not explained.
+
+NEXT: mx1 (68 ms/layer, 0.75 s/step) still rebuilds per-layer host Vecs and calls res_get_host four times per
+layer per token -- the same shape of win, smaller. After that the DSA mix is ~165 ms/layer of which mx1 is the
+whole remainder, and attention's KDA side (mix 75 + proj 87 ms x 34 layers) is untouched.
