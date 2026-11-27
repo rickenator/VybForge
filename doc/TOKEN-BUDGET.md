@@ -2382,3 +2382,29 @@ WHAT THIS DOES AND DOES NOT CHANGE:
 TRAP TO ADD TO THE LIST: "Killed" in a tp_rank.sh line is the OOM killer, not a code fault. Check `free -g`
 and the NVRM lines before believing that a change crashed the engine -- I nearly recorded a real regression
 that was the environment.
+
+## STEP 74: gate re-verified after the revert; and COLD vs WARM page cache moves `experts` 2.3x -- comparisons are only valid warm
+
+    gate1 (reverted build, htpin=0, after drop_caches): CHAIN MATCH, t1 36,594 ms, hpin=0 ok=0 fail=0
+    hz batch (same build, knob swept 0/1/0/1): hpin=0 ok=0 fail=0 in EVERY leg -> bulk_htod_str was never
+    called, because the call site is reverted. So pin/async was NOT tested; the sweep is inert by design.
+
+Also measured in that batch, and it is the more important result:
+
+    warm page cache (earlier legs):  experts ~182 ms/layer
+    cold page cache (post drop_caches): experts ~406-424 ms/layer
+
+So `experts` is 2.3x worse cold, and every absolute number in this log depends on whether the ~4.2 GB of
+expert weights are resident in page cache. STEP 67's "reads are only 2.4 s" was a WARM measurement; cold, the
+reads dominate the layer and the step goes from ~19-20 s to ~35-40 s. ANY comparison must state and match the
+cache state, and the harness does not control it: alternating hot/cold legs is how "ecache helps" and "ecache
+hurts" both appeared in this log at different times.
+
+TO TEST PIN/ASYNC PROPERLY (the next concrete step, all pieces in place):
+  1. warm the cache with one throwaway leg, confirm `experts` is ~180;
+  2. re-wire the `fused_proj` call site back to `bulk_htod_str` (the helper and binding are committed and
+     inert; the revert is a two-line change);
+  3. sweep P6_HTPIN 0/1 interleaved, and read `hpin= ok= fail= hpinMs=` -- if ok>0 and `experts` falls,
+     the pin path works; if fail>0 and experts is unchanged, the driver refuses the register and the
+     approach is closed; if the engine is Killed, it is the OOM killer and the box needs a reset, not a code
+     change.
