@@ -1,6 +1,51 @@
 # PORT START HERE — GLM-5.3 TF decode port
 
-## HANDOFF (state at STEP 90) — READ THIS FIRST
+## HANDOFF (state at STEP 92) — READ THIS FIRST
+
+STEADY-STATE DECODE IS -35% FROM BASELINE AND STILL CHAIN-IDENTICAL. Five changes have landed since the
+residency question closed; each was measured at 6+ decode steps (the 2-step harness can see none of them) and
+each moves the SAME knob set, all defaulted and plumbed:
+
+    STEP 87  on-demand expert residency   VYBFORGE_VRAM_GB=16 VYBFORGE_VRAM_OD=1     45.5 -> 37 s
+    STEP 88  projection operand = slab address   (VYBFORGE_VRAM_COPY=1 restores DtoD)  [free; structural]
+    STEP 89  resident groups skip gx_resolve_tab (VYBFORGE_RFSKIP=0)                  -> 33.7 s
+    STEP 90  absorbed kv_b device-resident/layer (VYBFORGE_UKMCACHE=0)                -> 30.0 s
+    STEP 91  P6_HCACHE_GB=1 -- now the DEFAULT in the launchers                       -> 29.4 s
+
+  last-step floor per arm (one binary, 6+ steps, digests off): 45.0-45.9 / 36.2-38.0 / 33.7 / 30.0 / 29.4
+  chain gates: 2 steps 286 lines md5 9c48a63c; 6 steps 670 lines md5 ba0687bb.
+
+WHERE THE TIME IS NOW (steady step ~29.4 s):
+  * attention ~9.6 s/step, of which DSA `p2dsa mix` is now 165 ms/layer (mx1 127 host + the rest) and KDA
+    `preS` is 9.4 ms/layer; the KDA `stageS` (40 ms/layer of weight staging) and `p2attn`/`ATTN2` ~100 ms are
+    untouched.
+  * the on-demand fill ~4.9 s/step -- 70% of each token's groups are still new. Hit-rate problem (prefill
+    warm-up / eviction / the pair), not host or kernel work.
+  * expert path per layer: fill 116 + host 32 + loop 35 (projections 19). DONE as a host-work target.
+  * IMPORTANT PLANNING FACT (STEP 92): ~half of the host-window time removed in 89-91 never reached the wall
+    clock, because it overlapped queued GPU work. Counters in these preludes overstate wall-clock gains ~2x.
+
+NEXT, in this order:
+  1. KDA `stageS` (40 ms/layer x 34 = 1.4 s/step of per-token weight staging) -- needs stamps like preA/preB
+     before any edit, and remember the overlap factor when judging it.
+  2. The fill hit rate: prefill-time warming (decode step 0 for free) and eviction, or the pair for coverage.
+  3. The ~16 s/step outside the per-layer windows -- attribute with a step-level stamp pair before touching it.
+  4. Then EXL3 tiles into mma off the slab pointer, and graphs.
+
+CHAIN GATES IN FORCE: 2 steps md5 9c48a63c (286 lines), 6 steps md5 ba0687bb (670 lines). Any change that
+moves either is a numerics change, not a speed change.
+
+MEASUREMENT RULES THAT COST TIME TO LEARN (all in TOKEN-BUDGET):
+  * `nsteps` is not capped at 2 (step t decodes ids[20+t]; KV caches sv_CAPT=40) -- run 6-12 steps and quote the
+    LAST step or the steady tail, never the run mean; one leg's early steps can be 3x the floor.
+  * one job per node: ab_vram_od.sh now holds a flock, because measure_reads.sh kills every glm_serve per leg
+    and an overlapping job destroyed two legs (rc=7 mid-run).
+  * a knob lives in TWO env lists (measure_reads.sh AND tp_rank.sh); assert the ENGINE's own print, post-run
+    (all engine init prints inside the /v1/generate handler, so a pre-run check aborts good legs).
+  * a prelude timer that starts at function entry includes anything inserted above its window.
+  * a second `share(all)` in a Vyb module suppresses the exports of everything after it (use `share(name)`).
+
+## HANDOFF (state at STEP 90) — superseded, kept for the per-step tables
 
 ATTENTION IS NOW THE TARGET, AND ITS DSA HALF IS ALREADY -57% (STEP 90). Three steps have landed since the
 residency question closed, each chain-identical and each measured at 6 decode steps (the 2-step harness cannot
