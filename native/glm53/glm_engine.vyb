@@ -856,6 +856,11 @@ share(all) VF_MS<Int> = 0
 # A hit in the old code still resolved all nine names before looking at the slab table, so this is the
 # counter that says the skip is exercised; `rsmiss` alone cannot tell you that.
 share(all) RF_SKIP<Int> = 0
+# STEP 96: split the on-demand fill's cost -- the READ (gx_read of the nine tensors) vs the UPLOAD
+# (cuMemcpyHtoD into the slab). The fill is the largest term in the steady step; whether it is read-bound or
+# upload-bound decides whether the lever is coverage (fewer new groups) or a cheaper transfer.
+share(all) VF_RD<Int> = 0
+share(all) VF_UP<Int> = 0
 
 # SETTERS, not assignments: writing to a global imported from another module does NOT change that module's
 # state (it is a copy), which is why P6_EVT and P6_HTPIN both read as enabled in TP_RANK_ENV while the engine
@@ -958,6 +963,8 @@ share(all) ev_report()<String> -> {
     VF_REFUSE = 0
     VF_MS = 0
     RF_SKIP = 0
+    VF_RD = 0
+    VF_UP = 0
     return r
 }
 
@@ -5101,6 +5108,8 @@ vram_slab_experts(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, ids<the
     if (VF_FULL == 1) { return 0 }
     base<Int> = vram_slab_alloc(budget, tbl)
     if (base == 0) { return 0 }
+    rdS<Int> = VF_RD
+    upS<Int> = VF_UP
     used<Int> = tbl.get(1)
     lpre<String> = "model.language_model.layers." + l.to_string() + "."
     t0<Int> = time_mono_millis()
@@ -5143,7 +5152,9 @@ vram_slab_experts(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, ids<the
                     bad<Int> = 0
                     k = 0
                     while (k < 9) {
+                        rd0<Int> = time_mono_millis()
                         raw<String> = gx_read(ge, k)
+                        VF_RD = VF_RD + (time_mono_millis() - rd0)
                         raws.push(raw)
                         if (raw.len() == 0) { bad = 1 }
                         pad<Int> = ((used + need + 255) / 256) * 256
@@ -5160,7 +5171,9 @@ vram_slab_experts(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, ids<the
                                 raw2<String> = raws.get(k)
                                 pad2<Int> = ((used + 255) / 256) * 256
                                 used = pad2
+                                up0<Int> = time_mono_millis()
                                 cuMemcpyHtoD_v2(base + used, raw2, raw2.len())
+                                VF_UP = VF_UP + (time_mono_millis() - up0)
                                 tbl.set(vix + k * 2, base + used)
                                 tbl.set(vix + 1 + k * 2, raw2.len())
                                 used = used + raw2.len()
@@ -5184,7 +5197,8 @@ vram_slab_experts(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, ids<the
     VF_FILL = VF_FILL + nfill
     if (nfill > 0) {
         println("SEC vramfill l=" + l.to_string() + " ms=" + ms.to_string() + " n=" + nfill.to_string() +
-                " used_gb=" + (used / 1073741824).to_string())
+                " used_gb=" + (used / 1073741824).to_string() +
+                " rd=" + (VF_RD - rdS).to_string() + " up=" + (VF_UP - upS).to_string())
     }
     return nfill
 }

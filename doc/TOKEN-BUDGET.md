@@ -3175,3 +3175,27 @@ counter is the evidence and the per-layer window is the measurement.
 WHAT REMAINS IN THAT WINDOW: 9-13 ms/layer of layer-loop work that is not the resolve and not attn/ffn -- the
 `streams` carry, the ioF probes and the layerbody bookkeeping. That is the next stamp pair if this window is ever
 worth another look; it is ~0.5 s/step.
+
+## STEP 96: the on-demand fill split into read / upload / resolve -- 7.2 + 1.0 + 5.9 ms per group, all first-touch, so the lever is COVERAGE not the code
+
+STEP 94b named the fill the largest remaining term. Two stamps inside `vram_slab_experts` (around `gx_read` and
+around `cuMemcpyHtoD_v2`) plus the per-layer print's new `rd=`/`up=` split it. 6 steps, digests off, 16 GB slab:
+
+    step  STEPms  fill_ms  groups  read_ms  upload_ms  other(resolve)  ms/group
+      0   16185     1793     336      744        308            741      5.3
+      2    5595     1708     190      917        168            623      9.0
+      4    7180     2292     167     1135        169            988     13.7
+      5    6845     1732     123      883        120            729     14.1
+
+Per group at step 5: read 7.2 ms (12.6 MB at ~1.75 GB/s), upload 1.0 ms, and 5.9 ms of RESOLVE -- the nine-name
+want-list + `gx_resolve_tab` inside the fill, which is the same String work STEP 89 removed from the expert loop.
+It is 42% of the fill.
+
+All three are FIRST-TOUCH costs: a group is resolved, read and uploaded exactly once in the process lifetime, and
+never again (rshit=336/336 every step afterwards). So caching the resolution would save nothing at steady state,
+and the read is already at ~1.75 GB/s of a ceiling near 25 GB/s warm. THE FILL'S COST IS PROPORTIONAL TO NEW
+GROUPS PER TOKEN, which makes coverage -- prefill warming, eviction, the pair -- the only lever that matters; the
+remaining per-group overhead is a micro-win of at most ~0.7 s/step.
+
+Also recorded: this leg ran 4.8 / 5.6 / 6.4 / 7.2 / 6.8 s per step (fill 1.4-2.3 s), the best state seen so far,
+which is the same binary as STEP 95 -- the box, not the code, sets the level inside a 2x band.
