@@ -3123,3 +3123,24 @@ mostly dump -- re-derive them only if something downstream depends on the ratio,
 
 THE LESSON: an unconditional diagnostic in the hot path is a 20 s/step bug that no counter reports, because it is
 not a counter. Grep the serving path for its own instrumentation before optimising anything else.
+
+### STEP 94b: the ladder re-measured at the new floor -- FFN is 59% of the step and the on-demand fill is its largest term
+
+Same leg as STEP 94's 16 GB arm (6 steps, digests off, dumps gated), per-layer compartments summed per step:
+
+    step    STEP   attn    ffn |  ffn: fill   prelude(p1+p2+p4)   loop | attn: DSA mix  preS  stageS
+       1    5360   1491   3301 |        1537                 430   1006 |            189   180      93
+       3    7318   1998   4380 |        1835                 670   1219 |            451   493     235
+       5   14371   3931   8490 |        3716                1444   1658 |           1393  1442     748
+
+At step 5: attn 3.9 s + ffn 8.5 s = 12.4 s of a 14.4 s step; the other ~2.0 s is the post-token work (head,
+sampling, chain write) that has no window yet. Inside ffn the order is fill 3.7 s > expert loop 1.7 s > prelude
+1.4 s. Inside attn the DSA mix (1.4 s), the KDA preS (1.4 s) and stageS (0.75 s) are the terms.
+
+So the ranking after the dumps gate is: 1) the on-demand fill (3.7 s, 26% of the step, and it GROWS with the
+token index as the weight page cache degrades), 2) attention 3.9 s, 3) the expert loop 1.7 s (projections),
+4) the expert prelude 1.4 s, 5) the post-token 2.0 s (unattributed).
+
+The fill's per-group cost at step 5 is ~30 ms for 12.6 MB (~420 MB/s) against 8 ms (~1.5 GB/s) when the same
+groups were page-cache warm at step 0 -- that is the churn, and it is now the dominant term. Nothing in the host
+path can fix it: only fewer new groups per token (coverage) or a cheaper read can.
