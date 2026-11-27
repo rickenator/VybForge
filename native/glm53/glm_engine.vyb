@@ -854,13 +854,39 @@ share(all) ev_open()<Int> -> {
     freedom { r3<Int> = cuEventRecord(EV_A, from<loc<CVoid>>(0)) as Int }
     return 0
 }
+# IEEE-754 single bits -> f64. cuEventElapsedTime writes a 4-BYTE float; handing it a Vyb Float (f64) put the
+# value in the low half of a double, where it reads as a denormal ~0 (STEP 78). The binding now takes a 4-byte
+# Int word and this decodes it.
+share(all) f32bits_to_f64(b<Int>)<Float> -> {
+    u<Int> = b & 4294967295
+    s<Int> = (u >> 31) & 1
+    e<Int> = (u >> 23) & 255
+    m<Int> = u & 8388607
+    v<Float> = 0.0
+    if (e == 0) {
+        v = (m as Float) * 1.401298464324817e-45
+    } else {
+        v = 1.0 + (m as Float) / 8388608.0
+        p<Int> = e - 127
+        # declared ONCE, before the branches: a counter declared inside a branch is not visible to the next
+        # one (the shadowing rule that has bitten this file before)
+        var<Int> sc = 0
+        while (sc < p) { v = v * 2.0; sc = sc + 1 }
+        while (sc > p) { v = v / 2.0; sc = sc - 1 }
+    }
+    if (s == 1) { v = 0.0 - v }
+    return v
+}
+
 share(all) ev_close(kind<Int>)<Int> -> {
     var<Float> ms = 0.0
+    var<Int> mw = 0
     freedom {
         r4<Int> = cuEventRecord(EV_B, from<loc<CVoid>>(0)) as Int
         r5<Int> = cuEventSynchronize(EV_B) as Int
-        r6<Int> = cuEventElapsedTime(loc(ms), EV_A, EV_B) as Int
+        r6<Int> = cuEventElapsedTime(loc(mw), EV_A, EV_B) as Int
     }
+    ms = f32bits_to_f64(mw)
     if (kind == 1) { EV_XHAT = EV_XHAT + ms }
     if (kind == 2) { EV_MVN = EV_MVN + ms }
     if (kind == 3) { EV_YHAT = EV_YHAT + ms }

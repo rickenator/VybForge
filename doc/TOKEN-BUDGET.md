@@ -2514,3 +2514,22 @@ Two findings, the first one is a trap that has been silently costing measurement
    (denormal). FIX: pass a genuinely 4-byte destination -- a small Int word whose bits are then converted, or a
    Vyb F32 if one exists -- and check the kernel-side conversion before trusting any number. The bracket,
    the knob, the counters and the chain-safety are all verified; only the 4-byte read is wrong.
+
+## STEP 79: the 4-byte read is fixed but the numbers are still 0 -- the remaining suspect is the create/record/elapsed RETURN CODES
+
+    P6_EVT=1:  evn=3024  xhatMs=0  mvnMs=0  yhatMs=0  dtohMs=0   t1=33,752  experts=364  MATCH
+
+What is now verified: the bracket executes (3,024 event pairs per step), the chain is bit-identical, and the
+4-byte decode path is in place (`cuEventElapsedTime` now takes a 4-byte Int word; `f32bits_to_f64` decodes the
+IEEE-754 single). What is NOT verified is that the CUDA calls SUCCEED -- `mw` is exactly 0 for every call, which
+is what an unwritten word looks like, and a failed `cuEventCreate` (handle stays 0) reproduces it exactly.
+
+NEXT DIAGNOSTIC, exact: print the three return codes from `ev_open`/`ev_close`
+(`rcCreate`, `rcRecord`, `rcElapsed`) once per step. If create fails, the events are invalid and every elapsed
+will be 0 no matter how the result is decoded -- and the likely cause is `loc(EV_A)` on a module global inside
+`freedom` not being the address CUDA writes the handle to (the same family of problem as STEP 78's imported
+global). If create succeeds and elapsed fails, it is a stream/readiness question and the pair needs recording on
+the stream the kernels actually use.
+
+Do not decode further until those three codes are printed: two rounds of "fix the decode" have produced exactly
+0, which is the signature of "the call is not succeeding", not "the value is being read wrong".
