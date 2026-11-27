@@ -2822,3 +2822,53 @@ step faster -- it stops the step getting 2.5x slower once the cache is thrashed.
 TRAP FOUND, in Vyb: a SECOND `share(all)` in a module suppresses the exports of everything declared after it --
 `vram_slab_layer` became "Undefined identifier" at the call site with the module parsing cleanly. Declare the
 function normally and write `share(name)` after its body.
+
+## STEP 88: "the projection is a pointer" -- the operand IS the slab address now (chain-identical), and it is measurably FREE; the 12-step curve says residency plateaus at ~70% hits and the read term is gone
+
+STEP 87's hit path copied the resident trellis into dQd (12.6 MB per group per token) because "the matvec
+should own its operand". The kernels never write to the trellis (`mvnodB_det` reads it through `q`/`td` and
+writes only to its own deterministic partials), so the copy was pure traffic. `fused_proj` already had the
+mode: `qmode == 1` takes the trellis pointer as `dqres` directly. The three projections in moe_tail_step now
+pass the slab address (`dqg/dqu/dqd2 = vqg/vqu/vqd`) and do not copy. `VYBFORGE_VRAM_COPY=1` restores the copy
+path, so both arms are one binary.
+
+GATE: 6 steps, digests ON, pointer arm = 670 lines md5 ba0687bb -- identical to the recorded 6-step baseline.
+
+MEASURED: no change, and the reason was already in the counters -- `cpy=` in `SEC moekern` was 0 ms/layer in
+every on-demand leg of STEP 87, i.e. a 4.2 MB `cuMemcpyDtoD` inside one unified memory pool is free on this
+box. Six-step totals, digests off, interleaved, one binary:
+
+    copy    arm  171.8 s | 213.7 s        pointer arm  192.1 s | 175.6 s
+    steps 3-5 are indistinguishable in all four legs (36.5-40.1 s, experts 273-318, read 0-2 ms).
+
+KEPT ANYWAY, and that is the point of doing it: the hit path no longer depends on the 20 MB dQd buffer, the
+copy is gone at every hit, and the operand is an address in the slab -- which is the precondition for STEP 83's
+item 2 (EXL3 tiles decoded straight into mma). It is a structural precondition, not a speedup, and it is
+recorded as such.
+
+### The 12-step curve (new): what the mechanism is worth once the run is long enough to be a serving run
+
+Same binary, 45 layers, digests off, one leg per arm (baseline first, then 24 GB on-demand):
+
+    step      0     1     2     3     4     5     6     7     8     9    10    11     total
+    vram=0  21.0  33.6  44.3  44.2  44.3  44.5  44.8  45.2  45.5  45.8  45.9  45.9   525.0 s
+    24 GB   20.0  15.1  26.8  37.7  38.7  36.9  37.1  39.7  36.5  36.9  35.9  36.2   398.7 s   -24.1%
+
+    fill groups/step  336  235  190  143  167  123  108  195  106  114   86   95
+    slab used_gb        3    6    8   10   12   14   15   17   18   20   21   22
+    rshit/rsmiss     336/0 every step;  moekern read = 0 in the 24 GB arm vs 10.6-11.8 s/step at vram=0
+    FFN (holds the expert loop), steps 1-11: 479 ms/layer baseline -> 301 ms/layer (-37%)
+    attention, same window:                  180 ms/layer        -> 169 ms/layer   (unchanged, as expected)
+
+THE PLATEAU IS THE FINDING. The union of routes does NOT saturate: ~95-195 new groups per step keep appearing
+at step 11 (30% of each token's set is genuinely new), and the slab was still growing at 22 of 24 GB. So the
+hit rate tops out near 70% at this size and the fill (~3.5 s/step) is a PERMANENT term, not a warm-up cost. The
+geometric argument ("each token re-routes 70%, so the union converges to ~1,120 groups / 14 GB") is wrong for
+this sequence: the growth is close to linear in tokens, so full coverage of the churn remains the pair (163 GB),
+exactly as STEP 86 derived from the model instead of from one token.
+
+WHAT THIS CLOSES: the read term of the decode step is solved at 24 GB (0 ms/step of expert reads, 70% of them
+served from the slab). What is left at 36 s/step is host and compute: attention (~7 s of the step), the expert
+FFN path (~13 s), and the ~16 s the per-layer windows do not account for. That is STEP 83's finding again --
+~8 ms of host work per expert projection against ~20 us needed -- and it is the mma/host-path restructure, not
+another residency or cache knob.

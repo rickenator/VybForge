@@ -5290,6 +5290,11 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     fdecS<String> = env_get("P6_FUSED_DEC") else "1"
     fdecOn<Int> = 0
     if (fdecS == "1") { fdecOn = 1 }
+    # VYBFORGE_VRAM_COPY=1 restores the pre-STEP-88 hit path (DtoD the resident trellis into dQd) so the
+    # pointer-direct operand can be A/B'd against it on ONE binary. Read once per moe_tail_step call.
+    vcpS<String> = env_get("VYBFORGE_VRAM_COPY") else "0"
+    vcpy<Int> = 0
+    if (vcpS == "1") { vcpy = 1 }
     fxbd<Int> = 0
     fybd<Int> = 0
     fmbDd<Int> = 0
@@ -5689,22 +5694,31 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             gv<Vec<Float>> = Vec()
             if (fdecOn == 1) {
                 qmg<Int> = 0
+                dqg<Int> = dQd
                 if (vqg != 0 && vlg > 0) { RS_HIT = RS_HIT + 1 } else { RS_MISS = RS_MISS + 1 }
                 if (vqg != 0 && vlg > 0) {
-                    # resident: move the packed trellis VRAM->VRAM into the caller's working buffer, so the
-                    # matvec owns its operand exactly as the streaming path guarantees (no disk, no HtoD).
-                    cp0<Int> = time_mono_millis()
-                    freedom { cuMemcpyDtoD_v2(dQd, vqg, vlg) }
-                    tkCpy = tkCpy + (time_mono_millis() - cp0)
-                    qmg = 1
+                    # STEP 88: THE PROJECTION IS A POINTER. The packed trellis is read IN PLACE from the
+                    # resident slab -- the operand is the slab address itself. The trellis is READ-ONLY in
+                    # the kernels (mvnodB_det/st read it through `q` and write only to their own partials),
+                    # so the DtoD copy this used to do was pure traffic: 12.6 MB per group per token, 100 MB
+                    # per layer. VYBFORGE_VRAM_COPY=1 restores the copy path for an A/B on one binary.
+                    if (vcpy == 1) {
+                        cp0<Int> = time_mono_millis()
+                        freedom { cuMemcpyDtoD_v2(dQd, vqg, vlg) }
+                        tkCpy = tkCpy + (time_mono_millis() - cp0)
+                        qmg = 1
+                    } else {
+                        qmg = 1
+                        dqg = vqg
+                    }
                 }
                 dsu_gv<Int> = dsud
                 dsv_gv<Int> = dsvd
                 qs_gv<Int> = 0
                 if (vsg != 0 && vvg != 0) { dsu_gv = vsg ; dsv_gv = vvg ; qs_gv = 1 }
                 gv = fused_proj(fxbd, fybd, fmbDd, fmbRd, fmbAd, fltd, fcast32, hdg32, mapdev, invbase,
-                                dxfd, dxhd, dyrd, dypd, dsub64d, dsu_gv, dsv_gv, dQd, dLUTd, pPd,
-                                g_ge_0, g_ge_1, g_ge_2, sub, nt, H, EINTER, EINTER, pb32, dQd, qmg, qs_gv)
+                                dxfd, dxhd, dyrd, dypd, dsub64d, dsu_gv, dsv_gv, dqg, dLUTd, pPd,
+                                g_ge_0, g_ge_1, g_ge_2, sub, nt, H, EINTER, EINTER, pb32, dqg, qmg, qs_gv)
                 # EXACT length, not just non-empty: a short download would leave the consumer reading
                 # past the end of this Vec, which shows up as ONE component carrying no contribution --
                 # a silently wrong result with no counter movement.
@@ -5715,10 +5729,15 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             uv<Vec<Float>> = Vec()
             if (fdecOn == 1) {
                 qmu<Int> = 0
+                dqu<Int> = dQd
                 if (vqu != 0 && vlu > 0) {
-                    cp0<Int> = time_mono_millis()
-                    freedom { cuMemcpyDtoD_v2(dQd, vqu, vlu) }
-                    tkCpy = tkCpy + (time_mono_millis() - cp0)
+                    if (vcpy == 1) {
+                        cp0<Int> = time_mono_millis()
+                        freedom { cuMemcpyDtoD_v2(dQd, vqu, vlu) }
+                        tkCpy = tkCpy + (time_mono_millis() - cp0)
+                    } else {
+                        dqu = vqu
+                    }
                     qmu = 1
                 }
                 dsu_uv<Int> = dsud
@@ -5726,8 +5745,8 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
                 qs_uv<Int> = 0
                 if (vsu2 != 0 && vvu2 != 0) { dsu_uv = vsu2 ; dsv_uv = vvu2 ; qs_uv = 1 }
                 uv = fused_proj(fxbd, fybd, fmbDd, fmbRd, fmbAd, fltd, fcast32, hdg32, mapdev, invbase,
-                                dxfd, dxhd, dyrd, dypd, dsub64d, dsu_uv, dsv_uv, dQd, dLUTd, pPd,
-                                g_ge_3, g_ge_4, g_ge_5, sub, nt, H, EINTER, EINTER, pb32, dQd, qmu, qs_uv)
+                                dxfd, dxhd, dyrd, dypd, dsub64d, dsu_uv, dsv_uv, dqu, dLUTd, pPd,
+                                g_ge_3, g_ge_4, g_ge_5, sub, nt, H, EINTER, EINTER, pb32, dqu, qmu, qs_uv)
                 if (uv.len() != nt * EINTER) { println("FDEC_FAIL up len=" + uv.len().to_string() + " want=" + (nt * EINTER).to_string()); fdec_free(dQd, dLUTd, dsud, dsvd, dsub64d, dxfd, dxhd, dyrd, dypd, pPd) ; return nonev }
             } else {
                 uv = mm_host(sub, nt, H, dWu, EINTER, fgemm)
@@ -5746,10 +5765,15 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             yv<Vec<Float>> = Vec()
             if (fdecOn == 1) {
                 qmd<Int> = 0
+                dqd2<Int> = dQd
                 if (vqd != 0 && vld > 0) {
-                    cp0<Int> = time_mono_millis()
-                    freedom { cuMemcpyDtoD_v2(dQd, vqd, vld) }
-                    tkCpy = tkCpy + (time_mono_millis() - cp0)
+                    if (vcpy == 1) {
+                        cp0<Int> = time_mono_millis()
+                        freedom { cuMemcpyDtoD_v2(dQd, vqd, vld) }
+                        tkCpy = tkCpy + (time_mono_millis() - cp0)
+                    } else {
+                        dqd2 = vqd
+                    }
                     qmd = 1
                 }
                 dsu_yv<Int> = dsud
@@ -5757,8 +5781,8 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
                 qs_yv<Int> = 0
                 if (vsd2 != 0 && vvd2 != 0) { dsu_yv = vsd2 ; dsv_yv = vvd2 ; qs_yv = 1 }
                 yv = fused_proj(fxbd, fybd, fmbDd, fmbRd, fmbAd, fltd, fcast32, hdg32, mapdev, invbase,
-                                dxfd, dxhd, dyrd, dypd, dsub64d, dsu_yv, dsv_yv, dQd, dLUTd, pPd,
-                                g_ge_6, g_ge_7, g_ge_8, act, nt, EINTER, H, H, pb32, dQd, qmd, qs_yv)
+                                dxfd, dxhd, dyrd, dypd, dsub64d, dsu_yv, dsv_yv, dqd2, dLUTd, pPd,
+                                g_ge_6, g_ge_7, g_ge_8, act, nt, EINTER, H, H, pb32, dqd2, qmd, qs_yv)
                 if (yv.len() != nt * H) { println("FDEC_FAIL down len=" + yv.len().to_string() + " want=" + (nt * H).to_string()); fdec_free(dQd, dLUTd, dsud, dsvd, dsub64d, dxfd, dxhd, dyrd, dypd, pPd) ; return nonev }
             } else {
                 yv = mm_host(act, nt, EINTER, dWd, H, fgemm)

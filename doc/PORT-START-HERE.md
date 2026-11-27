@@ -1,6 +1,46 @@
 # PORT START HERE — GLM-5.3 TF decode port
 
-## HANDOFF (state at STEP 87) — READ THIS FIRST
+## HANDOFF (state at STEP 88) — READ THIS FIRST
+
+ON-DEMAND RESIDENCY IS LANDED, GATED AND NOW FINISHED AS A LEVER (TOKEN-BUDGET STEP 87 + 88).
+`vram_slab_experts` fills the slab for the experts a token routed to, once per layer, right after top-8
+selection; `VYBFORGE_VRAM_GB=N VYBFORGE_VRAM_OD=1` turns it on, `OD=0` keeps the eager fill unchanged,
+`VRAM_GB=0` (default) is untouched. The hit path now passes the SLAB ADDRESS as the projection's operand
+(no DtoD into dQd); `VYBFORGE_VRAM_COPY=1` restores the copy for an A/B on one binary.
+Chains are IDENTICAL to the landed baseline: 2 steps 286 lines md5 9c48a63c, 6 steps 670 lines md5 ba0687bb
+(the pointer arm included).
+
+WHAT IT MEASURED (carry these four numbers, and the correction to STEP 86 with them):
+  * 2 decode steps: NO GAIN (median t1 20.8 s baseline vs 25.8 s at 12 GB, 10 vs 5 interleaved legs,
+    spreads 1.5x/2.6x). A fill read costs what the miss it replaces costs -- same gx_read, same page cache --
+    so only a SECOND read of the same group pays, and only 30% of step 1's groups were routed in step 0.
+  * 6 decode steps, 16 GB: 210.7 -> 182.2 s (-13.5%, digests off); 235.2 -> 178.0 s (-24.3%, digests on).
+    The BASELINE degrades: after one token its weight page cache is gone (moekern read 4.1 -> 11.6 s/step).
+  * 12 decode steps, 24 GB: 525.0 -> 398.7 s (-24.1%). Expert reads 0 ms/step (baseline 10.6-11.8 s/step),
+    FFN 479 -> 301 ms/layer, attention unchanged. rshit=336/336 every step.
+  * the union of routes does NOT saturate: ~95-195 new groups per step at step 11 (30% genuinely new), slab
+    still growing at 22 of 24 GB, hit rate plateaus ~70%. The 4.2 GB "working set" is one token's snapshot.
+  * "the projection is a pointer" is measurably FREE on this box (the DtoD was already 0 ms/layer): it is a
+    structural precondition for tiles-into-mma, not a speedup. Do not re-litigate it as a timing knob.
+
+=> RESIDENCY IS DONE. The read term of the decode step is solved at 24 GB. What is left at 36 s/step is host
+   and compute work: attention ~7 s, the expert FFN path ~13 s, and ~16 s the per-layer windows do not
+   account for. That is STEP 83 again (~8 ms of host work per projection against ~20 us needed).
+
+NEXT STEP: the mma/host-path restructure, in this order:
+  1. EXL3 tiles decoded straight into mma B fragments off the resident slab pointer (STEP 83 item 2). The
+     operand is an address now; there is no dequantised matrix and no per-projection assembly to keep.
+  2. Collapse the per-projection host work: one params block per launch, then CUDA graphs per (rows, KDA
+     parity). 7,641 launches and the 8 ms/projection assembly are the target, not the kernels.
+  3. Only after those: the pair for full coverage (163 GB of experts), unless the churn is re-cut by then.
+
+MEASUREMENT KNOBS THAT MATTER NOW: `nsteps` is NOT capped at 2 -- step t decodes `ids.get(20+t)` and the KV
+caches are sv_CAPT=40, so pass 20+n ids (measure_reads.sh carries 40) and 6-12 steps work; anything
+warm-up-dependent MUST be measured at 6+ steps. A second `share(all)` in a Vyb module suppresses the exports
+of everything after it (use `share(name)` after the body). The 2-step t1 is a cold-cache number, not a
+serving number.
+
+## HANDOFF (state at STEP 87, then 27bba44) — superseded, kept for the measurement tables
 
 ON-DEMAND RESIDENCY IS LANDED AND GATED (TOKEN-BUDGET STEP 87). `vram_slab_experts` fills the slab for the
 experts a token routed to, once per layer, right after top-8 selection; `VYBFORGE_VRAM_GB=N VYBFORGE_VRAM_OD=1`

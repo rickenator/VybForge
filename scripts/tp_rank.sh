@@ -62,7 +62,7 @@ rm -f "$CHAIN"
 #   VYBFORGE_SKIP_MTP must be 1 or startup dies in the known MTP stage rc=700 path.
 #   VYBFORGE_VRAM_GB > 0 keeps this rank's owned expert trellises in a device slab.
 #   The effective values are echoed below so a future truncation of this list is visible.
-echo "TP_RANK_ENV rank=$RANK world=$WORLD nlay=$NLAY skip_mtp=${SKIP_MTP:-1} vram_gb=${VYBFORGE_VRAM_GB:-0} vram_od=${VYBFORGE_VRAM_OD:-0} fused_gate=${P6_FUSED_GATE:-0} nosync=${P6_FPROJ_NOSYNC:-0} bf16=${P6_BF16_ATTN:-1} bfgb=${P6_BFCACHE_GB:-12} ep_contig=${EP_CONTIG:-0} ecache_gb=${P6_ECACHE_GB:-0} nccl_if=${NCCL_SOCKET_IFNAME:-unset} bfchk=${VYBFORGE_BF16_CHECK:-0} deqns=${VYBFORGE_DEQ_NOSYNC:-0} dqres=${VYBFORGE_DEQ_RES:-1} digest=${VYBFORGE_DIGEST:-1} shbf=${VYBFORGE_SHBF16:-1} mmbf=${VYBFORGE_MMBF16:-0} fnbf=${VYBFORGE_FNBF16:-0} ffnsync=${P6_FFNSYNC:-0} moedet=${P6_MOEDET:-0} fuseddec=${P6_FUSED_DEC:-1} htpin=${P6_HTPIN:-0} evt=${P6_EVT:-0} devrms=${P6_DEVRMS:-0}"
+echo "TP_RANK_ENV rank=$RANK world=$WORLD nlay=$NLAY skip_mtp=${SKIP_MTP:-1} vram_gb=${VYBFORGE_VRAM_GB:-0} vram_od=${VYBFORGE_VRAM_OD:-0} vram_copy=${VYBFORGE_VRAM_COPY:-0} fused_gate=${P6_FUSED_GATE:-0} nosync=${P6_FPROJ_NOSYNC:-0} bf16=${P6_BF16_ATTN:-1} bfgb=${P6_BFCACHE_GB:-12} ep_contig=${EP_CONTIG:-0} ecache_gb=${P6_ECACHE_GB:-0} nccl_if=${NCCL_SOCKET_IFNAME:-unset} bfchk=${VYBFORGE_BF16_CHECK:-0} deqns=${VYBFORGE_DEQ_NOSYNC:-0} dqres=${VYBFORGE_DEQ_RES:-1} digest=${VYBFORGE_DIGEST:-1} shbf=${VYBFORGE_SHBF16:-1} mmbf=${VYBFORGE_MMBF16:-0} fnbf=${VYBFORGE_FNBF16:-0} ffnsync=${P6_FFNSYNC:-0} moedet=${P6_MOEDET:-0} fuseddec=${P6_FUSED_DEC:-1} htpin=${P6_HTPIN:-0} evt=${P6_EVT:-0} devrms=${P6_DEVRMS:-0}"
 
 # EVERY comment about the launch env lives HERE, above the command, and NOTHING comments the
 # continuation below. A `#` word inside the backslash-continued `env A=1 \` list terminates the
@@ -115,6 +115,7 @@ env \
   VYBFORGE_BF16_CHECK="${VYBFORGE_BF16_CHECK:-0}" \
   VYBFORGE_VRAM_GB="${VYBFORGE_VRAM_GB:-0}" \
   VYBFORGE_VRAM_OD="${VYBFORGE_VRAM_OD:-0}" \
+  VYBFORGE_VRAM_COPY="${VYBFORGE_VRAM_COPY:-0}" \
   P6_HCACHE_GB="${P6_HCACHE_GB:-0}" \
   NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 \
   NCCL_SOCKET_IFNAME=enp1s0f0np0 \

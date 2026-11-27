@@ -2,7 +2,9 @@
 # ab_vram_od.sh -- STEP 87: interleaved A/B for ON-DEMAND device residency of routed experts.
 #
 # usage: bash scripts/ab_vram_od.sh  name:vram_gb:od:digest [name:vram_gb:od:digest ...]
+# usage: name:vram_gb:od:digest[:nsteps[:copy]]
 #   e.g. bash scripts/ab_vram_od.sh A1:0:0:0 B1:12:1:0 A2:0:0:0 B2:12:1:0 Ga:0:0:1 Gb:12:1:1
+#        bash scripts/ab_vram_od.sh Xa:0:0:0:6 Xb:16:1:0:6:1 Xc:16:1:0:6:0   (6 steps; :1 = DtoD copy arm, :0 = pointer)
 #
 # Arms are interleaved on purpose: the slab competes with the page cache on this unified-memory box, so a
 # sequential A,B compares two cache states (STEP 86: t1 moved 16.9 -> 43.1 s from eviction alone).
@@ -14,11 +16,12 @@ H=righty.tail62b3b3.ts.net
 SUM_PY=scripts/ab_od_extract.py
 
 for spec in "$@"; do
-  IFS=: read -r NAME VGB OD DIG NS <<< "$spec"
+  IFS=: read -r NAME VGB OD DIG NS CP <<< "$spec"
   NS="${NS:-2}"
+  CP="${CP:-0}"
   LEGLOG=/tmp/leg_${NAME}.txt
-  echo "=== LEG $NAME vram_gb=$VGB od=$OD digest=$DIG nsteps=$NS start=$(date +%H:%M:%S)" | tee -a "$OUT"
-  VYBFORGE_VRAM_OD="$OD" VYBFORGE_DIGEST="$DIG" bash scripts/measure_reads.sh 45 "$NS" "$VGB" > "$LEGLOG" 2>&1
+  echo "=== LEG $NAME vram_gb=$VGB od=$OD digest=$DIG nsteps=$NS copy=$CP start=$(date +%H:%M:%S)" | tee -a "$OUT"
+  VYBFORGE_VRAM_OD="$OD" VYBFORGE_VRAM_COPY="$CP" VYBFORGE_DIGEST="$DIG" bash scripts/measure_reads.sh 45 "$NS" "$VGB" > "$LEGLOG" 2>&1
   RC=$?
   echo "    rc=$RC  end=$(date +%H:%M:%S)" | tee -a "$OUT"
   LOGF=$(grep -o 'log=[^ ]*' "$LEGLOG" | head -1 | cut -d= -f2 | tr -d ')')
