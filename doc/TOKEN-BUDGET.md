@@ -3513,3 +3513,35 @@ STATE OF THE KNOBS: `VYBFORGE_ATTN_SPLIT` gated exact, measured -6..-15%, still 
 (or a decode-shaped R=1 run, where the exchange cost is 40x smaller) confirms it. `VYBFORGE_SH_SPLIT` gated exact,
 measured neutral-to-negative: keep off. `VYBFORGE_OWNER_FILE` negative (STEP 101). The default path is unchanged
 from STEP 97 and still gates at 9b68b010 / 9c48a63c.
+
+## STEP 107: FOUND A SELF-INFLICTED 2x REGRESSION AND WITHDREW STEP 105/106 — the tpc slot I appended in STEP 105 shifted every index
+
+The STEP 105 edit added a 5th field to `tpc` (the [comm, world, tbuf, epStride] vector the engine reads) by
+inserting `tpc.push(0)` BEFORE the existing pushes instead of after them. Every index moved:
+
+    intended  [comm, world, tbuf, epStride, adbuf]
+    actual    [0,    0,     tpWorld, 0,   epStride]     <- comm=0, world=0, epStride=0
+
+Two consequences, both silent:
+  * the expert loop's stride test `tpc.get(3) == 1 && tpc.get(1) > 1` became false, so `stp` stayed 1 and BOTH
+    ranks processed ALL 288 experts every layer instead of their own 144 -- exactly 2x the expert work with half
+    of it non-resident. The signature is `rshit + rsmiss = 336` with ~166 misses, where the correct value is
+    `rshit ~= 170, rsmiss = 0`;
+  * `tp_share_rows` was handed comm=0 and returned rc=1 without exchanging anything, so STEP 105's shared split
+    was a NO-OP and its PASS at 0.0e+00 proved nothing, and the ATTN legs in the same batch also ran with the
+    exchange disabled.
+
+EVERY MEASUREMENT BETWEEN THE STEP 105 EDIT AND THIS FIX IS WITHDRAWN: shsplit1, and the whole
+`P1 S1 H1 B1 B2 H2 S2 P2` batch (STEP 105's gate note and STEP 106's verdict). The S2 leg's 9.9 s "outlier" was
+not an outlier -- it was one leg of a broken configuration in a drifting box.
+
+WHAT STILL STANDS (verified by the rshit/rsmiss signature, which is now the FIRST thing to look at in any leg):
+    cov6, split1, split2, own1, own2   rshit~170 rsmiss=0   -> stride correct, results valid
+    verify1 (after the fix)            rshit 167/179 rsmiss=0, TP_COMM comm nonzero, 13.35 s/step
+STEP 101 (owner table negative), STEP 102 (attention split gate) and STEP 103 (-14.9%) are unaffected.
+STEP 104's "open anomaly" is CLOSED and was this bug: with stp=1 both ranks walk every expert, so `SEC moexpert`
+prints both halves and the ids differ from a parity run. Nothing was wrong with the routing.
+
+RULE ADDED: `tpc`-style positional vectors get a `println` of their length AND of every field at TP_COMM time, and
+any leg whose rshit+rsmiss != the number of routed groups, or whose rsmiss != 0 under full coverage, is rejected
+before its timing is read.
