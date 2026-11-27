@@ -2592,3 +2592,34 @@ NEXT: wire kind 4 (the DtoH) so that is timed too, then instrument the host side
 kernels now are -- around the gather/prep before the first launch, per projection. The target is the ~8.5 s, and
 it is host code, which means it is ordinary optimisation work (avoid per-call String copies, hoist per-layer
 invariants out of the 24-call loop, batch the gathers) rather than kernel work.
+
+## STEP 82: inside fused_proj is only 1.18 s of a 12.4 s expert block -- the ~8.7 s is the EXPERT LOOP's own host code
+
+Host prep added (entry -> first launch, summed over 1,080 calls) and the events still good:
+
+    evn=3024  xhat 14.0  mvn 721.8  yhat 12.1  prep 430   (ms/step)   rcc=rcr=rce=0  eva=192778338272848
+    t1=24,641   experts=276 ms/layer  ->  expert block ~12.4 s/step
+
+COMPOSITION OF THE EXPERT BLOCK, all measured:
+
+    reads (gx_read, readMs)                        ~2.5 s
+    everything inside fused_proj                   ~1.2 s   (prep 430 + mvn 722 + xhat 14 + yhat 12)
+    remaining, OUTSIDE fused_proj but in the loop  ~8.7 s   <-- the target
+
+So `fused_proj` -- the function that has absorbed every optimisation attempt in this port -- is 10% of its own
+block. The dominant cost is in `moe_tail_step`'s expert loop around it: per expert per projection, the key
+computation, `gx_read`/`res_get_host` of the trellis and of su/sv, the LUT/base/scale gather, the `dqres`
+bookkeeping and the per-expert Vec handling. 1,080 iterations/step of that is 8.7 s, i.e. ~8 ms of host work
+per projection.
+
+THE SHAPE OF THE FIX (host code, not kernels): hoist everything that does not vary per projection out of the
+inner loop (the LUT, the pblock, the handles, the base/scale pointers), stop re-deriving keys and re-reading the
+same 23-element want lists per projection, and avoid a fresh String per tensor where a borrowed view would do.
+Every one of those is ordinary code motion, and the instrument now shows exactly where it lands (`prepMs` for
+fused_proj, and the loop total = experts - fused_proj - reads).
+
+METHOD NOTE, earned the hard way this session: the dominant cost moved three times -- I/O, then "fp64 GEMM",
+then "the kernels", then "inside fused_proj", and each time it moved because a NEW instrument replaced an
+inference. The four instruments that made the difference are `readMs` (timer inside gx_read), `syncMs`,
+`gemmn/gemmTflop`, and the event pair (`xhat/mvn/yhat/prep`). Everything they displaced was reasoning from
+proxies.

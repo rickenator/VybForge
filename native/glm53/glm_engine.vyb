@@ -838,6 +838,7 @@ share(all) EV_N<Int> = 0
 share(all) EV_RCC<Int> = 0
 share(all) EV_RCR<Int> = 0
 share(all) EV_RCE<Int> = 0
+share(all) EV_PREP<Int> = 0
 
 # SETTERS, not assignments: writing to a global imported from another module does NOT change that module's
 # state (it is a copy), which is why P6_EVT and P6_HTPIN both read as enabled in TP_RANK_ENV while the engine
@@ -924,7 +925,7 @@ share(all) ev_close(kind<Int>)<Int> -> {
     return 0
 }
 share(all) ev_report()<String> -> {
-    r<String> = "evn=" + EV_N.to_string() + " xhatMs=" + EV_XHAT.to_string_precise() + " mvnMs=" + EV_MVN.to_string_precise() + " yhatMs=" + EV_YHAT.to_string_precise() + " dtohMs=" + EV_DTOH.to_string_precise() + " rcc=" + EV_RCC.to_string() + " rcr=" + EV_RCR.to_string() + " rce=" + EV_RCE.to_string() + " eva=" + EV_A.to_string()
+    r<String> = "evn=" + EV_N.to_string() + " xhatMs=" + EV_XHAT.to_string_precise() + " mvnMs=" + EV_MVN.to_string_precise() + " yhatMs=" + EV_YHAT.to_string_precise() + " dtohMs=" + EV_DTOH.to_string_precise() + " prepMs=" + EV_PREP.to_string() + " rcc=" + EV_RCC.to_string() + " rcr=" + EV_RCR.to_string() + " rce=" + EV_RCE.to_string() + " eva=" + EV_A.to_string()
     EV_N = 0
     EV_XHAT = 0.0
     EV_MVN = 0.0
@@ -933,6 +934,7 @@ share(all) ev_report()<String> -> {
     EV_RCC = 0
     EV_RCR = 0
     EV_RCE = 0
+    EV_PREP = 0
     return r
 }
 
@@ -4825,6 +4827,7 @@ fused_proj(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, fmb<Int>, flt<Int>,
     # launch-return latency and an idle GPU between dependent kernels. Every operation here is on
     # the legacy default stream, so it is already ordered; only the final DtoH needs to block.
     # Default 0 keeps the long-standing behaviour byte-for-byte.
+    hpt0<Int> = time_mono_millis()
     nsy<String> = env_get("P6_FPROJ_NOSYNC") else "0"
     nsyc<Int> = 0
     if (nsy == "1") { nsyc = 1 }
@@ -4876,6 +4879,9 @@ fused_proj(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, fmb<Int>, flt<Int>,
     if (nsyc == 0) { sync() }
     # xhat: +0 x, +8 out, +16 H(hadamard), +24 su, +32 nin, +40 B
     wr_pblock9(pb, dxf, dxh, hdg32, dsu, nin, nt, 0, 0, 0)
+    # host-side prep for this projection (entry -> first launch): the gather of the operands and the
+    # per-call String handling. This is what STEP 81 pointed at -- the kernels are only 467 ms/step.
+    EV_PREP = EV_PREP + (time_mono_millis() - hpt0)
     if (EVT == 1) { ev_open() }
     launch_kernel(fxb, nt * (nin / 128), pb)
     if (EVT == 1) { ev_close(1) }
