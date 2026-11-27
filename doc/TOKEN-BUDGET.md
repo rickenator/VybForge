@@ -3469,3 +3469,21 @@ OPEN ANOMALY, recorded so it is not mistaken for a regression:
   skipping rank the ids are logged from a buffer the exchange has since overwritten. Until that is fixed, per-expert
   counters under the split (`rshit` reads 182/154 split vs 170/166 parity for the same 336 groups) are unreliable;
   step TIMES and the gate are not affected.
+
+## STEP 105: the shared expert is split too (same mechanism, gate PASSES at 0.000e+00) -- timing in flight
+
+`VYBFORGE_SH_SPLIT=1` moves `mm_bf16/mm_host` of the shared expert onto rank `lkey % world` only, and the peer
+receives the result through the same `tp_share_rows` with `nwant = R*H` (half the attention block's size, so the
+existing adbuf covers it). Two details:
+
+  * the flag is a module global set through a SETTER (`sh_split_set`) -- importing and assigning the global is a
+    no-op on the importer's copy, the same trap as VF_FULL;
+  * the exchange buffer reaches the engine in `tpc` slot 4 (the layer loop cannot see a block-scoped Int -- that
+    exact scoping error cost a compile on the attention side).
+
+GATE (pair, 2 steps, digests ON, SH_SPLIT=1): `tp_gate.py` vs the single reference -- 0 argmax mismatches and
+0.000e+00 on top1/top2/margin for BOTH ranks, TP_PAIR_GATE PASS.
+
+TIMING: `pair_ab.sh P1 S1 H1 B1 B2 H2 S2 P2` (the driver now drives P/S/H/B arms). Absolute times on the box this
+hour are 18.5 s for the control where the same control measured 9.4 s an hour earlier, so only the pairing
+inside this run is admissible.
