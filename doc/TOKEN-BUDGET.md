@@ -3266,3 +3266,27 @@ So the hardest configuration is now the DEFAULT-SHAPED one: full expert residenc
 ranks agreeing to ~10 ms, numerics inside 5e-14 of the single-node reference, and no fill to pay. The remaining
 steps (anything that used to be hidden behind the fill, and the attention windows now being 50% of a 4.5 s step)
 are what the port continues on; the memory/coverage problem this project was written around is closed.
+
+## STEP 98: the pair's 4.5 s step attributed -- attention 1.7 s, FFN 2.5 s (prelude 0.72, expert loop 0.43), and ~1.5 s of cross-node sync on rank0
+
+Same leg as STEP 97 (cov6, rank0 log, 6 steps, digests off, full coverage 71 GB/rank):
+
+    step  STEP   attn   ffn | moe_pre  moekern | attn+ffn  unaccounted
+     1    3264   1385  1587 |     482      438 |    2972         292
+     3    4431   1384  2727 |     525      456 |    4111         320
+     5    4586   1716  2494 |     721      434 |    4210         376
+
+At step 5: attention 1,716 ms (37%), FFN 2,494 ms (54%), post-token ~376 ms (8%). Inside attention the KDA
+`ATTN2 proj` window is 756 ms (22 ms/layer x 34), the DSA mix 319 and the KDA prelude 319. Inside the FFN only
+1,155 ms is accounted (prelude 721 + expert loop 434), so ~1,340 ms of it is the shared expert, the router and the
+per-layer COMBINE.
+
+THAT COMBINE IS THE PAIR'S OWN COST and it is now visible: `syncs/syncMs` on the same step reads rank0
+syncs=3,764 syncMs=1,489 vs rank1 syncs=3,680 syncMs=664. One rank spends ~1.5 s per step inside synchronisation
+(mostly the per-layer NCCL all-reduce of the routed sum and the barrier that follows it) while the other waits in
+a different place -- i.e. the pair's next optimisation is the collective, not the math: at 32 KB per layer the
+payload is nothing, so the 1.5 s is launch/barrier/ordering, which is exactly what the graphs item in the plan
+was for.
+
+Ranking on the pair now: 1) cross-node sync ~1.5 s (rank0) / 0.66 s (rank1), 2) FFN compute ~2.5 s, 3) attention
+1.7 s, 4) post-token 0.38 s. Nothing here needs memory; the coverage problem stays closed.
