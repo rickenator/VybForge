@@ -67,12 +67,24 @@ def steps(p):
 for r in ("rank0","rank1"):
     s=steps(f"artifacts/tp2/altab/{r}.log")
     if not s: print(f"  {r}: no steps"); continue
-    on=[v for k,v in sorted(s.items()) if k%2==0]; off=[v for k,v in sorted(s.items()) if k%2==1]
     series=" ".join(f"t{k}={v}" for k,v in sorted(s.items()))
-    m_on=sum(on)/len(on) if on else 0; m_off=sum(off)/len(off) if off else 0
-    line=(f"  {r}: {series}\n"
-          f"     arm ON  mean={m_on:.0f} ms (n={len(on)})   arm OFF mean={m_off:.0f} ms (n={len(off)})"
-          f"   delta={(m_on-m_off)/m_off*100:+.1f}%" if m_off else f"  {r}: {series}")
+    # The naive ON-vs-OFF means are WRONG here: the drift inside a run is monotonic and step 0 (the first token)
+    # is an ON step and 5x every other step -- the naive read gave "+106%" for an effect that is ~0. Use the
+    # neighbour estimator instead: each treated step against the mean of its two adjacent control steps.
+    rows=[]
+    for k in sorted(s):
+        if k%2==0 and (k-1) in s and (k+1) in s:
+            nb=(s[k-1]+s[k+1])/2
+            rows.append((k,s[k],nb,s[k]/nb))
+    if rows:
+        ratios=[x[3] for x in rows]
+        det=" ".join(f"t{k}={m} vs {nb:.0f} ({rt:.3f})" for k,m,nb,rt in rows)
+        mean_r=sum(ratios)/len(ratios)
+        line=(f"  {r}: {series}\n"
+              f"     neighbour estimator: {det}\n"
+              f"     mean ratio {mean_r:.3f}  -> {'ON is ' + str(round(abs(mean_r-1)*100)) + '% slower' if mean_r>1 else 'ON is ' + str(round(abs(mean_r-1)*100)) + '% faster'} (naive ON/OFF means are invalid: step 0 is the first-token step)")
+    else:
+        line=f"  {r}: {series}  (too few steps for the neighbour estimator)"
     open(out,"a").write(line+"\n"); print(line)
 PY
     ;;
