@@ -37,7 +37,7 @@ rsync -a native/build/ "$H:/srv/models/vybforge/native/build/" || { echo "   STA
 
 echo "== NLAY=$NLAY NSTEPS=$NSTEPS VRAM_GB=$VRAM VRAM_OD=${VYBFORGE_VRAM_OD:-0} VRAM_COPY=${VYBFORGE_VRAM_COPY:-0} on righty (log=$LOG chain=$CH)"
 ssh -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && (RANK=0 WORLD=1 NLAY=$NLAY NSTEPS=$NSTEPS \
-  VYBFORGE_SERVE_PORT=$PORT VYBFORGE_CHAIN_OUT=$CH P6_BF16_ATTN=1 P6_BFCACHE_GB="${P6_BFCACHE_GB:-16}" VYBFORGE_DEQ_NOSYNC="${VYBFORGE_DEQ_NOSYNC:-0}" VYBFORGE_DEQ_RES="${VYBFORGE_DEQ_RES:-1}" VYBFORGE_BF16_CHECK="${VYBFORGE_BF16_CHECK:-0}" VYBFORGE_DIGEST="${VYBFORGE_DIGEST:-1}" VYBFORGE_SHBF16="${VYBFORGE_SHBF16:-1}" VYBFORGE_MMBF16="${VYBFORGE_MMBF16:-0}" VYBFORGE_FNBF16="${VYBFORGE_FNBF16:-0}" P6_ECACHE_GB="${P6_ECACHE_GB:-0}" P6_FFNSYNC="${P6_FFNSYNC:-0}" P6_MOEDET="${P6_MOEDET:-0}" P6_FUSED_DEC="${P6_FUSED_DEC:-1}" P6_HTPIN="${P6_HTPIN:-0}" P6_EVT="${P6_EVT:-0}" P6_FPROJ_NOSYNC="${P6_FPROJ_NOSYNC:-0}" VYBFORGE_VRAM_GB=$VRAM VYBFORGE_VRAM_OD="${VYBFORGE_VRAM_OD:-0}" VYBFORGE_VRAM_COPY="${VYBFORGE_VRAM_COPY:-0}" VYBFORGE_RFSKIP="${VYBFORGE_RFSKIP:-1}" VYBFORGE_UKMCACHE="${VYBFORGE_UKMCACHE:-1}" \
+  VYBFORGE_SERVE_PORT=$PORT VYBFORGE_CHAIN_OUT=$CH P6_BF16_ATTN=1 P6_BFCACHE_GB="${P6_BFCACHE_GB:-16}" VYBFORGE_DEQ_NOSYNC="${VYBFORGE_DEQ_NOSYNC:-0}" VYBFORGE_DEQ_RES="${VYBFORGE_DEQ_RES:-1}" VYBFORGE_BF16_CHECK="${VYBFORGE_BF16_CHECK:-0}" VYBFORGE_DIGEST="${VYBFORGE_DIGEST:-1}" VYBFORGE_SHBF16="${VYBFORGE_SHBF16:-1}" VYBFORGE_MMBF16="${VYBFORGE_MMBF16:-0}" VYBFORGE_FNBF16="${VYBFORGE_FNBF16:-0}" P6_ECACHE_GB="${P6_ECACHE_GB:-0}" P6_FFNSYNC="${P6_FFNSYNC:-0}" P6_MOEDET="${P6_MOEDET:-0}" P6_FUSED_DEC="${P6_FUSED_DEC:-1}" P6_HTPIN="${P6_HTPIN:-0}" P6_EVT="${P6_EVT:-0}" P6_FPROJ_NOSYNC="${P6_FPROJ_NOSYNC:-0}" VYBFORGE_VRAM_GB=$VRAM VYBFORGE_VRAM_OD="${VYBFORGE_VRAM_OD:-0}" VYBFORGE_VRAM_COPY="${VYBFORGE_VRAM_COPY:-0}" VYBFORGE_RFSKIP="${VYBFORGE_RFSKIP:-1}" VYBFORGE_UKMCACHE="${VYBFORGE_UKMCACHE:-1}" P6_HCACHE_GB="${P6_HCACHE_GB:-0}" \
   setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null &)"
 for i in $(seq 1 90); do
   ssh -o ConnectTimeout=5 "$H" "grep -q 'glm_serve listening' $LOG 2>/dev/null" && break
@@ -60,6 +60,17 @@ if [ "${GOTOD:-none}" != "${VYBFORGE_VRAM_OD:-0}" ]; then
   exit 6
 fi
 echo "   engine vram_od=$GOTOD (verified in TP_RANK_ENV)"
+GOTH=$(ssh -o ConnectTimeout=8 "$H" "grep -m1 TP_RANK_ENV $LOG | grep -o 'hcache_gb=[0-9]*' | cut -d= -f2")
+if [ "${GOTH:-none}" != "${P6_HCACHE_GB:-0}" ]; then
+  echo "   ABORT: asked for hcache_gb=${P6_HCACHE_GB:-0}, engine got '${GOTH:-none}'"
+  ssh -o ConnectTimeout=5 "$H" "for p in \$(pgrep -f 'glm_serve\.vyb'); do kill -9 \$p; done" >/dev/null 2>&1
+  exit 5
+fi
+if [ "${P6_HCACHE_GB:-0}" != "0" ]; then
+  # NOTE: the engine's RES_HOST_CACHE line is printed inside the /v1/generate handler (all model init is),
+  # so it can only be checked AFTER the request. Doing it before the run aborted two good legs.
+  echo "   host cache requested: P6_HCACHE_GB=$P6_HCACHE_GB (verified post-run below)"
+fi
 
 # snapshot BEFORE, then run, then snapshot immediately (the process must still be alive)
 ssh -o ConnectTimeout=8 "$H" "
@@ -90,6 +101,7 @@ print('  syscr      %14d reads  = %.0f per token' % (d['syscr'], d['syscr']/st))
 print('  mean read  %14.0f bytes/read' % (d['rchar']/max(d['syscr'],1)))
 \"
   grep -E 'SEC stageS' $LOG | tail -2
+  grep -m1 'RES_HOST_CACHE' $LOG || echo '   NOTE: no RES_HOST_CACHE line (P6_HCACHE_GB did not engage)'
   grep -E 'SEC STEP|CHAIN_OK|CHAIN_FAIL' $LOG | tail -3
   for p in \$(pgrep -f 'glm_serve\.vyb'); do kill -9 \$p; done
 "

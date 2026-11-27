@@ -2967,3 +2967,35 @@ measured, not explained.
 NEXT: mx1 (68 ms/layer, 0.75 s/step) still rebuilds per-layer host Vecs and calls res_get_host four times per
 layer per token -- the same shape of win, smaller. After that the DSA mix is ~165 ms/layer of which mx1 is the
 whole remainder, and attention's KDA side (mix 75 + proj 87 ms x 34 layers) is untouched.
+
+## STEP 91 (review pass): the partial-resident path survives STEPS 89-90, and P6_HCACHE_GB -- a knob that was never plumbed -- engages and is worth ~10 ms/layer on the KDA prelude
+
+REVIEW FIRST, because STEPS 89/90 both changed the expert/DSA hot paths and both were only ever exercised
+with a FULLY resident slab (fullR == 1 for every group):
+
+    E3  vram=32 eager, digests ON:  rshit=77/78  rsmiss=259/258  chain 286 lines md5 9c48a63c
+        -> exactly STEP 85/E2's numbers, i.e. the PARTIAL path (resolve + read only the missing tensors) is
+           unchanged by the skip. `moekern res=3092/3152` is correct there: 258 of 336 groups are not resident,
+           so they still resolve; rfskip only fires for complete groups.
+
+The one structural risk in STEP 89 -- an empty GxLoc being read when a group is fully resident -- is closed by
+inspection as well: `ge` is assigned only inside `if (fullR == 0)` and every `res_get_host(..., ge, ...)` is
+guarded by the same `v* == 0` condition that made fullR false.
+
+`P6_HCACHE_GB` (the engine's own host cache for res_get_host, keyed layer*48+slot) was NEVER reachable from
+measure_reads.sh: tp_rank.sh forwarded it, the launcher did not. Two legs ran "hcache=1" with no cache at all
+before a counter caught it. Fixed, with a post-run check of the engine's own `RES_HOST_CACHE gb=` line -- and
+the check must be POST-run because every model-init print happens inside the /v1/generate handler, so a
+pre-run check aborted two good legs.
+
+MEASURED with it really engaged (`RES_HOST_CACHE gb=1 keys=2160` in the log, absent without):
+
+    SEC PREL slices (4 res_get_host per KDA layer)   hc=0: 25.0 / 19.1 ms mean   hc=1: 13.8 / 11.1 ms mean
+    step 5 (all arms at the floor)                   hc=1: 29.2 / 29.6 s        hc=0: 30.4 / 30.5 s
+    whole 6-step runs (digests off)   hc=1 18.1 11.5 26.0 29.8 30.7 29.2 | 26.1 33.0 31.9 30.2 31.2 29.6
+                                      hc=0 18.6  9.5 17.7 19.2 28.7 30.4 | 20.3 20.5 32.8 31.1 32.1 30.5
+
+VERDICT: the knob provably engages and removes ~8-14 ms/layer of per-token checkpoint reads (34 KDA + 11 DSA
+layers => ~0.5-1.0 s/step of real work), but the step-level difference is INSIDE this box's spread (one hc=0 leg
+ran a 19.2 s step where every other leg is 28-33 s). Recorded as a small win with the counter as its evidence,
+not as a headline. Enable it in the harness invocation; it costs ~2 MB of host RAM.
