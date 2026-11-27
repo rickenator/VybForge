@@ -2533,3 +2533,31 @@ the stream the kernels actually use.
 
 Do not decode further until those three codes are printed: two rounds of "fix the decode" have produced exactly
 0, which is the signature of "the call is not succeeding", not "the value is being read wrong".
+
+## STEP 80: DIAGNOSED -- cuEventCreate succeeds but the handle never reaches the module global (loc(global) inside freedom is the second instance of the copy problem)
+
+Return codes printed, `P6_EVT=1`, one step:
+
+    evn=3024  rcc=0  rcr=800  rce=1,209,600  eva=0  xhatMs=mvnMs=yhatMs=dtohMs=0
+
+    rcc = 0                    cuEventCreate returns CUDA_SUCCESS on both events, EVERY call
+    eva = 0                    the module global EV_A is still 0 when it is read back
+    rce = 1,209,600 = 400x3024 every cuEventElapsedTime returns CUDA_ERROR_INVALID_HANDLE (400)
+    rcr = 800                  two record failures per close (also invalid-handle class)
+
+So the events ARE created and ARE thrown away: `loc(EV_A)` inside a `freedom` block does not write the module
+global. The `if (EV_A == 0)` guard therefore re-creates a pair on all 3,024 calls, leaking one event per call, and
+every elapsed call fails on a handle of 0. This is the SECOND manifestation of the same Vyb semantics seen in
+STEP 78 (imported globals are copies): a module global addressed through `loc(...)` inside `freedom` is not the
+storage that a later read sees.
+
+FIX (next edit, small and mechanical): give the two handles a place that IS addressable -- allocate a 16-byte
+host buffer once with the newly added `cuMemHostAlloc` (using a LOCAL out-param, which is the pattern that works
+everywhere: `cuMemAlloc_v2(loc(hp), n)` with `hp` local), keep its pointer in a global, create the events into
+`from<loc<Int>>(buf)` and `from<loc<Int>>(buf + 8)`, and read the handles back with `at(from<loc<Int>>(buf))` --
+the same `at(hdr)` deref idiom `bulk_htod` already uses for Vec/String data pointers. Do not use `loc(global)`
+anywhere in this path.
+
+WHY IT MATTERS: this is the last instrument between the tree and the only unexplained block in the step. The
+xhat / mvn / yhat split is the difference between "optimise a kernel" and "optimise the host glue", and every
+non-event attempt to get it has either measured the launch (2 us) or perturbed the thing it was measuring.
