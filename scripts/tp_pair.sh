@@ -194,7 +194,11 @@ do_single() {
 do_pair() {
   mkdir -p "$OUT"
   stage
-  say "mode pair: rank0 on lefty (http $HTTP0, experts [0,144)) + rank1 on righty (http $HTTP1, experts [144,288)), tp port $TPPORT"
+  # The split is per-expert: with OWNER_FILE set it is the census table (NOT contiguous ranges), without it the
+  # parity split (e % world). Say which, or the banner claims a range split that is not what runs.
+  SPLIT="parity (e % world)"
+  [ -n "${OWNER_FILE:-}" ] && SPLIT="table ${OWNER_FILE}"
+  say "mode pair: rank0 on lefty (http $HTTP0) + rank1 on righty (http $HTTP1), tp port $TPPORT, expert split: $SPLIT"
   cleanup_ranks
   # rank 1 first: it connects to rank 0's rendezvous, so an early client cannot deadlock a later server
   start_rank "$TS_R" 1 2 "$HTTP1" /tmp/tp2_rank1.log
