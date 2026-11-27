@@ -2439,3 +2439,28 @@ WHAT FOLLOWS:
 PROCESS NOTE (mine): three of the last four inferences in this session (upload overhead, 37 TFLOP, pin-and-async
 crash) were arithmetic or attribution errors that a counter caught within one run. The counters are cheap;
 inferring before instrumenting is not.
+
+## STEP 76: corrections -- "Killed" in the log is NORMAL teardown (not proof of OOM), and t1 is ~explained by `experts` alone
+
+Five legs of the same binary in one window:
+
+    experts 140  -> t1 14,930      experts 230 -> t1 23,454      experts 406 -> t1 35,058
+    experts 246  -> t1 23,435      experts 424 -> t1 39,895
+
+`killed=1` appears in EVERY log of this batch -- including the ones that completed both steps and matched the
+chain. So "Killed" in a tp_rank.sh line is the HARNESS reaping the engine by PID at teardown, and it is NOT by
+itself evidence of the OOM killer. STEP 73's rule needs sharpening: the discriminator is whether
+`SEC STEP t=1` exists and whether a chain file was produced, not whether the word "Killed" appears. (The
+genuinely-dead legs in this session are the ones with no step at all: pinfix, hw0_27094, and the earlier tz1
+which died at SERVE_FAIL listen.)
+
+And the useful part: across these five legs `t1` tracks `experts` almost linearly --
+
+    t1 ~= 2,600 + 88 x experts_ms        (88/45 = 1.95, i.e. ~2 ms of step per ms of expert time per layer)
+
+`experts` alone explains essentially all of the run-to-run variance in `t1` in this window (14.9 s at 140 ms vs
+39.9 s at 424 ms, same binary). That is the box/cache state showing up in exactly one place. Consequences:
+  - the expert block is THE dominant term, which is consistent with every decomposition in this log;
+  - a single `t1` without `experts` is uninterpretable, and vice versa;
+  - the best observed configuration in this window is 140 ms/layer and 14.9 s/step -- worth chasing as the
+    "what makes experts cheap" question rather than as a lucky run.
