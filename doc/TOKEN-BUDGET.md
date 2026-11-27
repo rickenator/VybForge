@@ -2408,3 +2408,34 @@ TO TEST PIN/ASYNC PROPERLY (the next concrete step, all pieces in place):
      the pin path works; if fail>0 and experts is unchanged, the driver refuses the register and the
      approach is closed; if the engine is Killed, it is the OOM killer and the box needs a reset, not a code
      change.
+
+## STEP 75: the trellis-upload site I wired is COLD -- hpin=0 in every leg, so "24 uploads/layer x 3.7 ms" was an inference about the wrong site
+
+Sweep after re-wiring `fused_proj` to `bulk_htod_str` (warm-up leg first, then 0/1/1/0):
+
+    hz_warm htpin=0 t1=23,435 experts=246  hpin=0 ok=0 fail=0
+    hw0     htpin=0 t1=22,925 experts=217  hpin=0 ok=0 fail=0
+    hw1     htpin=1 t1=20,389 experts=206  hpin=0 ok=0 fail=0
+    hw1     htpin=1 t1=31,160 experts=344  hpin=0 ok=0 fail=0
+    hw0     htpin=0 t1=(no step)           (died again -- OOM killer still active)
+
+`hpin=0` means `HPIN_N == 0`: `bulk_htod_str` was NEVER entered, in any arm, including htpin=1. So the
+`cuMemcpyHtoD_v2(dQ, g_trellis, ...)` site in `fused_proj` is guarded by a condition that is false in the warm
+fused path -- the trellis is already device-resident there and the upload is skipped. My STEP 71 arithmetic
+("24 projections x ~3.7 ms of upload = ~90 ms/layer") therefore describes a code path that does not execute in
+the measured configuration. It was an inference, not a measurement, and it is retracted as such.
+
+WHAT FOLLOWS:
+  - HTPIN is inert and stays OFF by default. Nothing to test there until a site that actually uploads the
+    trellis is identified -- and `hpin=` is the counter that will say so the moment one is wired.
+  - The honest status of the expert block's 147-217 ms/layer: the matvec is 5 ms/step, the reads are measured
+    (readMs), and the REST IS STILL UNATTRIBUTED. The next instrumentation must go INSIDE the expert loop --
+    around the xhat kernel, the mvn pair, the yhat kernel and the per-expert host glue, per projection --
+    not around an upload that does not happen.
+  - `experts` is very noisy run to run on this box (182, 206, 217, 246, 344, 406, 424 across legs in this
+    window) with the same binary. Treat any experts-based claim as needing >=3 interleaved legs, and prefer
+    `t1` plus `readMs` for decisions.
+
+PROCESS NOTE (mine): three of the last four inferences in this session (upload overhead, 37 TFLOP, pin-and-async
+crash) were arithmetic or attribution errors that a counter caught within one run. The counters are cheap;
+inferring before instrumenting is not.
