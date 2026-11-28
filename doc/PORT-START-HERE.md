@@ -32,6 +32,13 @@ identical. Different routing cannot produce identical logits, so the PRINT is th
 ids from a buffer the exchange has overwritten). Per-expert counters under the split are therefore unreliable;
 step times and the gate are not. Fix the print before trusting any routed-expert count under a split.
 
+NEXT TARGET (cheapest, first): GPU CLOCK STATE. Mid-decode the GPU sits at 208 MHz of a 3,003 MHz ceiling at 1.4%
+utilisation (CPU at max freq, load 0.5, no disk I/O: rd_bytes rises exactly 12 KB/step). A step is 3,500 tiny syncs,
+so the clock governor never boosts -- and a 208 MHz GPU is an order of magnitude slower than a 3,003 MHz one. The
+same binary may simply be running against an idling GPU. TEST: `sudo -n nvidia-smi -lgc 2100,2411` on both nodes
+(needs root; the account has no passwordless sudo for it) then repeat an 8-step pair run. If the step drops, every
+absolute number in TOKEN-BUDGET.md is a number from an idle-clocked GPU.
+
 NEXT TARGET (structural, in progress): BATCHED DECODE. `VYBFORGE_DECODE_R` is in and the DEFAULT path is verified
 unchanged (chain 9b68b010). R=4 faults at layer 0 with rc=700 -- see STEP 117 for the three places the row
 bookkeeping assumes one row per step. Start with `DECODE_R=2 pair 6 2` to find the faulting site fast.
