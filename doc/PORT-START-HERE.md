@@ -44,8 +44,11 @@ NEXT TARGETS, in order:
   2. The desync itself: the same work costs 2.1x more on one rank (attention 2,037 vs 4,322 ms with no split, and
      the shared window 5,289 vs 322 ms). Splitting halves it; nothing has yet explained WHY two equal nodes differ.
      A per-layer arrival-time stamp on both ranks is the instrument that would answer it.
-  3. Only after 1-2: tiles-into-mma / graph replay off the slab pointer, which the projection change (STEP 88)
-     already made possible.
+  3. tiles-into-mma / graph replay: CLOSED as measured dead ends (STEP 115). The decode step is 0.023 TFLOP over
+     4.8 s = ~4.8 GFLOPS (0.02% of peak) so there is no compute to accelerate, and 4,419 launches at ~3 us is 0.3%
+     of the step so there is no launch overhead to capture. The step is ~4,400 tiny kernels in ONE serial stream,
+     ~1.1 ms each, 99.7% of which is waiting. The live options are (A) stream overlap, (B) kernel fusion, and
+     (C) serving-layer batching -- in that order.
 
 ## HANDOFF (state at STEP 97) — superseded, kept for the reproduce commands
 

@@ -3717,3 +3717,41 @@ varies 2.4x inside one run.
 CLOSED. The port is at 4.8 s/step best-measured (full coverage, rsmiss=0) against a 45.5 s baseline, every
 optimisation attempted after the coverage fix is now either exact-and-neutral or a measured negative, and the
 remaining time is dominated by per-layer compute that neither node can borrow from the other cheaply.
+
+## STEP 115: SCOPING THE LAST ITEM (tiles-into-mma / graph replay) -- the measurement kills it, and says why
+
+Before writing a kernel, the numbers (rank1, decode step 1 of the dsync run, 4,836 ms):
+
+    launches      4,419        paramWrites 0   (already coalesced into wr_pblock9: 72 bytes, one driver call)
+    gemmn           152         f64calls 107     bf16calls 531
+    f64tflop    0.00914         bf16tflop 0.01387 -> 0.023 TFLOP in 4.8 s = **4.8 GFLOPS**
+    mvnMs / mvnRedMs   0 / 1   (the expert matvec's own GPU time: ~1 ms per step)
+
+Against a Spark's tens of TFLOPs of bf16, the GPU is running at roughly 0.02% of peak. TWO CONSEQUENCES:
+
+1. TILES-INTO-MMA IS DEAD. Tensor cores raise the ceiling on COMPUTE; this step is not compute-bound by three
+   orders of magnitude. Restructuring the projections onto 128x128 MMA tiles would multiply a term that is 0.02% of
+   the step. (It would still have been the right call if the FLOPs were there -- they are not.)
+2. GRAPH REPLAY IS DEAD TOO, for a different reason. 4,419 launches at even 3 us of host time each is 13 ms of a
+   4,836 ms step (0.3%). Capturing the step into a graph removes that 13 ms and not one microsecond of the wait.
+
+WHAT THE STEP ACTUALLY IS: ~4,400 tiny kernels in a strict serial chain on ONE stream (every `launch_kernel` passes
+stream 0), each one waiting on memory. 4,836 ms / 4,419 launches = 1.1 ms per launch, against a launch cost of ~3 us
+-- so ~99.7% of each kernel's slot is WAITING, not launching and not computing. This is a latency chain, and the port
+has already spent its memory-residency wins (the slab, the caches, the skips). What is left is the chain itself.
+
+THE THREE REAL OPTIONS, ranked by expected value per unit of risk:
+  A. STREAM OVERLAP (best). The serial chain is an artifact, not a requirement: the nine tensors of an expert and
+     the ten-ish projections of a layer are largely independent. Two or three streams with event-ordered joins let
+     the GPU overlap the latency that currently fills 99.7% of every slot. Bounded experiment: one layer's
+     projections on a second stream + events, measure that layer, then extend. First sub-step is to confirm nothing
+     in the path depends on default-stream ordering beyond what an event can express (allocations and the slab are
+     per-layer, the kernels are read-only over their inputs -- the STEP 88 pointer change already guaranteed that).
+  B. KERNEL FUSION. Collapse the 9 per-expert launches into 1-2 (one dequant+matvec over all three projections).
+     Fewer slots means fewer 1.1 ms waits; the arithmetic is untouched.
+  C. BATCHING AT THE SERVING LAYER. R=1 decode cannot amortise anything; concurrent requests can. This is outside
+     the port's scope but it is where a factor of N lives.
+
+Recommendation: A, then B. Neither is "one session" work in the STEP-number sense; both are multi-run experiments
+with the same drift problem documented in STEP 106/108 -- which is why the per-layer arrival stamps and the
+intra-process `asplit=alt` harness from STEP 110/114 are the tools to use.
