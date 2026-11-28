@@ -4331,3 +4331,15 @@ WHAT IS ACTUALLY LEFT, ranked by expected value and honest risk:
      have to come from removing ROUND TRIPS (HtoD/DtoH pairs), not launches.
   3. Nothing cheaper is left: mma tiles and graph capture are measured dead (STEP 115), the splits are exact and
      neutral (STEPS 102-113), and the residency/coverage work is done.
+
+### STEP 135a: why lever 1 is a DECISION, not a free win -- it moves the chain baseline
+
+The f64 -> bf16 conversion changes results. The 531 bf16 calls/step already accept bf16 rounding for the tensors they
+cover, and the chain hashes recorded here (`9b68b010` pair, `67adf5a3` smoke) are hashes of the CURRENT mix. Converting
+the remaining 107 f64 calls would produce a different (equally valid, slightly lower-precision) chain -- so the gate
+stops being "same md5" and becomes "same md5 as the NEW reference", or a tolerance gate.
+
+That is a policy call, not an engineering one, and this session's whole discipline rests on chain identity. Recorded
+so nobody converts the calls and then reports a speedup against a baseline that no longer means anything. If it is
+taken, the order is: measure the f64 sites' cost with a stamp first (no numeric change), then convert ONLY the ones
+whose measured cost justifies losing the f64 reference, then re-baseline once and record it beside the old hashes.
