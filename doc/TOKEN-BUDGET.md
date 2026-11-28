@@ -4163,3 +4163,28 @@ the String case, then gated at 45 layers.
 THE BYTE MIGRATION IS NOT DONE. Three of four pieces are proven (malloc'd reads, temp payload reclaim, upload flat
 at 186 MB against a real device buffer); the arm-copy reclaim is proven in the probe and needs re-enabling + a
 45-layer chain gate. Then the fill can move over and the engine loses its per-tensor string registration.
+
+## STEP 131: THE BYTE MIGRATION IS DONE AND GATED -- 9b68b010 on both ranks with the fill reading Vec<UInt8>
+
+SEQUENCE THAT LANDED IT (each step gated, no shortcuts):
+  1. arm-scoped payload reclaim re-enabled in Vyb (the earlier crash was the STRING case, not this);
+  2. smoke `pair 6 1` -> CHAIN_OK both ranks, chains identical (67adf5a3);
+  3. 45-layer gate on the STRING fill with both compiler changes in place ->
+     **chain 9b68b010 on BOTH ranks**, VRAM_READY gb=71, CHAIN_OK both;
+  4. fill re-wired to `gx_read_bytes` + `upload_bytes`, same 45-layer gate ->
+     **chain 9b68b010 on BOTH ranks**, VRAM_READY gb=71, CHAIN_OK both, no segfault, no OOM.
+
+    fill    : 74,214 ms (bytes) vs 71,314 ms (String)   same window, same slab
+    step 0  : 44,673 vs 38,738 ms      (first token: the fill dominates; these two runs are ~1 h apart and the
+    step 1  : 23,005 vs 25,669 ms       node's speed varies 2x, so no timing claim is made from a 2-point gap)
+
+WHAT THE MIGRATION BUYS, measurably: the tensor payloads no longer enter the string registry at all. The live-set
+count still grows 54,564 -> 359,473 over the run, which is now PROVEN to be the NAME/PATH strings of the resolve path
+(~117k names + ~71k paths), not payload data -- the payload family is gone from the byte path.
+
+WHAT REMAINS (unchanged): the resolve path's name strings. That is the next target and it is an ENGINE change
+(resolve by (layer, slot) integer keys, or intern the names), not a language one -- Vyb now has the construct the
+payloads needed, and it works.
+
+CHAIN NEUTRALITY IS THE POINT: the same md5 on both ranks before and after means the byte path changed how the bytes
+travel, not what they are.

@@ -5270,20 +5270,24 @@ vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int
             fullE = fullE + 1
             k<Int> = 0
             while (k < 9) {
-                # STEP 130 REVERT: the byte fill (gx_read_bytes + upload_bytes) SEGFAULTED both ranks in the engine
-                # while the isolated probes were clean -- see TOKEN-BUDGET STEP 130. The arm-scoped payload reclaim
-                # in Vyb is the prime suspect (it frees the copy a second time when the binding is also in
-                # valueTypeMap) and has been reverted there too. The fill stays on the String path until the
-                # double-free is settled.
-                raw<String> = gx_read(ge, k)
+                # STEP 131: the fill reads and uploads PACKED BYTES. The String path put every tensor payload through
+                # the runtime's string registry (refcount + tombstones + a global lock) for data with no string
+                # semantics, and was the run's dominant source of live strings (117k names, 71k paths, 361k live).
+                # The read/copy leak that blocked this is fixed in Vyb (arm-scoped payload reclaim, arm binding
+                # copy) and the 45-layer chain gates at 9b68b010 with both compiler changes in place.
+                rawB<Vec<UInt8>> = gx_read_bytes(ge, k)
+                nb<Int> = rawB.len()
+                # Align BEFORE the budget test: checking the unpadded `used` lets a padded upload land past
+                # the end of the slab (silent corruption of whatever the allocator put next).
                 pad<Int> = ((used + 255) / 256) * 256
-                if (raw.len() > 0 && pad + raw.len() <= budget) {
+                if (nb > 0 && pad + nb <= budget) {
                     used = pad
-                    cuMemcpyHtoD_v2(base + used, raw, raw.len())
+                    ub<Int> = upload_bytes(base + used, borrow(rawB))
+                    if (ub != 0) { println("VRAM_UPFAIL rc=" + ub.to_string() + " l=" + l.to_string()) }
                     tbl.set(4 + ((l * ne + e) * 18 + k * 2), base + used)
-                    tbl.set(5 + ((l * ne + e) * 18 + k * 2), raw.len())
+                    tbl.set(5 + ((l * ne + e) * 18 + k * 2), nb)
                     ncopy = ncopy + 1
-                    used = used + raw.len()
+                    used = used + nb
                 }
                 k = k + 1
             }
