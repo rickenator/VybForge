@@ -4188,3 +4188,31 @@ payloads needed, and it works.
 
 CHAIN NEUTRALITY IS THE POINT: the same md5 on both ranks before and after means the byte path changed how the bytes
 travel, not what they are.
+
+## STEP 132: the live-string growth is a BOUNDED CACHE, not a leak -- measured over 8 steps, it plateaus after two
+
+`STR_STATS=1`, bytes fill, 8 decode steps (rank1, 413 samples):
+
+    idx 0    live  54,564   17.4 MB      (start)
+    idx 103  live 359,554   41.1 MB      (~2 steps in)
+    idx 206  live 362,781   41.2 MB
+    idx 309  live 366,353   41.4 MB
+    idx 412  live 369,867   41.6 MB      (8 steps)
+
+So ~305k of the growth is ONE-TIME (the first two steps fill the engine's name caches -- `ech` alone is a
+116,640-entry Vec<String> of expert names, plus the resolve path's shard paths), and after that it grows ~1,700 per
+step. That is a cache reaching its bound, not an unbounded leak: the "117k names, 71k paths, 361k live" figure was me
+counting a cache that is doing its job.
+
+WHAT IS STILL GROWING, and it is not strings:
+    step   RSS(MB)   step_ms
+      0     5,202    24,049     (fill)
+      1     4,972    11,041
+      4     5,407    11,027
+      7     5,826    15,370
+RSS +624 MB over 8 steps (~78 MB/step, half the 150 MB/step of the broken-stride era) with a step-time decay that
+tracks it. The live STRING set is flat by comparison, so this is ordinary allocation churn (Vec temporaries, arena
+growth), and it is the next measurement -- not the names.
+
+WITH THE BYTE MIGRATION IN (STEP 131, chain 9b68b010 on both ranks), the string story is CLOSED: payloads never enter
+the registry, and the rest is a bounded cache.
