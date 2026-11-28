@@ -36,7 +36,10 @@ NEXT TARGETS, in order:
   0. DONE (STEP 112-113): ATTN_SPLIT is exact (x aggregate bit-identical, logits 0.0e+00 three ways) and neutral in
      speed at decode shape. Both splits are closed. The RTDG instrument's cross-run comparison is the open
      instrumentation bug (it disagreed with a bit-identical x aggregate) -- fix it before quoting router inputs.
-  1. ATTENTION SPLIT: closed, no further work in a stable window or at R=1 (production decode: the exchange is 25 KB/layer instead of
+  1. ATTENTION SPLIT: closed, no further work
+  1b. DESYNC: CLOSED as a non-defect (STEP 114). Per-layer arrival stamps show the ranks within 70 ms of each other
+      at every boundary; the 1.6 s of "extra cost" on one rank is barrier idle, and WHICH rank is slow flips between
+      steps. Do not chase it in code -- it is the box. in a stable window or at R=1 (production decode: the exchange is 25 KB/layer instead of
      2.6 MB), then decide whether it ships as a default. It is already exact; only the size of the win is unknown.
   2. The desync itself: the same work costs 2.1x more on one rank (attention 2,037 vs 4,322 ms with no split, and
      the shared window 5,289 vs 322 ms). Splitting halves it; nothing has yet explained WHY two equal nodes differ.

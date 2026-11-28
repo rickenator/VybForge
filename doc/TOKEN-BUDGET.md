@@ -3680,3 +3680,40 @@ SH_SPLIT is exact in the same sense but was only ever measured through the broke
 work than attention, so it is not worth another round either.
 THE REMAINING TARGET IS THE DESYNC: identical work costs 2.1x more on one rank (attention 2,037 vs 4,322 ms with no
 split; shared window 5,289 vs 322 ms), and that is worth more than either split ever could be.
+
+## STEP 114: the DESYNC is measured and it is NOT a per-rank defect -- the ranks are in lockstep (gaps <= 70 ms) and the "2.1x" was barrier idle billed to windows. The slower rank CHANGES between runs.
+
+`VYBFORGE_DSYNC=1` prints, on both ranks, ms-since-step-start at the top of every layer. `pair_dsync.sh`, 6 steps,
+full coverage, digests off:
+
+    step 0: end rank0=30,579 rank1=30,851  gap=+272  (first token; one layer +696)
+    step 1: end gap +18      step 2: +4      step 3: -1      step 4: +7      step 5: +3 ms
+    step-5 per-layer series: n0..n44 all within -3..+8 ms except n1/n2/n3 = +23/+48/+70
+
+So the two ranks arrive at EVERY layer boundary within 70 ms of each other on a 6,5-7 s step (~1%). There is no
+accumulating lag and no rank that is systematically 2.1x slower at what it does.
+
+WHAT THE WINDOWS WERE ACTUALLY SHOWING (same run, step 5):
+
+    rank0  total 6,714   ar(collective wait) 1,608   attn 2,387   ffn 3,862   experts 1,029
+    rank1  total 6,715   ar(collective wait)    12   attn 3,301   ffn 2,905   experts 1,185
+
+rank0 spends 1,608 ms inside the all-reduce; rank1 spends 12. Both finish the step together because the barrier
+RE-SYNCHRONISES them every layer -- which is also why the arrival gaps stay at ~0: the wait is paid INSIDE the layer
+and disappears at the next boundary. The block windows bill that idle to whatever block the waiting rank is standing
+in, and since the sum must equal the step, the waiting rank's other windows shrink by the same amount. That is the
+whole of the "identical work costs 2.1x more on one rank" story: it is idle, not work, and STEP 104's 5,289 vs 322 ms
+"shared" window was that idle showing up in a different block under a different run.
+
+AND THE SLOW RANK FLIPS. In the `asplit=alt` run the same counters read: t5 rank1 waits 24 ms, t6 rank1 waits
+2,120 ms while rank0 waits 445; t7 rank0 waits 9 ms while rank1 waits 1,464. Which rank is the bottleneck changes
+from step to step on a box whose per-step cost itself drifted 3.2 -> 7.7 s inside one process.
+
+CONSEQUENCE: there is no desync defect to fix in code. The pair is limited by whichever node happens to be slower in
+that instant (~24% of the step sits idle on the other rank), and the only thing that could recover it is work
+redistribution that tracks the slow rank dynamically -- a different project, and pointless while the box's own cost
+varies 2.4x inside one run.
+
+CLOSED. The port is at 4.8 s/step best-measured (full coverage, rsmiss=0) against a 45.5 s baseline, every
+optimisation attempted after the coverage fix is now either exact-and-neutral or a measured negative, and the
+remaining time is dominated by per-layer compute that neither node can borrow from the other cheaply.
