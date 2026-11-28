@@ -1,0 +1,50 @@
+# PROBE (STEP 127): does upload_bytes on a borrowed Vec<UInt8> grow memory when the destination is REAL?
+# The local attempt could not test this (dev_alloc returned 0 without a CUDA context). Run it on a Spark:
+#   ./vyb native/host/probe_u8_upload.vyb --module-path native/tensor --module-path ~/Projects/Vyb/bindings/cuda \
+#        --module-path ~/Projects/Vyb/stdlib/network
+import io::{open_read, read_all, close}
+import tensor::{upload_bytes, tensor_init}
+import cuda_binding::{cuMemAlloc_v2}
+extern "C" {
+    vyb_str_stats()<CVoid>
+}
+rss_mb()<Int> -> {
+    st<String> = ""
+    match (open_read("/proc/self/statm")) {
+        f -> { match (read_all(f)) { s -> { st = s } ? -> { return 0 } } close(f) }
+        ? -> { return 0 }
+    }
+    fld<Int> = 0
+    v<Int> = 0
+    i<Int> = 0
+    while (i < st.len()) {
+        c<Int> = (st.char_at(i) as Int) & 255
+        if (c == 32) { fld = fld + 1 }
+        if (fld == 1 && c >= 48 && c <= 57) { v = v * 10 + (c - 48) }
+        i = i + 1
+    }
+    return (v * 4096) / 1048576
+}
+main()<Int> -> {
+    irc<Int> = tensor_init()
+    println("tensor_init rc=" + irc.to_string())
+    var<Int> dst = 0
+    arc<Int> = 0
+    freedom { arc = cuMemAlloc_v2(loc(dst), 13631488) as Int }
+    println("alloc rc=" + arc.to_string() + " dst=" + dst.to_string() + " rss=" + rss_mb().to_string() + "MB")
+    if (arc != 0) { return 1 }
+    b<Vec<UInt8>> = Vec()
+    i<Int> = 0
+    while (i < 12600000) { b.push((i % 251) as UInt8) ; i = i + 1 }
+    println("vec built rss=" + rss_mb().to_string() + "MB len=" + b.len().to_string())
+    t<Int> = 0
+    while (t < 200) {
+        rc<Int> = upload_bytes(dst, borrow(b))
+        if (t == 0 || t == 19 || t == 99 || t == 199) {
+            println("t=" + t.to_string() + " rss=" + rss_mb().to_string() + "MB rc=" + rc.to_string())
+        }
+        t = t + 1
+    }
+    println("end rss=" + rss_mb().to_string() + "MB")
+    return 0
+}

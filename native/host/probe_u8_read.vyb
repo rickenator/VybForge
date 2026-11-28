@@ -1,0 +1,46 @@
+# PROBE (STEP 127b): the LAST untested link -- reading a real 12.6 MB tensor range into Vec<UInt8> repeatedly,
+# exactly the shape gx_read_bytes has in the fill. Push-built Vecs saturate; this one is allocated by the C runtime.
+import io::{open_read, read_bytes_at, close}
+import io::{open_read as or2, read_all}
+rss_mb()<Int> -> {
+    st<String> = ""
+    match (or2("/proc/self/statm")) {
+        f -> { match (read_all(f)) { s -> { st = s } ? -> { return 0 } } close(f) }
+        ? -> { return 0 }
+    }
+    fld<Int> = 0
+    v<Int> = 0
+    i<Int> = 0
+    while (i < st.len()) {
+        c<Int> = (st.char_at(i) as Int) & 255
+        if (c == 32) { fld = fld + 1 }
+        if (fld == 1 && c >= 48 && c <= 57) { v = v * 10 + (c - 48) }
+        i = i + 1
+    }
+    return (v * 4096) / 1048576
+}
+read_into(path<String>, off<Int>, n<Int>)<Vec<UInt8>> -> {
+    r<Vec<UInt8>> = Vec()
+    match (open_read(path)) {
+        f -> {
+            match (read_bytes_at(f, off, n)) { b -> { r = b } ? -> { r = Vec() } }
+            close(f)
+        }
+        ? -> { r = Vec() }
+    }
+    return r
+}
+main()<Int> -> {
+    p<String> = "/srv/models/glm53-checkpoint/model-00001-of-00083.safetensors"
+    println("start rss=" + rss_mb().to_string() + "MB")
+    t<Int> = 0
+    while (t < 300) {
+        b<Vec<UInt8>> = read_into(p, 1048576, 12600000)
+        if (t == 0 || t == 29 || t == 99 || t == 299) {
+            println("t=" + t.to_string() + " rss=" + rss_mb().to_string() + "MB got=" + b.len().to_string())
+        }
+        t = t + 1
+    }
+    println("end rss=" + rss_mb().to_string() + "MB")
+    return 0
+}

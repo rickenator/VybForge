@@ -4059,3 +4059,35 @@ WHAT IT LIKELY IS, and the next three probes in order:
 STATE: the fill is back on the String path (it has run that way all session), both nodes are staged with the
 reverted engine, and the byte functions remain available for the next attempt. Nothing about the tree is broken; the
 migration is simply not done.
+
+## STEP 127: the byte path's growth is in VEC<UINT8> ITSELF -- confirmed with probes, and it is a Vyb ownership bug, not the upload
+
+Rick's instinct was right: it is the Vec, the way it allocates.
+
+PROBE A (upload, on a Spark with a real device destination -- the link I could not test locally):
+    tensor_init -> cuMemAlloc(13.6 MB) -> 200 x upload_bytes(dst, borrow(b<Vec<UInt8>> 12.6 MB))
+    RSS 186 MB, FLAT at every checkpoint (t=0/19/99/199), rc=0 every time.
+    So upload_bytes + addr() + borrow are all sound.
+
+PROBE B (read, exactly gx_read_bytes' shape -- read 12.6 MB at an offset, 300 times):
+    VYB_POOL_CAP_MB=256:  RSS 69 -> 454 -> 1295 -> 3700 MB   (~12 MB per call)
+    VYB_POOL_CAP_MB=0:    RSS 69 -> 935 -> 2618 -> 7318 MB   (~24 MB per call, i.e. 2 x 12.6)
+    The pool masks HALF the leak by recycling blocks; with retention off BOTH copies leak. So each call allocates
+    the read buffer AND a copy (the `r = b` of the optional into the returned Vec) and frees NEITHER.
+
+WHAT THAT MEANS: a `Vec<UInt8>` value produced by the byte-read intrinsic is not reclaimed. `reclaimVecStorage` /
+`reclaimOptionalScalarVecPayload` exist for exactly this (`isOptionalScalarVecType` explicitly names `Vec<UInt8>?`
+and frees the payload), so the reclaim is emitted somewhere but not on this path -- the copy out of the `match`
+binding is the prime suspect, and with retention off it is TWO buffers per call, not one.
+
+WHY IT ONLY BIT THE FILL: the engine's String path never creates a Vec<UInt8>, and every push-built Vec<UInt8>
+probe SATURATES (73 -> 366 -> 563 -> 564 MB over 100 x 12.6 MB), i.e. normal Vec<UInt8> ownership works. What
+leaks is specifically the value that comes back from the read intrinsic and is copied through a binding.
+
+NEXT (compiler work, in Vyb):
+  1. Reproduce in 8 lines: read_bytes_at in a loop, assign to a variable, watch RSS (probe_u8_read.vyb does it).
+  2. Follow the optional's payload through the `match` binding: check whether reclaimOptionalScalarVecPayload is
+     emitted for a match-bound payload (it is emitted for a discarded expression statement and for a binding's
+     scope exit), and whether the copy `r = b` frees its source.
+  3. Then re-wire the fill (the code is written and staged, STEP 125) and expect gx_read_bytes to be both faster and
+     leak-free -- the fill's per-tensor String registration disappears with it.
