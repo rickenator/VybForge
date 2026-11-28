@@ -32,6 +32,11 @@ identical. Different routing cannot produce identical logits, so the PRINT is th
 ids from a buffer the exchange has overwritten). Per-expert counters under the split are therefore unreliable;
 step times and the gate are not. Fix the print before trusting any routed-expert count under a split.
 
+NEXT TARGET (structural, in progress): BATCHED DECODE. `VYBFORGE_DECODE_R` is in and the DEFAULT path is verified
+unchanged (chain 9b68b010). R=4 faults at layer 0 with rc=700 -- see STEP 117 for the three places the row
+bookkeeping assumes one row per step. Start with `DECODE_R=2 pair 6 2` to find the faulting site fast.
+The port pays ~3,500 syncs per STEP, so this is the only remaining lever with a factor of R in it.
+
 NEXT TARGETS, in order:
   0. DONE (STEP 112-113): ATTN_SPLIT is exact (x aggregate bit-identical, logits 0.0e+00 three ways) and neutral in
      speed at decode shape. Both splits are closed. The RTDG instrument's cross-run comparison is the open

@@ -3784,3 +3784,37 @@ the box's degradation, not the code. Every A/B in STEPS 103-113 that ran late in
 node. That is also why the drift was 1.9x between runs and 2.4x inside one.
 NO SOFTWARE LEVER FOUND for the decay: it is GPU memory behaviour on a unified-memory part whose page cache the
 residency slab occupies by design.
+
+## STEP 117: batched decode -- plumbing in, DEFAULT PATH UNCHANGED AND VERIFIED, but R=4 faults at layer 0. NOT DONE, and the failure is located.
+
+WHAT LANDED (`VYBFORGE_DECODE_R`, default 1):
+  * phase 2 sets `sv_R = decodeR` and `set_engine_R(decodeR)` instead of 1 -- the layer loop already takes sv_R rows
+    (phase 1 pushes 20 through the same code), so the shape is supported in principle;
+  * `tid = ids.get(20 + t * sv_R)` and the embedding block now reads sv_R token rows and concatenates them (was one
+    row), with a bounds guard that returns 8 rather than reading past `ids`;
+  * the DSA cache row count is `nckv = 20 + t * sv_R` and `nckv = nckv + sv_R` (was +1) -- with sv_R=1 these are
+    identical to before;
+  * the knob is forwarded through tp_rank.sh AND tp_pair.sh (both lists, the usual trap).
+
+DEFAULT PATH VERIFIED: `pair 45 2` with DECODE_R unset gives chain md5 **9b68b010 on both ranks**, i.e. exactly the
+established pair baseline. The knob costs nothing when off.
+
+R=4 DOES NOT WORK YET: `DECODE_R=4 pair 45 4` prints `DECODE_R rows=4`, runs layer 0's attention, then dies with
+`DEQFAIL alloc q rc=700 len=786432` on BOTH ranks (rc=700 = CUDA_ERROR_ILLEGAL_ADDRESS; the alloc that reports it is
+just the first API call after the fault). So something in layer 0 writes out of bounds once sv_R > 1.
+
+WHERE TO LOOK NEXT (this is the useful part):
+  1. `nckv` is not the only per-step row bookkeeping. The DSA path copies `nckv * sv_KV_LORA` rows into locals and
+     computes `npools = nckv / sv_KPOOL`; with several new rows per step those locals are written for one row's worth
+     of new data but sized/indexed for nckv -- the mixed convention is the prime suspect.
+  2. THERE ARE TWO IMPLEMENTATIONS of the attention sites: glm_serve's inline copies (patched here) and
+     `native/host/glm_decode_chain.vyb`'s `dsa_attn_site_c` / `kda_attn_site_c`, which do their own
+     `nckv = row` / `nckv = nckv + 1`. Only the inline copy was adapted; if the KDA branch routes through the module
+     version, its +1 is wrong for R>1.
+  3. The KDA ring buffers (ringQ/ringK/ringV, `kslot`) carry their own position bookkeeping that this change never
+     touched.
+  Cheapest way to start: run DECODE_R=2 with NLAY small (e.g. `pair 6 2`) so the first faulting layer is identified
+  without a full 45-layer fill, then bisect inside that layer.
+
+Batching is still the right lever (the port pays ~3,500 syncs per STEP, so R rows per step divides that by R), but it
+is a code project, not a knob: expect a per-site row audit of both attention implementations.

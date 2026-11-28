@@ -978,6 +978,14 @@ main()<Int> -> {
     # STEP 114: per-layer ARRIVAL TIME on both ranks. The desync (same work, 2.1x different cost on one rank) has
     # only ever been inferred from block windows; this stamps the moment each rank finishes each layer, so the
     # series shows WHERE the lag accrues instead of leaving it to arithmetic.
+    # STEP 117: BATCHED DECODE. The port pays ~3,500 syncs per TOKEN; the sync count is per STEP, so R rows per
+    # step divides it by R. The layer loop already takes sv_R rows (phase 1 runs 20 through the same code), so a
+    # decode step with sv_R = R processes R consecutive tokens. Default 1 = the existing shape exactly.
+    dcrS<String> = env_get("VYBFORGE_DECODE_R") else "1"
+    decodeR<Int> = 1
+    if (dcrS.len() > 0) { decodeR = dcrS.to_int() }
+    if (decodeR < 1) { decodeR = 1 }
+    if (decodeR > 8) { decodeR = 8 }
     dsyS<String> = env_get("VYBFORGE_DSYNC") else "0"
     dsyncOn<Int> = 0
     if (dsyS == "1") { dsyncOn = 1 }
@@ -1403,13 +1411,14 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     lines = lines + dumps("p1ckvF", p1ckv) + "\n"
                     lines = lines + dumps("p1ikF", p1ik) + "\n"
                     lines = lines + dumps("p1gscF", p1gsc) + "\n"
-                    sv_R = 1
+                    sv_R = decodeR
+                    if (decodeR > 1) { println("DECODE_R rows=" + decodeR.to_string()) }
                     # the ENGINE's module-global R must follow: the engine's site
                     # fns (hc_apply/moe_tail_step/attn_site_c) read their OWN
                     # module R — leaving it at 20 made every decode-step fn call
                     # index R=20 loops over the R=1 serve intermediates (the
                     # out-of-bounds slow path: zeros + the 20x slowdown).
-                    set_engine_R(1)
+                    set_engine_R(decodeR)
                     scale_iq = 1.0 / vsqrt(sv_IDIM as Float, 40)
                     sc_scale = 1.0 / vsqrt(sv_NOPE as Float, 40)
                     wscale = 1.0 / vsqrt(sv_IHEADS as Float, 40)
@@ -1501,7 +1510,13 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         #   WITH the slab (scripts/ab_idx_read45.sh tests exactly that).
                         # Numerically identical either way (31/31 chain rows bit-identical).
                         if (idxOn == 1) { idxtext = gx_read_index(dir) }
-                        tid = ids.get(20 + t)
+                        tid = ids.get(20 + t * sv_R)
+                        # STEP 117: with sv_R > 1 this step decodes sv_R consecutive tokens, so the embedding
+                        # block must hold sv_R rows -- one read per token id, concatenated in row order.
+                        if (20 + t * sv_R + sv_R > ids.len()) {
+                            println("DECODE_R tokens short: have=" + ids.len().to_string() + " need=" + (20 + t * sv_R + sv_R).to_string())
+                            return 8
+                        }
                         i = 0
                         while (i < sv_CAPT * sv_KV_LORA) { p1ckv.set(i, ckvAll.get(i)); p1ik.set(i, ikAll.get(i)); p1gsc.set(i, gscAll.get(i)); i = i + 1 }
                         # STEP 94: these three were UNCONDITIONAL, so they ran in every timing leg even with
@@ -1517,9 +1532,21 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         raw_emb<String> = ""
                         match (open_read(emb_path)) {
                             f -> {
-                                match (read_at(f, emb_off + tid * sv_H * 2, sv_H * 2)) {
-                                    s -> { raw_emb = s }
-                                    ? -> { return 9 }
+                                if (sv_R == 1) {
+                                    match (read_at(f, emb_off + tid * sv_H * 2, sv_H * 2)) {
+                                        s -> { raw_emb = s }
+                                        ? -> { return 9 }
+                                    }
+                                } else {
+                                    rj<Int> = 0
+                                    while (rj < sv_R) {
+                                        tj<Int> = ids.get(20 + t * sv_R + rj)
+                                        match (read_at(f, emb_off + tj * sv_H * 2, sv_H * 2)) {
+                                            s -> { raw_emb = raw_emb + s }
+                                            ? -> { return 9 }
+                                        }
+                                        rj = rj + 1
+                                    }
                                 }
                                 close(f)
                             }
@@ -2068,7 +2095,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 if (vkva != 0) { ckraw = mm_bf16(h_a, sv_R, sv_H, vkva, sv_KV_LORA, fcast32, fbpp, fgr) }
                                 if (ckraw.len() == 0) { ckraw = mm_host(h_a, sv_R, sv_H, d_kva, sv_KV_LORA, fgemm) }
                                 ckv_new<Vec<Float>> = rms_rows(borrow(ckraw), sv_R, sv_KV_LORA, kvaln_w)
-                                nckv = 20 + t                       # rows already in this layer's cache
+                                nckv = 20 + t * sv_R                # rows already in this layer's cache
                                 i = 0
                                 while (i < sv_R * sv_KV_LORA) {
                                     ckvAll.set(dslot * sv_CAPT * sv_KV_LORA + nckv * sv_KV_LORA + i, ckv_new.get(i))
@@ -2119,7 +2146,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 println("SEC p2dsa ph=idx ms=" + (now_ms() - secM).to_string())
                                 secM = now_ms()
                                 # ---- indexer: pool + topk over the cache with causal visibility
-                                nckv = nckv + 1                     # the cache now holds nckv rows
+                                nckv = nckv + sv_R                  # the cache now holds nckv rows
                                 # copy this slot's cache rows into locals sized [nckv, ...]
                                 ckv_t<Vec<Float>> = Vec()
                                 ik_t<Vec<Float>> = Vec()
