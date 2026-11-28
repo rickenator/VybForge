@@ -4372,3 +4372,22 @@ left to convert that pays. The remaining cost is round trips, and the FLOP count
 -- the GPU is nowhere near arithmetic-bound (0.023 TFLOP in a 4.8 s step), so no numeric-policy change can buy time
 here. The only lever consistent with every measurement is FEWER ROUND TRIPS (fusion), which is large work with a
 measured-but-modest ceiling.
+
+## STEP 137: the next real target is the per-layer KDA weight staging -- 592 ms/step in a window the counters say should be near-free
+
+From the byte-path gate run (rank1, step 0):
+    p2kda ph=pre   592 ms   (34 KDA layers x 17.4 ms)      layer start -> attention site
+    deqs=149  dqread=1  dqres=148                           149 deqs per step, ONE disk read
+So the step performs only one disk read, yet spends 17.4 ms per KDA layer staging nine weights. That time is NOT I/O and
+NOT arithmetic (the whole decode step is 0.023 TFLOP): it is host-cache lookups, f32 conversion and DtoH of tensors
+that are already resident somewhere -- the same round-trip shape as everything else, but here the target is large
+enough to matter (12% of the step) and the work is bounded (nine tensors, one layer, no numerics).
+
+WHY IT SHOULD BE NEAR-FREE: only ~148 of the ~378 per-layer attention tensors are in the device bf16 map (BF16_USED
+13 GB of a 16 GB budget), so the rest fall through to the host path every layer, every token. The fix is not a new
+kernel: it is making the staging window do no work on a second visit -- either raise the bf16 budget for this tensor
+class (they are small; the experts own the 13 GB) or keep the parsed f32/f64 form in the same resident map the DSA
+side already uses (`dsaQB`/`dsaKVB`/`dsaO` + `dsaOK`, which is exactly this pattern and already works for 11 layers).
+
+MEASURED BEFORE EDITING, per the standing rule. The next run should stamp kd1/kd2 inside the KDA staging window the
+way the engine side already does, so the 17.4 ms is split before anything is changed.
