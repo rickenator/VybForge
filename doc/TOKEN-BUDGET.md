@@ -4136,3 +4136,30 @@ NEXT, exactly: at the arm binding (`b -> ...`), check how the payload is bound -
 of the Vec (it must, to escape the optional), that copy needs the same reclaim at arm exit. Everything else in the
 chain is now proven: the read allocates with malloc, the temp's payload is reclaimed, and `upload_bytes` on a real
 device buffer is flat.
+
+## STEP 129-130: the leak fix WORKS in the probe, then SEGFAULTED the engine for a reason that was not the leak -- and lefty went down for ~15 minutes
+
+WHAT WORKED (Vyb cgen_stmt): the arm-scoped payload copy was the missing reclaim. Binding the optional's payload into
+the arm copies it (copyOwnedValueForBinding) and the arm-scoped binding is dropped WITHOUT the scope cleanup, so that
+copy was never freed. Reclaiming it at arm fall-through made the probe flat:
+
+    probe_u8_read, 300 x 12.6 MB, retention off      before: 69 -> 4,544 -> 7,318 MB
+                                                     after: 119 -> 555 -> 715 -> 756 MB   (PLATEAU)
+
+WHAT BROKE: wired into the fill, BOTH ranks SEGFAULTED in prefill, and lefty became unreachable for ~15 minutes
+(SSH timeouts; the node came back at 117 GB used and needed the OOM-reclaimed engine to be reaped).
+
+WHY -- and it was MY diagnostic, not the leak: the match-temp reclaim decides on the LLVM layout
+`{ {ptr,i64,i64}, i1 }`, and a `String?` payload is `{ {ptr,i64}, i1 }` -- the check only tested "inner is a struct",
+so it also matched STRING optionals and freed a REGISTRY-MANAGED String buffer with libc free(). That is heap
+corruption, which is exactly a segfault in prefill (the engine matches `read_at` everywhere; the probes only ever
+matched `read_bytes_at`). The fix is the field count: a Vec payload has THREE fields, a String has two. Commit
+9b8228c8.
+
+STATE NOW (verified): the fill is back on the String path, the compiler carries the field-count guard, and a smoke run
+(`pair 6 1`) completes with CHAIN_OK on both ranks and identical chains (67adf5a3). The arm-scoped reclaim is disabled
+in source but the list is kept -- it MEASURED flat, and it should be re-enabled now that the crash is attributed to
+the String case, then gated at 45 layers.
+THE BYTE MIGRATION IS NOT DONE. Three of four pieces are proven (malloc'd reads, temp payload reclaim, upload flat
+at 186 MB against a real device buffer); the arm-copy reclaim is proven in the probe and needs re-enabling + a
+45-layer chain gate. Then the fill can move over and the engine loses its per-tensor string registration.

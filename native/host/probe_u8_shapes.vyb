@@ -1,0 +1,86 @@
+# PROBE (STEP 128): which consumption shape leaks? Three loops, same 12.6 MB read each time.
+#   A: direct match, payload used only for its length, nothing leaves the arm
+#   B: direct match, payload copied to a local Vec that dies at the end of the arm
+#   C: the wrapper shape (returns Vec<UInt8> to a caller that drops it)
+import io::{open_read, read_bytes_at, read_all, close}
+rss_mb()<Int> -> {
+    st<String> = ""
+    match (open_read("/proc/self/statm")) {
+        f -> { match (read_all(f)) { s -> { st = s } ? -> { return 0 } } close(f) }
+        ? -> { return 0 }
+    }
+    fld<Int> = 0
+    v<Int> = 0
+    i<Int> = 0
+    while (i < st.len()) {
+        c<Int> = (st.char_at(i) as Int) & 255
+        if (c == 32) { fld = fld + 1 }
+        if (fld == 1 && c >= 48 && c <= 57) { v = v * 10 + (c - 48) }
+        i = i + 1
+    }
+    return (v * 4096) / 1048576
+}
+wrap(path<String>, off<Int>, n<Int>)<Vec<UInt8>> -> {
+    r<Vec<UInt8>> = Vec()
+    match (open_read(path)) {
+        f -> {
+            match (read_bytes_at(f, off, n)) { b -> { r = b } ? -> { r = Vec() } }
+            close(f)
+        }
+        ? -> { r = Vec() }
+    }
+    return r
+}
+main()<Int> -> {
+    p<String> = "/srv/models/glm53-checkpoint/model-00001-of-00083.safetensors"
+    acc<Int> = 0
+    println("start rss=" + rss_mb().to_string() + "MB")
+
+    # A: direct match, arm uses the payload and nothing escapes
+    t<Int> = 0
+    while (t < 100) {
+        match (open_read(p)) {
+            f -> {
+                match (read_bytes_at(f, 1048576, 12600000)) {
+                    b -> { acc = acc + b.len() }
+                    ? -> { acc = acc + 0 }
+                }
+                close(f)
+            }
+            ? -> { acc = acc + 0 }
+        }
+        t = t + 1
+    }
+    println("A direct-match        rss=" + rss_mb().to_string() + "MB acc=" + acc.to_string())
+
+    # B: direct match, copy into a local Vec inside the arm
+    t = 0
+    while (t < 100) {
+        match (open_read(p)) {
+            f -> {
+                match (read_bytes_at(f, 1048576, 12600000)) {
+                    b -> {
+                        lc<Vec<UInt8>> = Vec()
+                        lc = b
+                        acc = acc + lc.len()
+                    }
+                    ? -> { acc = acc + 0 }
+                }
+                close(f)
+            }
+            ? -> { acc = acc + 0 }
+        }
+        t = t + 1
+    }
+    println("B arm-local copy      rss=" + rss_mb().to_string() + "MB acc=" + acc.to_string())
+
+    # C: the wrapper (returns the Vec)
+    t = 0
+    while (t < 100) {
+        c1<Vec<UInt8>> = wrap(p, 1048576, 12600000)
+        acc = acc + c1.len()
+        t = t + 1
+    }
+    println("C wrapper return      rss=" + rss_mb().to_string() + "MB acc=" + acc.to_string())
+    return 0
+}
