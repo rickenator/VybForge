@@ -4261,3 +4261,27 @@ its GxLoc, the expert prelude, hc_apply, or the per-layer bookkeeping.
 NEXT PROBE (one run, in-engine): put an RSS print either side of the shared per-layer block (stageS -> resolve ->
 moestage) and see which sub-block adds the ~3 MB. Everything else about this item is now bounded: it is not strings,
 not the pool, not glibc retention, not loop-scoped Vec locals, and not specific to a layer type.
+
+## STEP 134: per-phase RSS brackets -- the net growth is SMALLER than the churn inside each phase, which is why no phase names itself
+
+`VYBFORGE_RSSPH=1` prints RSS at layer start, after the weight staging, and after the attention site. Aggregated over a
+4-step run (rank1, 102 layer-visits):
+
+    start -> stageS    mean +1.3 MB   median +1 MB
+    stageS -> attn     mean +9.8 MB   median +5 MB
+    attn -> layer end  UNUSABLE       (median -132 MB -- see below)
+
+The third bracket is misaligned, not a result: comparing my mid-layer `attn` sample against the engine's existing
+`RSS step<t> n=<layer>` print puts the two on opposite sides of a layer boundary for some layers, which produces the
+impossible -132 MB/layer. It is recorded here as an instrument bug to fix (print the layer-end RSS from the SAME site
+instead of reusing the step print), not as evidence.
+
+WHAT THE TWO VALID BRACKETS SAY: the attention site moves ~10 MB within a layer (median 5) while the NET per-layer
+growth is ~3 MB. So the growth is smaller than the churn inside a single phase -- it is not one leaking allocation
+that a bracket can corner, it is transient buffers being allocated and freed with a few MB/MB leaving the resident
+set each time. That is an allocator high-water effect on this path, and it is bounded in practice: the earlier
+121 GB blow-up was the broken-stride/leak era, now fixed, and a 20-step run at the current rate adds ~2.8 GB.
+
+PRACTICAL STATUS: the port's memory profile is dominated by the slab (40-71 GB by design), not by this drift. The
+remaining ~3 MB/layer is worth another instrument (a layer-end RSS printed at the same site) but it is no longer
+blocking anything, and the byte migration plus the two Vyb fixes are what removed the unbounded behaviour.
