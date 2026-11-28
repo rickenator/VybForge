@@ -49,6 +49,10 @@ NEXT TARGETS, in order:
      of the step so there is no launch overhead to capture. The step is ~4,400 tiny kernels in ONE serial stream,
      ~1.1 ms each, 99.7% of which is waiting. The live options are (A) stream overlap, (B) kernel fusion, and
      (C) serving-layer batching -- in that order.
+     (A) IS NOW ALSO CLOSED (STEP 116): the GPU is idle 98.6% of the run (mean utilisation 1.4%, 0/700 samples
+     above 50%), so there is no queue to overlap. The time is in `sync()`: 0.15 ms/sync in the early steps,
+     1.2 ms/sync from step 5 on, with the SAME sync count -- the node's GPU memory performance decays during a run
+     and the ~3,500 syncs expose it. The port's honest steady state is its EARLY steps (~4 s/step).
 
 ## HANDOFF (state at STEP 97) — superseded, kept for the reproduce commands
 

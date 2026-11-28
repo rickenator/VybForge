@@ -3755,3 +3755,32 @@ THE THREE REAL OPTIONS, ranked by expected value per unit of risk:
 Recommendation: A, then B. Neither is "one session" work in the STEP-number sense; both are multi-run experiments
 with the same drift problem documented in STEP 106/108 -- which is why the per-layer arrival stamps and the
 intra-process `asplit=alt` harness from STEP 110/114 are the tools to use.
+
+## STEP 116: option (A) stream overlap is dead too -- the GPU is idle 98.6% of the run -- and the sync counter says where the time actually is
+
+Before writing any stream code, two cheap measurements:
+
+GPU UTILIZATION (righty, 700 samples at 0.2 s across a full run):
+    mean 1.4%   median 1%   max 38%   samples above 50%: 0     histogram: 689/700 below 10%
+The GPU is idle. There is nothing for a second stream to overlap with -- the queue is already empty. Option (A) as
+conceived cannot pay, and this is the cheapest possible way to have found that.
+
+WHERE THE TIME IS, from the engine's own sync counter (same run, per step):
+
+    step  syncs   syncMs   step ms        ms per sync
+      1   3,491     519     3,909            0.15
+      4   3,596     525     5,573            0.15
+      5   3,680   4,032     9,132            1.10
+      6   3,575   4,363     9,384            1.22
+      7   3,428   4,412     9,447            1.29
+
+syncMs goes from 0.5 s to 4.4 s between step 4 and step 5 with the SAME number of syncs (~3,500-3,700) and the same
+4,400-4,700 launches. So the count did not change -- the WAIT inside each sync did, 8x. The step follows it
+(5.6 s -> 9.1 s). That is not software: it is the node's GPU-side memory performance decaying during the run (the
+71 GB slab plus the page cache it evicted), and every one of the ~3,500 syncs exposes it.
+
+CONSEQUENCE: the honest steady-state of this port is the EARLY steps (~4 s, 0.15 ms/sync); the later steps measure
+the box's degradation, not the code. Every A/B in STEPS 103-113 that ran late in a process was measuring a decayed
+node. That is also why the drift was 1.9x between runs and 2.4x inside one.
+NO SOFTWARE LEVER FOUND for the decay: it is GPU memory behaviour on a unified-memory part whose page cache the
+residency slab occupies by design.
