@@ -36,6 +36,10 @@ NEXT TARGET (first, and it is a rule violation): THE LEAK. RSS grows ~150 MB per
 step time doubles over the same 8 steps; every compartment slows together, there is no disk I/O, the CPU is at max
 frequency and the GPU idles at 4.5 W. That is a host-side retention problem, and the standing rule says it is fixed
 before anything else is measured. `RSS step<t> n=<layer>` is the instrument; a flat series is the proof.
+LOCALISED (STEP 121): 3.3 MB/layer matches vramT (1.87 MB) + streams1 (0.66) + shared/accr (0.66) = 3.19 MB -- the
+containers passed ACROSS the moe_tail_step boundary are deep-copied and leaked per call (the documented Vyb
+behaviour; the standing rule "maps stay local"). Fix: make vram a module-level Vec in glm_engine set once per run
+(the module already exports setters for this), and reuse module-level scratch for shared/accr/sact.
 
 CORRECTED (STEP 120): GPU clock state -- the 208 MHz reading is a SYMPTOM of the idle GPU, not a cause. Low priority.
 

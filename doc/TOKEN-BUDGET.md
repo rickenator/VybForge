@@ -3892,3 +3892,31 @@ SUSPECTS, in the order worth checking (all per-layer, in moe_tail_step and the l
   3. `lines` accumulation (chain rows) if any path still appends with digests off.
 MEASUREMENT TO USE: RSS at the first layer of each step, from the existing print. A fix is proven when the series is
 FLAT across steps, and the step-time decay disappears with it.
+
+## STEP 121: the leak localised by arithmetic -- ~3.3 MB/layer matches moe_tail_step's largest borrowed Vecs almost exactly
+
+Measured retention: +3.3 MB per LAYER (RSS n0 -> n44 inside one step is +150 MB over 45 layers, and the step-start
+baseline grows by the same 150 MB each step).
+
+The arguments `moe_tail_step` receives, sized in the host heap:
+
+    vram   <their<Vec<Int>>>    45 x 288 x 18 + 4 entries = 233,284 Ints = 1.87 MB   <- the residency table
+    streams1 (first arg)        R*H  = 81,920 Floats                    = 0.66 MB
+    accr / shared / acc         R*H each                                = 0.66 MB each
+    sact                        R*EINTER = 40,960 Floats                = 0.33 MB
+    own    <their<Vec<Int>>>    12,960 Ints                             = 0.10 MB
+
+1.87 + 0.66 + 0.66 = 3.19 MB, and with `own` 3.29 MB -- against a measured 3.3 MB per layer. The three biggest terms
+are all things passed ACROSS a call boundary into moe_tail_step (or built inside it and returned).
+
+This is the documented Vyb failure mode, not a new one: a container passed across a call boundary is DEEP-COPIED and
+the copy leaks (the 83 GB OOM from the HashMap case; the standing rule "maps stay local at the widest loop scope").
+Here the copies are per LAYER (45) times per STEP, which is exactly the 150 MB/step measured. Nobody saw it because
+every timing leg starts fresh and a single step's RSS looks constant.
+
+FIX, in the shape the runtime requires: stop passing the big containers. `vram` (1.87 MB, the residency table) should
+live in glm_engine as a module-level Vec set once per run (the engine already exports setters for exactly this
+reason, e.g. vram_slab_seal / sh_split_set / rt_dg_set) and the slab functions should read it directly instead of
+taking it as an argument. `shared`/`accr`/`sact` are per-call temporaries -- if they leak too, they need to become
+module-level scratch reused across layers.
+PROOF OF FIX: the `RSS step<t> n=0` series must be FLAT across steps, and the step-time decay must vanish with it.
