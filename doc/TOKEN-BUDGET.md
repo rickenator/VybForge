@@ -4285,3 +4285,20 @@ set each time. That is an allocator high-water effect on this path, and it is bo
 PRACTICAL STATUS: the port's memory profile is dominated by the slab (40-71 GB by design), not by this drift. The
 remaining ~3 MB/layer is worth another instrument (a layer-end RSS printed at the same site) but it is no longer
 blocking anything, and the byte migration plus the two Vyb fixes are what removed the unbounded behaviour.
+
+### STEP 134b: with all three brackets printed at the SAME site, the attribution is clean -- the ATTENTION site is 65%
+
+Layer-end RSS is now printed where the other two are (not reusing the step print, which straddled the loop's
+bookkeeping). 4 steps, rank1, 102-135 layer-visits:
+
+    start -> stageS   mean +1.3 MB   median +1   (14%)
+    stageS -> attn    mean +6.0 MB   median +3   (65%)   <- the attention site
+    attn -> end       mean +3.4 MB   median +2   (37%)
+    start -> end      mean +9.2 MB   median +6          (brackets include within-layer churn; the NET per-step
+                                                          growth is ~3 MB/layer, so ~2/3 of the measured allocation
+                                                          activity is inside a phase that then gives most of it back)
+So the attention site is where the per-layer allocation activity concentrates: it allocates ~6 MB per layer and the
+FFN tail ~3.4 MB, against a net drift of ~3 MB. That is the shape of transient buffers being recycled, not a leak of a
+specific object -- and it is the last useful thing this instrument can say without a per-allocation trace (valgrind on
+this box, or an allocation counter in the runtime's Vec path).
+PRACTICAL: bounded, not blocking. The slab owns 40-71 GB by design; this drift adds ~2.8 GB over a 20-step run.

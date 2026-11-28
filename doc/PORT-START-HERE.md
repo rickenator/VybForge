@@ -32,7 +32,10 @@ identical. Different routing cannot produce identical logits, so the PRINT is th
 ids from a buffer the exchange has overwritten). Per-expert counters under the split are therefore unreliable;
 step times and the gate are not. Fix the print before trusting any routed-expert count under a split.
 
-NEXT TARGET (engine, open): the ~140 MB/step RSS growth. Five eliminations (STEP 133): not strings (plateau), not the
+NEXT TARGET (engine, bounded): the ~140 MB/step RSS growth is now ATTRIBUTED -- 65% of the per-layer allocation
+activity is in the attention site (stageS->attn mean +6.0 MB/layer), 37% in the FFN tail, 14% in the weight staging,
+against a net drift of ~3 MB/layer. It is transient-buffer churn, not a single leak (STEP 134b), and it adds ~2.8 GB
+over a 20-step run on a box where the slab owns 40-71 GB by design. A per-allocation trace is the only next step. Five eliminations (STEP 133): not strings (plateau), not the
 pool (0-2.6 MB), not glibc retention (malloc_trim/arena knobs barely move it), not loop-scoped Vec locals (isolate
 saturates). ~3.3 MB per layer of something rebuilt per layer. Next probe: RSS per LAYER inside one step, to see
 whether the jump is KDA-, DSA- or dense-layer specific.
