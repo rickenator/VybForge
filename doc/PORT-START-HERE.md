@@ -32,7 +32,13 @@ identical. Different routing cannot produce identical logits, so the PRINT is th
 ids from a buffer the exchange has overwritten). Per-expert counters under the split are therefore unreliable;
 step times and the gate are not. Fix the print before trusting any routed-expert count under a split.
 
-NEXT TARGET (first, and it is a rule violation): THE LEAK. RSS grows ~150 MB per step (+3.6 MB per layer) and the
+NEXT TARGET (Vyb compiler): VEC<UINT8> OWNERSHIP. A byte Vec returned by io.read_bytes_at is never reclaimed when
+it is consumed through a `match` binding: 300 x 12.6 MB reads grow RSS by one buffer per call (two with pool
+retention off), while the same Vec built with push saturates and `upload_bytes` into a real device buffer is flat.
+The single reclaim site is cgen_ownership.cpp:483 and it is gated on a VARIABLE's recorded AST type, which a match
+binding is not. Fix that, then re-wire the fill to gx_read_bytes/upload_bytes (STEP 125, already written and staged).
+
+FORMER FIRST TARGET (still a rule violation, but downstream of the above): THE LEAK. RSS grows ~150 MB per step (+3.6 MB per layer) and the
 step time doubles over the same 8 steps; every compartment slows together, there is no disk I/O, the CPU is at max
 frequency and the GPU idles at 4.5 W. That is a host-side retention problem, and the standing rule says it is fixed
 before anything else is measured. `RSS step<t> n=<layer>` is the instrument; a flat series is the proof.

@@ -4091,3 +4091,17 @@ NEXT (compiler work, in Vyb):
      scope exit), and whether the copy `r = b` frees its source.
   3. Then re-wire the fill (the code is written and staged, STEP 125) and expect gx_read_bytes to be both faster and
      leak-free -- the fill's per-tensor String registration disappears with it.
+
+### STEP 127b: the exact site -- the optional's payload is reclaimed only for VARIABLES, not for `match` bindings
+
+`src/vre/llvm/cgen_ownership.cpp:483` is the only reclaim site for a `Vec<scalar>?` payload, and it is gated on
+`valueTypeMap.find(var.allocaInst)` -- the AST type recorded for a BINDING. A `match` arm's binding
+(`match (read_bytes_at(f, off, n)) { b -> { r = b } ? -> ... }`) is not such a variable, so no reclaim is emitted and
+the read buffer is dropped on the floor; the `r = b` copy allocates a second buffer that the arm's scope also never
+frees (which is why retention-off shows exactly 2 x 12.6 MB per call).
+
+So the fix is one of:
+  (a) record the match-binding's payload type in `valueTypeMap` and emit the same reclaim at arm exit, or
+  (b) reclaim the payload where the optional is CONSUMED by the arm (the switch/match lowering in
+      cgen_stmt.cpp), which covers `match` and any other consumption path uniformly.
+(b) is the general fix; (a) is the smaller one. Neither is a guess about the cause any more -- the probe pins it.
