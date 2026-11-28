@@ -4464,3 +4464,35 @@ next reader does not have to guess which is correct.
 STATE OF THE BULK-COPY THREAD: every per-layer range copy in glm_serve is now a single `Vec::slice`, except the two names
 that cannot be converted without a language rule for shadowing (in_ln, post_ln3 -- same name, two branches, and the
 shared tail reads the other binding).
+
+## STEP 141: CORRECTION -- the bulk copy is 25% SLOWER, and DIGEST=1 was hiding it (and slowing every A/B by 3x)
+
+TWO MEASUREMENTS, ONE METHOD ERROR. First, on an IDLE box (load 0.02/0.00, GPU 0%), with full coverage (VRAM_READY gb=71):
+
+    DIGEST=1, 6 steps   54.2 23.6 29.6 30.7 31.1 31.3 s   (two legs, chains equal)
+    DIGEST=0, 6 steps   38.6 11.2  8.9  9.4  9.9 10.2 s
+
+DIGEST=1 costs ~21 s PER STEP on top of an ~9 s step. Every A/B this session ran at DIGEST=1 -- which is why the box
+kept looking "degraded" (the STEP 97 number of 4.4 s was a DIGEST-off measurement) AND why the arms were indistinguishable:
+a 2-3 s difference sat under 21 s of digest work. The instrument was insensitive BY CONSTRUCTION, and I reported
+"neutral" from it (STEP 139).
+
+THE A/B THAT COULD SEE IT (DIGEST=0, 45 layers, 4 steps, interleaved c0a s1a s1b c0b):
+
+    control (push loops)   9,067 / 8,470 ms
+    slice (Vec::slice)    12,614 / 9,328 ms      -> +25% (both slice legs above both control legs)
+
+So `Vec::slice` on these per-layer vectors is SLOWER, not neutral. Actions taken:
+  - `VYBFORGE_SLICE` defaults to **0** (the push loops) on both branches; the arm stays for future re-checks.
+  - STEP 140's DSA conversion is REVERTED (same pattern, no arm of its own).
+  - Gate after the revert: `pair 45 2` DIGEST=1 VRAM_GB=78 -> **9b68b010 on both ranks**, CHAIN_OK both.
+
+`Vec::slice` STAYS in Vyb (`83871042`): it is a real primitive with a real use, it simply does not pay here -- the engine's
+element-wise loops are already cheaper than one malloc + one memcpy of the same data, most likely because a fresh
+malloc'd buffer is cold (page faults) while the push loop's doubling reuse lands on warm pages.
+
+METHOD RULES THIS COST (now standing):
+  1. Time A/Bs at DIGEST=0. Run DIGEST=1 only to check the chain, in its own leg. Never from a DIGEST=1 timing.
+  2. Before reporting "neutral", ask what the instrument's resolution is against the effect size -- 21 s of overhead
+     cannot resolve 2 s.
+  3. An idle box is a precondition, and it is cheap to check (uptime + GPU): both were at 0.00-0.02 load for these legs.
