@@ -4420,3 +4420,31 @@ TIMING IS NOT CLAIMED YET: the box drifted ~20% between the gate runs (steps 44.
 change is source-level, so there is no single-binary A/B for it. To report ms it needs a `SLICE_ON` knob and an
 interleaved P1 S1 S2 P2, exactly as the owner and split legs were done. The isolated cost being removed is real and
 measured: ~250 ns per push x ~53,000 per layer.
+
+## STEP 139: the bulk-copy arm measured -- NEUTRAL, and the 8 ms/layer I attributed to those copies was not them
+
+`VYBFORGE_SLICE` (1 = `Vec::slice` per-layer copies, 0 = the original push loops) + `scripts/pair_slice_ab.sh`, which
+runs C S S C so the box's drift is bracketed instead of absorbed. Same compiled engine, both arms, 45 layers, 4 steps,
+VRAM_GB=40, DIGEST=1:
+
+    leg    last step rank0/rank1      chain
+    C1     32,781 / 32,791            e0b9f34d1246
+    S1     34,475 / 34,481            e0b9f34d1246
+    S2     33,523 / 33,523            e0b9f34d1246
+    C2     34,700 / 34,702            e0b9f34d1246
+
+    control median 33,740 | slice median 33,999 -> +0.8%   (the two CONTROL legs differ from each other by 5.9%)
+
+So: the arms are identical in time and identical in chain. The conversion is correct, simpler, and free -- and the
+"8 ms/layer of push loop" hypothesis is REFUTED. Those copies never cost 8 ms.
+
+WHAT THE sA WINDOW ACTUALLY IS, and why it fooled me: the same window per layer swings 16 / 25 / 12 / 6 ms across these
+four legs with NO correlation to the arm -- it is dominated by the box's state (contention, page cache), not by the copy
+loop inside it. Attributing the window's size to the code that happens to live in it was the same mistake as STEP 135's
+call-count estimate, one level down.
+
+KEPT: `VYBFORGE_SLICE` defaults to 1 (slice) because it is one line instead of a loop and costs nothing; the control
+arm stays for any future re-check. in_ln/post_ln3 remain element-wise on both arms (STEP 138a).
+METHOD NOTE for future attribution here: a window whose size varies 4x at fixed settings cannot be attributed by
+comparing window totals across runs -- it needs the in-window bracket (kd1/kd2 style) or an arm that changes only that
+code, which is what this A/B was.

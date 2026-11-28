@@ -1012,6 +1012,12 @@ main()<Int> -> {
     if (decodeR > 8) { decodeR = 8 }
     # STEP 134: RSS bracketing inside a layer, to locate the ~3 MB/layer growth (uniform across KDA and DSA, so it is
     # the shared path). Prints RSS at the layer start, after the weight staging, and after the attention site.
+    # STEP 139: the bulk-copy A/B arm. 1 = per-layer vectors come from Vec::slice (one malloc+memcpy each),
+    # 0 = the original element-wise push loops. A runtime knob so both arms run on the SAME compiled object,
+    # which is the only way to compare them on a box whose speed drifts up to 2x between runs.
+    slcS<String> = env_get("VYBFORGE_SLICE") else "1"
+    sliceOn<Int> = 1
+    if (slcS == "0") { sliceOn = 0 }
     rphS<String> = env_get("VYBFORGE_RSSPH") else "0"
     rssPhaseOn<Int> = 0
     if (rphS == "1") { rssPhaseOn = 1 }
@@ -2723,10 +2729,26 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 post_ln3 = vecf()
                                 i = 0
                                 while (i < sv_H) { post_ln3.push(sv_hcLn3.get(kslot * sv_H + i)); i = i + 1 }
-                                convq<Vec<Float>> = sv_hcCq.slice(kslot * (sv_HEADS * sv_KD * sv_CONV_K), sv_HEADS * sv_KD * sv_CONV_K)
-                                convk<Vec<Float>> = sv_hcCk.slice(kslot * (sv_HEADS * sv_KD * sv_CONV_K), sv_HEADS * sv_KD * sv_CONV_K)
-                                convv<Vec<Float>> = sv_hcCv.slice(kslot * (sv_HEADS * sv_KD * sv_CONV_K), sv_HEADS * sv_KD * sv_CONV_K)
-                                onorm<Vec<Float>> = sv_hcOn.slice(kslot * sv_KD, sv_KD)
+                                convq<Vec<Float>> = Vec()
+                                convk<Vec<Float>> = Vec()
+                                convv<Vec<Float>> = Vec()
+                                onorm<Vec<Float>> = Vec()
+                                if (sliceOn == 1) {
+                                    convq = sv_hcCq.slice(kslot * (sv_HEADS * sv_KD * sv_CONV_K), sv_HEADS * sv_KD * sv_CONV_K)
+                                    convk = sv_hcCk.slice(kslot * (sv_HEADS * sv_KD * sv_CONV_K), sv_HEADS * sv_KD * sv_CONV_K)
+                                    convv = sv_hcCv.slice(kslot * (sv_HEADS * sv_KD * sv_CONV_K), sv_HEADS * sv_KD * sv_CONV_K)
+                                    onorm = sv_hcOn.slice(kslot * sv_KD, sv_KD)
+                                } else {
+                                    i = 0
+                                    while (i < sv_HEADS * sv_KD * sv_CONV_K) {
+                                        convq.push(sv_hcCq.get(kslot * (sv_HEADS * sv_KD * sv_CONV_K) + i))
+                                        convk.push(sv_hcCk.get(kslot * (sv_HEADS * sv_KD * sv_CONV_K) + i))
+                                        convv.push(sv_hcCv.get(kslot * (sv_HEADS * sv_KD * sv_CONV_K) + i))
+                                        i = i + 1
+                                    }
+                                    i = 0
+                                    while (i < sv_KD) { onorm.push(sv_hcOn.get(kslot * sv_KD + i)); i = i + 1 }
+                                }
 
                                 if (rssPhaseOn == 1) {
                                     println("RSSPH n=" + n.to_string() + " at=stageS mb=" + rss_mb().to_string())
@@ -2736,8 +2758,17 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                         " sC=" + (now_ms() - secS2).to_string() + " bfres=" + sres.to_string() +
                                         " w1=" + (secS0 - secT).to_string() + " w2=" + (secS1 - secS0).to_string())
                                 secT = now_ms()
-                                dt<Vec<Float>> = sv_hcDt.slice(kslot * (sv_HEADS * sv_KD), sv_HEADS * sv_KD)
-                                alog<Vec<Float>> = sv_hcAl.slice(kslot * sv_HEADS, sv_HEADS)
+                                dt<Vec<Float>> = Vec()
+                                alog<Vec<Float>> = Vec()
+                                if (sliceOn == 1) {
+                                    dt = sv_hcDt.slice(kslot * (sv_HEADS * sv_KD), sv_HEADS * sv_KD)
+                                    alog = sv_hcAl.slice(kslot * sv_HEADS, sv_HEADS)
+                                } else {
+                                    i = 0
+                                    while (i < sv_HEADS * sv_KD) { dt.push(sv_hcDt.get(kslot * (sv_HEADS * sv_KD) + i)); i = i + 1 }
+                                    i = 0
+                                    while (i < sv_HEADS) { alog.push(sv_hcAl.get(kslot * sv_HEADS + i)); i = i + 1 }
+                                }
                                 # attribution probe: p2kda (layer start -> here) minus preS+stageS+dtal is
                                 # the d_fnA deq + base/scale slices. These two are the only unexplained
                                 # ~150 ms/layer left in a KDA layer at 45 layers.
