@@ -1,0 +1,96 @@
+# MINIMAL REPRO #2 -- which boundary shape leaks? Four independent loops, each 200 iterations, RSS checkpointed
+# after each. VybForge's moe_tail_step passes (a) borrowed Vec<Int>, (b) borrowed Vec<String>, (c) a Vec by value,
+# and returns (d) a freshly built Vec. Probe #1 showed (a) alone is clean.
+import io::{open_read, read_all, close}
+
+rss_mb()<Int> -> {
+    st<String> = ""
+    match (open_read("/proc/self/statm")) {
+        f -> { match (read_all(f)) { s -> { st = s } ? -> { return 0 } } close(f) }
+        ? -> { return 0 }
+    }
+    fld<Int> = 0
+    v<Int> = 0
+    i<Int> = 0
+    while (i < st.len()) {
+        c<Int> = (st.char_at(i) as Int) & 255
+        if (c == 32) { fld = fld + 1 }
+        if (fld == 1 && c >= 48 && c <= 57) { v = v * 10 + (c - 48) }
+        i = i + 1
+    }
+    return (v * 4096) / 1048576
+}
+
+# (b) borrowed Vec<String> -- the documented String leak class
+peek_str(v<their<Vec<String>>>)<Int> -> {
+    return v.get(0).len()
+}
+
+# (c) a Vec passed BY VALUE
+peek_val(v<Vec<Int>>)<Int> -> {
+    return v.get(0)
+}
+
+# (d) returns a freshly built Vec every call (R*H = 81,920 floats in the real path)
+build_big(rows<Int>)<Vec<Float>> -> {
+    out<Vec<Float>> = Vec()
+    i<Int> = 0
+    while (i < rows) { out.push(1.5); i = i + 1 }
+    return out
+}
+
+main()<Int> -> {
+    ints<Vec<Int>> = Vec()
+    i<Int> = 0
+    while (i < 233284) { ints.push(7); i = i + 1 }
+    strs<Vec<String>> = Vec()
+    i = 0
+    while (i < 2160) { strs.push("model.language_model.layers." + i.to_string() + ".mlp.experts.gate_proj.trellis"); i = i + 1 }
+    vals<Vec<Int>> = Vec()
+    i = 0
+    while (i < 16384) { vals.push(3); i = i + 1 }
+
+    println("base RSS " + rss_mb().to_string() + "MB")
+    t<Int> = 0
+    acc<Int> = 0
+    while (t < 200) { acc = acc + peek_str(borrow(strs)); t = t + 1 }
+    println("(b) borrowed Vec<String> x200  RSS " + rss_mb().to_string() + "MB acc=" + acc.to_string())
+
+    t = 0
+    acc = 0
+    while (t < 200) { acc = acc + peek_val(vals); t = t + 1 }
+    println("(c) Vec by value        x200  RSS " + rss_mb().to_string() + "MB acc=" + acc.to_string())
+
+    t = 0
+    n<Int> = 0
+    while (t < 200) { out<Vec<Float>> = build_big(81920); n = n + out.len(); t = t + 1 }
+    println("(d) returns Vec         x200  RSS " + rss_mb().to_string() + "MB n=" + n.to_string())
+
+    t = 0
+    acc = 0
+    while (t < 200) { acc = acc + peek_str(borrow(strs)); t = t + 1 }
+    println("(b2) Vec<String> again  x200  RSS " + rss_mb().to_string() + "MB acc=" + acc.to_string())
+
+    # POOL OR LEAK? the same loop again. A pool that recycles should add almost nothing; a leak adds the same again.
+    t = 0
+    n = 0
+    while (t < 200) { out2<Vec<Float>> = build_big(81920); n = n + out2.len(); t = t + 1 }
+    println("(d2) returns Vec AGAIN  x200  RSS " + rss_mb().to_string() + "MB n=" + n.to_string())
+
+    # and a third pass to see the slope
+    t = 0
+    while (t < 200) { out3<Vec<Float>> = build_big(81920); t = t + 1 }
+    println("(d3) returns Vec 3rd    x200  RSS " + rss_mb().to_string() + "MB")
+
+    # does REUSING one Vec (clear + refill) grow? that is the fix shape
+    t = 0
+    reuse<Vec<Float>> = Vec()
+    while (t < 200) {
+        reuse.clear()
+        j<Int> = 0
+        while (j < 81920) { reuse.push(1.5); j = j + 1 }
+        t = t + 1
+    }
+    println("(e) reuse one Vec       x200  RSS " + rss_mb().to_string() + "MB len=" + reuse.len().to_string())
+    return 0
+}

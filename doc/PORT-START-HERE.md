@@ -36,10 +36,14 @@ NEXT TARGET (first, and it is a rule violation): THE LEAK. RSS grows ~150 MB per
 step time doubles over the same 8 steps; every compartment slows together, there is no disk I/O, the CPU is at max
 frequency and the GPU idles at 4.5 W. That is a host-side retention problem, and the standing rule says it is fixed
 before anything else is measured. `RSS step<t> n=<layer>` is the instrument; a flat series is the proof.
-LOCALISED (STEP 121): 3.3 MB/layer matches vramT (1.87 MB) + streams1 (0.66) + shared/accr (0.66) = 3.19 MB -- the
-containers passed ACROSS the moe_tail_step boundary are deep-copied and leaked per call (the documented Vyb
-behaviour; the standing rule "maps stay local"). Fix: make vram a module-level Vec in glm_engine set once per run
-(the module already exports setters for this), and reuse module-level scratch for shared/accr/sact.
+WITHDRAWN (STEP 122): the 3.3 MB/layer size arithmetic was a coincidence. Minimal probes show borrowed Vecs (Int and
+String) and by-value Vecs are all FLAT; only a RETURNED Vec grows RSS, and that saturates as the runtime's
+large-block pool recycles (8 GiB cap). In-engine counters: retained_pool 0-4 MB (not the grower), live strings
++310,000 entries / +24 MB per run (~2.7 MB/step), and the remaining ~147 MB/step is ordinary heap (arena growth from
+varied-size malloc/free). Two tests to pick between them: malloc_trim(0) once per step, and measuring the string
+registry's scan cost as `cap` grows (262k -> 1.05M buckets).
+REAL VYB-SIDE BUG THAT IS PROVEN: 310k strings stay LIVE (refcount > 0) that should have been released -- that is the
+documented string-registry leak class and it should be fixed in Vyb regardless of the decay.
 
 CORRECTED (STEP 120): GPU clock state -- the 208 MHz reading is a SYMPTOM of the idle GPU, not a cause. Low priority.
 

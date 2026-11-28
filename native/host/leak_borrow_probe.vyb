@@ -1,0 +1,63 @@
+# MINIMAL REPRO -- VybForge STEP 121 leak: a container passed ACROSS a call boundary is deep-copied and the copy
+# is never released. VybForge measures +3.3 MB per layer; the three containers it passes into moe_tail_step total
+# 3.19 MB (vramT 1.87 MB + streams1 0.66 + shared/accr 0.66).
+#
+# This probe isolates ONE variable: a 233,284-element Vec<Int> (exactly vramT's size, 1.87 MB) is borrowed into a
+# function that only READS one element, 200 times. If the borrow deep-copies and leaks, RSS grows ~1.87 MB per call.
+# Control: the same loop calling a function that takes an Int.
+import io::{open_read, read_all, close}
+
+rss_mb()<Int> -> {
+    st<String> = ""
+    match (open_read("/proc/self/statm")) {
+        f -> { match (read_all(f)) { s -> { st = s } ? -> { return 0 } } close(f) }
+        ? -> { return 0 }
+    }
+    fld<Int> = 0
+    v<Int> = 0
+    i<Int> = 0
+    while (i < st.len()) {
+        c<Int> = (st.char_at(i) as Int) & 255
+        if (c == 32) { fld = fld + 1 }
+        if (fld == 1 && c >= 48 && c <= 57) { v = v * 10 + (c - 48) }
+        i = i + 1
+    }
+    # statm field 1 is resident pages (4 KB here)
+    return (v * 4096) / 1048576
+}
+
+# the borrowed container: reads one element, mutates nothing
+peek(v<their<Vec<Int>>>)<Int> -> {
+    return v.get(0)
+}
+
+# control: no container crosses the boundary
+peek_i(x<Int>)<Int> -> {
+    return x + 1
+}
+
+main()<Int> -> {
+    big<Vec<Int>> = Vec()
+    i<Int> = 0
+    while (i < 233284) { big.push(7); i = i + 1 }
+    println("RSS after alloc " + rss_mb().to_string() + "MB (expect ~1.9 MB of Vec)")
+
+    # control loop first
+    t<Int> = 0
+    while (t < 200) {
+        z<Int> = peek_i(t)
+        t = t + 1
+    }
+    println("RSS after 200 Int calls " + rss_mb().to_string() + "MB")
+
+    t = 0
+    while (t < 200) {
+        y<Int> = peek(borrow(big))
+        if (t == 0 || t == 49 || t == 99 || t == 199) {
+            println("t=" + t.to_string() + " RSS " + rss_mb().to_string() + "MB val=" + y.to_string())
+        }
+        t = t + 1
+    }
+    println("RSS end " + rss_mb().to_string() + "MB")
+    return 0
+}

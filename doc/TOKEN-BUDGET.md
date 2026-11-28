@@ -3920,3 +3920,41 @@ reason, e.g. vram_slab_seal / sh_split_set / rt_dg_set) and the slab functions s
 taking it as an argument. `shared`/`accr`/`sact` are per-call temporaries -- if they leak too, they need to become
 module-level scratch reused across layers.
 PROOF OF FIX: the `RSS step<t> n=0` series must be FLAT across steps, and the step-time decay must vanish with it.
+
+## STEP 122: WITHDRAWN -- the size arithmetic of STEP 121 was a coincidence. Probes and runtime counters say what the growth is NOT.
+
+MINIMAL PROBES (native/host/leak_borrow_probe.vyb, leak_borrow_probe2.vyb -- 200 iterations each, RSS read from
+/proc/self/statm):
+
+    (a) borrow a 233,284-Int Vec and read one element      x200   RSS flat  (76 -> 76 MB)
+    (b) borrow a 2,160-element Vec<String>                 x200   RSS flat  (81 -> 81 MB)
+    (c) pass a 16,384-Int Vec BY VALUE                     x200   RSS flat  (81 -> 81 MB)
+    (d) RETURN a fresh 81,920-Float Vec                    x200   81 -> 407 MB   (+325 MB)
+    (d2) the same loop again                               x200   -> 495 MB     (+88 MB)
+    (d3) a third pass                                      x200   -> 509 MB     (+14 MB)
+    (e) REUSE ONE Vec (clear + refill)                     x200   flat
+
+So borrowed containers do NOT copy or leak. A returned Vec does grow RSS on the first pass and then SATURATES as the
+large-block pool recycles it -- that is the runtime's documented pool (VYB_POOL_CAP_BYTES = 8 GiB), not a leak per
+call, and STEP 121's "3.3 MB/layer matches vramT + streams1 + shared" was arithmetic that happened to land on the
+number. WITHDRAWN.
+
+IN-ENGINE COUNTERS (VYB_STR_STATS=1, the runtime's own accounting, per layer):
+
+    layer 0:    live strings  54,564   live_bytes 17.3 MB   retained_pool 0.0 MB
+    middle:     live strings 360,792   live_bytes 41.0 MB   retained_pool 0.5 MB
+    last:       live strings 364,674   live_bytes 41.1 MB   retained_pool 2.6 MB
+
+FINDINGS:
+  * the large-block pool is NOT the grower (0-4 MB, bouncing);
+  * LIVE STRINGS grow by ~310,000 entries and +24 MB over the run (~765 new live strings per layer, ~60 KB/layer).
+    That is a real leak in the documented class -- strings that are registered and never released -- and it deserves
+    fixing, but it accounts for ~2.7 MB/step of the +150 MB/step;
+  * the remaining ~147 MB/step is unaccounted: not strings, not the pool, therefore ordinary heap (arena growth from
+    many varied-size malloc/free cycles). That would explain RSS rising while memory stays reusable, and a
+    fragmented heap would also explain a uniform slowdown in every window.
+
+STATE: the "fix the leak, then measure" rule still stands for the STRING leak (310k live strings is unambiguous), but
+the 2.2x decay is NOT explained by it. Two candidate mechanisms remain, both cheap to test: (1) glibc arena growth --
+call malloc_trim(0) once per step from the runtime and see whether RSS flattens and the step speeds up; (2) the
+string leak's own cost (registry scan pressure grows with the live set: `cap` went 262,144 -> 1,048,576 buckets).
