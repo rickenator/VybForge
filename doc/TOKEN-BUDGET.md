@@ -4496,3 +4496,38 @@ METHOD RULES THIS COST (now standing):
   2. Before reporting "neutral", ask what the instrument's resolution is against the effect size -- 21 s of overhead
      cannot resolve 2 s.
   3. An idle box is a precondition, and it is cheap to check (uptime + GPU): both were at 0.00-0.02 load for these legs.
+
+## STEP 142: the arm-scoped reclaim is EXONERATED, and the 3.2 s -> 8.5 s gap is uniform across every window
+
+FOUR INTERLEAVED LEGS, DIGEST=0, 45 layers, 4 steps, both nodes idle, clocks healthy (208 MHz idle, max 3003, no throttle
+reasons, 41-42 C), 117 GB free, swap untouched:
+
+    VYB_NORECLAIM=1 (reclaim off)   9,296 / 8,042 ms
+    default (reclaim on)            8,012 / 8,428 ms     -> reclaim costs nothing (the ON legs are 5% faster, i.e. noise)
+
+So the compiler change that stops a byte-read loop leaking its buffer is NOT what slowed the engine down. The switch
+(`VYB_NORECLAIM`) stays as a diagnostic arm; nobody should need it.
+
+THE OPEN GAP, stated precisely. The same configuration -- VRAM_GB=78, DIGEST=0, P6_BF16_ATTN=1, P6_BFCACHE_GB=16, and
+`TP_RANK_ENV` identical except for the six knobs added since (all at their defaults) -- measured **3,264 ms/step on
+27 Nov** (artifacts/tp2/cov6) and **8,012-9,296 ms/step today**. The slowdown is not in one place:
+
+    window        cov6 (27 Nov)   today      ratio
+    LAYER attn    1,356           2,558      1.9x
+    LAYER ffn     2,304           2,467      1.1x
+    ATTN2 proj      570           1,197      2.1x
+    ATTN2 rec       402             596      1.5x
+    moestage pre    474             990      2.1x
+    moexpert ms     331             650      2.0x
+    moekern proj    317             610      1.9x
+    p2dsa ms        209             538      2.6x
+    p2kda ms        125             534      4.3x
+
+A uniform 2x across attention, MoE and staging is a RESOURCE, not a code path: no single edit doubles every window.
+Ruled out so far: GPU/CPU clocks and throttling, memory pressure (117 GB free), the arm-scoped reclaim (above), the
+bulk-copy arm (STEP 141 reverted it and the gap predates it), and DIGEST (0 on both measurements).
+
+REMAINING LEAD: page cache. On 27 Nov the checkpoint had been read repeatedly; today `Cached` was 473 MB / 9.8 GB with
+164 GB of weights on disk, so any per-layer tensor that falls OUT of the bf16 map (only ~148 of ~378 are in it) is a disk
+read, and `p2kda pre` at 4.3x is exactly that shape. A warm-cache leg is running (find | cat over the checkpoint on both
+nodes, then the same 4-step measurement) to settle it.
