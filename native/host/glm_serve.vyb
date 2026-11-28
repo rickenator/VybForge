@@ -42,6 +42,30 @@ import glm_engine::{mb16_setup, mm_bf16, res_upload, ev_report, ev_enable, tp_sh
 import cuda_binding::{cuMemFree_v2, cuMemAlloc_v2, cuMemcpyHtoD_v2, cuMemcpyDtoH_v2, cuCtxSynchronize, cuModuleLoadData, cuModuleGetFunction}
 
 
+# STEP 118: the process's OWN storage traffic. Two host-side probes of /proc/<pid>/io failed (the backgrounded ssh
+# redirect does not survive), and the decay question -- does the late-step slowdown come from disk -- needs an
+# in-band answer. /proc/self/io is read the same way rss_mb reads /proc/self/statm.
+io_read_bytes()<Int> -> {
+    st<String> = ""
+    match (open_read("/proc/self/io")) {
+        f -> { match (read_all(f)) { s -> { st = s } ? -> { return 0 } } close(f) }
+        ? -> { return 0 }
+    }
+    # take the value on the line that starts with "read_bytes:"
+    v<Int> = 0
+    nl<String> = "\n"
+    pos<Int> = st.index_of("read_bytes:")
+    if (pos >= 0) {
+        i<Int> = pos + 11
+        while (i < st.len()) {
+            c<Int> = (st.char_at(i) as Int) & 255
+            if (c >= 48 && c <= 57) { v = v * 10 + (c - 48) } else { if (v > 0) { i = st.len() } }
+            i = i + 1
+        }
+    }
+    return v
+}
+
 # ---- the config constants come from the glm_engine module exports ----
 
 # ---- the engine state (module-scope; the caches + the weights live here) ----
@@ -3221,7 +3245,8 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         stMon<Int> = time_mono_millis() - stTm
                         println("SEC STEP t=" + t.to_string() + " ms=" + stNow.to_string() +
                                 " msMono=" + stMon.to_string() +                                " clockSkew=" + (stNow - stMon).to_string() +
-                                " " + sync_report() + " " + gemm_report() + " " + hpin_report() + " " + ev_report())
+                                " " + sync_report() + " " + gemm_report() + " " + hpin_report() + " " + ev_report() +
+                                " rd_bytes=" + io_read_bytes().to_string())
                         sync_reset()
                         if (hchMax > 0) {
                             println("RES_HOST_STATS used_mb=" + (hst.get(1) / 1048576).to_string() + " budget_mb=" + (hchMax / 1048576).to_string())

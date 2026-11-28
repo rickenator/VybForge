@@ -3818,3 +3818,43 @@ WHERE TO LOOK NEXT (this is the useful part):
 
 Batching is still the right lever (the port pays ~3,500 syncs per STEP, so R rows per step divides that by R), but it
 is a code project, not a knob: expect a per-site row audit of both attention implementations.
+
+## STEP 118: an in-band I/O counter (the host-side probes failed twice), and the decay is NOT disk
+
+`io_read_bytes()` reads /proc/self/io the same way rss_mb reads /proc/self/statm, and the per-step line now ends with
+`rd_bytes=`. Two external probes of /proc/<pid>/io had produced EMPTY files (a backgrounded ssh redirect does not
+survive the parent), which is why the instrument had to live inside the engine.
+
+Measured, pair, 8 steps (rank1):
+
+    t0 29,888 ms  syncMs 18,980  rd_bytes 127,572,672,512   (first token: the slab fill)
+    t1  4,668 ms  syncMs    416  rd_bytes 127,572,684,800
+    t3  5,984 ms  syncMs    443  rd_bytes 127,572,709,376
+    t5  6,249 ms  syncMs    433  rd_bytes 127,572,733,952
+    t7  9,234 ms  syncMs    745  rd_bytes 127,572,758,528
+
+rd_bytes rises by EXACTLY 12,288 bytes per step -- the map/index re-read, nothing else. So the decode step pulls NO
+weights from storage, and the late-run slowdown is NOT the page cache losing the model. That closes the I/O
+hypothesis and also corrects STEP 116: in that run syncMs tracked the step (0.15 -> 1.2 ms/sync); in this one syncMs
+stays at ~450 ms while the step doubles from 4.7 to 9.2 s. syncMs tracking the step was a coincidence, not a
+mechanism. What DOES track it is every compartment at once: t1 -> t5 attn 2,049 -> 4,147, ffn 1,720 -> 4,087,
+experts 696 -> 1,735, moepre 896 -> 2,412 -- a uniform ~2.2x on host windows and GPU windows alike.
+
+## STEP 119: what a uniform 2.2x on everything, with no I/O, is -- the GPU is running at 208 MHz of 3,003
+
+Measured on righty while the benchmark was mid-decode:
+
+    CPU   scaling_cur_freq 2,808,000 kHz (max)   temp 46 C   load average 0.5
+    GPU   clocks.sm 208 MHz  /  clocks.max.sm 3,003 MHz      temp 43 C   power 4.5 W   utilisation 1.4%
+
+Everything is idle: the CPU has headroom, the load average is 0.5, and the GPU sits in its LOWEST power state --
+208 MHz against a 3,003 MHz ceiling -- because a step is 3,500 tiny syncs rather than sustained work, so the clock
+governor never boosts. A kernel that runs at 208 MHz has roughly an order of magnitude less throughput than at
+3,003, which is a plausible mechanism for "everything gets 2.2x slower" without any disk, thermal or scheduling
+cause.
+
+UNTESTED, AND THE NEXT CHEAP EXPERIMENT: pin the SM clock and re-measure the same step.
+    sudo -n nvidia-smi -lgc 2100,2411      # needs root on the node; the account has no passwordless sudo for it
+If Rick can authorise that (or the equivalent `nvidia-smi --lock-gpu-clocks`), one 8-step run answers it. If the
+step drops materially, the port's numbers have been measuring a GPU in idle-clock state the whole time, and every
+A/B in this document gets its absolute value read with that in mind.
