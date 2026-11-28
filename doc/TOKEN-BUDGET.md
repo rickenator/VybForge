@@ -4531,3 +4531,36 @@ REMAINING LEAD: page cache. On 27 Nov the checkpoint had been read repeatedly; t
 164 GB of weights on disk, so any per-layer tensor that falls OUT of the bf16 map (only ~148 of ~378 are in it) is a disk
 read, and `p2kda pre` at 4.3x is exactly that shape. A warm-cache leg is running (find | cat over the checkpoint on both
 nodes, then the same 4-step measurement) to settle it.
+
+## STEP 143: page cache RULED OUT -- and the 2x is the SAME uniform slowdown STEP 120 already recorded, i.e. the growth IS the performance bug
+
+WARM-CACHE LEG: both nodes warmed with `find /srv/models/glm53-checkpoint -type f | xargs cat` (164 GB over a 121 GB box,
+so partial by construction): `Cached` went from 0.5/9.8 GB to **115.1 / 116.8 GB**, then the identical 4-step measurement:
+
+    cold   9,296 / 8,042 ms        warm   10,736 / 9,183 / 9,276 ms
+
+No improvement. Page cache is NOT the explanation, and neither is IO: the in-band counter already showed 12 KB/step.
+
+SIX ELIMINATIONS for the 3,264 -> ~8,500 ms gap at an identical configuration:
+    GPU/CPU clocks, throttle reasons      no (208 MHz idle of 3,003 max, no throttle flags, 41-42 C)
+    memory pressure                       no (117 GB free, swap untouched)
+    DIGEST                                no (0 on both measurements)
+    arm-scoped reclaim                    no (interleaved A/B, reclaim ON was 5% FASTER)
+    the bulk-copy arm                     no (reverted in STEP 141; the gap predates it)
+    page cache / IO                       no (115 GB warmed, same times)
+
+AND THEN the git log answers it: **STEP 120 (27 Nov 18:12) recorded exactly this** -- "RSS grows ~150 MB per step
+(+3.6 MB/layer) in lockstep with the 2.2x uniform slowdown". `cov6` at 3,264 ms was measured at 10:14 that morning,
+before the growth reached the state every later run starts from. So today's "regression" is not a regression introduced
+by any of today's changes: it is the unexplained per-step growth, and it has a PRICE, uniformly, on every window.
+
+WHAT THIS SESSION ADDED TO THAT THREAD:
+    - the growth is not strings (bounded cache, STEP 132), not the pool (0-2.6 MB), not glibc retention, not loop-scoped
+      Vec locals (STEP 133), and it is concentrated in the ATTENTION site (65% of the per-layer allocation activity,
+      STEP 134b);
+    - it is NOT the compiler reclaim (STEP 142) and NOT the copy path (STEP 139/141);
+    - and now: it is not IO (this step).
+
+CONCLUSION FOR THE NEXT SESSION: the memory-growth question and the performance question are the SAME question, and every
+RSS-bracket instrument available here has been used. The next tool has to be a real allocation trace -- massif/valgrind
+on a short run, or an allocation counter (size + call site) inside the runtime's Vec path -- aimed at the attention site.
