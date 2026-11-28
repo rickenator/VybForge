@@ -4105,3 +4105,34 @@ So the fix is one of:
   (b) reclaim the payload where the optional is CONSUMED by the arm (the switch/match lowering in
       cgen_stmt.cpp), which covers `match` and any other consumption path uniformly.
 (b) is the general fix; (a) is the smaller one. Neither is a guess about the cause any more -- the probe pins it.
+
+## STEP 128: two halves of the contract fixed in Vyb, the reclaim now demonstrably FIRES -- and one buffer per read still leaks
+
+WHAT CHANGED (Vyb commit cd8643ba):
+  1. `cgen_stmt.cpp` codegenMatch: the match temp of an io byte-read scrutinee was registered for cleanup, but that
+     cleanup only reclaims when the scrutinee's AST type is an `OptionalType` with a Vec-of-scalars payload. For the
+     in-codegen intrinsics `typeOfNode` does not yield that, so it logged `isVecWithMallocData: 0` and freed nothing.
+     The reclaim is now decided on the LLVM layout (`{ {ptr,i64,i64}, i1 }`) and skipped only when
+     `isOptionalScalarVecType()` says the registered cleanup will really do it.
+  2. `vyb_runtime.c`: `__vyb_io_read_bytes_at` / `_all` allocated from the large-block POOL, whose payload pointers are
+     offset from their base, while the compiler reclaims a byte Vec's payload with libc `free()` -- so even a running
+     reclaim could not release them. Both now malloc/realloc, matching `free()` (the rule `__vyb_stdin_read` already
+     documents).
+
+PROOF IT NOW RUNS (`--debug-codegen`, the probe's inner match):
+    DEBUG: match intrinsic scrutinee=1 registered=1 handledByCleanup=0
+    DEBUG: reclaiming match temp optional payload
+    DEBUG: match intrinsic scrutinee=1 registered=1 handledByCleanup=1     <- the ones the cleanup owns
+
+AND YET (VYB_POOL_CAP_MB=0, 100 reads of 12.6 MB):
+    A direct-match       RSS 71 -> 1,790 MB     (~17 MB per read)
+    B arm-local copy     -> 3,517 MB
+    C wrapper return     -> 5,572 MB
+So the free path runs and one buffer per read is still allocated and never released. The next suspect is the arm
+BINDING copy of the payload (shape B adds ~17 MB per read on top of A, i.e. the copy is a second un-freed buffer),
+not the temp.
+
+NEXT, exactly: at the arm binding (`b -> ...`), check how the payload is bound -- if the binding materialises a copy
+of the Vec (it must, to escape the optional), that copy needs the same reclaim at arm exit. Everything else in the
+chain is now proven: the read allocates with malloc, the temp's payload is reclaimed, and `upload_bytes` on a real
+device buffer is flat.
