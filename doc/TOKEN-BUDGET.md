@@ -3958,3 +3958,31 @@ STATE: the "fix the leak, then measure" rule still stands for the STRING leak (3
 the 2.2x decay is NOT explained by it. Two candidate mechanisms remain, both cheap to test: (1) glibc arena growth --
 call malloc_trim(0) once per step from the runtime and see whether RSS flattens and the step speeds up; (2) the
 string leak's own cost (registry scan pressure grows with the live set: `cap` went 262,144 -> 1,048,576 buckets).
+
+## STEP 123: the string growth is real (+312k live strings over 4 steps) and independent of the slab -- but FOUR minimal shapes cannot reproduce it, so it is engine-side retention, not a runtime leak I can yet prove
+
+EVIDENCE (VYB_STR_STATS=1, the runtime's own live-set count, per layer):
+    slab on  (VRAM_GB=78): live  54,564 -> 361,228   (+306,664)   live_bytes 17.3 -> 41.0 MB
+    slab OFF (VRAM_GB=0) : live     132 -> 312,728   (+312,596)   live_bytes 13.4 -> 37.5 MB
+Same growth with the residency fill never running, so it is in the per-layer routine path: ~1,737 strings PER
+LAYER-VISIT, each under 1 KB (size histogram: live[<1K] n=360,910 bytes=18.2 MB; the other three classes are 135/139/44
+entries). Tensor-name shaped.
+
+MINIMAL PROBES BUILT TO REPRODUCE IT (native/host/, all with VYB_STR_STATS=1):
+    leak_borrow_probe.vyb    borrow a 233,284-Int Vec, read one element       x200   RSS flat, live 0
+    leak_borrow_probe2.vyb   borrow a Vec<String>; pass a Vec by value         x200   flat, live 0
+                             return a fresh 81,920-Float Vec                   x200   RSS grows then SATURATES (pool)
+                             reuse one Vec (clear + refill)                    x200   flat
+    leak_names_probe.vyb     build 27 concatenated names in a LOCAL Vec<String> that dies on return   x1000  live 0
+                                acc=1,248,030 strings' worth of characters, and NOTHING stays live
+    alloc_probe2.vyb (pre-existing)  20k small strings + 20k ~300 B strings                        live 0
+NONE of them leaks a live string. So the runtime releases temporaries correctly in every shape I can construct, and
+the engine's growth is something HOLDING those strings.
+
+WHAT HOLDS THEM IN THE ENGINE (candidates, none confirmed): `lgc`'s GxLoc cache stores `paths<Vec<String>>` (64 slots x
+27 = 1,728 -- right per-layer shape, but bounded, so it does not explain 312k); `ech` is a fixed 116,640-entry
+Vec<String> of "" (bounded); `mapd`/`idxtext` are large strings, not 50-char ones.
+NEXT INSTRUMENT (a small Vyb-side addition, and the reason this is worth doing in the compiler rather than around
+it): make VYB_STR_DUMP print a PREFIX HISTOGRAM -- bucket live strings by their first ~16 characters -- instead of
+only size classes. Fifty bytes of the name would say immediately whether these are `model.language_model.` names,
+gx paths, or something else, and that names the allocating site in one run.

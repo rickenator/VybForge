@@ -42,8 +42,11 @@ large-block pool recycles (8 GiB cap). In-engine counters: retained_pool 0-4 MB 
 +310,000 entries / +24 MB per run (~2.7 MB/step), and the remaining ~147 MB/step is ordinary heap (arena growth from
 varied-size malloc/free). Two tests to pick between them: malloc_trim(0) once per step, and measuring the string
 registry's scan cost as `cap` grows (262k -> 1.05M buckets).
-REAL VYB-SIDE BUG THAT IS PROVEN: 310k strings stay LIVE (refcount > 0) that should have been released -- that is the
-documented string-registry leak class and it should be fixed in Vyb regardless of the decay.
+STRING GROWTH: real (+312k live strings per 4 steps, ~1,737 per layer, all <1KB, slab-independent) but FOUR minimal
+probes could NOT reproduce it (borrowed Vec<String>, by-value Vec, locally built+discarded Vec<String> at 1,000x,
+plain concat churn -- all leave live=0). So it is engine-side retention, not a runtime leak proven yet.
+NEXT INSTRUMENT (Vyb-side, worth adding): VYB_STR_DUMP should print a PREFIX histogram (first ~16 chars of live
+strings) instead of only size classes -- 50 bytes of a name names the allocating site in one run.
 
 CORRECTED (STEP 120): GPU clock state -- the 208 MHz reading is a SYMPTOM of the idle GPU, not a cause. Low priority.
 

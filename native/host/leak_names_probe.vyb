@@ -1,0 +1,56 @@
+# MINIMAL REPRO #3 -- does a LOCALLY BUILT Vec<String> leak its strings when it dies?
+# VybForge keeps ~1,700 strings of <1KB alive per layer (VYB_STR_STATS live count grows 312k over 4 steps) with
+# the slab OFF, i.e. in the per-layer want-list path that builds names like `wantL.push(lpre + "hc_attn_fn")`.
+import io::{open_read, read_all, close}
+
+extern "C" {
+    vyb_str_stats()<CVoid>
+}
+
+rss_mb()<Int> -> {
+    st<String> = ""
+    match (open_read("/proc/self/statm")) {
+        f -> { match (read_all(f)) { s -> { st = s } ? -> { return 0 } } close(f) }
+        ? -> { return 0 }
+    }
+    fld<Int> = 0
+    v<Int> = 0
+    i<Int> = 0
+    while (i < st.len()) {
+        c<Int> = (st.char_at(i) as Int) & 255
+        if (c == 32) { fld = fld + 1 }
+        if (fld == 1 && c >= 48 && c <= 57) { v = v * 10 + (c - 48) }
+        i = i + 1
+    }
+    return (v * 4096) / 1048576
+}
+
+# builds 27 names in a LOCAL Vec<String>, returns only a length: the Vec and its strings should die on return
+build_names(layer<Int>)<Int> -> {
+    lpre<String> = "model.language_model.layers." + layer.to_string() + "."
+    w<Vec<String>> = Vec()
+    w.push(lpre + "hc_attn_fn")
+    w.push(lpre + "hc_attn_base")
+    w.push(lpre + "input_layernorm.weight")
+    w.push(lpre + "mlp.experts.0.gate_proj.trellis")
+    i<Int> = 0
+    while (i < 23) { w.push(lpre + "slot_" + i.to_string() + ".weight") ; i = i + 1 }
+    ws<Int> = 0
+    i = 0
+    while (i < w.len()) { ws = ws + w.get(i).len(); i = i + 1 }
+    return ws
+}
+
+main()<Int> -> {
+    println("start RSS " + rss_mb().to_string() + "MB")
+    freedom { vyb_str_stats() }
+    t<Int> = 0
+    acc<Int> = 0
+    while (t < 1000) {
+        acc = acc + build_names(t)
+        t = t + 1
+    }
+    println("after 1000 x 27 local names RSS " + rss_mb().to_string() + "MB acc=" + acc.to_string())
+    freedom { vyb_str_stats() }
+    return 0
+}
