@@ -45,8 +45,11 @@ registry's scan cost as `cap` grows (262k -> 1.05M buckets).
 STRING GROWTH: real (+312k live strings per 4 steps, ~1,737 per layer, all <1KB, slab-independent) but FOUR minimal
 probes could NOT reproduce it (borrowed Vec<String>, by-value Vec, locally built+discarded Vec<String> at 1,000x,
 plain concat churn -- all leave live=0). So it is engine-side retention, not a runtime leak proven yet.
-NEXT INSTRUMENT (Vyb-side, worth adding): VYB_STR_DUMP should print a PREFIX histogram (first ~16 chars of live
-strings) instead of only size classes -- 50 bytes of a name names the allocating site in one run.
+DONE (STEP 124): the prefix histogram exists in Vyb (commit 738e502e) and names the families: ~117k tensor names
+(`model.language_m...`), ~71k absolute paths (`/srv/models/glm5...`), ~168k spread over >96 prefixes, and a clean
+42-per-step family of Strings holding RAW BINARY (one per LAYER, with digests off). That last family is the sharpest
+lead -- find what marshals a buffer into a String per layer and keeps it. Also fixed on the Sparks: parser.hpp's
+Catch2 include (a v2 host could not build the compiler), and righty's missing libnccl dlopen.
 
 CORRECTED (STEP 120): GPU clock state -- the 208 MHz reading is a SYMPTOM of the idle GPU, not a cause. Low priority.
 

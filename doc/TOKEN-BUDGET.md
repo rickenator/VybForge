@@ -3986,3 +3986,37 @@ NEXT INSTRUMENT (a small Vyb-side addition, and the reason this is worth doing i
 it): make VYB_STR_DUMP print a PREFIX HISTOGRAM -- bucket live strings by their first ~16 characters -- instead of
 only size classes. Fifty bytes of the name would say immediately whether these are `model.language_model.` names,
 gx paths, or something else, and that names the allocating site in one run.
+
+## STEP 124: the prefix histogram names the live strings -- it is tensor NAMES and absolute PATHS, plus 42 binary blobs of one per layer. And fixing the compiler on the Sparks turned up two real Vyb bugs.
+
+THE INSTRUMENT (a Vyb change, committed there as 738e502e): VYB_STR_DUMP now buckets the live string set by its first
+16 characters and prints the top 12 by count. Verified first on a probe holding 10,000 known strings
+(`livepfx[/srv/models/glm5] n=5000`, `livepfx[model.language_m] n=5000`), then run against the engine (4 steps,
+digests off):
+
+    livepfx[model.language_m]      n=116,913   bytes=  8.66 MB
+    livepfx[/srv/models/glm5]      n= 70,870   bytes=  5.13 MB
+    livepfx[0]                     n=  5,226   bytes=  0.13 MB
+    livepfx[83 470217000 204]      n=     42   bytes=  0.001 MB   <- 42 = one per layer, BINARY bytes in a String
+    livepfx[82 378323316 204]      n=     42
+    livepfx[overflow]              n=167,963   (beyond 96 distinct prefixes)
+
+So of ~361k live strings: ~117k are tensor names, ~71k are absolute checkpoint paths, ~168k are spread over more than
+96 distinct prefixes (mostly the binary-in-a-String kind), and there is a clean 42-per-step family of Strings whose
+first bytes are raw binary. THAT last family is the sharpest lead: one per layer, binary, kept alive, with digests
+OFF -- something is marshalling a buffer into a String per layer and retaining it.
+
+TWO REAL VYB BUGS FIXED ON THE SPARKS WHILE GETTING THE INSTRUMENT THERE (both committed on godzilla, applied to the
+nodes' trees):
+  1. `include/vyb/parser/parser.hpp` pulled `catch2/interfaces/catch_interfaces_capture.hpp` into a PRODUCTION header
+     for a test-only hook. A host with Catch2 v2 (catch.hpp, no such path) therefore could not build the compiler at
+     all -- that is exactly what lefty did. Now guarded by VYB_HAVE_CATCH2_V3, which CMake defines only when
+     Catch2_VERSION_MAJOR >= 3, with the hook falling back to an empty name. (Vyb commit b686f2dc.)
+  2. righty's tree was missing the `dlopen("libnccl.so")` line in `src/main.cpp`, so a compiler built from it could
+     not resolve `ncclAllReduce/ncclGetUniqueId/ncclCommInitRank` and every pair run died with
+     "JIT session error: Symbols not found". Applied the same one-line exposure the NCCL commit added; both nodes now
+     build a compiler that resolves NCCL.
+  3. Also worth recording for the nodes: lefty's `build/` CMakeCache points at `/home/rick/vybdeps/root/usr/include`,
+     which no longer exists (`CMake Generate step failed`), while `build2/` has a current cache and builds. Use
+     `build2` on lefty.
+The rebuilt compilers still pass the engine's own gate (CHAIN_OK on both ranks in the instrumented run).
