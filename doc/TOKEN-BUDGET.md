@@ -4302,3 +4302,32 @@ FFN tail ~3.4 MB, against a net drift of ~3 MB. That is the shape of transient b
 specific object -- and it is the last useful thing this instrument can say without a per-allocation trace (valgrind on
 this box, or an allocation counter in the runtime's Vec path).
 PRACTICAL: bounded, not blocking. The slab owns 40-71 GB by design; this drift adds ~2.8 GB over a 20-step run.
+
+## STEP 135: the attention site, broken down on the BYTE path -- no single dominator, it is a fan of small ops
+
+Rank1, step 0 of the byte-migration gate run (45 layers):
+
+    LAYER call       5,315 ms   (45 x 118 avg)   the weight-loading call time across the layer
+    LAYER attn       2,510 ms   (45 x  55.8)     the attention window itself
+      ATTN2 proj     1,070 ms   (34 x  31.5)     KDA: layer start -> before the recurrence
+      p2dsa mix        695 ms   (11 x  63.2)     DSA: the per-layer cache copies + deq + kv_b path
+      p2kda pre        592 ms   (34 x  17.4)     KDA: weight resolve + dequant per layer
+      ATTN2 rec        483 ms   (34 x  14.2)     the delta-rule recurrence itself
+      ATTN2 out         43 ms   (34 x   1.3)
+      p2dsa idx/lat/mla 48 ms   (11 layers total)
+
+So on the byte path the attention site is 2.5 s of the step (the largest single block) but it is a FAN of small
+operations -- proj 31.5 ms/layer, mix 63.2, pre 17.4, rec 14.2 -- with no single kernel to attack. That is the same
+latency-chain shape the whole port has (STEP 115: 4,419 launches, GPU at 0.02% of peak), and it is why every
+micro-optimisation since STEP 89 has returned 3-15% rather than a step change.
+
+WHAT IS ACTUALLY LEFT, ranked by expected value and honest risk:
+  1. fp64 -> bf16 for the remaining f64 GEMMs: 107 f64 calls per step against 531 bf16 (KSTAT). Each mm_host is a full
+     HtoD + f64 GEMM + DtoH round trip. Converting the attention projections to the resident bf16 copies would remove
+     ~2.5 calls/layer; at 1-3 ms each that is ~0.2-0.3 s/step (4-6%), and it is bounded work (the bfch cache and
+     mm_bf16 already exist and are proven by 531 calls/step).
+  2. Fusion of the per-expert/per-projection launch sequence: fewer ops, not faster ops. Large, and the measurement
+     that would justify it (launch overhead) already says the launches themselves are 0.3% of the step -- the win would
+     have to come from removing ROUND TRIPS (HtoD/DtoH pairs), not launches.
+  3. Nothing cheaper is left: mma tiles and graph capture are measured dead (STEP 115), the splits are exact and
+     neutral (STEPS 102-113), and the residency/coverage work is done.
