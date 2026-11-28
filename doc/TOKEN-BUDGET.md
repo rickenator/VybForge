@@ -4448,3 +4448,19 @@ arm stays for any future re-check. in_ln/post_ln3 remain element-wise on both ar
 METHOD NOTE for future attribution here: a window whose size varies 4x at fixed settings cannot be attributed by
 comparing window totals across runs -- it needs the in-window bracket (kd1/kd2 style) or an arm that changes only that
 code, which is what this A/B was.
+
+## STEP 140: the DSA branch's per-layer copies join the bulk path -- 9b68b010 on both ranks
+
+`post_ln2`, `qaln_w`, `kvaln_w`, `knw`, `knb` now come from `Vec::slice` out of the flat DSA cache, matching the KDA
+branch. `in_ln` stays element-wise on BOTH branches, for the STEP 138a reason (it is declared in each of them; a typed
+declaration shadows the binding the shared tail reads -- the one gate that has ever caught this was 72fddba0).
+
+GATE: `pair 45 2`, DIGEST=1, VRAM_GB=78 -> **9b68b010 on both ranks**, CHAIN_OK both. Numeric-neutral, as a copy must be.
+
+This is cleanliness, not a speed claim: STEP 139's A/B measured these copies as timing-neutral (+0.8% against a 5.9%
+control-vs-control spread), so the win is that the loader has ONE way to materialise a range instead of two, and the
+next reader does not have to guess which is correct.
+
+STATE OF THE BULK-COPY THREAD: every per-layer range copy in glm_serve is now a single `Vec::slice`, except the two names
+that cannot be converted without a language rule for shadowing (in_ln, post_ln3 -- same name, two branches, and the
+shared tail reads the other binding).
