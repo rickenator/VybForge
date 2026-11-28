@@ -4216,3 +4216,30 @@ growth), and it is the next measurement -- not the names.
 
 WITH THE BYTE MIGRATION IN (STEP 131, chain 9b68b010 on both ranks), the string story is CLOSED: payloads never enter
 the registry, and the rest is a bounded cache.
+
+## STEP 133: the ~140 MB/step RSS growth is NOT strings, NOT the pool, NOT glibc retention, NOT loop-scoped Vec locals -- five eliminations, cause still open
+
+MEASURED (bytes fill, 40 GB slab, 8 steps):
+    retained_pool   0 -> 2.6 MB over the whole run          (the pool is not it)
+    live strings    54,564 -> 369,867, PLATEAU after 2 steps (strings are not it -- STEP 132)
+    RSS per step    +161 +132 +142 +134 +145 +140 MB         (steady ~140)
+With MALLOC_TRIM_THRESHOLD_=131072 and MALLOC_ARENA_MAX=1 (same run, same shape):
+    RSS per step    +151 +127 +109 +106 +120 +109 MB         (barely lower -> not glibc retention)
+Isolated shape (1000 iterations x 2 x 40,000-element Vec<Float> locals inside a nested loop scope):
+    73 -> 582 -> 586 MB                                      (saturates -> plain Vec locals are reclaimed)
+Also already eliminated earlier in this session: optional payload copies (fixed in Vyb, arm-scoped reclaim) and byte
+reads (fixed, arm binding copy) -- both were REAL and are closed.
+
+So the growth is ~3.3 MB per layer of something that is neither a string, nor a pool block, nor reclaimable by
+malloc_trim, nor a scope-scoped Vec temporary. That is the shape of a container that is REBUILT per layer and whose
+old contents are dropped without their buffers, or a per-layer allocation whose size is ~a few R*H Vec<Float>
+(320 KB each at R=1).
+
+NOT URGENT, BUT NOT FREE: at 140 MB/step a 100-step run adds ~14 GB on a box where the slab already owns 40-71 GB.
+It is the last thing standing between the port and a decode loop with a flat memory profile.
+
+NEXT PROBES (cheapest first, all in-engine, all one run each):
+  1. RSS at the first layer of each step is already printed -- narrow it to RSS per LAYER inside one step and find the
+     LAYER TYPE (KDA vs DSA vs dense) where the jump happens.
+  2. If it is uniform across layers, the suspect is the per-layer weight staging (the 27-name want list's GxLoc, or
+     the DSA/KDA cache copies) -- add one RSS print either side of that block.

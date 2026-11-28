@@ -32,7 +32,11 @@ identical. Different routing cannot produce identical logits, so the PRINT is th
 ids from a buffer the exchange has overwritten). Per-expert counters under the split are therefore unreliable;
 step times and the gate are not. Fix the print before trusting any routed-expert count under a split.
 
-NEXT TARGET (Vyb compiler): VEC<UINT8> OWNERSHIP. A byte Vec returned by io.read_bytes_at is never reclaimed when
+NEXT TARGET (engine, open): the ~140 MB/step RSS growth. Five eliminations (STEP 133): not strings (plateau), not the
+pool (0-2.6 MB), not glibc retention (malloc_trim/arena knobs barely move it), not loop-scoped Vec locals (isolate
+saturates). ~3.3 MB per layer of something rebuilt per layer. Next probe: RSS per LAYER inside one step, to see
+whether the jump is KDA-, DSA- or dense-layer specific.
+DONE (Vyb compiler, gated): VEC<UINT8> OWNERSHIP. A byte Vec returned by io.read_bytes_at is never reclaimed when
 it is consumed through a `match` binding: 300 x 12.6 MB reads grow RSS by one buffer per call (two with pool
 retention off), while the same Vec built with push saturates and `upload_bytes` into a real device buffer is flat.
 The single reclaim site is cgen_ownership.cpp:483 and it is gated on a VARIABLE's recorded AST type, which a match
