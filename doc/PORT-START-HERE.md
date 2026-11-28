@@ -32,7 +32,14 @@ identical. Different routing cannot produce identical logits, so the PRINT is th
 ids from a buffer the exchange has overwritten). Per-expert counters under the split are therefore unreliable;
 step times and the gate are not. Fix the print before trusting any routed-expert count under a split.
 
-NEXT TARGET (cheapest, first): GPU CLOCK STATE. Mid-decode the GPU sits at 208 MHz of a 3,003 MHz ceiling at 1.4%
+NEXT TARGET (first, and it is a rule violation): THE LEAK. RSS grows ~150 MB per step (+3.6 MB per layer) and the
+step time doubles over the same 8 steps; every compartment slows together, there is no disk I/O, the CPU is at max
+frequency and the GPU idles at 4.5 W. That is a host-side retention problem, and the standing rule says it is fixed
+before anything else is measured. `RSS step<t> n=<layer>` is the instrument; a flat series is the proof.
+
+CORRECTED (STEP 120): GPU clock state -- the 208 MHz reading is a SYMPTOM of the idle GPU, not a cause. Low priority.
+
+FORMER NEXT TARGET (now second): GPU CLOCK STATE. Mid-decode the GPU sits at 208 MHz of a 3,003 MHz ceiling at 1.4%
 utilisation (CPU at max freq, load 0.5, no disk I/O: rd_bytes rises exactly 12 KB/step). A step is 3,500 tiny syncs,
 so the clock governor never boosts -- and a 208 MHz GPU is an order of magnitude slower than a 3,003 MHz one. The
 same binary may simply be running against an idling GPU. TEST: `sudo -n nvidia-smi -lgc 2100,2411` on both nodes

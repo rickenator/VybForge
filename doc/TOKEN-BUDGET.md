@@ -3858,3 +3858,37 @@ UNTESTED, AND THE NEXT CHEAP EXPERIMENT: pin the SM clock and re-measure the sam
 If Rick can authorise that (or the equivalent `nvidia-smi --lock-gpu-clocks`), one 8-step run answers it. If the
 step drops materially, the port's numbers have been measuring a GPU in idle-clock state the whole time, and every
 A/B in this document gets its absolute value read with that in mind.
+
+## STEP 120: THE DECAY IS A LEAK -- RSS grows ~150 MB per step in lockstep with the 2.2x slowdown. This violates the standing rule and is now the top item.
+
+`RSS step<t> n=<layer> <mb>MB` is printed per layer by the engine. First layer of each decode step, one run
+(rank1, thr, 10 steps):
+
+    step 1  5,013 MB        step 5  5,571 MB        step 9  6,181 MB
+    step 2  5,115 MB        step 6  5,724 MB
+    step 3  5,270 MB        step 7  5,874 MB
+    step 4  5,420 MB        step 8  6,027 MB
+
++150 MB per step, +3.6 MB per layer, monotonic. Meanwhile the step time goes 4.2 -> 9.4 s over the same range and
+EVERY compartment grows together (attn, ffn, experts, moepre -- STEP 118). No disk I/O (rd_bytes +12 KB/step), CPU at
+max frequency, load 0.5, GPU at 4.5 W / 208 MHz / 1.4% utilisation.
+
+So the picture is now coherent and it is not the hardware: the process retains ~3.6 MB per layer, the heap grows, and
+allocation/copy work gets slower as it grows -- uniformly in every time window, on the CPU side, with the GPU idling
+because the host cannot feed it.
+
+CORRECTION to STEP 119's framing: the 208 MHz clock is a SYMPTOM of the idle GPU, not a cause -- boosting clocks
+would not fix a host-side leak. The clock-pin test is now low priority.
+
+THIS VIOLATES THE STANDING RULE ("never proceed to the next step with a leak unfixed"). The earlier sessions fixed
+leaks they found (the HashMap deep-copy, the map-theta Vecs); this one was never on the counter because nobody read
+RSS per step. It is invisible in every single-step measurement and it is what has been wrecking the A/Bs.
+
+SUSPECTS, in the order worth checking (all per-layer, in moe_tail_step and the layer body):
+  1. the per-expert Vecs built inside the expert loop (toks, lanes, sub, gv, acc, and the 9 per-tensor locals) --
+     one or more may be allocated per expert (336 expert-visits per step) rather than reused;
+  2. the per-layer String churn (mapbody lookups, lpre/tensor-name concatenation, the gx resolve path) -- Strings
+     are the documented leak class on this runtime;
+  3. `lines` accumulation (chain rows) if any path still appends with digests off.
+MEASUREMENT TO USE: RSS at the first layer of each step, from the existing print. A fix is proven when the series is
+FLAT across steps, and the step-time decay disappears with it.
