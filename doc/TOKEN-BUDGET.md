@@ -4243,3 +4243,21 @@ NEXT PROBES (cheapest first, all in-engine, all one run each):
      LAYER TYPE (KDA vs DSA vs dense) where the jump happens.
   2. If it is uniform across layers, the suspect is the per-layer weight staging (the 27-name want list's GxLoc, or
      the DSA/KDA cache copies) -- add one RSS print either side of that block.
+
+### STEP 133b: the growth is UNIFORM per layer (3.0 MB both layer types), so it is the SHARED per-layer path
+
+The engine already prints RSS per layer. Attributing the per-layer delta across 8 steps, excluding the fill step:
+
+    layer type            layers   mean delta   median   max
+    dense  (n < 3)            14       -2.9        -2.0     4
+    DSA    (n % 4 == 3)       77        3.0         2.0    16
+    KDA    (everything else) 217        3.0         2.0    55
+    (MB per layer)
+
+Identical means for KDA and DSA (3.0 MB, median 2.0) and slightly NEGATIVE for the three dense layers. So this is not a
+layer-type defect: it is ~3 MB per MoE layer of the code EVERY layer runs -- weight staging, the 27-name want list and
+its GxLoc, the expert prelude, hc_apply, or the per-layer bookkeeping.
+
+NEXT PROBE (one run, in-engine): put an RSS print either side of the shared per-layer block (stageS -> resolve ->
+moestage) and see which sub-block adds the ~3 MB. Everything else about this item is now bounded: it is not strings,
+not the pool, not glibc retention, not loop-scoped Vec locals, and not specific to a layer type.
