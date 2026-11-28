@@ -4343,3 +4343,32 @@ That is a policy call, not an engineering one, and this session's whole discipli
 so nobody converts the calls and then reports a speedup against a baseline that no longer means anything. If it is
 taken, the order is: measure the f64 sites' cost with a stamp first (no numeric change), then convert ONLY the ones
 whose measured cost justifies losing the f64 reference, then re-baseline once and record it beside the old hashes.
+
+## STEP 136: "convert the f64 GEMMs" is ALREADY DONE -- the 107 remaining f64 calls are 5 ms/step, measured by FLOPs
+
+Before touching a single line I read the engine's own FLOP counters on the byte-path gate run (rank1):
+
+    step 0 (prefill)  f64calls=701  f64tflop=0.3133   bf16calls=531  bf16tflop=0.0139
+    step 1 (decode)   f64calls=107  f64tflop=0.0091   bf16calls=531  bf16tflop=0.0139
+
+The decode step's entire f64 arithmetic is 0.0091 TFLOP. At GB10's measured 1.8 TFLOPS fp64 that is **5 ms** -- 0.1%
+of a 4,838 ms step. The remaining f64 calls are the small unconditional ones (`bet`, the DSA `Kv`/`Vm` pair and their
+kin), each a round trip over a few hundred KB, and converting them changes the chain baseline for ~5 ms.
+
+WHY MY ESTIMATE WAS WRONG: I assumed the 107 calls were the attention projections. They are not -- every big attention
+projection in the decode path is ALREADY bf16 with the deq fallback wired:
+
+    glm_serve.vyb:2110  `if (mm_bf16_d(ddA, sv_R, sv_H, vqa, sv_Q_LORA, ...) == 1)`
+    glm_serve.vyb:2120  `if (vqa != 0) { qres = mm_bf16(h_a, sv_R, sv_H, vqa, sv_Q_LORA, ...) }`
+    glm_serve.vyb:2121  `if (qres.len() == 0) { qres = mm_host(...) }`        <- fallback only
+    glm_serve.vyb:2377  `if (vdo != 0) { attn = mm_bf16(ao, sv_R, sv_HEADS * sv_VDIM, vdo, sv_H, ...) }`
+    glm_serve.vyb:2547  "M1b: the four small KDA GEMM inputs are bf16 weights as well"
+
+`bf16calls=531` against `f64calls=107` is that conversion, already working, and it is why bf16 TFLOP now EXCEEDS f64
+TFLOP on decode.
+
+THE BASELINE IS THEREFORE NOT WORTH MOVING. Recorded before doing it, not after: the approved conversion has nothing
+left to convert that pays. The remaining cost is round trips, and the FLOP counters say the same thing STEP 115 said
+-- the GPU is nowhere near arithmetic-bound (0.023 TFLOP in a 4.8 s step), so no numeric-policy change can buy time
+here. The only lever consistent with every measurement is FEWER ROUND TRIPS (fusion), which is large work with a
+measured-but-modest ceiling.
