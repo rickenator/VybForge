@@ -4391,3 +4391,32 @@ side already uses (`dsaQB`/`dsaKVB`/`dsaO` + `dsaOK`, which is exactly this patt
 
 MEASURED BEFORE EDITING, per the standing rule. The next run should stamp kd1/kd2 inside the KDA staging window the
 way the engine side already does, so the 17.4 ms is split before anything is changed.
+
+## STEP 138: Vec::slice in Vyb, and the engine's per-layer copies converted -- 9b68b010 on both ranks
+
+THE LANGUAGE GAP: materialising a range out of a flat host cache had to be written as an element-wise push loop, and no
+Vyb source can turn that into a memcpy. `get_vec`, the neighbouring builtin, only SIMULATES the transfer (it sets the
+destination's size and copies nothing). So the range copy became a primitive:
+`Vec::slice(start, count)` -- one malloc + one memcpy, length == capacity == count, both ends clamped, always a fresh
+owned buffer. Vyb `83871042`; registered in semantic, both semantic_vec Vec-method sites and the three codegen gates in
+cgen_expr_call (an incomplete registration is what "Function x.slice not found" looks like). Probe-verified exact
+values, both clamps, out-of-range start, negative start, and copy independence (mutating the slice leaves the cache).
+
+ENGINE CONVERSION (glm_serve, the KDA staging window): `convq/convk/convv` (3 x 16,384 floats), `onorm` (128), `dt`
+(4,096) and `alog` (32) now come from one bulk copy each instead of ~53,000 element-wise pushes per layer.
+
+GATE: `pair 45 2`, DIGEST=1, VRAM_GB=78 -> chain **9b68b010 on both ranks**, CHAIN_OK both. The conversion is
+numeric-neutral, as a pure copy must be.
+
+THE TRAP THAT COST ONE RUN (STEP 138a): converting `in_ln` and `post_ln3` as well CHANGED the chain (72fddba0, both
+ranks agreeing with each other). Both names are declared TWICE in the same layer loop -- once in the DSA branch, once in
+the KDA branch -- and the old code wrote them with a bare assignment (`post_ln3 = vecf()`, no type annotation) while the
+converted code declares them (`post_ln3<Vec<Float>> = ...`). A typed declaration creates a NEW binding that shadows the
+earlier one; the shared tail then read the other slot. That is a real Vyb scoping pitfall worth a diagnostic (a typed
+initialisation that shadows a same-scope binding, where the earlier binding is still read afterwards), and it is why
+those two stay element-wise: correctness first, and they are 8,192 of the 61,000 pushes.
+
+TIMING IS NOT CLAIMED YET: the box drifted ~20% between the gate runs (steps 44.7/23.0 s vs 57.8/24.8 s) and this
+change is source-level, so there is no single-binary A/B for it. To report ms it needs a `SLICE_ON` knob and an
+interleaved P1 S1 S2 P2, exactly as the owner and split legs were done. The isolated cost being removed is real and
+measured: ~250 ns per push x ~53,000 per layer.
