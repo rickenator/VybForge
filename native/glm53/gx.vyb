@@ -15,7 +15,7 @@
 # shard, reads the range and uploads it (the native/host/*_driver pattern).
 import safetensors
 import json_parse
-import io::{open_read, read_all, read_at, close}
+import io::{open_read, read_all, read_at, read_bytes_at, close}
 import env::{env_get}
 import time::{time_mono_millis}
 
@@ -393,6 +393,50 @@ gx_stats_reset()<Int> -> {
     GX_EXPERT = 0
     GX_BIG = 0
     return 0
+}
+
+# BYTE PATH (VybForge STEP 125): the same read as gx_read but into Vec<UInt8> instead of String. A tensor payload
+# has no string semantics, and routing 12.6 MB per expert group through the string registry was the dominant source
+# of the run's 361k live strings and its lock traffic. 1 byte per element, freed with the Vec, no registry entry.
+share(all)
+gx_read_bytes(g<GxLoc>, i<Int>)<Vec<UInt8>> -> {
+    r<Vec<UInt8>> = Vec()
+    if (i < 0 || i >= g.found.len()) { return r }
+    if (g.found.get(i) != 1) { return r }
+    # Same short-read rule as gx_read: a short buffer is an ERROR (every consumer dequantises exactly `n` elements),
+    # so retry once and then refuse by returning empty, which every caller already treats as failure.
+    want<Int> = g.nbytes.get(i)
+    match (open_read(g.paths.get(i))) {
+        f -> {
+            match (read_bytes_at(f, g.off.get(i), want)) {
+                b -> { r = b }
+                ? -> { r = Vec() }
+            }
+            close(f)
+            if (r.len() != want) {
+                GX_SHORT = GX_SHORT + 1
+                r = Vec()
+                match (open_read(g.paths.get(i))) {
+                    f2 -> {
+                        match (read_bytes_at(f2, g.off.get(i), want)) {
+                            b2 -> { r = b2 }
+                            ? -> { r = Vec() }
+                        }
+                        close(f2)
+                    }
+                    ? -> { r = Vec() }
+                }
+                if (r.len() != want) {
+                    GX_FAIL = GX_FAIL + 1
+                    println("GXFAIL short read slot=" + i.to_string() + " got=" + r.len().to_string() +
+                            " want=" + want.to_string() + " path=" + g.paths.get(i))
+                    r = Vec()
+                }
+            }
+        }
+        ? -> { r = Vec() }
+    }
+    return r
 }
 
 # Read a resolved tensor's bytes. The caller uploads or hashes immediately: a

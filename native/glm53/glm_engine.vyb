@@ -28,8 +28,9 @@ import io::{open_read, read_at, read_all, open_write, open_append, write_str, cl
 import env::{env_get}
 import safetensors
 import gx
+import gx::{gx_read_bytes}
 import collections::{HashMap}
-import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod, bulk_htod_str, hpin_report, bulk_dtoh, sync, gemm}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod, bulk_htod_str, hpin_report, bulk_dtoh, sync, gemm, upload_bytes}
 
 # Expert-parallel all-reduce (round 226). ncclFloat64 is 8 -- 4 is ncclInt64, which sums BIT PATTERNS
 # (1.0 + 2.0 as int64 = +inf). Getting that wrong cost a full round of bogus "desync" results.
@@ -5269,9 +5270,11 @@ vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int
             fullE = fullE + 1
             k<Int> = 0
             while (k < 9) {
+                # STEP 126 REVERT: the byte path (gx_read_bytes + upload_bytes, STEP 125) is kept and exported, but
+                # wired here it drove BOTH nodes to 121 GB RSS and the OOM killer during the fill (see TOKEN-BUDGET
+                # STEP 126). The isolated shape saturates (~490 MB over 100 x 12.6 MB), so the growth is specific to
+                # this call pattern; until that is found, the fill stays on the String path it has always used.
                 raw<String> = gx_read(ge, k)
-                # Align BEFORE the budget test: checking the unpadded `used` lets a padded upload land past
-                # the end of the slab (silent corruption of whatever the allocator put next).
                 pad<Int> = ((used + 255) / 256) * 256
                 if (raw.len() > 0 && pad + raw.len() <= budget) {
                     used = pad

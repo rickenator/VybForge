@@ -1,0 +1,67 @@
+# MINIMAL REPRO #4 -- the shape not yet tested: a Vec<String> passed BY VALUE (not borrowed).
+# glm_engine.gx_resolve_tab(tab, dir, total, want<Vec<String>>) takes the want-list BY VALUE, and VybForge retains
+# ~117k tensor names over four decode steps. If a by-value container of heap elements deep-copies AND the copy keeps
+# the elements alive, each call leaks its strings even though the caller's Vec dies.
+import io::{open_read, read_all, close}
+extern "C" {
+    vyb_str_stats()<CVoid>
+}
+rss_mb()<Int> -> {
+    st<String> = ""
+    match (open_read("/proc/self/statm")) {
+        f -> { match (read_all(f)) { s -> { st = s } ? -> { return 0 } } close(f) }
+        ? -> { return 0 }
+    }
+    fld<Int> = 0
+    v<Int> = 0
+    i<Int> = 0
+    while (i < st.len()) {
+        c<Int> = (st.char_at(i) as Int) & 255
+        if (c == 32) { fld = fld + 1 }
+        if (fld == 1 && c >= 48 && c <= 57) { v = v * 10 + (c - 48) }
+        i = i + 1
+    }
+    return (v * 4096) / 1048576
+}
+# BY VALUE
+take_val(w<Vec<String>>)<Int> -> {
+    n<Int> = 0
+    i<Int> = 0
+    while (i < w.len()) { n = n + w.get(i).len(); i = i + 1 }
+    return n
+}
+# BY BORROW (control)
+take_ref(w<their<Vec<String>>>)<Int> -> {
+    n<Int> = 0
+    i<Int> = 0
+    while (i < w.len()) { n = n + w.get(i).len(); i = i + 1 }
+    return n
+}
+main()<Int> -> {
+    lpre<String> = "model.language_model.layers."
+    println("start RSS " + rss_mb().to_string() + "MB")
+    freedom { vyb_str_stats() }
+    t<Int> = 0
+    acc<Int> = 0
+    while (t < 500) {
+        want<Vec<String>> = Vec()
+        i<Int> = 0
+        while (i < 27) { want.push(lpre + t.to_string() + ".slot_" + i.to_string()) ; i = i + 1 }
+        acc = acc + take_val(want)
+        t = t + 1
+    }
+    println("BY VALUE x500  RSS " + rss_mb().to_string() + "MB acc=" + acc.to_string())
+    freedom { vyb_str_stats() }
+    t = 0
+    acc = 0
+    while (t < 500) {
+        want2<Vec<String>> = Vec()
+        i<Int> = 0
+        while (i < 27) { want2.push(lpre + t.to_string() + ".slot_" + i.to_string()) ; i = i + 1 }
+        acc = acc + take_ref(borrow(want2))
+        t = t + 1
+    }
+    println("BY BORROW x500 RSS " + rss_mb().to_string() + "MB acc=" + acc.to_string())
+    freedom { vyb_str_stats() }
+    return 0
+}

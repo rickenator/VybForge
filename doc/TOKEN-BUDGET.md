@@ -4020,3 +4020,42 @@ nodes' trees):
      which no longer exists (`CMake Generate step failed`), while `build2/` has a current cache and builds. Use
      `build2` on lefty.
 The rebuilt compilers still pass the engine's own gate (CHAIN_OK on both ranks in the instrumented run).
+
+## STEP 125-126: the byte migration is written, GATED OFF, and it exposed a real unbounded growth in the engine's use of it. Root cause not yet found.
+
+WHAT LANDED (kept, exported, NOT wired):
+  * `gx_read_bytes(g, i)<Vec<UInt8>>` in native/glm53/gx.vyb -- the byte twin of gx_read, using
+    `io.read_bytes_at`, with the same short-read retry and the same GX_SHORT/GX_FAIL counters.
+  * `upload_bytes(base, v<their<Vec<UInt8> const>>)<Int>` in native/tensor/tensor.vyb -- one `cuMemcpyHtoD_v2`
+    straight out of the Vec's element buffer (`addr(v)` names the header, `at(hdr)` reads the pointer), 1 byte per
+    element, no registry.
+  * `VYB_POOL_CAP_MB` in Vyb's runtime (commit pending) -- the large-block retention cap was a hard-coded 8 GiB,
+    which on a unified-memory box is 8 GiB the page cache cannot have. 0 disables retention.
+
+WHAT HAPPENED WHEN THE FILL WAS SWITCHED TO THEM:
+    VRAM_GB=78 -> both ranks killed at layer 33 (used_gb=52)
+    VRAM_GB=40 -> lefty reached 121 GB of 121 GB RAM and was killed
+  Both are deterministic at the same layer, and the SMALLER slab failing harder says the growth is not the slab.
+
+WHAT IT IS NOT:
+  * not the pool: the same runs with VYB_POOL_CAP_MB=256 behave identically, and the isolated shape
+    (100 x 12.6 MB `Vec<UInt8>` returned from a function) SATURATES at ~490 MB -- 73 -> 366 -> 563 -> 564 MB over
+    100 iterations, i.e. bounded retention, exactly as the pool model predicts;
+  * not the read: gx_read_bytes uses the same read_bytes_at the stdlib has used since #213.
+
+WHAT IT LIKELY IS, and the next three probes in order:
+  1. `upload_bytes(borrow(rawB))` takes a BORROW of a 12.6 MB Vec<UInt8>. The identical pattern works for
+     Vec<Float> in bulk_htod, but if the UInt8 borrow copies (the documented by-value/borrow copy behaviour) and the
+     copy leaks, every one of the fill's ~37k uploads adds 12.6 MB -- which is the size of the growth seen.
+     PROBE: call upload_bytes on a borrowed 12.6 MB Vec<UInt8> in a loop and watch RSS (the returned-Vec probe
+     covers `return`, NOT `borrow`).
+  2. `addr(v)` on a borrowed Vec<UInt8> may not be the element buffer for this element width (the layout argument is
+     proven for Vec<Float>); a wrong pointer with a valid 12.6 MB length copies from unrelated memory and, worse,
+     can make the upload path allocate.
+     PROBE: print `at(hdr)` and the first 8 bytes at that address for a known buffer.
+  3. the engine's fill holds `rawB` alive longer than one iteration on some path (it is loop-local, so this is
+     unlikely and last).
+
+STATE: the fill is back on the String path (it has run that way all session), both nodes are staged with the
+reverted engine, and the byte functions remain available for the next attempt. Nothing about the tree is broken; the
+migration is simply not done.

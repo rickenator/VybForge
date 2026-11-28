@@ -144,6 +144,23 @@ share(all) bulk_htod(base<Int>, v<their<Vec<Float> const>>)<Int> -> {
     return 1
 }
 
+// Upload a PACKED BYTE buffer (Vec<UInt8>, one byte per element) in one driver call. Same layout argument as
+// bulk_htod: a Vec header's first word is the element buffer, so `addr(v)` names the header and `at(hdr)` reads the
+// pointer. This is the upload for tensor payloads read by io.read_bytes_at / gx_read_bytes -- 1 byte per element and
+// no string registry, where the String path cost 8 bytes of registry bookkeeping per element and a global lock.
+share(all)
+upload_bytes(base<Int>, v<their<Vec<UInt8> const>>)<Int> -> {
+    n<Int> = v.len()
+    if (n == 0) { return 0 }
+    freedom {
+        hdr<loc<Int>> = from<loc<Int>>(addr(v))
+        dp<Int> = at(hdr)
+        if (dp == 0) { return 2 }
+        return cuMemcpyHtoD_v2(base, from<loc<CVoid>>(dp), n) as Int
+    }
+    return 1
+}
+
 // ---- pinned/async upload for PACKED BYTES (Strings), knob-gated and fallback-safe ----------------
 // Why: a synchronous cuMemcpyHtoD_v2 out of a freshly malloc'd pageable String costs ~3.7 ms per 4.2 MB
 // call (measured: 24/layer = ~90 ms/layer, ~4 s/token) because the driver stages pageable transfers
