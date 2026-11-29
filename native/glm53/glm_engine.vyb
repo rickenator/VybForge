@@ -30,7 +30,7 @@ import safetensors
 import gx
 import gx::{gx_read_bytes}
 import collections::{HashMap}
-import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod, bulk_htod_str, hpin_report, bulk_dtoh, sync, gemm, upload_bytes}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod, bulk_htod_str, hpin_report, bulk_dtoh, sync, gemm, upload_bytes, upload_bytes_n, upload_bytes_ptr}
 
 # Expert-parallel all-reduce (round 226). ncclFloat64 is 8 -- 4 is ncclInt64, which sums BIT PATTERNS
 # (1.0 + 2.0 as int64 = +inf). Getting that wrong cost a full round of bogus "desync" results.
@@ -5208,6 +5208,80 @@ vram_slab_seal()<Int> -> {
 }
 share(vram_slab_seal)
 
+# STEP 172: the fill's read path. gx_read_bytes returns a FRESH Vec<UInt8> for every tensor, and Vyb retains a
+# large share of every returned container -- measured: a 45-layer fill grew RSS by 1,777 MB PER LAYER while the
+# slab did not move (copied=0), i.e. ~1.8 GB of dead host memory per layer, ~80 GB over the model. That is what
+# capped residency at a 47 GB slab on a 121 GiB box. Now the read lands in ONE runtime-owned scratch buffer
+# (__vyb_scratch_get) and is uploaded from that address, so nothing is allocated per tensor and nothing leaks.
+SLAB_DBG<Int> = 0   # refusals printed by slab_pread (first three only)
+
+extern "C" {
+    vyb_pread_into(fd<Int>, off<Int>, dst<Int>, n<Int>)<CInt>
+    vyb_scratch_get_to(out<loc<Int>>, n<Int>)<CInt>
+}
+
+# An assignment to an outer variable INSIDE a freedom block does not take effect (only `return` does), which is why
+# the first cut of this read path silently copied nothing: used_gb stayed 0 while the slab budget was 30 GB. Each
+# extern call now lives in a tiny function that RETURNS from inside freedom, the same shape upload_bytes uses.
+slab_alloc(n<Int>)<Int> -> {
+    # Out-parameter, not a return value: a CInt return truncates the 64-bit address (that is why every pread here
+    # failed with EFAULT while the pointer "looked" valid).
+    freedom {
+        p<Int> = 0
+        vyb_scratch_get_to(loc(p), n)
+        return p
+    }
+    return 0
+}
+
+slab_read_at(fd<Int>, off<Int>, dst<Int>, n<Int>)<Int> -> {
+    freedom { return vyb_pread_into(fd, off, dst, n) as Int }
+    return -1
+}
+
+slab_ptr()<Int> -> {
+    return slab_alloc(1)
+}
+
+# slab_pread: read tensor i of g into the shared scratch; returns the byte count, or -1 on failure.
+slab_pread(g<GxLoc>, i<Int>)<Int> -> {
+    # SLAB_DBG=1 prints the first few refusals: the first cut of this path returned without a word and the slab
+    # stayed at 0 GB, so a silent refusal is the failure mode to expect here.
+    if (i < 0 || i >= g.found.len()) {
+        if (SLAB_DBG < 3) { SLAB_DBG = SLAB_DBG + 1 ; println("SLABDBG i=" + i.to_string() + " rangoob foundlen=" + g.found.len().to_string()) }
+        return 0
+    }
+    if (g.found.get(i) != 1) {
+        if (SLAB_DBG < 3) { SLAB_DBG = SLAB_DBG + 1 ; println("SLABDBG i=" + i.to_string() + " notfound") }
+        return 0
+    }
+    want<Int> = g.nbytes.get(i)
+    if (want <= 0) {
+        if (SLAB_DBG < 3) { SLAB_DBG = SLAB_DBG + 1 ; println("SLABDBG i=" + i.to_string() + " want=" + want.to_string()) }
+        return 0
+    }
+    p<Int> = slab_alloc(want)
+    if (p == 0) {
+        if (SLAB_DBG < 3) { SLAB_DBG = SLAB_DBG + 1 ; println("SLABDBG i=" + i.to_string() + " scratch=0 want=" + want.to_string()) }
+        return -1
+    }
+    nb<Int> = -1
+    match (open_read(g.paths.get(i))) {
+        f -> {
+            nb = slab_read_at(f.fd, g.off.get(i), p, want)
+            close(f)
+        }
+        ? -> { return -1 }
+    }
+    if (nb != want) {
+        if (SLAB_DBG < 3) { SLAB_DBG = SLAB_DBG + 1 ; println("SLABDBG i=" + i.to_string() + " got=" + nb.to_string() + " want=" + want.to_string()) }
+        return -1
+    }
+    return nb
+}
+
+share(slab_pread)
+
 vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int>, expHi<Int>, stp<Int>, budget<Int>, tbl<their<Vec<Int>>>,
                  own<their<Vec<Int>>>, myr<Int>) -> {
     if (tbl.len() < 4 || budget <= 0) { return }
@@ -5268,14 +5342,14 @@ vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int
                 # semantics, and was the run's dominant source of live strings (117k names, 71k paths, 361k live).
                 # The read/copy leak that blocked this is fixed in Vyb (arm-scoped payload reclaim, arm binding
                 # copy) and the 45-layer chain gates at 9b68b010 with both compiler changes in place.
-                rawB<Vec<UInt8>> = gx_read_bytes(ge, k)
-                nb<Int> = rawB.len()
+                # STEP 172: read into the shared scratch (no returned container, no leak); upload exactly nb bytes.
+                nb<Int> = slab_pread(ge, k)
                 # Align BEFORE the budget test: checking the unpadded `used` lets a padded upload land past
                 # the end of the slab (silent corruption of whatever the allocator put next).
                 pad<Int> = ((used + 255) / 256) * 256
                 if (nb > 0 && pad + nb <= budget) {
                     used = pad
-                    ub<Int> = upload_bytes(base + used, borrow(rawB))
+                    ub<Int> = upload_bytes_ptr(base + used, slab_ptr(), nb)
                     if (ub != 0) { println("VRAM_UPFAIL rc=" + ub.to_string() + " l=" + l.to_string()) }
                     tbl.set(4 + ((l * ne + e) * 18 + k * 2), base + used)
                     tbl.set(5 + ((l * ne + e) * 18 + k * 2), nb)
@@ -5287,8 +5361,12 @@ vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int
         }
         e = e + stepF
     }
+    # STEP 171: RSS alongside used_gb. The fill dies at ~47 GB with 121 GiB free, so the question is whether HOST memory
+    # grows faster than the slab. If rss_mb stays slab+baseline the loss is inside the device allocator; if it climbs by
+    # more than the slab delta per layer, the reads leak on the host and that is the ceiling.
     println("VRAM_LAY l=" + l.to_string() + " seen=" + seenE.to_string() + " full=" + fullE.to_string() +
-            " copied=" + ncopy.to_string() + " used_gb=" + (used / 1073741824).to_string())
+            " copied=" + ncopy.to_string() + " used_gb=" + (used / 1073741824).to_string() +
+            " rss_mb=" + rss_mb().to_string())
     tbl.set(1, used)
 }
 share(vram_slab_layer)

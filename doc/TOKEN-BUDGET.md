@@ -5214,3 +5214,31 @@ per-token read disappears and the scaling should become the amortisation one hop
 
 MEASURED CEILING WITH TODAY'S SHAPE: 7.9 s/token at R=4 = 0.13 tok/s. Against the 22.2 ms/token bar (45 tok/s) that is still
 ~350x, and the remaining block is compute structure, not I/O.
+
+## STEP 172: THE RESIDENCY CEILING IS GONE -- the fill leaked 1.8 GB per layer, then hid behind two language traps
+
+Measured cause (RSS printed next to the slab figure at every layer):
+
+    VRAM_GB=30 fill, OLD read path:  l=40 rss 68,844 MB | l=44 rss 75,952 MB  -> +1,777 MB PER LAYER
+                                     while used_gb was pinned at 30 and copied=0
+    i.e. the fill READ all 45 layers (~1.78 GB each) and RETAINED every byte: ~80 GB of dead host memory.
+    That is why 45-layer fills died at a 47 GB slab on a 121 GiB box with the cache already dropped.
+
+Root cause: `gx_read_bytes` returns a fresh `Vec<UInt8>` per tensor and Vyb retains a large share of every returned
+container (confirmed standalone: 1.2 GB of returns -> 614 MB peak RSS).
+
+FIX: the fill allocates NOTHING per tensor any more. `__vyb_scratch_get_to(out, n)` owns one process-wide host buffer,
+`__vyb_pread_into(fd, off, dst, n)` preads straight into it, and `upload_bytes_ptr(base, src, n)` does the H2D from that
+address. No Vec, no String, no return value on the hot path.
+
+    VRAM_GB=30 after the fix:  slab 0 -> 20 (l=14) -> 30 GB (l=29)
+                               rss 880 -> 881 -> 881 -> 855 MB   =>  -1 MB/layer   (was +1,777)
+                               copied=1296 at l=14, CHAIN_OK
+
+TWO TRAPS found on the way, both silent, both cost hours:
+  1. An assignment to an OUTER variable inside a `freedom { }` block has NO EFFECT -- only `return` propagates. The first
+     cut did `freedom { p = vyb_scratch_get(want) }`, so `p` stayed 0 and the slab silently filled nothing (used_gb=0,
+     copied=0, no error). Every extern call now lives in a tiny function that RETURNS from inside freedom.
+  2. A `CInt` return truncates a 64-bit address. `vyb_scratch_get(1024)` returned **-1572405728**, and every pread into it
+     failed EFAULT; the pointer "looked" plausible and the only symptom was rc=-14. Addresses come back through an
+     OUT-PARAMETER (`loc(p)`), exactly like cuMemAlloc_v2.

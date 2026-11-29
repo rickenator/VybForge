@@ -161,6 +161,32 @@ upload_bytes(base<Int>, v<their<Vec<UInt8> const>>)<Int> -> {
     return 1
 }
 
+// upload_bytes_n: like upload_bytes but sends exactly `n` bytes of `v`, so the caller can keep ONE scratch
+// buffer sized to the largest tensor and reuse it for every smaller one (STEP 172 -- the fill used to allocate
+// a fresh Vec per tensor and leaked ~1.8 GB per layer, capping residency at a 47 GB slab on a 121 GiB box).
+share(all)
+upload_bytes_n(base<Int>, v<their<Vec<UInt8> const>>, n<Int>)<Int> -> {
+    if (n <= 0) { return 0 }
+    freedom {
+        hdr<loc<Int>> = from<loc<Int>>(addr(v))
+        dp<Int> = at(hdr)
+        if (dp == 0) { return 2 }
+        return cuMemcpyHtoD_v2(base, from<loc<CVoid>>(dp), n) as Int
+    }
+    return 1
+}
+
+// upload_bytes_ptr: upload n bytes from a bare host address. Used by the weight fill, which reads each tensor
+// into ONE runtime-owned scratch buffer (see __vyb_scratch_get) so no container is allocated or returned.
+share(all)
+upload_bytes_ptr(base<Int>, src<Int>, n<Int>)<Int> -> {
+    if (n <= 0 || src == 0) { return 0 }
+    freedom {
+        return cuMemcpyHtoD_v2(base, from<loc<CVoid>>(src), n) as Int
+    }
+    return 1
+}
+
 // ---- pinned/async upload for PACKED BYTES (Strings), knob-gated and fallback-safe ----------------
 // Why: a synchronous cuMemcpyHtoD_v2 out of a freshly malloc'd pageable String costs ~3.7 ms per 4.2 MB
 // call (measured: 24/layer = ~90 ms/layer, ~4 s/token) because the driver stages pageable transfers
