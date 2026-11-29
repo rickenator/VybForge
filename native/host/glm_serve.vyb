@@ -929,7 +929,16 @@ main()<Int> -> {
                         # floats of partials. mm_bf16 refuses a shape past capacity and the caller falls
                         # back to the f64 deq path, so both must be sized for the largest shape in use.
                         # Cost: gbA64 128 KB + gbA 64 KB + gbS 512 KB + gbO 128 KB of device memory.
-                        mbrc<Int> = mb16_setup(16384, 8 * 16384)
+                        # STEP 168: the scratch is sized for the LARGEST shape in use, and with batched decode that
+                        # shape grows by R. At R=1 the caps below are exact (hc-mix K = HC*H = 16384; DSA q_b needs
+                        # KSP*rows*N = 8*16384 partial floats). Hard-coding them for one row is what made R=2 return
+                        # EMPTY vectors from every mm_bf16 call (they refuse rather than overrun), and the empty
+                        # bet/zraw then faulted downstream as rc=700. Measured: RCHK printed bet=0 zraw=0 qp=0 at R=2.
+                        drv<String> = env_get("VYBFORGE_DECODE_R") else "1"
+                        dR<Int> = 1
+                        if (drv.len() > 0) { dR = drv.to_int() }
+                        if (dR < 1) { dR = 1 }
+                        mbrc<Int> = mb16_setup(dR * 16384, 8 * dR * 16384)
                         if (fbpp == 0 || mbrc != 0) {
                             println("BF16_ATTN disabled: fp=" + fbpp.to_string() + " setup=" + mbrc.to_string())
                             bfOn = 0
@@ -2970,6 +2979,20 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 att0<Vec<Float>> = delta_rule_step(borrow(qn), kn2, vc, gdec, bet, borrow(stAll),
                                                                    kslot * sv_HEADS * sv_KD * sv_KD)
 
+                                # STEP 167: R>1 invariants, printed once per layer when sv_R > 1. The batched-decode path
+                                # dies with rc=700 (a broken CUDA context) right after this block, and neither memcheck
+                                # nor launch blocking names the site, so the bounds are checked here instead of guessed.
+                                if (sv_R > 1) {
+                                    println("RCHK n=" + n.to_string() +
+                                            " att0=" + att0.len().to_string() + " want=" + (sv_R * sv_HEADS * sv_KD).to_string() +
+                                            " qn=" + qn.len().to_string() + " kn2=" + kn2.len().to_string() +
+                                            " vc=" + vc.len().to_string() + " gdec=" + gdec.len().to_string() +
+                                            " bet=" + bet.len().to_string() + " dt=" + dt.len().to_string() +
+                                            " alog=" + alog.len().to_string() + " zraw=" + zraw.len().to_string() +
+                                            " stAll=" + stAll.len().to_string() +
+                                            " stneed=" + ((kslot + 1) * sv_HEADS * sv_KD * sv_KD).to_string() +
+                                            " qp=" + qp.len().to_string())
+                                }
                                 gnorm<Vec<Float>> = gated_norm(att0, zraw, onorm)
                                 secA2 = now_ms()
                                 println("SEC qkvB " + (now_ms() - secT).to_string())

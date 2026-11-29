@@ -5159,3 +5159,20 @@ the bound on the first violation turns a silent OOB into a line number, which is
 
 WHY IT MATTERS: R>1 divides the per-token cost of the weight stream AND amortises the ~4k synchronised ops across R tokens --
 it is the only lever that attacks both terms of the 45 tok/s arithmetic at once.
+
+## STEP 168: BATCHED DECODE IS UNBLOCKED -- the mm_bf16 scratch was sized for ONE row
+
+ROOT CAUSE, found by the RCHK bounds probe (memcheck was clean, launch blocking did not move the error):
+
+    R at 2:  att0=16384 (correct)  qn/kn2/gdec ok  vc/dt/alog ok
+             bet=0   <- EMPTY
+             zraw=0  <- EMPTY
+             qp=0    <- EMPTY
+
+`bet`, `zraw` and `qp` all come from `mm_bf16`, which REFUSES a shape larger than its global scratch rather than overrunning
+it. The scratch was hard-sized for one row: `mb16_setup(16384, 8 * 16384)` (capK = HC*H, exact only at R=1). At R=2 rows*K
+doubles, every call refuses, the fallback had nothing, and the recurrence read an empty `bet` -> rc=700 at the next call.
+No kernel ever went out of bounds, which is why compute-sanitizer had nothing to say.
+
+FIX: size from the decode width -- `mb16_setup(dR * 16384, 8 * dR * 16384)`, dR = VYBFORGE_DECODE_R (~4 MB at R=8).
+RESULT at R=2: bet=128, zraw=16384, qp=16384, and **CHAIN_OK 45 layers x 2 steps, all caches carried**.
