@@ -4889,3 +4889,24 @@ about RESIDENCY or COVERAGE. Everything else gets the cheap check:
   4. NEVER poll a run with sleeps. Start it, let it notify, do something else.
   5. Quote numbers from the cheapest run that can produce them. A 6-layer window is as good as a 45-layer one for ALLOC_SITE
      data, and a step-time claim needs a bracketed A/B -- which is expensive and therefore rare.
+
+## STEP 155: NO engine regression -- the Nov-27 source runs at the same speed as today's at the same config
+
+The 3.4x mystery (cov6 at 3,264 ms vs qnod at 11,213 ms -- BOTH at VRAM_READY gb=71, rshit=167, rsmiss=0, VRAM_GB=78,
+DIGEST=0, 45 layers) needed a cheap discriminator, so the engine source from commit a447a00 (27 Nov) was staged on both
+nodes and run against the CURRENT compiler:
+
+    a447a00 source   pair 6 2, VRAM_GB=20, DIGEST=0, 2 steps   ->  246 ms/step  (rank0), 245 (rank1), CHAIN_OK
+    current source   same config                                ->  244 ms/step
+
+IDENTICAL. So at 6 layers the engine source is NOT the cause, and the native/ tree was restored immediately
+(`native.cur` -> `native`, tree compiles, Error-at=0).
+
+WHERE THAT LEAVES THE 3.4x: the two runs that differ are equal in coverage, equal in settings and equal in layer count, so
+the difference is not config and not (at 6 layers) source -- it is something that grows with the SIZE of the run. The
+standing candidate is exactly what STEP 120 recorded: RSS growing ~150 MB/step, with every window inflating uniformly.
+At 6 layers that growth is 6/45 of its 45-layer value, which is why 6 layers cannot see it and why the 6-layer old-vs-new
+test came out flat.
+NEXT (cheap, no 78 GB): run 6 / 12 / 24 layers at a fixed VRAM_GB=20 and compare ms PER LAYER. If cost per layer rises with
+layer count the accumulation hypothesis is confirmed and the target becomes the growth itself; if it stays flat the mystery
+is a 71-GB-residency effect and needs a different probe.
