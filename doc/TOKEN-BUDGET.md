@@ -4762,3 +4762,26 @@ or righty going off the network.
   before a big fill: warm caches and a 40-78 GB pinned slab do not coexist on a 121 GB unified box.
   CONSEQUENCE: the post-reset gate is NOT verified. `pair 45 2` must be re-run once righty is back before anyone treats
   the current tree as gated; a 6-layer smoke DID pass after the reset (chains equal on both ranks, `e4ef4b29`).
+
+## STEP 151: righty crashed AGAIN under a slab fill -- the pair gate cannot be verified until that node is stable
+
+SEQUENCE:
+  1. righty came back from the first outage (load 43-51 decaying, 4 GB used, no engine processes). Waited for load to fall
+     to 2.03.
+  2. Re-ran the post-reconcile gate: `pair 45 2`, VRAM_GB=40, DIGEST=1, GX_DIR=/srv/models/glm53-checkpoint.
+  3. The run died with `RESFAIL alloc o rc=2 n=16777216` (a 128 MB device allocation refused -- rc=2 is CUDA OOM, which on a
+     unified box means system memory exhausted), and **righty stopped answering SSH again** (exit 255).
+
+SO: two crashes, both during a 45-layer slab fill on righty, both times the node goes off the network while its LAN
+address still answers ping. lefty has survived every one of these runs. That is a NODE problem on righty (memory
+subsystem, or a hardware/thermal fault that only shows under a 40-78 GB pinned allocation), not an engine bug and not
+something a code change fixes. dmesg is not readable without root, so the OOM/kernel record cannot be captured from here.
+
+WHAT THIS MEANS FOR THE GATE, stated plainly: the 45-layer pair gate after the node reconcile is **UNVERIFIED**, and it
+cannot be verified while righty dies on every attempt. What IS verified: the 6-layer smoke on both ranks (`e4ef4b29`,
+CHAIN_OK both), and every earlier 45-layer gate at `9b68b010` before the reconcile.
+NEXT, in order:
+  a. get righty stable -- power cycle, and if it dies again, capture `dmesg`/`journalctl -k` as root (the OOM record is the
+     whole diagnosis) and consider a smaller slab (VRAM_GB=20) as a load test that does not pin 40-78 GB;
+  b. only then re-run `pair 45 2` at VRAM_GB=40 with the page cache COLD (STEP 143's warm is a known aggravator);
+  c. do not run pair jobs against righty until (a) is done -- each attempt costs the node.
