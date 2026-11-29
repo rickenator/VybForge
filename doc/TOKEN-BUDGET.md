@@ -5284,3 +5284,21 @@ INSTRUMENT ADDED: mm_host now times its three phases and ev_report prints `mmn= 
 between hoisting the host round-trips (cheap refactor) and fusion (the real fix) on measurement instead of assumption.
 CAVEAT: the engine tree was rsynced mid-job, so r1/r2 ran the counter build and c1 the pre-counter build; the overhead is
 304 clock reads/step but the arms were not identical binaries. Re-run before quoting the exact number.
+
+## STEP 175: the step was 30% blocking syncs in fused_proj -- NOSYNC is the default now
+
+fused_proj does five BLOCKING syncs per projection (after each HtoD, fcast32, xhat, mvn_run, yhat). With 24 projections
+per layer x 45 layers that is ~1,080 projections/step, i.e. ~5,400 GPU drains -- and only the final DtoH actually needs to
+block, because every op is on the legacy default stream and is already ordered.
+
+Bracketed N-S-S-N, 45 layers, VRAM_GB=82 (resident), DIGEST=0, 3 steps:
+
+    n0a  sync    steps 57,301 / 12,049 /  9,798   syncs=4,428/step
+    n1a  NOSYNC  steps 55,891 / 11,142 /  8,359   syncs=1,923/step
+    n1b  NOSYNC  steps 54,730 / 10,971 /  8,067   syncs=1,923/step
+    n0b  sync    steps 60,462 / 12,426 / 13,606   syncs=4,428/step
+    SYNC median 11,702 ms | NOSYNC median 8,213 ms -> **-29.8%**, CHAIN_OK on all four legs
+
+BEST STEP NOW: **8,067 ms/token** (0.124 tok/s), resident, rsmiss=0, chain-verified. Default changed to NOSYNC=1 (set
+P6_FPROJ_NOSYNC=0 for the old behaviour). The same argument applies to every other stage that syncs on the default
+stream: that is where the remaining 1,923 syncs live.
