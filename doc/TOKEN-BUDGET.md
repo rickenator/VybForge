@@ -5176,3 +5176,22 @@ No kernel ever went out of bounds, which is why compute-sanitizer had nothing to
 
 FIX: size from the decode width -- `mb16_setup(dR * 16384, 8 * dR * 16384)`, dR = VYBFORGE_DECODE_R (~4 MB at R=8).
 RESULT at R=2: bet=128, zraw=16384, qp=16384, and **CHAIN_OK 45 layers x 2 steps, all caches carried**.
+
+## STEP 169: batched decode finally processes R REAL rows (row offset was missing)
+
+After STEP 168 removed the crash, the R=2 chain showed `n=16384 -> 32768` with IDENTICAL sums -- the batch width had doubled
+but the second row carried nothing. Cause: the prefill builds `streams` row-major (`x.get(r * sv_H + d2)`), while the decode
+step pushed `x.get(d2)` for every hc slot -- no row offset -- so at sv_R > 1 every row was fed ROW 0's embedding.
+
+FIX: mirror the prefill convention. Results:
+
+    R=1: 9b68b010ba0556          <- gate unchanged, the fix is chain-neutral at R=1
+    R=2: d26df998a75fb2
+         l0s0   n=32768  sum=1033448416863   (was 16384 / 39996838097 with zero rows)
+         l0s0mlp n=8192  v0..v7 IDENTICAL to R=1's step 0
+
+Row 0 of the R=2 run reproduces R=1's step-0 values EXACTLY, and the second row now contributes real values. That is the
+correctness signal batched decode needed: same math, twice the tokens.
+
+TIMING (DIGEST=1, which adds ~20 s/step -- NOT a serving number): R=2 t=0 63.6 s, t=1 44.6 s. Per token that is already better
+than the R=1 DIGEST=1 leg, but the honest comparison needs DIGEST=0 and interleaved arms.
