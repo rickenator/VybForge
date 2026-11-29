@@ -5077,3 +5077,18 @@ index comes from `sv_R` against every buffer sized for one token. It is bounded 
 worth of work on its own, and it must not be started on a tree that is mid-measurement.
 TODAY'S DELIVERABLE, for the record: the step is 12.6-13.4 s against 16.5 s this morning (-20%, DONTNEED), with the chain
 at 9b68b010 throughout, plus a real memory fix (the page-cache double-charge) and the memory map that found it.
+
+### STEP 163: compute-sanitizer cannot be pointed at the decode loop with WORLD=1
+
+`/usr/local/cuda/bin/compute-sanitizer --tool memcheck` on the engine with `NLAY=4 NSTEPS=1 DECODE_R=2` reached
+`SETUP S3listen` / `glm_serve listening on 8091` and then exited without running a layer: with WORLD=1 there is no peer, so
+the engine stays in listen mode and phase 2 never executes. Zero memcheck findings, because the decode path never ran.
+
+To use the sanitizer on this bug it must wrap BOTH ranks inside `tp_pair` (temporarily patching `tp_rank.sh` on both nodes,
+then restoring), and memcheck runs 10-50x slower, so the 6-layer case becomes tens of minutes. That is the correct tool for
+the R>1 audit and it is the first thing to do when that work starts -- but it is a dedicated session, not a tail-of-session
+patch on a tree that currently gates.
+
+STATE OF R>1: reproduced in 2 minutes (`DECODE_R=2` -> `DEQFAIL alloc q rc=700 len=786432` at layer 0, both ranks), narrowed
+to a device-side OOB between the KDA block and the dense-MLP deq, and the tool to name it is installed on both nodes and
+known to require the pair to be running.
