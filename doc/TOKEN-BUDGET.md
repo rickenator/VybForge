@@ -4705,3 +4705,33 @@ Two traps hit on the way, both recorded because they are the kind that look like
     before any step ran -- a compile that succeeds is not a link that resolves.
   - a leg that produces no log at all is not necessarily a hung leg: read the tail. `artifacts/tp2/awin/rank0.log` was
     three lines long and the answer was in line 2.
+
+## STEP 149: the per-step allocation map -- 427 MB/step, and 78% of it is PURE COPYING
+
+`pair 6 3`, VRAM_GB=20, DIGEST=0, ALLOC_TRACE=1 (per-step windows, Vyb 8870689c), CHAIN_OK both ranks. Last (steady) step:
+
+    glm_engine.vyb:5046   n=40    167.1 MB   out.push(st.get(n))                  <- pure copy of a whole Vec
+    glm_serve.vyb:2970    n=95     83.9 MB   st_t.push(stAll.get(kslot*...))      <- state copied OUT of the flat cache
+    glm_engine.vyb:4988   n=95     83.9 MB   st.push(st0.get(n))                  <- another whole-Vec copy
+    tensor.vyb:254        n=1,332  25.3 MB   r.push(0.0)                          <- scratch zero-fill
+    glm_engine.vyb:1656   n=265    22.9 MB   out.push(sigmoid(...)*GATE_LB)       <- real arithmetic
+    glm_engine.vyb:1756   n=265    22.9 MB   out.push(0.0)                        <- zero-fill
+    glm_engine.vyb:1680   n=85     21.0 MB   out.push(x.get(idx)*inv*w.get(i)*...) <- real arithmetic
+    ----------------------------------------------------------------------
+    top-7 total: 427.1 MB PER STEP
+
+THE FINDING: 5046 + 2970 + 4988 = **335 MB of the 427 is pure element-wise copying** -- no arithmetic at all, just "read
+element, push element" into a fresh Vec. They are the delta-rule state copies ("copy slot in, step, copy back" says the
+comment at 2970) and a clone helper at 5046. The remaining ~92 MB is arithmetic or zero-fill.
+
+WHY THIS IS THE RIGHT TARGET: it is the attention site (STEP 134b's 65%), it is per step (these windows, not totals), and
+it is a COPY rather than a computation -- the cheapest kind of thing to remove. Two routes, in order of preference:
+  1. BORROW instead of copy: `delta_rule_step(..., view(stAll))` with an offset, so the state is read in place;
+     the call already takes `view(st_t)`, so the callee can take a view with a start offset instead of a fresh Vec.
+  2. If a copy is genuinely needed, `Vec::slice` does it in ONE memcpy -- it lost the A/B at STEP 139 in a loop that ALSO
+     allocated per element, and this is the case where a single memcpy should win; worth re-measuring HERE, per step,
+     where the allocation is 78% of the traffic.
+GATE IS FREE: both routes are numeric-neutral, so `9b68b010` on the 45-layer pair decides.
+
+METHOD NOTE: this is the first time in the whole memory thread that a NUMBER and a LINE are joined. Every earlier step had
+either bytes-per-step with no attribution (RSS brackets) or attribution with no per-step separation (the totals).
