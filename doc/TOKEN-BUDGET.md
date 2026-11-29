@@ -4673,3 +4673,22 @@ That is a bounded change with a free gate (chain 9b68b010).
 
 STILL OPEN: the tally at 45 layers / fill scale still dies (STEP 144a/145). Everything above came from a 6-layer smoke,
 which is enough to plan the fix and not enough to measure the growth itself.
+
+## STEP 147: two corrections before anyone acts on STEP 146's map
+
+1. THE TALLY IS PROCESS-TOTAL, so it cannot yet separate churn from one-time work. `n=22` for `ukm`/`uvm` is consistent
+   with "once per DSA layer, once per process" as much as with "per step" -- and the source says the once-per-process
+   reading is the likely one: the build sits behind `ukmOn` and on the resolved path the layer keeps its kv_b
+   DEVICE-resident in `dsaUK`/`dsaUV` (STEP 90), so `ukm`/`uvm` are built when the cache fills, not every step.
+   NEXT INSTRUMENT STEP: reset the tally at each `SEC STEP` (or dump per step), so a site's count is per-step. Until then
+   STEP 146's "per layer of every step" reading is a HYPOTHESIS, not a measurement.
+
+2. EVEN WHERE REUSE IS RIGHT, A `Vec<Float>` PARAMETER IS BY VALUE IN VYB -- the callee gets a copy, and that copy
+   allocates. So converting `qp` (or anything else) to a module-level buffer does NOT remove the allocation unless the
+   callee signature changes to take a borrow (`their<Vec<Float>>`). The DSA weight caches (`dsaQB`/`dsaKVB`/`dsaO`) are
+   reusable because they hold DEVICE POINTERS (`Vec<Int>`), not data -- that is why they work as module state and host
+   `Vec<Float>` scratch does not.
+
+WHAT THIS MEANS FOR THE PLAN: the first honest change is the tally window (cheap, one compile, no engine risk), then re-read
+the map with per-step counts, and only then touch the lines it names -- because the by-value parameter rule means the fix
+may be a signature change, which is a different and larger edit than "reuse the buffer".
