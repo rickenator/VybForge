@@ -4818,3 +4818,28 @@ verify a gate.
 At 8 GB the cache is SATURATED (used == budget), so a different set of tensors is bf16-native on the device and the rest
 walk the f64 deq path -- which is exactly why the chain moves. At 16 GB it holds 13 GB and the recorded baseline holds.
 That is the mechanism behind STEP 152's rule, seen in the engine's own report rather than inferred from the hash.
+
+## STEP 153: the three state copies are GONE -- per-step churn halved, chain unchanged at 9b68b010
+
+THE CHANGE. `delta_rule_step` took the state as `their<Vec<Float> const>` and immediately copied it into a local `st`;
+the caller had already copied the same state out of `stAll` into `st_t`, and the function then appended the finished state
+to `out` so the caller could copy it back. Three whole-state copies per KDA layer per step, for a function that mutates the
+state anyway. It now takes the caller's flat buffer plus a base offset and steps it IN PLACE; the caller passes
+`borrow(stAll)` and the slot offset, and neither the copy-in nor the copy-back exists.
+
+MEASURED by the allocation tally (same 6-layer config, `ALLOC_TRACE=1`, steady window):
+
+    before (STEP 149)                      after (copyfix)
+      glm_engine:5046   n=40   167.1 MB      -- gone
+      glm_serve:2970    n=95    83.9 MB      -- gone
+      glm_engine:4988   n=95    83.9 MB      -- gone
+      top-7 total            427.1 MB      top-7 total   212.4 MB / step
+    remaining top sites are real work: glm_engine:1372 (44.6), :3428 (41.9), :1562/:1582 (26.7 each), :3810 (25.2),
+    tensor:254 (24.9), :1656 (22.3)
+
+GATE: `pair 45 2`, VRAM_GB=20, P6_BFCACHE_GB=16, DIGEST=1 -> **9b68b010 on BOTH ranks**, CHAIN_OK both. The in-place
+rewrite is bit-identical, which is what makes it a safe 50% cut in allocation rather than a new baseline.
+
+STEP-TIME HINT (not a claim): at 6 layers, DIGEST=0, this config, the post-fix run's step 1 was 244 ms against 368 ms in
+the pre-fix run with the same config (awin3). Different step counts (2 vs 3), so it is a hint, not a measurement; a
+45-layer DIGEST=0 pair with a fixed config is the number to quote next.

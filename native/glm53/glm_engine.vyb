@@ -4979,16 +4979,14 @@ conv1_step(x<Vec<Float>>, ring<Vec<Float>>, w<Vec<Float>>)<Vec<Float>> -> {
 # q,k,v,g [R,HEADS,KD] (R=1), beta [R,HEADS]; st0 [HEADS,KD,KD] row-major.
 # Returns out [R*HEADS*KD] followed by the updated state [HEADS*KD*KD].
 share(all)
+# STEP 153: the state is updated IN PLACE in the caller's flat buffer at `sbase`. The old shape copied the
+# state out of the cache in the caller (84 MB/step), copied it AGAIN here into a local `st` (84 MB/step), and then
+# appended the finished state to `out` (167 MB/step) for the caller to copy back -- three whole-state copies per layer
+# per step for a function that mutates the state anyway. The arithmetic below is unchanged; only where the state lives.
 delta_rule_step(q<Vec<Float>>, k<Vec<Float>>, v<Vec<Float>>, g<Vec<Float>>,
-                beta<Vec<Float>>, st0<their<Vec<Float> const>>)<Vec<Float>> -> {
+                beta<Vec<Float>>, stA<their<Vec<Float>>>, sbase<Int>)<Vec<Float>> -> {
     out<Vec<Float>> = Vec()
-    st<Vec<Float>> = Vec()
     var<Int> n = 0
-    while (n < HEADS * KD * KD) {
-        st.push(st0.get(n))
-        n = n + 1
-    }
-    n = 0
     while (n < R * HEADS * KD) {
         out.push(0.0)
         n = n + 1
@@ -5006,7 +5004,7 @@ delta_rule_step(q<Vec<Float>>, k<Vec<Float>>, v<Vec<Float>>, g<Vec<Float>>,
                 ge<Float> = vexp(g.get((r * HEADS + h) * KD + a))
                 b = 0
                 while (b < KD) {
-                    st.set((h * KD + a) * KD + b, st.get((h * KD + a) * KD + b) * ge)
+                    stA.set(sbase + (h * KD + a) * KD + b, stA.get(sbase + (h * KD + a) * KD + b) * ge)
                     b = b + 1
                 }
                 a = a + 1
@@ -5018,20 +5016,20 @@ delta_rule_step(q<Vec<Float>>, k<Vec<Float>>, v<Vec<Float>>, g<Vec<Float>>,
                 kvb<Float> = 0.0
                 a = 0
                 while (a < KD) {
-                    kvb = kvb + st.get((h * KD + a) * KD + b) * k.get((r * HEADS + h) * KD + a)
+                    kvb = kvb + stA.get(sbase + (h * KD + a) * KD + b) * k.get((r * HEADS + h) * KD + a)
                     a = a + 1
                 }
                 dl<Float> = (v.get((r * HEADS + h) * KD + b) - kvb) * be
                 a = 0
                 while (a < KD) {
-                    st.set((h * KD + a) * KD + b,
-                           st.get((h * KD + a) * KD + b) + k.get((r * HEADS + h) * KD + a) * dl)
+                    stA.set(sbase + (h * KD + a) * KD + b,
+                           stA.get(sbase + (h * KD + a) * KD + b) + k.get((r * HEADS + h) * KD + a) * dl)
                     a = a + 1
                 }
                 rd<Float> = 0.0
                 a = 0
                 while (a < KD) {
-                    rd = rd + st.get((h * KD + a) * KD + b) * q.get((r * HEADS + h) * KD + a)
+                    rd = rd + stA.get(sbase + (h * KD + a) * KD + b) * q.get((r * HEADS + h) * KD + a)
                     a = a + 1
                 }
                 out.set((r * HEADS + h) * KD + b, rd)
@@ -5040,11 +5038,6 @@ delta_rule_step(q<Vec<Float>>, k<Vec<Float>>, v<Vec<Float>>, g<Vec<Float>>,
             h = h + 1
         }
         r = r + 1
-    }
-    n = 0
-    while (n < st.len()) {
-        out.push(st.get(n))
-        n = n + 1
     }
     return out
 }
