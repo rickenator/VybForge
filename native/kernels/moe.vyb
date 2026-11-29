@@ -17,6 +17,14 @@
 //   +32 idx out(f32 [S,8]) +40 w out(f32 [S,8]) +48 act out(f32 [S*9,2048])
 //   +56 wg_e +64 wu_e +72 wd_e +80 wg_s +88 wu_s +96 wd_s +104 out(f32 [S,4096])
 //   +112 S
+//   +120 wgTab +128 wuTab +136 wdTab : per-expert weight base tables (i64*[N_EXPERTS], 0 = fixture mode)
+//
+// PER-EXPERT DISPATCH: the fixture read wg_e/wu_e/wd_e for EVERY lane, i.e. every selected expert used expert 0's
+// weights -- correct only while the fixture carried one expert. Real dispatch needs the shape llama.cpp's
+// ggml_mul_mat_id uses (one op for all experts, weight addressed per id) and vLLM's fused_moe uses (indirection on
+// device): the SELECTED ID indexes a pointer table and the kernel loops the experts internally. Our table is already
+// explicit (the slab's per-(layer,expert,tensor) base), so only the indirection is missing. Passing 0 in the three
+// table slots keeps the old fixture behaviour exactly.
 import vmath::{vexp}
 
 share(all) ldf(a<Int>)<Float> -> {
@@ -102,6 +110,9 @@ moe_act(p<Int>) -> {
     WU<Int> = ld_i64(p + 64)
     WSG<Int> = ld_i64(p + 80)
     WSU<Int> = ld_i64(p + 88)
+    IXA<Int> = ld_i64(p + 32)
+    WGT<Int> = ld_i64(p + 120)
+    WUT<Int> = ld_i64(p + 128)
     S<Int> = ld_i64(p + 112)
     gid<Int> = blk_x() * dim_x() + tid_x()
     total<Int> = S * 9 * 2048
@@ -114,6 +125,13 @@ moe_act(p<Int>) -> {
         if (lane == 8) {
             gsrc = WSG
             usrc = WSU
+        } else {
+            # per-expert dispatch: the selected id indexes the slab's base table (0 = fixture: expert 0)
+            if (WGT != 0) {
+                eid<Int> = ld_f32(IXA + (s * 8 + lane) * 4) as Int
+                gsrc = ld_i64(WGT + eid * 8)
+                usrc = ld_i64(WUT + eid * 8)
+            }
         }
         g<Float> = 0.0
         u<Float> = 0.0
@@ -141,6 +159,8 @@ moe_down(p<Int>) -> {
     WSD<Int> = ld_i64(p + 96)
     O<Int> = ld_i64(p + 104)
     S<Int> = ld_i64(p + 112)
+    IXD<Int> = ld_i64(p + 32)
+    WDT<Int> = ld_i64(p + 136)
     gid<Int> = blk_x() * dim_x() + tid_x()
     total<Int> = S * 4096
     if (gid < total) {
@@ -150,10 +170,15 @@ moe_down(p<Int>) -> {
         lane<Int> = 0
         while (lane < 8) {
             wv<Float> = ldf(WT + (s * 8 + lane) * 4)
+            wsrc<Int> = WD
+            if (WDT != 0) {
+                eid2<Int> = ld_f32(IXD + (s * 8 + lane) * 4) as Int
+                wsrc = ld_i64(WDT + eid2 * 8)
+            }
             part<Float> = 0.0
             j<Int> = 0
             while (j < 2048) {
-                part = part + ldf(AC + (s * 9 * 2048 + lane * 2048 + j) * 4) * ldf(WD + (j * 4096 + i) * 4)
+                part = part + ldf(AC + (s * 9 * 2048 + lane * 2048 + j) * 4) * ldf(wsrc + (j * 4096 + i) * 4)
                 j = j + 1
             }
             acc = acc + wv * part
