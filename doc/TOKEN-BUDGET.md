@@ -4564,3 +4564,20 @@ WHAT THIS SESSION ADDED TO THAT THREAD:
 CONCLUSION FOR THE NEXT SESSION: the memory-growth question and the performance question are the SAME question, and every
 RSS-bracket instrument available here has been used. The next tool has to be a real allocation trace -- massif/valgrind
 on a short run, or an allocation counter (size + call site) inside the runtime's Vec path -- aimed at the attention site.
+
+## STEP 144: the allocation-site instrument exists (VYB_ALLOC_TRACE) -- verified on a probe, NOT yet proven on the engine
+
+WHAT IT IS (Vyb a4f41a81): codegen emits `__vyb_alloc_tally(bytes, source_line)` after every Vec buffer malloc (the push
+growth path and `slice`); the runtime keeps a fixed 4096-slot table keyed by line, tallies count+bytes, and prints the
+top 20 at exit when `VYB_ALLOC_TRACE` is set. No allocation in the instrument, one cached getenv when off -- it must not
+perturb what it measures. Probe: 2,000 x 1,000-element Float vecs -> `ALLOC site=6 n=18000 bytes=32704000`, exact.
+
+STATUS ON THE ENGINE: the first traced leg (`pair 45 3`, VRAM_GB=78) STALLED DURING THE FILL -- `VRAM_LAY l=32 ... used_gb=50`
+and then nothing, with both nodes healthy afterwards (4 GB used each, no OOM in dmesg, no stray processes). The fill that
+normally takes 40-140 s had reached only 50 GB of the 71 GB slab after ~20 minutes. Two candidate explanations, neither
+verified: the tally call in the fill's read path (58k allocations should NOT cost 20 minutes, so this is unlikely), or box
+state after the page-cache warm and the previous legs.
+
+CONSEQUENCE, stated plainly: the instrument is built and probe-clean, but it has produced NO engine data yet. The next
+session should run it on a SMALL leg first (`pair 6 1`, VRAM_GB=20 -- the smoke rule) before a 45-layer one, and treat any
+stall as a real signal, not an instrument artifact, until proven otherwise.
