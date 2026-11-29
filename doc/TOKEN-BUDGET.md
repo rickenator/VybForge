@@ -5020,3 +5020,22 @@ work now means making that stream cheaper, not making more of it fit:
      can serve a re-read across steps, and with residency capped at 20 GB the same experts ARE re-read every step. This is
      a straight A/B and it may turn out that the memory is better spent on cache than on the slab -- STEP 85 already found
      the unified-memory slab competes with the page cache it needs.
+
+## STEP 160: DONTNEED is FASTER, not slower -- 16.5 -> 13.4 s/step at 45 layers, and the fd cache is dead
+
+A/B at VRAM_GB=20, 45 layers, 3 steps, DIGEST=0, one binary (the runtime hook, knob-switched):
+
+    VYB_KEEP_READ_CACHE=1 (reads stay in page cache)   47.2 / 16.6 / 16.5 s   call_sum 24.3 s
+    default (DONTNEED, drop each range after reading)  46.3 / 12.6 / 13.4 s   call_sum 21.7 s
+
+**Dropping the cache is ~20% FASTER.** The intuitive trade (cache = reuse = faster) is wrong on this box: the cached pages
+compete with the unified-memory allocations the engine needs, and reclaim costs more than the re-read. Both legs ran at
+RSS 79.7 GB and both chains match, so this is a like-for-like measurement.
+
+The descriptor cache was REVERTED, not fixed: `io.open_read` returns `File`, not an `Int`, and the shape never compiled at
+run time (the `--compile` gate said 0 errors while the JIT then refused the module -- a compile check is not a runtime
+check). It was worth ~0.3-0.7 s of syscalls against a 7 s streaming term, so it is not worth the type plumbing.
+
+WHERE THE STEP STANDS: 13.4 s/step at 45 layers, of which ~7.2 s/step is weight streaming (`call`). Next lever is
+RESIDENCY: more of the working set in the slab means less to stream. The ceiling is somewhere between 20 GB (works) and
+40 GB (dies); 30 GB is the next probe.
