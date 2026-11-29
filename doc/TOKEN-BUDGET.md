@@ -5139,3 +5139,23 @@ quoting an hour ago.
 
 METHOD RULE, now proven twice in one session: on these boxes a single-leg A/B is worthless -- the same config spans
 12.6-20.1 s. Interleave C-D-D-C, report medians, and treat any one-leg claim as a hypothesis.
+
+## STEP 166: R>1 crash is in the SHARED plumbing, not the fused kernels
+
+    DECODE_R=2, P6_FUSED_DEC=0 (deq path)   ->  DEQFAIL alloc q rc=700 len=786432
+    DECODE_R=2, P6_FUSED_DEC=1 (fused)      ->  DEQFAIL alloc q rc=700 len=786432   (identical)
+
+Both expert paths die the same way, so the fault is in the code shared by both: the per-layer body that runs with
+`sv_R > 1` -- attention (inline, uses `sv_R`) plus the module functions that use the engine global `R` (kda_attn_site_c /
+delta_rule_step / moe_tail_step). The crash lands immediately after the KDA attention block for layer 0
+(`SEC attnC n=0` is the last print), and `CUDA_LAUNCH_BLOCKING=1` does not move it, which means the fault is not on the
+legacy default stream -- the engine uses its own streams, so the error surfaces at the next API call rather than at the
+faulting launch.
+
+NEXT PROBE for whoever takes R>1: instrument the two R-dependent regions with explicit bounds asserts -- the KDA ring
+buffers (`ringQ/ringK/ringV`, indexed by `kslot`, sized NSLOT*(CONV_K-1)*HEADS*KD) and the hc-mix GEMM output
+(`d_mv/rd_mv`, `sv_R * 24`), which is the last allocation before the attention returns. An assert that prints the index and
+the bound on the first violation turns a silent OOB into a line number, which is cheaper than another sanitizer round trip.
+
+WHY IT MATTERS: R>1 divides the per-token cost of the weight stream AND amortises the ~4k synchronised ops across R tokens --
+it is the only lever that attacks both terms of the 45 tok/s arithmetic at once.
