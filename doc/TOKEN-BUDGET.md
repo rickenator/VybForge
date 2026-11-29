@@ -4936,3 +4936,17 @@ FIX (Vyb, this commit): reuse the first tombstone on the probe path (occupancy n
 cumulative count), do not raise the count when a tombstone is reused, and DROP tombstones while rehashing (recounting).
 Correctness is unchanged: lookup still stops only at a NULL slot, and a tombstone already reads as "empty" for lookups.
 TEST PENDING: the same 6-layer and 12-layer legs must show ms/layer FLAT. That is the check, and it is two minutes.
+
+### STEP 156a: the live-set fix did NOT move the scaling -- real defect, wrong mechanism
+
+After the runtime fix (tombstone reuse + tombstone-dropping rehash), same config, both fully resident:
+
+    6 layers   243 ms  = 40 ms/layer   (was 247 / 41)
+    12 layers  677 ms  = 56 ms/layer   (was 679 / 57)
+
+Unchanged. The tombstone accumulation is a genuine defect -- occupancy grew with the cumulative allocation count, which
+costs memory and probe time -- but it is NOT what makes per-layer cost rise with run length. Recorded as a fix and a
+negative result together, so nobody re-derives it.
+
+NEXT DISCRIMINATOR (cheap, 3 min): a 24-layer leg. If ms/layer keeps climbing linearly (40 -> 56 -> ~72) the cost is per
+accumulated item; if it SATURATES the cause is a load factor in a fixed-capacity table that fills once and stops.
