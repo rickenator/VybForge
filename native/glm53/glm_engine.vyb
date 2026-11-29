@@ -4926,30 +4926,60 @@ eai_ensure(nxf<Int>, nxh<Int>, nyr<Int>, nyp<Int>, np<Int>)<Int> -> {
 # stacks its own activation rows, runs three projections and returns three times to the host. This does the
 # same work with ONE set of three calls per projection: the operands become three i64 tables, the activations
 # become one [E][B][nin] buffer, and the results come back as one [E][B][cw] download per projection.
+MOEB_DBG<Int> = 0
+MOEB_GATE<Int> = 0
+
 moe_batched(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>, fcast32<Int>, hdg32<Int>,
             mapdev<Int>, invbase<Int>, dLUT<Int>, pb<Int>, dsub64<Int>,
             vram<their<Vec<Int> const>>, ekey<Int>, rsel<their<Vec<Int> const>>,
             toks<their<Vec<Int> const>>, h2<their<Vec<Float> const>>, rwt<their<Vec<Float> const>>,
-            accr<their<Vec<Float>>>, H<Int>, EINTER<Int>, ROUTE_TOPK<Int>)<Int> -> {
+            accr<their<Vec<Float>>>, H<Int>, EINTER<Int>, ROUTE_TOPK<Int>,
+            stp<Int>, expLo<Int>, expHi<Int>)<Int> -> {
     nt<Int> = toks.len()
     if (nt <= 0) { return 0 }
-    if (vram.len() < 4) { return 0 }
+    if (vram.len() < 4) {
+        if (MOEB_DBG < 4) { MOEB_DBG = MOEB_DBG + 1 ; println("MOEB_SKIP slab table empty") }
+        return 0
+    }
     # R=1 decode: every lane of the single token is one routed expert, and rsel carries the EXPERT IDs
     # (the slab index is keyed by expert id, not by lane).
-    if (rsel.len() < ROUTE_TOPK) { return 0 }
+    if (rsel.len() < ROUTE_TOPK) {
+        if (MOEB_DBG < 4) { MOEB_DBG = MOEB_DBG + 1 ; println("MOEB_SKIP rsel len=" + rsel.len().to_string()) }
+        return 0
+    }
+    # EXPERT PARALLEL: the per-expert loop visits e = expLo, expLo+stp, ... < expHi, so this rank computes
+    # only those experts; the peer's half arrives over the collective. The batched path must select exactly
+    # the same lanes or the accumulator double-counts. selLane keeps the ORIGINAL lane index for the routing
+    # weight, which is a different index from the batch position.
+    selLane<Vec<Int>> = Vec()
+    selEid<Vec<Int>> = Vec()
     E<Int> = 0
     li<Int> = 0
     while (li < ROUTE_TOPK) {
         eid<Int> = rsel.get(li)
+        mine<Int> = 1
+        if (eid < expLo || eid >= expHi) { mine = 0 }
+        if (((eid - expLo) % stp) != 0) { mine = 0 }
+        if (mine == 0) {
+            li = li + 1
+        } else {
+        selLane.push(li)
+        selEid.push(eid)
         vix<Int> = 4 + (ekey / 9 + eid) * 18
         if (vram.get(vix) == 0 || vram.get(vix + 2) == 0 || vram.get(vix + 4) == 0 ||
             vram.get(vix + 6) == 0 || vram.get(vix + 8) == 0 || vram.get(vix + 10) == 0 ||
             vram.get(vix + 12) == 0 || vram.get(vix + 14) == 0 || vram.get(vix + 16) == 0) {
             # a partially resident group goes through the per-expert path instead
+            if (MOEB_DBG < 4) {
+                MOEB_DBG = MOEB_DBG + 1
+                println("MOEB_SKIP lane=" + li.to_string() + " eid=" + eid.to_string() + " ptrs=" +
+                        vram.get(vix).to_string() + "/" + vram.get(vix + 2).to_string() + "/" + vram.get(vix + 4).to_string())
+            }
             return 0
         }
         li = li + 1
         E = E + 1
+        }
     }
     if (E <= 0) { return 0 }
     qg<Vec<Int>> = Vec()
@@ -4961,14 +4991,14 @@ moe_batched(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>, fcast32<Int>
     qd<Vec<Int>> = Vec()
     sd2<Vec<Int>> = Vec()
     vd2<Vec<Int>> = Vec()
-    li = 0
-    while (li < ROUTE_TOPK) {
-        eid<Int> = rsel.get(li)
+    bi<Int> = 0
+    while (bi < E) {
+        eid<Int> = selEid.get(bi)
         vix<Int> = 4 + (ekey / 9 + eid) * 18
         qg.push(vram.get(vix))      ; sg.push(vram.get(vix + 2))  ; vg.push(vram.get(vix + 4))
         qu.push(vram.get(vix + 6))  ; su2.push(vram.get(vix + 8)) ; vu2.push(vram.get(vix + 10))
         qd.push(vram.get(vix + 12)) ; sd2.push(vram.get(vix + 14)); vd2.push(vram.get(vix + 16))
-        li = li + 1
+        bi = bi + 1
     }
     # activations, stacked [E][nt][H]
     sub<Vec<Float>> = Vec()
@@ -5065,13 +5095,13 @@ moe_batched(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>, fcast32<Int>
         return 0
     }
     # weighted combine, same arithmetic and order as the per-expert accumulator
-    li = 0
-    while (li < E) {
+    bi = 0
+    while (bi < E) {
         j = 0
         while (j < nt) {
             tk<Int> = toks.get(j)
-            wt<Float> = rwt.get(tk * ROUTE_TOPK + li)
-            base<Int> = (li * nt + j) * H
+            wt<Float> = rwt.get(tk * ROUTE_TOPK + selLane.get(bi))
+            base<Int> = (bi * nt + j) * H
             d2<Int> = 0
             while (d2 < H) {
                 accr.set(tk * H + d2, accr.get(tk * H + d2) + wt * yv.get(base + d2))
@@ -5079,7 +5109,7 @@ moe_batched(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>, fcast32<Int>
             }
             j = j + 1
         }
-        li = li + 1
+        bi = bi + 1
     }
     return 1
 }
@@ -6013,13 +6043,18 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     # DEFAULT 0 until the path is chain-gated: an unvalidated numeric path must never be the default (the
     # project rule). Flip to 1 only after 6-layer and 45x2 gates pass with it ON.
     mbe<String> = env_get("P6_MOE_BATCH") else "0"
-    if (mbe == "1" && fdecOn == 1 && stp == 1 && vram.len() >= 4 && R == 1) {
+    if (mbe == "1" && MOEB_GATE < 1) {
+        MOEB_GATE = MOEB_GATE + 1
+        println("MOEB_GATE fdec=" + fdecOn.to_string() + " stp=" + stp.to_string() + " vram=" + vram.len().to_string() +
+                " R=" + R.to_string() + " rsel=" + rsel.len().to_string() + " own=" + ownOn.to_string())
+    }
+    if (mbe == "1" && fdecOn == 1 && stp >= 1 && vram.len() >= 4 && R == 1) {
         toksB<Vec<Int>> = Vec()
         rr<Int> = 0
         while (rr < R) { toksB.push(rr) ; rr = rr + 1 }
         mbt = moe_batched(fxbd, fybd, fmbDd, fmbRd, fltd, fcast32, hdg32, mapdev, invbase, dLUTd, pb32, dsub64d,
                           vram, lkey, borrow(rsel), borrow(toksB), borrow(h2), borrow(rwt), borrow(accr),
-                          H, EINTER, ROUTE_TOPK)
+                          H, EINTER, ROUTE_TOPK, stp, expLo, expHi)
         if (mbt == 1) { println("SEC moebatch ok experts=" + ROUTE_TOPK.to_string()) }
     }
     e = expLo
