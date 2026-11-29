@@ -5039,3 +5039,21 @@ check). It was worth ~0.3-0.7 s of syscalls against a 7 s streaming term, so it 
 WHERE THE STEP STANDS: 13.4 s/step at 45 layers, of which ~7.2 s/step is weight streaming (`call`). Next lever is
 RESIDENCY: more of the working set in the slab means less to stream. The ceiling is somewhere between 20 GB (works) and
 40 GB (dies); 30 GB is the next probe.
+
+### STEP 161: VRAM_GB=30 WORKS -- and does not speed the step up
+
+    VRAM_GB=30, 45 layers, 3 steps, DONTNEED   ->  gb=30, steps 62.3 / 11.8 / 15.1 s, CHAIN_OK both
+    VRAM_GB=20, same                            ->  steps 46.3 / 12.6 / 13.4 s
+
+30 GB is usable (the ceiling is between 30 and 40, not 20), but the step is the same within noise. That is the honest
+result and it closes residency as a performance lever: at 45 layers even 30 GB holds only ~40% of the working set, so the
+streamed volume barely moves. More slab memory does not buy time here.
+
+WHAT ACTUALLY MOVED THE STEP TODAY: the DONTNEED read hook (16.5 -> 12.6-13.4 s, -20%) and the three state copies removed
+in STEP 153 (which cut allocation traffic by half; it did not show as time at 20 GB because that config streams).
+
+THE ONE LEVER LEFT, and its size: ~7.2 s of the ~13 s step is INSIDE the weight-fetch calls, and ~6 s is compute. Those two
+are sequential. Vyb has `threads::thread_spawn(fn() -> Int)` with value-capturing closures, so the next expert's trellis can
+be read on a second thread while the current one dequantises and multiplies -- the shape that would turn 7.2 + 6 into
+max(7.2, 6) + epsilon. That is a real ~2x and it is the next piece of work; it is also a threading change in the engine's
+hottest loop, which is not a thing to land at the end of a session on a tree that currently gates.
