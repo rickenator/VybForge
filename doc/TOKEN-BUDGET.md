@@ -4581,3 +4581,22 @@ state after the page-cache warm and the previous legs.
 CONSEQUENCE, stated plainly: the instrument is built and probe-clean, but it has produced NO engine data yet. The next
 session should run it on a SMALL leg first (`pair 6 1`, VRAM_GB=20 -- the smoke rule) before a 45-layer one, and treat any
 stall as a real signal, not an instrument artifact, until proven otherwise.
+
+### STEP 144a: the tally is UNSAFE on the engine -- proven by a clean control pair
+
+    alloct   (VYB_ALLOC_TRACE did NOT reach the engine -- env not forwarded yet)   steps 33,128 / 9,642 / 9,842  CHAIN_OK
+    alloct2  (env forwarded, trace ON in the engine)                               RUN FAILED, no CHAIN_OK, log stops
+                                                                                   mid-fill at VRAM_LAY l=32/45, 50 GB
+
+Same binary, same config, same box, one variable different. So the failure is the ALLOCATION TALLY ITSELF, not box state
+(STEP 144 guessed box state; that guess is withdrawn). The engine dies inside the fill while the tally is live, with both
+nodes healthy afterwards and no OOM.
+
+Not yet diagnosed. Candidates, cheapest first:
+  1. the engine is not JIT -- it is compiled to an object and linked, so `__vyb_alloc_tally` must come from the runtime
+     archive; a weak-linking mismatch could resolve it to a stub or a bad address in the fill's hot path;
+  2. `atexit(vyb_alloc_dump)` registered from inside the tally's enable check;
+  3. the table write itself (bounded by VYB_ALLOC_SITES, so least likely).
+
+RULE UNTIL FIXED: `VYB_ALLOC_TRACE` is NOT safe on the engine. The probe's result stands; engine use does not. Fix it on a
+6-layer smoke (`pair 6 1`, VRAM_GB=20) before any 45-layer fill.
