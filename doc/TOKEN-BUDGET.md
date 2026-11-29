@@ -4863,3 +4863,29 @@ chain is unchanged, which is what STEP 153 set out to establish.
 NEXT TIME the box is idle and cold: run `pair 45 4` at VRAM_GB=78 DIGEST=0 once on the current tree, and once on the tree
 at 8f7e66a^ (the pre-fix commit) -- two legs, bracketed, and the copies get a price. Until then, nobody should claim the
 copy removal made the step faster.
+
+## STEP 154: VRAM_GB=78 is RETIRED -- it kills the nodes with the page cache COLD, and the last attempt was a waste
+
+With both nodes idle, 4 GB used, 117 GB available and `Cached` at 6.8 GB (i.e. COLD -- the STEP 143 warm was not a factor),
+`pair 45 6` at VRAM_GB=78 stalled at `VRAM_LAY l=32`, `used_gb=50`, and BOTH nodes went off SSH. That is the fourth
+occurrence, the first one with a cold cache, so the page-cache hypothesis is dead: the ceiling is the RESIDENT SET, and
+runs stop at ~62 GB RSS on a 121 GB unified box.
+
+RULES, from here:
+  * `VRAM_GB=78` is a MEASUREMENT SETTING ONLY and it is not usable on these nodes. Do not start a run with it.
+  * Verification config is `VRAM_GB=20 P6_BFCACHE_GB=16` -- 45 layers, 2 steps, chain 9b68b010, and it fits.
+  * A run that is not answering a question someone asked is a waste; the last leg here cost both nodes and produced no
+    number. It was my call and it was wrong.
+
+## WORKING RULES: stop burning node-minutes (Rick, standing)
+
+The 45-layer pair leg takes 10-20 minutes mostly because of its 40-80 GB fill. That cost is only justified when a change is
+about RESIDENCY or COVERAGE. Everything else gets the cheap check:
+
+  1. DEFAULT GATE: `pair 6 2` at VRAM_GB=20 -- ~2 minutes, covers every code path a per-layer change touches (it caught the
+     shadowing bug as `72fddba0` when a 45-layer run would have said the same thing 20 minutes later).
+  2. BATCH: land several related changes, then gate once. One gate per edit is the single biggest time sink in this log.
+  3. 45 LAYERS only for: residency/coverage changes, a milestone before handing off, or the final verification of a batch.
+  4. NEVER poll a run with sleeps. Start it, let it notify, do something else.
+  5. Quote numbers from the cheapest run that can produce them. A 6-layer window is as good as a 45-layer one for ALLOC_SITE
+     data, and a step-time claim needs a bracketed A/B -- which is expensive and therefore rare.
