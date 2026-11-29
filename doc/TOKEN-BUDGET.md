@@ -4692,3 +4692,16 @@ which is enough to plan the fix and not enough to measure the growth itself.
 WHAT THIS MEANS FOR THE PLAN: the first honest change is the tally window (cheap, one compile, no engine risk), then re-read
 the map with per-step counts, and only then touch the lines it names -- because the by-value parameter rule means the fix
 may be a signature change, which is a different and larger edit than "reuse the buffer".
+
+## STEP 148: the tally is now PER STEP (windowed), so churn and one-time work are finally separable
+
+`__vyb_alloc_snapshot()` prints the top sites since the last call and clears the counts (site ids and file registrations
+survive), and `glm_serve` takes one after every `SEC STEP` print. No-op unless `VYB_ALLOC_TRACE` was set when compiling, so
+the default engine path still contains no tally call at all.
+
+Two traps hit on the way, both recorded because they are the kind that look like something else:
+  - the engine's `extern "C"` block must name the SYMBOL (`__vyb_alloc_snapshot`), not a friendly name; the first attempt
+    declared `vyb_alloc_snapshot` and the run died with `JIT session error: Symbols not found: [ vyb_alloc_snapshot ]`
+    before any step ran -- a compile that succeeds is not a link that resolves.
+  - a leg that produces no log at all is not necessarily a hung leg: read the tail. `artifacts/tp2/awin/rank0.log` was
+    three lines long and the answer was in line 2.
