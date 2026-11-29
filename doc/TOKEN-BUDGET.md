@@ -4809,3 +4809,12 @@ MEMORY CEILING, for future runs: the three failures all stopped at the same plac
 is a deterministic ceiling, not a random fault, and righty (the loaded node) is the one that goes off the network. A
 45-layer gate fits comfortably at VRAM_GB=20; a 78 GB slab needs a node with nothing else cached and should not be used to
 verify a gate.
+
+### STEP 152a: the mechanism, confirmed by the engine's own budget line
+
+    P6_BFCACHE_GB=8   ->  BF16_USED used_gb=8  budget_gb=8   chain 71e486cc
+    P6_BFCACHE_GB=16  ->  BF16_USED used_gb=13 budget_gb=16  chain 9b68b010
+
+At 8 GB the cache is SATURATED (used == budget), so a different set of tensors is bf16-native on the device and the rest
+walk the f64 deq path -- which is exactly why the chain moves. At 16 GB it holds 13 GB and the recorded baseline holds.
+That is the mechanism behind STEP 152's rule, seen in the engine's own report rather than inferred from the hash.
