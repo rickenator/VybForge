@@ -4735,3 +4735,30 @@ GATE IS FREE: both routes are numeric-neutral, so `9b68b010` on the 45-layer pai
 
 METHOD NOTE: this is the first time in the whole memory thread that a NUMBER and a LINE are joined. Every earlier step had
 either bytes-per-step with no attribution (RSS brackets) or attribution with no per-step separation (the totals).
+
+## STEP 150: repository state committed, node mirrors reconciled -- and righty went down during the verifying fill
+
+WHAT WAS COMMITTED (this closes the "work not committed" gap):
+  Vyb  3d223b88  register `vyb_alloc_snapshot` as the language-visible alias (Vyb identifiers cannot start with '_'),
+                 ignore build-new/, and REVERT an uncommitted cuda_binding edit that had changed cuEventElapsedTime's
+                 out-param from loc<CFloat> to loc<Int> (CUDA's signature is float*; loc<CFloat> was right, and nothing
+                 in-tree calls it)
+  Vyb  62a3e02c  ignore build2/ (lefty's build directory)
+  VybForge f59849b  glm_serve calls the snapshot by its language-visible name -- the change that made STEP 148/149 run
+
+NODE MIRRORS RECONCILED (they were genuinely drifted, not just behind):
+  both Sparks were at 54f3d0c0 with 17-18 modified files, and three STRAY DUPLICATES -- `src/vre/llvm/{codegen.hpp,
+  semantic.cpp, semantic_vec.cpp}` -- left behind by an rsync with the wrong destination. Those are exactly the kind of
+  file that silently poisons a build. Both nodes are now at `62a3e02c`, `git status` clean, BYTES.md and the lint rule
+  present, rebuilt (0 errors) and re-staged.
+
+INCIDENT: righty became UNREACHABLE during the first verifying 45-layer fill (VRAM_GB=40, DIGEST=1). Symptom before it
+went: the run's RSS plateaued at 62.8 GB from layer 23 and the log stopped at layer 26, and both ranks' engine processes
+were killed. lefty is healthy (4 GB used, no stray processes); righty does not answer SSH (three attempts, ~30 s apart) as
+of this writing. This is the second node outage in this project's history during a 45-layer fill, both times with lefty
+or righty going off the network.
+  NOT ESTABLISHED: whether the fill OOM'd the node, hung the kernel, or tripped a hardware/unified-memory limit. The
+  page-cache warm from STEP 143 (115 GB of `find | cat`) is a suspect for the memory pressure and should be avoided
+  before a big fill: warm caches and a 40-78 GB pinned slab do not coexist on a 121 GB unified box.
+  CONSEQUENCE: the post-reset gate is NOT verified. `pair 45 2` must be re-run once righty is back before anyone treats
+  the current tree as gated; a 6-layer smoke DID pass after the reset (chains equal on both ranks, `e4ef4b29`).
