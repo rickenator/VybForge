@@ -4950,3 +4950,27 @@ negative result together, so nobody re-derives it.
 
 NEXT DISCRIMINATOR (cheap, 3 min): a 24-layer leg. If ms/layer keeps climbing linearly (40 -> 56 -> ~72) the cost is per
 accumulated item; if it SATURATES the cause is a load factor in a fixed-capacity table that fills once and stops.
+
+### STEP 157: the 6/12/24 scaling test is CONFOUNDED -- coverage, not accumulation
+
+The 24-layer leg looked like a smoking gun (40 -> 56 -> 98 ms/layer, i.e. quadratic) until the per-window split was read:
+
+    window            6L/layer   24L/layer   ratio
+    LAYER.ffn            19.3       39.6      2.05x
+    moexpert.ms           4.3       19.2      4.42x     <- expert compute
+    moekern.proj          4.3        9.6      2.21x
+    moestage.pre          4.5        8.4      1.87x
+    LAYER.attn           14.2       19.9      1.40x
+    ATTN2.rec             2.3        2.1      0.91x     <- flat
+
+The growth is concentrated in the EXPERT path and absent in the recurrence. That is the coverage cliff, not accumulation:
+a fixed 20 GB slab holds 6 layers' experts (6 x 144 x 12.6 MB = 10.9 GB) but not 12 (21.8 GB) or 24 (43.5 GB), so later
+layers stream. `rsmiss=0` was true and misleading -- it counts the routed-expert lookup, not the slab's ability to hold the
+run.
+
+So the layer-count experiment cannot test accumulation unless EVERY layer fits. Corrected design: compare 3 vs 6 layers at
+VRAM_GB=12 (5.4 GB and 10.9 GB -- both fit), which is the same coverage at two run lengths. That is the test, and it is two
+minutes.
+
+WITHOUT THAT, the honest statement is: the 3.4x between cov6 and qnod at equal reported coverage is still unexplained, and
+the layer-scaling evidence for accumulation is withdrawn.
