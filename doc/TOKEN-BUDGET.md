@@ -4600,3 +4600,18 @@ Not yet diagnosed. Candidates, cheapest first:
 
 RULE UNTIL FIXED: `VYB_ALLOC_TRACE` is NOT safe on the engine. The probe's result stands; engine use does not. Fix it on a
 6-layer smoke (`pair 6 1`, VRAM_GB=20) before any 45-layer fill.
+
+### STEP 144b: the tally is now a COMPILE-TIME opt-in -- the default path cannot be affected
+
+`emitAllocTally` returns immediately unless the COMPILER process has `VYB_ALLOC_TRACE` set, so with the env unset the
+emitted code is byte-for-byte the pre-instrument compiler. Verified both ways on the probe (with the env: `ALLOC site=6
+n=18000 bytes=32704000`; without: identical output to before).
+
+That is the right shape for an instrument that broke the program when switched on: the hazard leaves the default path by
+CONSTRUCTION, not by remembering not to set a variable. `tp_rank.sh` launches `vyb <engine.vyb>`, so one env var reaches
+both the JIT compile and the run -- and its absence means no tally call exists to crash.
+
+STILL OPEN (deliberately): WHY the runtime-gated version crashed inside the fill. The local probes (JIT, 300 x 12.6 MB
+allocations, 10 GB tallied) are clean, the engine dies at layer 32 of the fill with the same symbol present, and the
+cheapest suspects are the AOT/JIT symbol resolution and the emission point inside the push-growth block. Whoever picks
+this up starts at `emitAllocTally`'s call site in the push path with the verifier on, on a 6-layer smoke.
