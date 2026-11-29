@@ -5195,3 +5195,22 @@ correctness signal batched decode needed: same math, twice the tokens.
 
 TIMING (DIGEST=1, which adds ~20 s/step -- NOT a serving number): R=2 t=0 63.6 s, t=1 44.6 s. Per token that is already better
 than the R=1 DIGEST=1 leg, but the honest comparison needs DIGEST=0 and interleaved arms.
+
+## STEP 170: batching measures 1.04x at R=2 and 1.58x at R=4 per token -- sub-linear, because the stream is per-row
+
+    interleaved, 45 layers, DIGEST=0, VRAM_GB=20:
+      r1a  R=1   last step 12,802 ms  -> 12,802 ms/token
+      r2a  R=2   last step 23,931 ms  -> 11,966 ms/token   (1.04x)
+      r4a  R=4   last step 31,576 ms  ->  7,894 ms/token   (1.58x vs the 12,500 median of the two R=1 legs)
+      r1b  R=1   last step 12,221 ms  -> 12,221 ms/token   (drift check: 4.5% from r1a, box was stable)
+
+Per-token nearly doubles the step at R=2 and quadruples it at R=4 (23.9 -> 31.6 for 2x the tokens), so the batch is NOT
+sharing the expensive part. That is consistent with the mechanism: each row owns its own top-8 experts, so the ~1.65 GB
+expert read per token stays per-token; only the fixed per-layer overhead and the compute amortise.
+
+CONSEQUENCE FOR THE PLAN: batching is a 1.5-2x lever, not a 4-8x one, until the weights are RESIDENT. With zero misses the
+per-token read disappears and the scaling should become the amortisation one hopes for, so the residency test now in flight
+(`res82`, VRAM_GB=82, DROP_READ_CACHE=1 for the fill) is the gate on whether batching can ever pay.
+
+MEASURED CEILING WITH TODAY'S SHAPE: 7.9 s/token at R=4 = 0.13 tok/s. Against the 22.2 ms/token bar (45 tok/s) that is still
+~350x, and the remaining block is compute structure, not I/O.
