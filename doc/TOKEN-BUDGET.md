@@ -4974,3 +4974,23 @@ minutes.
 
 WITHOUT THAT, the honest statement is: the 3.4x between cov6 and qnod at equal reported coverage is still unexplained, and
 the layer-scaling evidence for accumulation is withdrawn.
+
+## STEP 158: page-cache double-charge FIXED (and it works) -- but the 78 GB slab is beyond this box, full stop
+
+THE FIX (Vyb): `__vyb_io_read_bytes_at` now calls `posix_fadvise(DONTNEED)` on every range it returns (opt-out
+`VYB_KEEP_READ_CACHE=1`). A weight loader reads tens of GB and uploads them to a device slab; keeping the same bytes cached
+as well made the box pay twice. Verified working: during and after the fill `Cached` stayed at ~200 MB (it was 40+ GB
+before), so the double-charge is gone.
+
+THE 78 GB ATTEMPT STILL DIES, and the kernel's own numbers say why it is not the cache:
+    Out of memory: Killed process (vyb) total-vm:280365660kB, anon-rss:39517004kB, pgtables:110492kB
+    (identical on the previous attempt: total-vm 280 GB, anon-rss 39.5 GB)
+The kill lands at `VRAM_LAY l=32`, `used_gb=50` every time, with the page cache at 200 MB and 117 GB "free" before the run.
+So the slab's memory is not free memory: ~39.5 GB anon + 50 GB of device slab + 13 GB bf16 cache + baseline is already past
+what the kernel will hand out, and it OOMs at the next fault. **The usable slab ceiling is ~50 GB; full coverage needs ~71.**
+
+CONSEQUENCE, stated plainly: the 3.2 s/step baseline (cov6) was measured at full residency, and full residency is not
+reachable on these nodes today. The step we can actually run is the partial-residency one -- ~2.3 s at 24 layers and ~15 s
+at 45 layers, VRAM_GB=20. Performance work therefore has to target the STREAMING path, not coverage.
+KEPT ANYWAY: the DONTNEED fix halves the footprint, makes every fill cheaper, and is what let a 20 GB slab run with RSS 42
+GB instead of 60+. It is correct regardless of the ceiling.
