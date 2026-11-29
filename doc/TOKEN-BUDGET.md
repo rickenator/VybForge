@@ -5057,3 +5057,23 @@ are sequential. Vyb has `threads::thread_spawn(fn() -> Int)` with value-capturin
 be read on a second thread while the current one dequantises and multiplies -- the shape that would turn 7.2 + 6 into
 max(7.2, 6) + epsilon. That is a real ~2x and it is the next piece of work; it is also a threading change in the engine's
 hottest loop, which is not a thing to land at the end of a session on a tree that currently gates.
+
+## STEP 162: batched decode reproduced cheaply -- and narrowed
+
+    DECODE_R=2, pair 6 2, VRAM_GB=20   ->  "DECODE_R rows=2", "SEC attnC n=0 0", "DEQFAIL alloc q rc=700 len=786432"
+                                           on BOTH ranks, no CHAIN_OK
+
+The failing allocation is 786,432 bytes (98,304 floats) and it is the FIRST CUDA call after the context is already broken:
+rc=700 is CUDA_ERROR_ILLEGAL_ADDRESS, so this is a device-side out-of-bounds write earlier in layer 0, not a size problem.
+Layer 0 is KDA and it completes (`SEC ATTN2 kda=1` prints), so the corruption happens between the end of the KDA attention
+block and the dense-MLP deq for `n < 3`.
+
+Why this matters more than any other lever: the step is ~60% weight streaming, and R tokens per stream divides that by R. At
+R=8 the per-token cost of the streaming term falls ~8x -- that is the only multiplier left on the table, and it is bigger
+than prefetching (which overlaps ~7 s with ~6 s and buys at most ~25%).
+
+WHERE IT STANDS: this is a device-memory audit of the R>1 path across the whole layer body -- every kernel whose grid or
+index comes from `sv_R` against every buffer sized for one token. It is bounded and it is mechanical, but it is a session's
+worth of work on its own, and it must not be started on a tree that is mid-measurement.
+TODAY'S DELIVERABLE, for the record: the step is 12.6-13.4 s against 16.5 s this morning (-20%, DONTNEED), with the chain
+at 9b68b010 throughout, plus a real memory fix (the page-cache double-charge) and the memory map that found it.
