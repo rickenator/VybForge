@@ -5242,3 +5242,20 @@ TWO TRAPS found on the way, both silent, both cost hours:
   2. A `CInt` return truncates a 64-bit address. `vyb_scratch_get(1024)` returned **-1572405728**, and every pread into it
      failed EFAULT; the pointer "looked" plausible and the only symptom was rc=-14. Addresses come back through an
      OUT-PARAMETER (`loc(p)`), exactly like cuMemAlloc_v2.
+
+## STEP 173: FULL RESIDENCY -- 71 GB resident, rsmiss=0, CHAIN_OK on both ranks
+
+    VRAM_GB=82 (71 GB needed), 45 layers, 2 steps, DIGEST=1, DROP_READ_CACHE=1 for the fill:
+      fill: used_gb 0 -> 20 (l=14) -> 45 (l=29) -> 71 (l=44),  rss_mb 886 -> 886 -> 794 -> 791  (FLAT)
+      rank0: gb=71  rshit=167/179  rsmiss=0/0  CHAIN_OK
+      rank1: gb=71  rshit=169/157  rsmiss=0/0  CHAIN_OK
+      steps 80.6 s (fill) / 34.8 s per decode step
+
+**The model is resident and nothing streams.** rsmiss is 0 where it was 131 per step, and the chain still holds, so the
+slab path is exact. Every earlier attempt died at layer 30 with a 47 GB slab; the limit was the fill's 1.8 GB/layer host
+leak (STEP 172), never the device.
+
+HONEST NOTE ON TIME: 34.8 s at DIGEST=1 is NOT an improvement over the 35.1 s DIGEST=1 leg at VRAM_GB=20 measured earlier
+(confirm). DIGEST adds ~20 s, so this says nothing either way -- the honest comparison is DIGEST=0, resident vs not, which is
+now running (C-R-R-C). If the step does not improve with rsmiss=0, then the 1.65 GB/token I/O term was NOT the ~7 s I
+attributed to it, and the step is compute/host-bound end to end.
