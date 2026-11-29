@@ -4785,3 +4785,27 @@ NEXT, in order:
      whole diagnosis) and consider a smaller slab (VRAM_GB=20) as a load test that does not pin 40-78 GB;
   b. only then re-run `pair 45 2` at VRAM_GB=40 with the page cache COLD (STEP 143's warm is a known aggravator);
   c. do not run pair jobs against righty until (a) is done -- each attempt costs the node.
+
+## STEP 152: THE GATE IS VERIFIED -- 9b68b010 on both ranks at the memory-safe setting, and P6_BFCACHE_GB is a NUMERIC knob
+
+    VRAM_GB=20  P6_BFCACHE_GB=16  DIGEST=1  ->  chain 9b68b010 ON BOTH RANKS, CHAIN_OK both, righty survived
+    VRAM_GB=20  P6_BFCACHE_GB=8   DIGEST=1  ->  chain 71e486cc ON BOTH RANKS, CHAIN_OK both
+
+Two things fall out of that pair, and both matter:
+
+1. THE POST-RECONCILE GATE IS GOOD. The tree committed at VybForge b40cdff / Vyb 62a3e02c reproduces the recorded chain
+   9b68b010 on both ranks at 45 layers. STEP 150/151 left this unverified because every attempt with a 40-78 GB slab killed
+   righty; at VRAM_GB=20 (slab 20 GB + bfch 13 GB + caches ~1 GB) the same run completes and the node stays up.
+
+2. `P6_BFCACHE_GB` CHANGES THE ANSWER. 8 GB and 16 GB produce different chains (71e486cc vs 9b68b010) -- the budget decides
+   which tensors are bf16-native on the device and which go through the f64 deq path, so it is a NUMERIC knob, not a
+   performance knob. `VRAM_GB` does NOT: 20 and 78 both give 9b68b010, because residency changes where the weights live,
+   not what they are. Any A/B or gate must therefore quote P6_BFCACHE_GB alongside the chain hash, and a budget change is
+   a re-baseline event exactly like a kernel change.
+   (This is also why the STEP 139 slice A/B ran at a fixed 16 GB and why nothing in this session mixed budgets inside one
+   comparison.)
+
+MEMORY CEILING, for future runs: the three failures all stopped at the same place -- `VRAM_LAY l=26`, RSS ~62.8 GB -- which
+is a deterministic ceiling, not a random fault, and righty (the loaded node) is the one that goes off the network. A
+45-layer gate fits comfortably at VRAM_GB=20; a 78 GB slab needs a node with nothing else cached and should not be used to
+verify a gate.
