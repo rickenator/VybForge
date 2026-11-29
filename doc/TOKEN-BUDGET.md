@@ -4843,3 +4843,23 @@ rewrite is bit-identical, which is what makes it a safe 50% cut in allocation ra
 STEP-TIME HINT (not a claim): at 6 layers, DIGEST=0, this config, the post-fix run's step 1 was 244 ms against 368 ms in
 the pre-fix run with the same config (awin3). Different step counts (2 vs 3), so it is a hint, not a measurement; a
 45-layer DIGEST=0 pair with a fixed config is the number to quote next.
+
+### STEP 153a: the copies are gone; the 45-layer step at VRAM_GB=20 is STREAMING-bound, not copy-bound
+
+`pair 45 4`, VRAM_GB=20, P6_BFCACHE_GB=16, DIGEST=0, after STEP 153:
+
+    rank0  50.4 (fill)  15.3  14.5  19.5 s
+    rank1  51.2         15.3  14.6  19.5 s
+
+So at 20 GB of slab the step is ~15 s and the 215 MB/step of copying that was removed did NOT show up as time. That is
+consistent with the coverage numbers: 20 GB holds ~40% of the expert working set, so the step is dominated by the
+streaming path, and allocation churn is a small part of it at this residency.
+
+The honest comparison -- the one that would price the copies -- needs the same config pre- and post-fix at the RESIDENT
+setting (VRAM_GB=78, where the step was 8-10 s), and that setting is the one that took righty down twice while the page
+cache was warm. It is not worth another node for this number: the allocation cut is measured (427 -> 212 MB/step) and the
+chain is unchanged, which is what STEP 153 set out to establish.
+
+NEXT TIME the box is idle and cold: run `pair 45 4` at VRAM_GB=78 DIGEST=0 once on the current tree, and once on the tree
+at 8f7e66a^ (the pre-fix commit) -- two legs, bracketed, and the copies get a price. Until then, nobody should claim the
+copy removal made the step faster.
