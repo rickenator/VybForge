@@ -5115,3 +5115,27 @@ STATE: the R>1 path still dies identically (`DEQFAIL alloc q rc=700 len=786432`,
 on), so it is a host-side device-pointer bug in the R>1 wiring. Re-measuring the DONTNEED claim bracketed is a 4-leg job at
 ~15 s/step (~25 min) and it is what the next session should do FIRST, before any further optimisation -- otherwise the
 baseline it is optimising against is not known to ±30%.
+
+## STEP 165: CORRECTION -- the page cache is 43% FASTER than dropping it, measured bracketed. STEP 158/160 were wrong.
+
+    C-D-D-C on one binary, 45 layers, VRAM_GB=20, 3 steps, tracing off:
+      c1a  KEEP cache    48.0 (fill) / 12.7 / 12.1
+      d0a  DONTNEED      49.0         / 14.9 / 20.1
+      d0b  DONTNEED      50.5         / 14.3 / 16.9
+      c1b  KEEP cache    46.2         / 12.8 / 13.7
+      -> CACHED median 12,924 ms | DONTNEED median 18,472 ms | **DONTNEED costs +43%**
+
+STEP 160 reported the opposite (+20% in DONTNEED's favor) from ONE leg per arm. STEP 164 flagged that single-leg comparisons
+on this box are not decisive; this bracketed run is the answer, and it reverses the sign. The memory argument for DONTNEED
+was also weaker than stated: the cache is reclaimable, and the fills that died were dying on device-slab ceiling, not on
+cache pressure.
+
+ACTION: the runtime now KEEPS the page cache by default; `VYB_DROP_READ_CACHE=1` opts in to dropping it, for a huge
+one-shot fill where the cache would genuinely starve the slab. `VYB_KEEP_READ_CACHE` is gone (its meaning was inverted).
+
+BEST STEP MEASURED THIS SESSION, on a bracketed, tracing-off, chain-verified leg: **12,134 ms** (c1a step 2), median 12,924
+for the cached arm. That is the number any further optimisation has to beat, and it is ~10% better than the 14.1 s I was
+quoting an hour ago.
+
+METHOD RULE, now proven twice in one session: on these boxes a single-leg A/B is worthless -- the same config spans
+12.6-20.1 s. Interleave C-D-D-C, report medians, and treat any one-leg claim as a hypothesis.
