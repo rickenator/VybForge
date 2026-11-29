@@ -5259,3 +5259,28 @@ HONEST NOTE ON TIME: 34.8 s at DIGEST=1 is NOT an improvement over the 35.1 s DI
 (confirm). DIGEST adds ~20 s, so this says nothing either way -- the honest comparison is DIGEST=0, resident vs not, which is
 now running (C-R-R-C). If the step does not improve with rsmiss=0, then the 1.65 GB/token I/O term was NOT the ~7 s I
 attributed to it, and the step is compute/host-bound end to end.
+
+## STEP 174: residency is worth ~25% measured bracketed; and mm_host is a DEVICE f64 GEMM wearing a host round-trip
+
+C-R-R-C (45 layers, DIGEST=0, 3 steps, DROP_READ_CACHE=1 on the resident arms):
+
+    c1  gb=20  rsmiss=118  steps 33,718 / 14,848 / 18,508
+    r1  gb=71  rsmiss=0    steps 57,039 / 12,301 /  9,149
+    r2  gb=71  rsmiss=0    steps 56,382 / 12,211 / 13,308
+    c2  gb=20  rsmiss=118  steps 26,368 / 12,342 / 11,470
+    NOT RESIDENT median 14,989 ms | RESIDENT median 11,228 ms -> **-25.1%**
+    best single measurement this session: **9,149 ms/token, resident, rsmiss=0**
+
+  So the I/O term was real but worth ~25%, not the ~7 s I attributed to it. The spread inside each arm is still 45-60%, so
+  -25% is directionally solid and numerically loose. Resident is the serving shape.
+
+WHAT mm_host ACTUALLY IS (read, not estimated): alloc_dev -> bulk_htod(x) -> mm_dev (f64 GEMM **on the device**) ->
+bulk_dtoh -> free_dev x2, two syncs. 152 calls/step at ~35 ms each = ~5.3 s. A 21x512x4096 GEMM is 44 MFLOP, i.e. sub-ms on
+the device: the cost is the ROUND TRIP, not the arithmetic. This kills the "switch Kv/Vm to bf16" idea as a first move (it
+would speed up the part that is not the bottleneck) and confirms that the layer body must become device-resident -- i.e. the
+fused kernel -- for anything beyond ~2x.
+
+INSTRUMENT ADDED: mm_host now times its three phases and ev_report prints `mmn= mmh2d= mmgemm= mmd2h=` per step, to choose
+between hoisting the host round-trips (cheap refactor) and fusion (the real fix) on measurement instead of assumption.
+CAVEAT: the engine tree was rsynced mid-job, so r1/r2 ran the counter build and c1 the pre-counter build; the overhead is
+304 clock reads/step but the arms were not identical binaries. Re-run before quoting the exact number.

@@ -948,7 +948,7 @@ share(all) ev_close(kind<Int>)<Int> -> {
     return 0
 }
 share(all) ev_report()<String> -> {
-    r<String> = "evn=" + EV_N.to_string() + " xhatMs=" + EV_XHAT.to_string_precise() + " mvnMs=" + EV_MVN.to_string_precise() + " yhatMs=" + EV_YHAT.to_string_precise() + " dtohMs=" + EV_DTOH.to_string_precise() + " prepMs=" + EV_PREP.to_string() + " rshit=" + RS_HIT.to_string() + " rsmiss=" + RS_MISS.to_string() + " rcc=" + EV_RCC.to_string() + " rcr=" + EV_RCR.to_string() + " rce=" + EV_RCE.to_string() + " eva=" + EV_A.to_string() + " vffill=" + VF_FILL.to_string() + " vfrefuse=" + VF_REFUSE.to_string() + " vffull=" + VF_FULL.to_string() + " vfms=" + VF_MS.to_string() + " rfskip=" + RF_SKIP.to_string()
+    r<String> = "evn=" + EV_N.to_string() + " xhatMs=" + EV_XHAT.to_string_precise() + " mvnMs=" + EV_MVN.to_string_precise() + " yhatMs=" + EV_YHAT.to_string_precise() + " dtohMs=" + EV_DTOH.to_string_precise() + " prepMs=" + EV_PREP.to_string() + " rshit=" + RS_HIT.to_string() + " rsmiss=" + RS_MISS.to_string() + " rcc=" + EV_RCC.to_string() + " rcr=" + EV_RCR.to_string() + " rce=" + EV_RCE.to_string() + " eva=" + EV_A.to_string() + " vffill=" + VF_FILL.to_string() + " vfrefuse=" + VF_REFUSE.to_string() + " vffull=" + VF_FULL.to_string() + " vfms=" + VF_MS.to_string() + " rfskip=" + RF_SKIP.to_string() + " " + mm_split()
     EV_N = 0
     EV_XHAT = 0.0
     EV_MVN = 0.0
@@ -1033,6 +1033,24 @@ share(all)
 share(all) F64FLOP<Float> = 0.0
 share(all) BF16FLOP<Float> = 0.0
 share(all) F64CALLS<Int> = 0
+# STEP 174: where an mm_host call's ~35 ms actually goes. mm_host is NOT a CPU GEMM -- it HtoDs x, runs an f64 GEMM
+# on the device, DtoHs the result, and syncs twice, 152 times per step. Splitting the three phases says whether the
+# cost is transfer, arithmetic, or sync churn, and that decides the next move (bf16 weights vs buffer hoisting).
+share(all) MM_N<Int> = 0
+share(all) MM_H2D<Int> = 0
+share(all) MM_GEMM<Int> = 0
+share(all) MM_D2H<Int> = 0
+
+mm_split()<String> -> {
+    r<String> = "mmn=" + MM_N.to_string() + " mmh2d=" + MM_H2D.to_string() + " mmgemm=" + MM_GEMM.to_string() +
+                " mmd2h=" + MM_D2H.to_string()
+    MM_N = 0
+    MM_H2D = 0
+    MM_GEMM = 0
+    MM_D2H = 0
+    return r
+}
+share(mm_split)
 share(all) BF16CALLS<Int> = 0
 
 share(all)
@@ -1040,16 +1058,24 @@ mm_host(x<Vec<Float>>, rows<Int>, K<Int>, B<Int>, N<Int>, faddr<Int>)<Vec<Float>
     F64CALLS = F64CALLS + 1
     F64FLOP = F64FLOP + 2.0 * ((rows * K * N) as Float)
     out<Vec<Float>> = Vec()
+    t0<Int> = time_mono_millis()
     var<Int> dA = 0
     dA = alloc_dev(rows * K * 8)
     if (dA == 0) { return out }
     bulk_htod(dA, view(x))
+    t1<Int> = time_mono_millis()
     var<Int> dC = 0
     dC = mm_dev(dA, B, rows, N, K, faddr)
     free_dev(dA)
+    t2<Int> = time_mono_millis()
     if (dC == 0) { return out }
     out = bulk_dtoh(dC, rows * N)
     free_dev(dC)
+    t3<Int> = time_mono_millis()
+    MM_N = MM_N + 1
+    MM_H2D = MM_H2D + (t1 - t0)
+    MM_GEMM = MM_GEMM + (t2 - t1)
+    MM_D2H = MM_D2H + (t3 - t2)
     return out
 }
 
