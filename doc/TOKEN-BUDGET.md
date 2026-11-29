@@ -4615,3 +4615,33 @@ STILL OPEN (deliberately): WHY the runtime-gated version crashed inside the fill
 allocations, 10 GB tallied) are clean, the engine dies at layer 32 of the fill with the same symbol present, and the
 cheapest suspects are the AOT/JIT symbol resolution and the emission point inside the push-growth block. Whoever picks
 this up starts at `emitAllocTally`'s call site in the push path with the verifier on, on a 6-layer smoke.
+
+## STEP 145: the tally DOES work on the engine -- at 6 layers. It died at 45. And sites need a file id.
+
+`pair 6 1`, VRAM_GB=20, DIGEST=0, ALLOC_TRACE=1, chain CHAIN_OK on both ranks (verified rank0), dump produced by BOTH:
+
+    rank1 top sites (site = source LINE, count, bytes)
+      site=1222  n=25    bytes=1,073,741,792      ~43 MB each
+      site=254   n=3374  bytes=778,656,096        ~231 KB each
+      site=5046  n=40    bytes=167,116,800
+      site=2039  n=22    bytes=134,217,696        uvm.push(0.0)   -- the DSA per-layer cache
+      site=2853  n=22    bytes=134,217,696        qp = Vec()      -- the KDA q projection
+      site=2038  n=22    bytes=134,217,696        ukm.push(0.0)
+      site=2854  n=22    bytes=134,217,696        qp = mm_bf16(...)
+      site=209   n=757   bytes=132,684,128
+    rank0 identical to within 0.05% (site=254 3,498 vs 3,374 allocations).
+
+SO STEP 144a IS CORRECTED IN ONE DIRECTION AND CONFIRMED IN ANOTHER: the tally is NOT intrinsically unsafe -- a 6-layer run
+completes with it on. It died at 45 layers during the fill. The failure envelope is scale, and the instrument is usable
+TODAY for anything small.
+
+THE LIMITATION THAT MATTERS MOST: a site is a LINE with no file, and the engine is five modules. `glm_serve.vyb:1222` is a
+`while (i < sv_NSLOT * sv_HEADS * sv_KD * sv_KD) { stAll.push(0.0) ... }` (a 268M-element DSA state slab, ~2.1 GB of pushes
+at 22 layers' worth of growth) while `glm_decode_chain.vyb:1222` is `best<Float> = 0.0` and `glm_engine.vyb:1222` is a
+comment -- so at least one of the big sites belongs to another file and cannot be attributed as it stands. Fix before the
+next run: emit a site id that carries the file (hash of the module path folded into the id, or a per-file base offset
+registered at compile time).
+
+Suspects this already points at, for the growth work: the DSA per-layer caches (`ukm`/`uvm`, 6 MB x 22 each) and the KDA
+projection temporaries (`qp`, 6 MB x 22) -- both are exactly the shape STEP 134b's bracket blamed (the attention site) and
+both are per-layer containers that could be REUSED instead of reallocated.
