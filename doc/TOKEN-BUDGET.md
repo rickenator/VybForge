@@ -5092,3 +5092,26 @@ patch on a tree that currently gates.
 STATE OF R>1: reproduced in 2 minutes (`DECODE_R=2` -> `DEQFAIL alloc q rc=700 len=786432` at layer 0, both ranks), narrowed
 to a device-side OOB between the KDA block and the dense-MLP deq, and the tool to name it is installed on both nodes and
 known to require the pair to be running.
+
+## STEP 164: with the tally genuinely off, the step is 14.1 / 19.1 s -- and the box's variance is larger than the effects being chased
+
+    clean3, VRAM_GB=20, 45 layers, 3 steps, alloc_lines=0 (tracing confirmed OFF), CHAIN_OK
+      steps  47.2 (fill) / 14.1 / 19.1 s     call_sum 20.7 s
+    earlier legs at the SAME config with the tally accidentally ON: 12.6 / 13.4 s; another 16.6 / 16.5 s
+
+So the honest picture is: **the same configuration measures 12.6 to 19.1 s per step across legs.** The ±30% between legs is
+bigger than every effect this session has tried to attribute by comparing one leg against another -- including the DONTNEED
+result (16.5 -> 13.4 s) that I recorded as a 20% win in STEP 160.
+
+WHAT THAT MEANS FOR EVERY CLAIM IN THIS LOG:
+  * The bracketed A/Bs (owner legs, split legs, the SLICE C-S-S-C, the reclaim N-R-R-N) are still sound -- they are
+    interleaved and report both arms.
+  * SINGLE-LEG COMPARISONS ARE NOT: the two-step DONTNEED A/B (kc1 vs kc0) was one leg per arm. It has to be re-run
+    bracketed before anyone quotes 20%.
+  * Nothing in the memory work is affected: the allocation map, the byte migration, the reclaims and the state-copy removal
+    are all gated on the CHAIN, which is exact and reproducible (`9b68b010` every time).
+
+STATE: the R>1 path still dies identically (`DEQFAIL alloc q rc=700 len=786432`, memcheck clean, dies with launch blocking
+on), so it is a host-side device-pointer bug in the R>1 wiring. Re-measuring the DONTNEED claim bracketed is a 4-leg job at
+~15 s/step (~25 min) and it is what the next session should do FIRST, before any further optimisation -- otherwise the
+baseline it is optimising against is not known to ±30%.
