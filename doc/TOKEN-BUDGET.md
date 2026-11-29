@@ -4994,3 +4994,29 @@ reachable on these nodes today. The step we can actually run is the partial-resi
 at 45 layers, VRAM_GB=20. Performance work therefore has to target the STREAMING path, not coverage.
 KEPT ANYWAY: the DONTNEED fix halves the footprint, makes every fill cheaper, and is what let a 20 GB slab run with RSS 42
 GB instead of 60+. It is correct regardless of the ceiling.
+
+## STEP 159: the slab ceiling is below 40 GB -- residency is closed, streaming is the target
+
+    VRAM_GB=40, 45 layers, page cache dropped first, DONTNEED fix in place   ->  died in the fill again
+    VRAM_GB=20, same                                                          ->  complete, ~15 s/step
+
+So the usable residency is 20 GB, not 40, and full coverage (~71 GB reported for the pair, ~35 GB per rank) is out of
+reach on these boxes for reasons that are now well characterised: the slab is unified memory and the process OOMs on a
+121 GB box at ~50 GB of slab + 13 GB of bf16 cache + baseline, with `anon-rss` around 39 GB when the kernel pulls the
+trigger. Chasing 78 GB cost three node outages and a great deal of time; that line is CLOSED.
+
+WHERE THE STEP TIME ACTUALLY IS (45 layers, VRAM_GB=20, step 1 = 15,342 ms):
+    LAYER.ffn      8,641  (56%)   of which moexpert 4,657 and `call` (weight streaming) 5,598
+    LAYER.attn     2,144
+    moestage.pre   1,108
+    ATTN2.proj     1,080
+The FFN/MoE path is more than half the step and most of it is fetching expert weights that are not resident. Performance
+work now means making that stream cheaper, not making more of it fit:
+
+  1. DESCRIPTOR CACHE (landed, measuring): the fill opens and closes the same 83 shard files once per TENSOR -- ~35k
+     open/close pairs per 45-layer step. `gx_fd_open` caches them per path; `VYBFORGE_NOFDCACHE=1` restores the old
+     behaviour so the change is measurable on one binary. A/B running: fdn / offn / offn2 / fdn2.
+  2. THE DONTNEED TRADE (next, same knob family): `VYB_KEEP_READ_CACHE=1` brings the page cache back. It costs memory but
+     can serve a re-read across steps, and with residency capped at 20 GB the same experts ARE re-read every step. This is
+     a straight A/B and it may turn out that the memory is better spent on cache than on the slab -- STEP 85 already found
+     the unified-memory slab competes with the page cache it needs.
