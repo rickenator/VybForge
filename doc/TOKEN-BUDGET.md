@@ -4645,3 +4645,31 @@ registered at compile time).
 Suspects this already points at, for the growth work: the DSA per-layer caches (`ukm`/`uvm`, 6 MB x 22 each) and the KDA
 projection temporaries (`qp`, 6 MB x 22) -- both are exactly the shape STEP 134b's bracket blamed (the attention site) and
 both are per-layer containers that could be REUSED instead of reallocated.
+
+## STEP 146: the allocation map of the engine, fully attributed -- and the per-layer churn has names
+
+`pair 6 1`, VRAM_GB=20, DIGEST=0, ALLOC_TRACE=1, CHAIN_OK both ranks, file-qualified sites (Vyb 341eda3e):
+
+    glm_serve.vyb:1222      n=25      1,073,741,792   stAll.push -- the KDA state slab (34 x HEADS*KD*KD floats)
+    tensor.vyb:254          n=3,374     778,656,096   r.push(0.0) -- a tensor helper's scratch, called per tensor
+    glm_engine.vyb:5046     n=40        167,116,800   out.push(st.get(n)) -- a gather into a fresh Vec
+    glm_engine.vyb:2853     n=22        134,217,696   qp = Vec()            -- KDA q projection, per layer
+    glm_engine.vyb:2854     n=22        134,217,696   qp = mm_bf16(...)     -- and again for the result
+    glm_serve.vyb:2039      n=22        134,217,696   uvm.push(0.0)         -- DSA per-layer cache
+    glm_serve.vyb:2038      n=22        134,217,696   ukm.push(0.0)         -- DSA per-layer cache
+    glm_engine.vyb:209      n=757       132,684,128   dst.push(vv)
+    glm_engine.vyb:1777     n=372       103,808,256   dst.push(0.0)
+    glm_serve.vyb:1498      n=60        100,663,200   sv_hcCq/Ck/Cv.push -- the host cache fill (one-time)
+
+READ IT LIKE THIS: the counter records the NEW CAPACITY at each growth, so a vector that reaches 6 MB reports the last
+doubling. The top entry is a one-time process-lifetime slab (not the growth). Everything else with n=22 or n=40 per run is
+PER LAYER: `ukm`/`uvm` (11 DSA layers x 2 ranks-worth of slots) and `qp`/`qp` (34 KDA layers) are allocated fresh on every
+layer of every step and then dropped -- the churn STEP 134b's RSS bracket measured at 65% in the attention site, now with
+line numbers.
+
+THE CONCRETE FIX, and the engine already has the pattern: `ukm`/`uvm` should be REUSED module-level buffers, exactly as
+`dsaQB`/`dsaKVB`/`dsaO` are on the DSA weight side, and `qp` should be a reused scratch like the MM path's `gbS`/`gbO`.
+That is a bounded change with a free gate (chain 9b68b010).
+
+STILL OPEN: the tally at 45 layers / fill scale still dies (STEP 144a/145). Everything above came from a 6-layer smoke,
+which is enough to plan the fix and not enough to measure the growth itself.
