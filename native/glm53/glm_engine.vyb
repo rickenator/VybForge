@@ -2515,6 +2515,14 @@ had_hoist32(fhgen32<Int>)<Int> -> {
 # verified in p6r10 by pre-filling the buffer with NaN -- 0 differences over 2048 outputs).
 # Returns 0 on success. `pb` must be >= 192 bytes (the det kernel reads its partial pointer at +184).
 share(all)
+# mvn_nosync: P6_FPROJ_NOSYNC (default 1) governs the whole projection INCLUDING these two syncs, which used to
+# sit outside it. 0 restores the old blocking behaviour byte-for-byte.
+mvn_nosync()<Int> -> {
+    v<String> = env_get("P6_FPROJ_NOSYNC") else "1"
+    if (v == "0") { return 0 }
+    return 1
+}
+
 mvn_det_run(fdet<Int>, fred<Int>, T<Int>, X<Int>, cw<Int>, q<Int>, td<Int>, inv<Int>, LUT<Int>,
             Bt<Int>, nin<Int>, pb<Int>, P<Int>)<Int> -> {
     NS<Int> = (nin / 64) * 8
@@ -2529,13 +2537,17 @@ mvn_det_run(fdet<Int>, fred<Int>, T<Int>, X<Int>, cw<Int>, q<Int>, td<Int>, inv<
     kmt0<Int> = time_mono_millis()
     launch_kernel(fdet, (nin / 64) * (cw / 128) * 8, pb)
     KMB_MS = KMB_MS + (time_mono_millis() - kmt0)
-    sync()
+    # STEP 176: the two syncs here were NOT covered by P6_FPROJ_NOSYNC (they live in this function, not in
+    # fused_proj). Both kernels are on the default stream and the reduce only reads what the partial pass wrote,
+    # so ordering is already guaranteed; the blocking DtoH at the end of fused_proj is the real barrier.
+    # Measured: 1,080 projections/step x 2 = ~2,160 drains.
+    if (mvn_nosync() == 0) { sync() }
     # reuse the same param block for the reduce (different layout: T, P, B, cw, NS)
     wr_pblock24(pb, T, P, Bt, cw, NS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     krt0<Int> = time_mono_millis()
     launch_kernel(fred, (Bt * cw + 255) / 256, pb)
     KMB_RED_MS = KMB_RED_MS + (time_mono_millis() - krt0)
-    sync()
+    if (mvn_nosync() == 0) { sync() }
     return 0
 }
 
@@ -4865,6 +4877,270 @@ fdec_free(dQd<Int>, dLUTd<Int>, dsud<Int>, dsvd<Int>, dsub64d<Int>, dxfd<Int>, d
 #                         for down nin=EINTER, cw=H, nout=H
 # Returns [nt][nout] on the host.
 share(all)
+
+# ============================================================================
+# STEP 177: fused_proj_all -- ALL SELECTED EXPERTS IN ONE LAUNCH PER PROJECTION
+#
+# The per-expert path calls fused_proj 24 times per layer (gate/up/down x 8 experts), each with its own
+# xhat -> decode+dot -> reduce -> yhat chain and its own DtoH. That is ~1,080 round-trips per step.
+# This entry runs the same arithmetic with an EXPERT DIMENSION in the grid: four launches per projection
+# (xhat_e, mvnodB_det_e, mvnodR_e, yhat_e) covering every selected expert, and ONE DtoH returning all of
+# them. Per-expert operands arrive as three pointer tables (packed trellis, su, sv); the tile directory and
+# slot inverse are per layer and shared. The per-expert arithmetic is byte-identical to exl3mv's single-
+# expert entries -- same decode, same LUT mix, same deterministic partial slots, same fixed-order reduce.
+#
+# Buffers are module-owned and grown on demand: cudaMalloc in this loop was measured as a hot cost before
+# (STEP 172's neighbour), so allocate once per shape and reuse.
+EAI_DXF<Int> = 0
+EAI_DXH<Int> = 0
+EAI_XP<Int> = 0
+EAI_DYR<Int> = 0
+EAI_DYP<Int> = 0
+EAI_P<Int> = 0
+EAI_SZ<Int> = 0
+
+eai_ensure(nxf<Int>, nxh<Int>, nyr<Int>, nyp<Int>, np<Int>)<Int> -> {
+    if (EAI_DXF != 0 && EAI_XP != 0 && EAI_SZ >= 2 * nxf + nxh + nyr + nyp + np) { return 1 }
+    if (EAI_DXF != 0) { freedom { cuMemFree_v2(EAI_DXF) } EAI_DXF = 0 }
+    if (EAI_DXH != 0) { freedom { cuMemFree_v2(EAI_DXH) } EAI_DXH = 0 }
+    if (EAI_XP != 0) { freedom { cuMemFree_v2(EAI_XP) } EAI_XP = 0 }
+    if (EAI_DYR != 0) { freedom { cuMemFree_v2(EAI_DYR) } EAI_DYR = 0 }
+    if (EAI_DYP != 0) { freedom { cuMemFree_v2(EAI_DYP) } EAI_DYP = 0 }
+    if (EAI_P != 0) { freedom { cuMemFree_v2(EAI_P) } EAI_P = 0 }
+    EAI_DXF = dev_alloc(nxf)
+    EAI_XP = dev_alloc(nxf)
+    EAI_DXH = dev_alloc(nxh)
+    EAI_DYR = dev_alloc(nyr)
+    EAI_DYP = dev_alloc(nyp)
+    EAI_P = dev_alloc(np)
+    EAI_SZ = 2 * nxf + nxh + nyr + nyp + np
+    if (EAI_DXF == 0 || EAI_XP == 0 || EAI_DXH == 0 || EAI_DYR == 0 || EAI_DYP == 0 || EAI_P == 0) { return 0 }
+    return 1
+}
+
+
+# ============================================================================
+# STEP 177b: the batched expert path -- gather the 8 lanes' operands, then three launches instead of 24
+#
+# The per-expert loop resolves nine slab pointers per expert (stride 18: trellis/su/sv for gate/up/down),
+# stacks its own activation rows, runs three projections and returns three times to the host. This does the
+# same work with ONE set of three calls per projection: the operands become three i64 tables, the activations
+# become one [E][B][nin] buffer, and the results come back as one [E][B][cw] download per projection.
+moe_batched(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>, fcast32<Int>, hdg32<Int>,
+            mapdev<Int>, invbase<Int>, dLUT<Int>, pb<Int>, dsub64<Int>,
+            vram<their<Vec<Int> const>>, ekey<Int>, rsel<their<Vec<Int> const>>,
+            toks<their<Vec<Int> const>>, h2<their<Vec<Float> const>>, rwt<their<Vec<Float> const>>,
+            accr<their<Vec<Float>>>, H<Int>, EINTER<Int>, ROUTE_TOPK<Int>)<Int> -> {
+    nt<Int> = toks.len()
+    if (nt <= 0) { return 0 }
+    if (vram.len() < 4) { return 0 }
+    # R=1 decode: every lane of the single token is one routed expert, and rsel carries the EXPERT IDs
+    # (the slab index is keyed by expert id, not by lane).
+    if (rsel.len() < ROUTE_TOPK) { return 0 }
+    E<Int> = 0
+    li<Int> = 0
+    while (li < ROUTE_TOPK) {
+        eid<Int> = rsel.get(li)
+        vix<Int> = 4 + (ekey / 9 + eid) * 18
+        if (vram.get(vix) == 0 || vram.get(vix + 2) == 0 || vram.get(vix + 4) == 0 ||
+            vram.get(vix + 6) == 0 || vram.get(vix + 8) == 0 || vram.get(vix + 10) == 0 ||
+            vram.get(vix + 12) == 0 || vram.get(vix + 14) == 0 || vram.get(vix + 16) == 0) {
+            # a partially resident group goes through the per-expert path instead
+            return 0
+        }
+        li = li + 1
+        E = E + 1
+    }
+    if (E <= 0) { return 0 }
+    qg<Vec<Int>> = Vec()
+    sg<Vec<Int>> = Vec()
+    vg<Vec<Int>> = Vec()
+    qu<Vec<Int>> = Vec()
+    su2<Vec<Int>> = Vec()
+    vu2<Vec<Int>> = Vec()
+    qd<Vec<Int>> = Vec()
+    sd2<Vec<Int>> = Vec()
+    vd2<Vec<Int>> = Vec()
+    li = 0
+    while (li < ROUTE_TOPK) {
+        eid<Int> = rsel.get(li)
+        vix<Int> = 4 + (ekey / 9 + eid) * 18
+        qg.push(vram.get(vix))      ; sg.push(vram.get(vix + 2))  ; vg.push(vram.get(vix + 4))
+        qu.push(vram.get(vix + 6))  ; su2.push(vram.get(vix + 8)) ; vu2.push(vram.get(vix + 10))
+        qd.push(vram.get(vix + 12)) ; sd2.push(vram.get(vix + 14)); vd2.push(vram.get(vix + 16))
+        li = li + 1
+    }
+    # activations, stacked [E][nt][H]
+    sub<Vec<Float>> = Vec()
+    e = 0
+    while (e < E) {
+        j<Int> = 0
+        while (j < nt) {
+            tix<Int> = toks.get(j) * H
+            d2<Int> = 0
+            while (d2 < H) {
+                sub.push(h2.get(tix + d2))
+                d2 = d2 + 1
+            }
+            j = j + 1
+        }
+        e = e + 1
+    }
+    qgT<Int> = 0
+    sgT<Int> = 0
+    vgT<Int> = 0
+    quT<Int> = 0
+    suT<Int> = 0
+    vuT<Int> = 0
+    qdT<Int> = 0
+    sdT<Int> = 0
+    vdT<Int> = 0
+    var<Int> r1 = 0
+    var<Int> r2 = 0
+    var<Int> r3 = 0
+    var<Int> r4 = 0
+    var<Int> r5 = 0
+    var<Int> r6 = 0
+    var<Int> r7 = 0
+    var<Int> r8 = 0
+    var<Int> r9 = 0
+    freedom {
+        r1 = cuMemAlloc_v2(loc(qgT), E * 8) as Int
+        r2 = cuMemAlloc_v2(loc(sgT), E * 8) as Int
+        r3 = cuMemAlloc_v2(loc(vgT), E * 8) as Int
+        r4 = cuMemAlloc_v2(loc(quT), E * 8) as Int
+        r5 = cuMemAlloc_v2(loc(suT), E * 8) as Int
+        r6 = cuMemAlloc_v2(loc(vuT), E * 8) as Int
+        r7 = cuMemAlloc_v2(loc(qdT), E * 8) as Int
+        r8 = cuMemAlloc_v2(loc(sdT), E * 8) as Int
+        r9 = cuMemAlloc_v2(loc(vdT), E * 8) as Int
+    }
+    if (qgT == 0 || sgT == 0 || vgT == 0 || quT == 0 || suT == 0 || vuT == 0 || qdT == 0 || sdT == 0 || vdT == 0) {
+        if (qgT != 0) { freedom { cuMemFree_v2(qgT) } }
+        return 0
+    }
+    upd_tab(qgT, qg)
+    upd_tab(sgT, sg)
+    upd_tab(vgT, vg)
+    upd_tab(quT, qu)
+    upd_tab(suT, su2)
+    upd_tab(vuT, vu2)
+    upd_tab(qdT, qd)
+    upd_tab(sdT, sd2)
+    upd_tab(vdT, vd2)
+    gv<Vec<Float>> = fused_proj_all(fxb, fyb, fmbDet, fmbRed, flt, fcast32, hdg32, mapdev, invbase, dLUT,
+                                    qgT, sgT, vgT, E, nt, H, EINTER, borrow(sub), pb, dsub64)
+    uv<Vec<Float>> = fused_proj_all(fxb, fyb, fmbDet, fmbRed, flt, fcast32, hdg32, mapdev, invbase, dLUT,
+                                    quT, suT, vuT, E, nt, H, EINTER, borrow(sub), pb, dsub64)
+    if (gv.len() != E * nt * EINTER || uv.len() != E * nt * EINTER) {
+        println("MOEB_FAIL gate/up len=" + gv.len().to_string() + "/" + uv.len().to_string() +
+                " want=" + (E * nt * EINTER).to_string())
+        freedom {
+            cuMemFree_v2(qgT) ; cuMemFree_v2(sgT) ; cuMemFree_v2(vgT)
+            cuMemFree_v2(quT) ; cuMemFree_v2(suT) ; cuMemFree_v2(vuT)
+            cuMemFree_v2(qdT) ; cuMemFree_v2(sdT) ; cuMemFree_v2(vdT)
+        }
+        return 0
+    }
+    act<Vec<Float>> = Vec()
+    j<Int> = 0
+    while (j < gv.len()) {
+        g1<Float> = gv.get(j)
+        if (g1 > SWIGLU_LIMIT) { g1 = SWIGLU_LIMIT }
+        u1<Float> = uv.get(j)
+        if (u1 > SWIGLU_LIMIT) { u1 = SWIGLU_LIMIT }
+        if (u1 < 0.0 - SWIGLU_LIMIT) { u1 = 0.0 - SWIGLU_LIMIT }
+        act.push(silu(g1) * u1)
+        j = j + 1
+    }
+    yv<Vec<Float>> = fused_proj_all(fxb, fyb, fmbDet, fmbRed, flt, fcast32, hdg32, mapdev, invbase, dLUT,
+                                    qdT, sdT, vdT, E, nt, EINTER, H, borrow(act), pb, dsub64)
+    freedom {
+        cuMemFree_v2(qgT) ; cuMemFree_v2(sgT) ; cuMemFree_v2(vgT)
+        cuMemFree_v2(quT) ; cuMemFree_v2(suT) ; cuMemFree_v2(vuT)
+        cuMemFree_v2(qdT) ; cuMemFree_v2(sdT) ; cuMemFree_v2(vdT)
+    }
+    if (yv.len() != E * nt * H) {
+        println("MOEB_FAIL down len=" + yv.len().to_string() + " want=" + (E * nt * H).to_string())
+        return 0
+    }
+    # weighted combine, same arithmetic and order as the per-expert accumulator
+    li = 0
+    while (li < E) {
+        j = 0
+        while (j < nt) {
+            tk<Int> = toks.get(j)
+            wt<Float> = rwt.get(tk * ROUTE_TOPK + li)
+            base<Int> = (li * nt + j) * H
+            d2<Int> = 0
+            while (d2 < H) {
+                accr.set(tk * H + d2, accr.get(tk * H + d2) + wt * yv.get(base + d2))
+                d2 = d2 + 1
+            }
+            j = j + 1
+        }
+        li = li + 1
+    }
+    return 1
+}
+
+# upd_tab: upload a Vec<Int> as an i64 pointer table
+upd_tab(dst<Int>, src<their<Vec<Int> const>>) -> {
+    n<Int> = src.len()
+    if (n <= 0 || dst == 0) { return 0 }
+    i<Int> = 0
+    while (i < n) {
+        wr_pdev(dst, i * 8, src.get(i))
+        i = i + 1
+    }
+    return n
+}
+
+share(moe_batched)
+
+fused_proj_all(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>,
+               fcast32<Int>, hdg32<Int>, mapdev<Int>, invbase<Int>, dLUT<Int>,
+               qTab<Int>, suTab<Int>, svTab<Int>,
+               E<Int>, B<Int>, nin<Int>, cw<Int>, sub<their<Vec<Float> const>>, pb<Int>, dsub64<Int>)<Vec<Float>> -> {
+    nonev<Vec<Float>> = Vec()
+    if (fxb == 0 || fyb == 0 || fmbDet == 0 || fmbRed == 0 || flt == 0) { return nonev }
+    if (qTab == 0 || suTab == 0 || svTab == 0) { return nonev }
+    if (E <= 0 || B <= 0 || nin <= 0 || cw <= 0) { return nonev }
+    if (nin < 64 || cw < 128) { return nonev }
+    if (sub.len() != E * B * nin) { return nonev }
+    NS<Int> = (nin / 64) * 8
+    nxf<Int> = E * B * nin * 4
+    nxh<Int> = E * B * nin * 4
+    nyr<Int> = E * B * cw * 4
+    nyp<Int> = E * B * cw * 8
+    np<Int> = E * NS * B * cw * 4
+    if (eai_ensure(nxf, nxh, nyr, nyp, np) == 0) { println("EAI_FAIL alloc"); return nonev }
+    # 1. activations to the device as f32, [E][B][nin]
+    var<Int> rh = 0
+    freedom { rh = cuMemcpyHtoD_v2(EAI_DXF, sub, E * B * nin * 8) as Int }
+    if (rh != 0) { println("EAI_FAIL htod rc=" + rh.to_string()); return nonev }
+    wr_pblock24(pb, EAI_DXF, EAI_DXH, E * B * nin, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    launch_kernel(fcast32, (E * B * nin + 255) / 256, pb)
+    # 2. xhat per expert: xp = su[e] . (H_right x)
+    wr_pblock24(pb, EAI_XP, EAI_DXH, hdg32, cw, suTab, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, dLUT, 0, 0, B, nin, 0)
+    launch_kernel(fxb, E * (nin / 128), pb)
+    # 3. decode + dot, all experts, deterministic partials
+    wr_pblock24(pb, EAI_DYR, EAI_XP, 0, cw, NS, qTab, mapdev, invbase, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, dLUT, 0, 0, B, nin, EAI_P)
+    wr_pdev(pb, 192, E)
+    wr_pdev(pb, 200, (nin / 64) * (cw / 128) * 8)
+    launch_kernel(fmbDet, E * (nin / 64) * (cw / 128) * 8, pb)
+    # 4. fixed-order reduce over NS slots per expert
+    wr_pblock24(pb, EAI_DYR, EAI_P, 0, cw, NS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, B, 0, 0)
+    wr_pdev(pb, 192, E)
+    launch_kernel(fmbRed, (E * B * cw + 255) / 256, pb)
+    # 5. yhat per expert: y = sv[e] . (H_left yraw)
+    wr_pblock24(pb, EAI_DYR, EAI_DYP, hdg32, cw, 0, 0, 0, 0, svTab, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, B, 0, 0)
+    launch_kernel(fyb, E * (cw / 128), pb)
+    return bulk_dtoh(EAI_DYP, E * B * cw)
+}
+
+share(fused_proj_all)
+
 fused_proj(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, fmb<Int>, flt<Int>,
            fcast32<Int>, hdg32<Int>, mapdev<Int>, invbase<Int>,
            dxf<Int>, dxh<Int>, dyr<Int>, dyp<Int>, dsub64<Int>, dsu<Int>, dsv<Int>, dQ<Int>,
@@ -5729,8 +6005,26 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         }
     }
     msT<Int> = time_mono_millis()
+    # STEP 177c: THE BATCHED PATH. When every ranked expert's weights are resident, one call covers all of them
+    # with three launches (gate, up, down) and three downloads, instead of 24 of each. moe_batched returns 0 if
+    # any operand is missing, which falls through to the per-expert loop below unchanged -- so a partial slab
+    # stays correct, just slower. P6_MOE_BATCH=0 forces the per-expert path for an A/B on one binary.
+    mbt<Int> = 0
+    # DEFAULT 0 until the path is chain-gated: an unvalidated numeric path must never be the default (the
+    # project rule). Flip to 1 only after 6-layer and 45x2 gates pass with it ON.
+    mbe<String> = env_get("P6_MOE_BATCH") else "0"
+    if (mbe == "1" && fdecOn == 1 && stp == 1 && vram.len() >= 4 && R == 1) {
+        toksB<Vec<Int>> = Vec()
+        rr<Int> = 0
+        while (rr < R) { toksB.push(rr) ; rr = rr + 1 }
+        mbt = moe_batched(fxbd, fybd, fmbDd, fmbRd, fltd, fcast32, hdg32, mapdev, invbase, dLUTd, pb32, dsub64d,
+                          vram, lkey, rsel, toksB, h2, rwt, accr,
+                          H, EINTER, ROUTE_TOPK)
+        if (mbt == 1) { println("SEC moebatch ok experts=" + ROUTE_TOPK.to_string()) }
+    }
     e = expLo
     if (e < 0) { e = 0 }
+    if (mbt == 0) {
     while (e < expHi) {
         skipped<Int> = 0
         if (ownOn == 1) {
@@ -6006,6 +6300,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         }
         e = e + stp
         }
+    }
     }
     println("SEC moestage loop=" + (time_mono_millis() - msT).to_string() + " pre=" + (msT - ms0).to_string() +
             " p1=" + (msP1 - ms0).to_string() + " p2=" + (msP2 - msP1).to_string() +
