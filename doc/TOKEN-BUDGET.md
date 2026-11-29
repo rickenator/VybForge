@@ -4910,3 +4910,29 @@ test came out flat.
 NEXT (cheap, no 78 GB): run 6 / 12 / 24 layers at a fixed VRAM_GB=20 and compare ms PER LAYER. If cost per layer rises with
 layer count the accumulation hypothesis is confirmed and the target becomes the growth itself; if it stays flat the mystery
 is a 71-GB-residency effect and needs a different probe.
+
+## STEP 156: the uniform slowdown has a MECHANISM -- the runtime's live-set grows with every allocation ever made
+
+STEP 155 showed the engine source is not the cause, so the 3.4x had to be something that grows with run length. A cheap
+layer-count probe confirmed the shape:
+
+    pair 6  2, VRAM_GB=20, DIGEST=0, rsmiss=0  ->  step 1 = 247 ms  = 41 ms/layer
+    pair 12 2, same                            ->  step 1 = 679 ms  = 57 ms/layer    (+39% per layer, fully resident)
+
+Per-layer cost RISES with layer count at constant coverage. Then the runtime answered why: `__vyb_pool_alloc`/
+`__vyb_pool_free` keep an open-addressing live-set (`g_vyb_live`) of every pool block, and a FREED block is left as a
+TOMBSTONE (`state = 2`, `ptr != NULL`) that the probe SKIPS but never reuses:
+
+  * `vyb_live_slot` walks past tombstones and returns the first EMPTY slot;
+  * `g_vyb_live_count` is incremented on insert and never decremented;
+  * the table doubles at 75% occupancy and rehashes tombstones along with live entries.
+
+A decode step allocates thousands of >=64 KiB blocks per layer (the allocation tally measured ~40-90 per layer) and frees
+them again, so the table grows with the TOTAL number of allocations in the process's life, and every subsequent alloc and
+free pays a longer probe over a larger, colder table. That is a cost that grows with run length and inflates EVERY window
+uniformly -- exactly the signature that survived six eliminations, and it is a Vyb bug, not an engine one.
+
+FIX (Vyb, this commit): reuse the first tombstone on the probe path (occupancy now tracks the PEAK LIVE count, not the
+cumulative count), do not raise the count when a tombstone is reused, and DROP tombstones while rehashing (recounting).
+Correctness is unchanged: lookup still stops only at a NULL slot, and a tombstone already reads as "empty" for lookups.
+TEST PENDING: the same 6-layer and 12-layer legs must show ms/layer FLAT. That is the check, and it is two minutes.
