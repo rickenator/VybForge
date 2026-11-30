@@ -34,15 +34,43 @@ probes_of() {  # $1 = artifact stamp, prints any probe lines
 }
 
 declare -a A_T1=() B_T1=()
+TS_L=lefty.tail62b3b3.ts.net
+TS_R=righty.tail62b3b3.ts.net
+
+# GPU telemetry sampler. The A/B's slow mode (12.2-12.6 s vs 8.4-9.2 s, in BOTH arms) is not in the fill or
+# the checkpoint reads -- those match to a few percent across legs (t0 49-66 s, GXREAD readMs 69-75 s) -- it
+# is inside step 1 and shows up as syncMs 3,408 vs 381 in one leg and as the attention window in another.
+# Clocks and temperature are the discriminator (throttle vs a second tenant vs allocator behaviour), and they
+# cannot be recovered after the run, so sample them while it runs.
+sampler() {  # $1 host  $2 outfile
+  ssh -o ConnectTimeout=8 -o IdentitiesOnly=yes "$1" \
+    'while :; do nvidia-smi --query-gpu=clocks.sm,clocks.mem,temperature.gpu,power.draw,utilization.gpu,memory.used --format=csv,noheader; sleep 2; done' \
+    > "$2" 2>/dev/null
+}
+gpu_summary() {  # $1 csv file
+  [ -s "$1" ] || { echo "no samples"; return; }
+  awk -F', ' '{gsub(/[^0-9.]/,"",$1); gsub(/[^0-9.]/,"",$3); gsub(/[^0-9.]/,"",$5); gsub(/[^0-9.]/,"",$4);
+               if($1!=""){if(mn==""||$1<mn)mn=$1} if($3!=""){if(mt==""||$3>mt)mt=$3}
+               if($5!=""&&$5>0)busy++; n++;
+               if($4!=""){if(mw==""||$4>mw)mw=$4} }
+              END{printf "sm_clk_min=%s temp_max=%sC power_max=%sW busy_samples=%d/%d", mn, mt, mw, busy+0, n}' "$1"
+}
+
 for i in $(seq 1 "$REPS"); do
   for arm in A B; do
     if [ "$arm" = A ]; then mb=0; else mb=1; fi
     stamp="abmb_${arm}_${i}_$(date +%H%M%S)"
-    echo "== arm=$arm moebatch=$mb rep=$i stamp=$stamp"
-    P6_MOE_BATCH=$mb bash "$ROOT/scripts/hx_run.sh" pair "$NLAY" "$NSTEPS" "$stamp" > /tmp/abmb_${arm}_${i}.txt 2>&1
     d="$ROOT/artifacts/tp2/$stamp"
+    mkdir -p "$d"
+    echo "== arm=$arm moebatch=$mb rep=$i stamp=$stamp"
+    sampler "$TS_L" "$d/gpu_lefty.csv" & SPID_L=$!
+    sampler "$TS_R" "$d/gpu_righty.csv" & SPID_R=$!
+    P6_MOE_BATCH=$mb bash "$ROOT/scripts/hx_run.sh" pair "$NLAY" "$NSTEPS" "$stamp" > /tmp/abmb_${arm}_${i}.txt 2>&1
+    kill "$SPID_L" "$SPID_R" 2>/dev/null; wait "$SPID_L" "$SPID_R" 2>/dev/null
+    echo "   gpu lefty: $(gpu_summary "$d/gpu_lefty.csv")"
+    echo "   gpu righty: $(gpu_summary "$d/gpu_righty.csv")"
     echo -n "   env: "; grep -oE 'moebatch=[01]' "$d"/rank0.log 2>/dev/null | head -1
-    echo -n "   chain: "; for f in "$d"/rank*_chain.txt; do [ -f "$f" ] && echo -n "$(basename "$f") md5=$(md5sum < "$f" | cut -c1-12) "; done; echo
+    echo -n "   chain: "; if grep -q 'digest=1' "$d"/rank0.log 2>/dev/null; then for f in "$d"/rank*_chain.txt; do [ -f "$f" ] && echo -n "$(basename "$f") md5=$(md5sum < "$f" | cut -c1-12) "; done; else echo -n "digest=0 (not gateable -- run with DIGEST=1 for a hash) "; fi; echo
     echo "   CHAIN_OK legs: $(grep -lc '^CHAIN_OK' "$d"/rank*.log 2>/dev/null | wc -l)/2"
     echo "   declines: E0=$(grep -hc 'MOEB_E0' "$d"/rank*.log 2>/dev/null | paste -sd+ | bc 2>/dev/null || echo '?')"
     if [ "$arm" = A ]; then A_T1+=("$(t1_of "$d")"); else B_T1+=("$(t1_of "$d")"); fi
