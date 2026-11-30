@@ -4956,6 +4956,39 @@ moe_batched(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>, fcast32<Int>
         }
     }
     if (E <= 0) { return 0 }
+    # UNIFORMITY GUARD. The batched kernels assume every expert in the group has IDENTICAL operand lengths;
+    # they derive their grid from one shape and index every expert with it. A group whose slab entries
+    # disagree (or whose length is 0 while its pointer is set) therefore reads past the end of a buffer --
+    # measured as `BDFAIL dtoh rc=700` (CUDA_ERROR_ILLEGAL_ADDRESS) on the down projection of layer 14,
+    # after the device is already gone, followed by a dead rank. Refuse such a group instead: the
+    # per-expert path below handles it correctly and only loses speed.
+    uLen<Vec<Int>> = Vec()
+    uOk<Int> = 1
+    biu<Int> = 0
+    while (biu < E) {
+        eidu<Int> = selEid.get(biu)
+        vixu<Int> = 4 + (ekey / 9 + eidu) * 18
+        ku<Int> = 1
+        while (ku < 18) {
+            lnu<Int> = vram.get(vixu + ku)
+            if (lnu <= 0) { uOk = 0 }
+            if (biu == 0) {
+                uLen.push(lnu)
+            } else {
+                if (lnu != uLen.get((ku - 1) / 2)) { uOk = 0 }
+            }
+            ku = ku + 2
+        }
+        biu = biu + 1
+    }
+    if (uOk == 0) {
+        if (MOEB_DBG < 60) {
+            MOEB_DBG = MOEB_DBG + 1
+            println("MOEB_SKIP nonuniform ekey=" + ekey.to_string() + " E=" + E.to_string() + " lens=" +
+                    uLen.get(0).to_string() + "/" + uLen.get(1).to_string() + "/" + uLen.get(2).to_string())
+        }
+        return 0
+    }
     qg<Vec<Int>> = Vec()
     sg<Vec<Int>> = Vec()
     vg<Vec<Int>> = Vec()
@@ -6726,12 +6759,22 @@ mtp_stage_deqs(lpre<String>, tab<String>, dir<String>, total<Int>, fbf<Int>)<Vec
     g = gx_read(gm45, 13)
     s13 = deq_bf16(fbf, g, H * IHEADS, H)
     if (sync() != 0) { println("MTPERR i=13") }
+    # index_kpool_compress_ape / _gate are SMALL RAW f32 vectors (KPOOL*IDIM = 512 floats), not quantised
+    # matrices: the trunk parses them with f32_at straight out of the raw read (glm_engine:2938). The stage used
+    # to call deq_bf16 with H*IDIM / 384*H elements, so the deq kernel read megabytes past a 2 KB source -- an
+    # illegal address, measured as MTPERR i=15/16 and then a sticky rc=700 that killed had_hoist's allocation.
     g = gx_read(gm45, 15)
-    s14 = deq_bf16(fbf, g, H * IDIM, H)
-    if (sync() != 0) { println("MTPERR i=15") }
+    ape_v<Vec<Float>> = Vec()
+    i = 0
+    while (i < KPOOL * IDIM) { ape_v.push(f32_at(g, i)); i = i + 1 }
+    s14 = dev_alloc(KPOOL * IDIM * 8)
+    if (s14 != 0) { bulk_htod(s14, view(ape_v)) }
     g = gx_read(gm45, 16)
-    s15 = deq_bf16(fbf, g, 384 * H, H)
-    if (sync() != 0) { println("MTPERR i=16") }
+    gate_v<Vec<Float>> = Vec()
+    i = 0
+    while (i < KPOOL * IDIM) { gate_v.push(f32_at(g, i)); i = i + 1 }
+    s15 = dev_alloc(KPOOL * IDIM * 8)
+    if (s15 != 0) { bulk_htod(s15, view(gate_v)) }
     g = gx_read(gm45, 18)
     s16 = deq_bf16(fbf, g, EINTER * H, H)
     if (sync() != 0) { println("MTPERR i=18") }
