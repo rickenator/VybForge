@@ -62,7 +62,7 @@ rm -f "$CHAIN"
 #   VYBFORGE_SKIP_MTP must be 1 or startup dies in the known MTP stage rc=700 path.
 #   VYBFORGE_VRAM_GB > 0 keeps this rank's owned expert trellises in a device slab.
 #   The effective values are echoed below so a future truncation of this list is visible.
-echo "TP_RANK_ENV rank=$RANK world=$WORLD nlay=$NLAY skip_mtp=${SKIP_MTP:-1} vram_gb=${VYBFORGE_VRAM_GB:-0} vram_od=${VYBFORGE_VRAM_OD:-0} vram_copy=${VYBFORGE_VRAM_COPY:-0} rfskip=${VYBFORGE_RFSKIP:-1} ukmcache=${VYBFORGE_UKMCACHE:-1} hcache_gb=${P6_HCACHE_GB:-1} idx_refresh=${VYBFORGE_IDX_REFRESH:-1} lgcache=${VYBFORGE_LGCACHE:-1} owner=${VYBFORGE_OWNER_FILE:-none} asplit=${VYBFORGE_ATTN_SPLIT:-0} shsplit=${VYBFORGE_SH_SPLIT:-0} rtdg=${VYBFORGE_RTDG:-0} dsync=${VYBFORGE_DSYNC:-0} decr=${VYBFORGE_DECODE_R:-1} fused_gate=${P6_FUSED_GATE:-0} nosync=${P6_FPROJ_NOSYNC:-0} bf16=${P6_BF16_ATTN:-1} bfgb=${P6_BFCACHE_GB:-12} ep_contig=${EP_CONTIG:-0} ecache_gb=${P6_ECACHE_GB:-0} nccl_if=${NCCL_SOCKET_IFNAME:-unset} bfchk=${VYBFORGE_BF16_CHECK:-0} deqns=${VYBFORGE_DEQ_NOSYNC:-0} dqres=${VYBFORGE_DEQ_RES:-1} digest=${VYBFORGE_DIGEST:-1} shbf=${VYBFORGE_SHBF16:-1} mmbf=${VYBFORGE_MMBF16:-0} fnbf=${VYBFORGE_FNBF16:-0} ffnsync=${P6_FFNSYNC:-0} moedet=${P6_MOEDET:-0} fuseddec=${P6_FUSED_DEC:-1} moebatch=${P6_MOE_BATCH:-0} htpin=${P6_HTPIN:-0} evt=${P6_EVT:-0} devrms=${P6_DEVRMS:-0}"
+echo "TP_RANK_ENV rank=$RANK world=$WORLD nlay=$NLAY skip_mtp=${VYBFORGE_SKIP_MTP:-${SKIP_MTP:-1}} vram_gb=${VYBFORGE_VRAM_GB:-0} vram_od=${VYBFORGE_VRAM_OD:-0} vram_copy=${VYBFORGE_VRAM_COPY:-0} rfskip=${VYBFORGE_RFSKIP:-1} ukmcache=${VYBFORGE_UKMCACHE:-1} hcache_gb=${P6_HCACHE_GB:-1} idx_refresh=${VYBFORGE_IDX_REFRESH:-1} lgcache=${VYBFORGE_LGCACHE:-1} owner=${VYBFORGE_OWNER_FILE:-none} asplit=${VYBFORGE_ATTN_SPLIT:-0} shsplit=${VYBFORGE_SH_SPLIT:-0} rtdg=${VYBFORGE_RTDG:-0} dsync=${VYBFORGE_DSYNC:-0} decr=${VYBFORGE_DECODE_R:-1} fused_gate=${P6_FUSED_GATE:-0} nosync=${P6_FPROJ_NOSYNC:-0} bf16=${P6_BF16_ATTN:-1} bfgb=${P6_BFCACHE_GB:-12} ep_contig=${EP_CONTIG:-0} ecache_gb=${P6_ECACHE_GB:-0} nccl_if=${NCCL_SOCKET_IFNAME:-unset} bfchk=${VYBFORGE_BF16_CHECK:-0} deqns=${VYBFORGE_DEQ_NOSYNC:-0} dqres=${VYBFORGE_DEQ_RES:-1} digest=${VYBFORGE_DIGEST:-1} shbf=${VYBFORGE_SHBF16:-1} mmbf=${VYBFORGE_MMBF16:-0} fnbf=${VYBFORGE_FNBF16:-0} ffnsync=${P6_FFNSYNC:-0} moedet=${P6_MOEDET:-0} fuseddec=${P6_FUSED_DEC:-1} moebatch=${P6_MOE_BATCH:-0} htpin=${P6_HTPIN:-0} evt=${P6_EVT:-0} devrms=${P6_DEVRMS:-0}"
 
 # EVERY comment about the launch env lives HERE, above the command, and NOTHING comments the
 # continuation below. A `#` word inside the backslash-continued `env A=1 \` list terminates the
@@ -82,7 +82,7 @@ echo "TP_RANK_ENV rank=$RANK world=$WORLD nlay=$NLAY skip_mtp=${SKIP_MTP:-1} vra
 env \
   VYB_STDLIB="$STD" \
   VYBFORGE_GX_DIR="$GX" \
-  VYBFORGE_SKIP_MTP="${SKIP_MTP:-1}" \
+  VYBFORGE_SKIP_MTP="${VYBFORGE_SKIP_MTP:-${SKIP_MTP:-1}}" \
   P6_DEVRMS="${P6_DEVRMS:-0}" \
   VYBFORGE_RANK="$RANK" \
   VYBFORGE_WORLD="$WORLD" \

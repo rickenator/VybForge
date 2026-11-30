@@ -5078,13 +5078,15 @@ moe_batched(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>, fcast32<Int>
                                     quT, suT, vuT, E, nt, H, EINTER, borrow(sub), pb, dsub64)
     if (gv.len() != E * nt * EINTER || uv.len() != E * nt * EINTER) {
         println("MOEB_FAIL gate/up len=" + gv.len().to_string() + "/" + uv.len().to_string() +
-                " want=" + (E * nt * EINTER).to_string())
+                " want=" + (E * nt * EINTER).to_string() + " -- ABORTING: a failed projection leaves a corrupt"
+                + " CUDA context, so falling back to the per-expert path would die on a sticky rc=700 and report"
+                + " a cascade instead of this one failure")
         freedom {
             cuMemFree_v2(qgT) ; cuMemFree_v2(sgT) ; cuMemFree_v2(vgT)
             cuMemFree_v2(quT) ; cuMemFree_v2(suT) ; cuMemFree_v2(vuT)
             cuMemFree_v2(qdT) ; cuMemFree_v2(sdT) ; cuMemFree_v2(vdT)
         }
-        return 0
+        return 2
     }
     act<Vec<Float>> = Vec()
     j<Int> = 0
@@ -5105,8 +5107,9 @@ moe_batched(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>, fcast32<Int>
         cuMemFree_v2(qdT) ; cuMemFree_v2(sdT) ; cuMemFree_v2(vdT)
     }
     if (yv.len() != E * nt * H) {
-        println("MOEB_FAIL down len=" + yv.len().to_string() + " want=" + (E * nt * H).to_string())
-        return 0
+        println("MOEB_FAIL down len=" + yv.len().to_string() + " want=" + (E * nt * H).to_string() +
+                " -- ABORTING (see above: the context is suspect after a failed projection)")
+        return 2
     }
     # weighted combine, same arithmetic and order as the per-expert accumulator
     bi = 0
@@ -5164,6 +5167,18 @@ EAI_DBG<Int> = 0
 eai_grow(cur<Int>, need<Int>)<Int> -> {
     if (cur >= need) { return cur }
     return need
+}
+
+# fpall_fault: name the stage that faulted. The illegal-address fault in the batched path used to surface
+# only at the final DtoH, which says nothing about WHICH of the five launches did it. Each launch is now
+# followed by a sync; the first non-zero rc names the kernel.
+fpall_fault(st<Int>, rc<Int>, E<Int>, B<Int>, nin<Int>, cw<Int>)<Int> -> {
+    if (EAI_DBG < 6) {
+        EAI_DBG = EAI_DBG + 1
+        println("FPALL_FAULT stage=" + st.to_string() + " rc=" + rc.to_string() + " E=" + E.to_string() +
+                " B=" + B.to_string() + " nin=" + nin.to_string() + " cw=" + cw.to_string())
+    }
+    return 0
 }
 
 # eai_reserve: ask eai_ensure for one projection shape without launching anything, so a caller can reserve the
@@ -5260,21 +5275,31 @@ fused_proj_all(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>,
     if (rh == 2) { println("EAI_FAIL htod null src"); return nonev }
     wr_pblock24(pb, EAI_DXF, EAI_DXH, E * B * nin, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     launch_kernel(fcast32, (E * B * nin + 255) / 256, pb)
+    sA<Int> = sync() as Int
+    if (sA != 0) { fpall_fault(1, sA, E, B, nin, cw) ; return nonev }
     # 2. xhat per expert: xp = su[e] . (H_right x)
     wr_pblock24(pb, EAI_XP, EAI_DXH, hdg32, cw, suTab, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, dLUT, 0, 0, B, nin, 0)
     launch_kernel(fxb, E * (nin / 128), pb)
+    sB<Int> = sync() as Int
+    if (sB != 0) { fpall_fault(2, sB, E, B, nin, cw) ; return nonev }
     # 3. decode + dot, all experts, deterministic partials
     wr_pblock24(pb, EAI_DYR, EAI_XP, 0, cw, NS, qTab, mapdev, invbase, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, dLUT, 0, 0, B, nin, EAI_P)
     wr_pdev(pb, 192, E)
     wr_pdev(pb, 200, (nin / 64) * (cw / 128) * 8)
     launch_kernel(fmbDet, E * (nin / 64) * (cw / 128) * 8, pb)
+    sC<Int> = sync() as Int
+    if (sC != 0) { fpall_fault(3, sC, E, B, nin, cw) ; return nonev }
     # 4. fixed-order reduce over NS slots per expert
     wr_pblock24(pb, EAI_DYR, EAI_P, 0, cw, NS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, B, 0, 0)
     wr_pdev(pb, 192, E)
     launch_kernel(fmbRed, (E * B * cw + 255) / 256, pb)
+    sD<Int> = sync() as Int
+    if (sD != 0) { fpall_fault(4, sD, E, B, nin, cw) ; return nonev }
     # 5. yhat per expert: y = sv[e] . (H_left yraw)
     wr_pblock24(pb, EAI_DYR, EAI_DYP, hdg32, cw, 0, 0, 0, 0, svTab, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, B, 0, 0)
     launch_kernel(fyb, E * (cw / 128), pb)
+    sE<Int> = sync() as Int
+    if (sE != 0) { fpall_fault(5, sE, E, B, nin, cw) ; return nonev }
     return bulk_dtoh(EAI_DYP, E * B * cw)
 }
 
@@ -6167,6 +6192,10 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         mbt = moe_batched(fxbd, fybd, fmbDd, fmbRd, fltd, fcast32, hdg32, mapdev, invbase, dLUTd, pb32, dsub64d,
                           vram, ekey, borrow(rsel), borrow(toksB), borrow(h2), borrow(rwt), borrow(accr),
                           H, EINTER, ROUTE_TOPK, stp, expLo, expHi)
+        if (mbt == 2) {
+            println("MOEB_ABORT layered context corrupt after a failed batched projection; refusing the fallback")
+            return nonev
+        }
         if (mbt == 1) {
             MOEB_OK = MOEB_OK + 1
             if (MOEB_OK < 4) { println("SEC moebatch ok ekey=" + ekey.to_string() + " n=" + MOEB_OK.to_string()) }
