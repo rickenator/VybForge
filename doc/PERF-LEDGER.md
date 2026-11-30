@@ -158,3 +158,16 @@ What IS gated and safe to quote:
 What is NOT gated:
    the MTP ape/gate shape fix (ebaa8f1) -- compiled only
    the batched MoE pre-reserve (0d6e2f6) -- compiled only, and the down projection still fails inside its kernels
+
+### Why runs kept vanishing (confirmed 19:15)
+
+    ./scripts/tp_rank.sh: line 146: 3074424 Killed     <- right after "glm_serve listening on 18660"
+
+`tp_pair.sh` calls `cleanup_ranks` at the START of every job, and cleanup_ranks kills tp_rank processes on BOTH
+nodes unconditionally. The flock only prevents two jobs from running at once -- it does not stop the NEXT job's
+startup from SIGKILLing ranks that are already mid-fill. So any run that overlaps another agent's job dies silently
+at the point we were about to measure (mtp45c was killed during its 82 GB fill, right after the MTP head's gate
+condition nlay=45 skip_mtp=0 was finally satisfied).
+
+Consequence: the MTP head at 45 layers is UNTESTED and must be measured in a window with no other pair jobs at all.
+The per-tag remote logs (4283885) keep such a run attributable when it does happen.
