@@ -49,3 +49,35 @@ Config unless stated: 45 layers, `VRAM_GB=82` (resident, `rsmiss=0`), DIGEST=0, 
 - Never rsync the engine tree or `scripts/*.sh` while a pair job holds `/tmp/vybforge_tppair.lock`; test the lock with
   `flock -n -E 99`, never `pgrep -f tp_pair.sh` (it matches its own command line).
 - A numeric path is never the default until it is chain-gated.
+
+## Batched MoE path (P6_MOE_BATCH) — measured state, 2026-11-29
+
+Built to collapse 24 expert projections per layer into 3 launches covering all rank-owned experts (the
+ggml_mul_mat_id shape). Arithmetic in the kernels is byte-identical to the single-expert entries; only the
+address resolution changed. Status: **runs, does not yet complete**.
+
+What works (verified by printout, not assumption):
+  - grid carries an expert dimension; per-expert pointer tables (trellis, su, sv) resolve from the slab table
+  - expert-parallel lane selection matches the per-expert loop (expLo <= eid < expHi, stride stp=2 -> 4-5 owned
+    lanes of the top-8)
+  - the slab index arithmetic agrees with the fill's own formula (decode ekey=7776, eid=88 -> vix 17140 both ways)
+  - gate and up projections complete; `SEC moebatch ok` printed 3 times in the last run
+
+What fails: the DOWN projection returns an empty result (`MOEB_FAIL down len=0 want=16384`, E=4). Gate/up succeed
+with the same buffers, so the fault is specific to the cw=H=4096 shape. Not yet diagnosed.
+
+Five bugs fixed on the way, every one of them "plausible numbers, no error":
+  1. xhat divides nin (input axis), not cw
+  2. the mv kernel must derive the expert AND a local tid from the grid id
+  3. reduce slot count is NS=(nin/64)*8 per expert, not a hardcoded 4096
+  4. the lane->expert-id map: the slab is keyed by expert id, not lane index
+  5. a borrowed Vec is not an address: device copies must use bulk_htod (addr(v) -> at(hdr)), else CUDA_ERROR_INVALID_VALUE
+  6. buffer capacity must track each buffer's own high-water mark, not the sum of requested sizes
+Also learned: pb32 must be 256 bytes for the +192/+200 slots; `borrow(x)` on an already-borrowed parameter is a parse
+error (pass it bare); a local Vec does NOT need borrow() at some sites but does at others -- follow the compiler.
+
+DECISION: parked. Expected gain was ~1.4 s of a 9 s step (15%). The documentation in
+doc/PORT-PLAN-GLM53-TF-DECODE.md says a single-stream decode is capped near 21.7 tok/s by bandwidth and that the
+reference engine reached 87 tok/s with SPECULATION (fewer rounds per token). MTP speculation is disabled in
+scripts/tp_rank.sh because of an rc=700 startup crash -- the same bug family fixed tonight -- and is worth 2-3x,
+against 15% for the batched path. Priority goes to MTP until it is either working or proven still broken.

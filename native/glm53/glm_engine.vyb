@@ -4891,43 +4891,10 @@ share(all)
 #
 # Buffers are module-owned and grown on demand: cudaMalloc in this loop was measured as a hot cost before
 # (STEP 172's neighbour), so allocate once per shape and reuse.
-EAI_DXF<Int> = 0
-EAI_DXH<Int> = 0
-EAI_XP<Int> = 0
-EAI_DYR<Int> = 0
-EAI_DYP<Int> = 0
-EAI_P<Int> = 0
-EAI_SZ<Int> = 0
-
-eai_ensure(nxf<Int>, nxh<Int>, nyr<Int>, nyp<Int>, np<Int>)<Int> -> {
-    if (EAI_DXF != 0 && EAI_XP != 0 && EAI_SZ >= 2 * nxf + nxh + nyr + nyp + np) { return 1 }
-    if (EAI_DXF != 0) { freedom { cuMemFree_v2(EAI_DXF) } EAI_DXF = 0 }
-    if (EAI_DXH != 0) { freedom { cuMemFree_v2(EAI_DXH) } EAI_DXH = 0 }
-    if (EAI_XP != 0) { freedom { cuMemFree_v2(EAI_XP) } EAI_XP = 0 }
-    if (EAI_DYR != 0) { freedom { cuMemFree_v2(EAI_DYR) } EAI_DYR = 0 }
-    if (EAI_DYP != 0) { freedom { cuMemFree_v2(EAI_DYP) } EAI_DYP = 0 }
-    if (EAI_P != 0) { freedom { cuMemFree_v2(EAI_P) } EAI_P = 0 }
-    EAI_DXF = dev_alloc(nxf)
-    EAI_XP = dev_alloc(nxf)
-    EAI_DXH = dev_alloc(nxh)
-    EAI_DYR = dev_alloc(nyr)
-    EAI_DYP = dev_alloc(nyp)
-    EAI_P = dev_alloc(np)
-    EAI_SZ = 2 * nxf + nxh + nyr + nyp + np
-    if (EAI_DXF == 0 || EAI_XP == 0 || EAI_DXH == 0 || EAI_DYR == 0 || EAI_DYP == 0 || EAI_P == 0) { return 0 }
-    return 1
-}
-
-
-# ============================================================================
-# STEP 177b: the batched expert path -- gather the 8 lanes' operands, then three launches instead of 24
-#
-# The per-expert loop resolves nine slab pointers per expert (stride 18: trellis/su/sv for gate/up/down),
-# stacks its own activation rows, runs three projections and returns three times to the host. This does the
-# same work with ONE set of three calls per projection: the operands become three i64 tables, the activations
-# become one [E][B][nin] buffer, and the results come back as one [E][B][cw] download per projection.
 MOEB_DBG<Int> = 0
 MOEB_GATE<Int> = 0
+MOEB_OK<Int> = 0
+MOEB_E0<Int> = 0
 
 moe_batched(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>, fcast32<Int>, hdg32<Int>,
             mapdev<Int>, invbase<Int>, dLUT<Int>, pb<Int>, dsub64<Int>,
@@ -5128,6 +5095,65 @@ upd_tab(dst<Int>, src<their<Vec<Int> const>>)<Int> -> {
 
 share(moe_batched)
 
+EAI_DXF<Int> = 0
+EAI_XP<Int> = 0
+EAI_DXH<Int> = 0
+EAI_DYR<Int> = 0
+EAI_DYP<Int> = 0
+EAI_P<Int> = 0
+# PER-BUFFER capacities. The first version compared the SUM of the requested sizes against the sum allocated, so a later
+# projection that needed a LARGER individual buffer but a SMALLER total passed the check and then wrote past the end of
+# its buffer -- the measured symptom was the down projection returning len=0 (want 20480 / 16384) while gate and up
+# succeeded. Each buffer is now grown against its own high-water mark.
+EAI_CXF<Int> = 0
+EAI_CXP<Int> = 0
+EAI_CXH<Int> = 0
+EAI_CYR<Int> = 0
+EAI_CYP<Int> = 0
+EAI_CP<Int> = 0
+
+eai_grow(cur<Int>, need<Int>)<Int> -> {
+    if (cur >= need) { return cur }
+    return need
+}
+
+eai_ensure(nxf<Int>, nxh<Int>, nyr<Int>, nyp<Int>, np<Int>)<Int> -> {
+    need<Int> = 0
+    if (EAI_CXF < nxf) { need = 1 }
+    if (EAI_CXP < nxf) { need = 1 }
+    if (EAI_CXH < nxh) { need = 1 }
+    if (EAI_CYR < nyr) { need = 1 }
+    if (EAI_CYP < nyp) { need = 1 }
+    if (EAI_CP < np) { need = 1 }
+    if (need == 0 && EAI_DXF != 0) { return 1 }
+    # grow to the max of old and new, so a smaller later call never shrinks (and never frees what is still needed)
+    cx<Int> = eai_grow(EAI_CXF, nxf)
+    ch<Int> = eai_grow(EAI_CXH, nxh)
+    cyr<Int> = eai_grow(EAI_CYR, nyr)
+    cyp<Int> = eai_grow(EAI_CYP, nyp)
+    cp<Int> = eai_grow(EAI_CP, np)
+    if (EAI_DXF != 0) { freedom { cuMemFree_v2(EAI_DXF) } }
+    if (EAI_XP != 0) { freedom { cuMemFree_v2(EAI_XP) } }
+    if (EAI_DXH != 0) { freedom { cuMemFree_v2(EAI_DXH) } }
+    if (EAI_DYR != 0) { freedom { cuMemFree_v2(EAI_DYR) } }
+    if (EAI_DYP != 0) { freedom { cuMemFree_v2(EAI_DYP) } }
+    if (EAI_P != 0) { freedom { cuMemFree_v2(EAI_P) } }
+    EAI_DXF = dev_alloc(cx)
+    EAI_XP = dev_alloc(cx)
+    EAI_DXH = dev_alloc(ch)
+    EAI_DYR = dev_alloc(cyr)
+    EAI_DYP = dev_alloc(cyp)
+    EAI_P = dev_alloc(cp)
+    EAI_CXF = cx
+    EAI_CXP = cx
+    EAI_CXH = ch
+    EAI_CYR = cyr
+    EAI_CYP = cyp
+    EAI_CP = cp
+    if (EAI_DXF == 0 || EAI_XP == 0 || EAI_DXH == 0 || EAI_DYR == 0 || EAI_DYP == 0 || EAI_P == 0) { return 0 }
+    return 1
+}
+
 fused_proj_all(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>,
                fcast32<Int>, hdg32<Int>, mapdev<Int>, invbase<Int>, dLUT<Int>,
                qTab<Int>, suTab<Int>, svTab<Int>,
@@ -5145,10 +5171,12 @@ fused_proj_all(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>,
     nyp<Int> = E * B * cw * 8
     np<Int> = E * NS * B * cw * 4
     if (eai_ensure(nxf, nxh, nyr, nyp, np) == 0) { println("EAI_FAIL alloc"); return nonev }
-    # 1. activations to the device as f32, [E][B][nin]
-    var<Int> rh = 0
-    freedom { rh = cuMemcpyHtoD_v2(EAI_DXF, sub, E * B * nin * 8) as Int }
-    if (rh != 0) { println("EAI_FAIL htod rc=" + rh.to_string()); return nonev }
+    # 1. activations to the device as f64, [E][B][nin]. bulk_htod, not a bare cuMemcpyHtoD_v2: the source is a
+    # borrowed Vec, and its DATA pointer has to be extracted from the container header (addr(v) -> at(hdr), as
+    # upload_bytes/bulk_htod do). Passing the borrow itself as the address is what produced CUDA_ERROR_INVALID_VALUE
+    # (rc=1) here, and the same trap applies to every device copy that takes a Vec.
+    rh<Int> = bulk_htod(EAI_DXF, sub)
+    if (rh == 2) { println("EAI_FAIL htod null src"); return nonev }
     wr_pblock24(pb, EAI_DXF, EAI_DXH, E * B * nin, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     launch_kernel(fcast32, (E * B * nin + 255) / 256, pb)
     # 2. xhat per expert: xp = su[e] . (H_right x)
@@ -6052,10 +6080,18 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         toksB<Vec<Int>> = Vec()
         rr<Int> = 0
         while (rr < R) { toksB.push(rr) ; rr = rr + 1 }
+        # ekey (the GLOBAL per-layer key, lkey*NE*9), NOT lkey: moe_batched indexes the slab table exactly
+        # like the per-expert path does at `4 + (ekey/9 + e)*18`, so passing the layer index alone made
+        # ekey/9 == 0 and every lookup land in layer 0's row -- which is why the path refused on every group.
         mbt = moe_batched(fxbd, fybd, fmbDd, fmbRd, fltd, fcast32, hdg32, mapdev, invbase, dLUTd, pb32, dsub64d,
-                          vram, lkey, borrow(rsel), borrow(toksB), borrow(h2), borrow(rwt), borrow(accr),
+                          vram, ekey, borrow(rsel), borrow(toksB), borrow(h2), borrow(rwt), borrow(accr),
                           H, EINTER, ROUTE_TOPK, stp, expLo, expHi)
-        if (mbt == 1) { println("SEC moebatch ok experts=" + ROUTE_TOPK.to_string()) }
+        if (mbt == 1) {
+            MOEB_OK = MOEB_OK + 1
+            if (MOEB_OK < 4) { println("SEC moebatch ok ekey=" + ekey.to_string() + " n=" + MOEB_OK.to_string()) }
+        } else {
+            println("MOEB_REFUSE ekey=" + ekey.to_string())
+        }
     }
     e = expLo
     if (e < 0) { e = 0 }
