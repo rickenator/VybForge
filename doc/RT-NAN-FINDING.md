@@ -63,6 +63,35 @@ so layer 8's `h2` is NaN, so `sigmoid(logits)` is NaN, so every top-k comparison
     if (v >= 0.0) { bad = 0 }
     # bad == 1  <=>  NaN
 
+## The fault is intermittent, not deterministic (2026-11-30)
+
+Same env, same 45 layers, same knobs — different outcome:
+
+| run | layers | moebatch | MOEB_ACCNAN | h2/routing NaN |
+|---|---|---|---|---|
+| brt6, brt7, brt8 | 45 | 1 | 1 each | 9 RT_SEL rows |
+| brt45 | 45 | 1 | 0 | 0 |
+| brt9 | 10 | 1 | 0 | 0 |
+| moebnan1 | 8 | 1 | 0 | 0 |
+| bnan_a (probes live) | 45 | 1 | 0 | 0 |
+
+`bnan_a` is the first run with the newer probes in the tree (MOEB_E0 / MOEB_SKIP / MOEB_PROBE1 counting
+NaN in gv, uv, act and the stacked sub block; MOEB_ACCNAN on the returned accumulator). Nothing fired, the
+run was `CHAIN_OK`, and step times were 60,310 ms (t0) and 9,518 ms (t1). So a single clean run does NOT
+disprove the fault, and a NaN that only appears in some runs points at a read of memory that is sometimes
+invalid (wrong length, freed block, stale pointer) rather than at deterministic arithmetic.
+
+What the next reproducer must capture is `MOEB_PROBE1`, because it splits the pipeline in one line: `act`
+clean with `accr` NaN puts the fault inside the down `fused_proj_all` (stage 3 decode / stage 4 reduce /
+stage 5 yhat or its `sv` table); `act` already NaN puts it in the gate/up calls or the swiglu. Run the same
+config repeatedly until it fires — the probes are one-shot-capped, so a clean run leaves no trace.
+
+One new observation from `bnan_a`, and it is NOT a fault: `MOEB_E0 ekey=101088 lo=0 hi=288 stp=2
+first=277,51,183,27` (rank 0, layer 39, step 0). With `stp=2` under WORLD=2 rank 0 owns the EVEN expert
+ids, and this layer's whole top-8 was odd, so the rank legitimately has nothing to compute. The batched
+path declines and the per-expert path + collective handle it. Keep the print — it is a gauge for how often
+a rank owns an empty group, and it must not be read as a failure.
+
 ## Where to look next, cheapest first
 
 1. Split `yv`'s pipeline: is `act` (the down projection's INPUT) already NaN, and what does the raw DtoH hold
