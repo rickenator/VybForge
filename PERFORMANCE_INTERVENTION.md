@@ -57,6 +57,32 @@ collective completes on one side of the attn/ffn stamp or the other, so the same
 on one rank and to the FFN on its peer. Read per-layer windows across ranks with that in mind; only the sum
 is comparable.
 
+### Per-layer host staging is the bulk of the step (refined on a fast arm, 9,189 ms)
+
+The same mining on `abmb_A_1_133627` (moebatch=0, step 9,189 ms, attn 4,331 + ffn 4,345) resolves the
+staging question the earlier table left open. The windows nest, so these are read as partitions of their
+parent, not summed across parents:
+
+- KDA layers (34): `ATTN2 proj` 2,104 = `mix` 1,371 + `qkv` 217 + `tail` 516. Inside `mix`, `mixRms`
+  1,212 is the layer-entry stage — and `SEC p2kda` confirms it at 1,172 (34.5 ms/layer), which the code
+  describes as deq of `d_fnA` plus the base/scale/dt/alog slices. The `SEC qkvB` block is another
+  1,445 ms (42.5 ms/layer). So the host stage at KDA layer entry, plus the block before the projection
+  GEMMs, is ~2.6 s/step.
+- DSA layers (11): `p2dsa mx1` 822 (74.7 ms/layer) is documented at the stamp site as per-layer cache
+  copies + `res_get_host` + the `hc_ffn_fn` deq — the same class of work. `p2dsa` totals 1,088 and
+  `p2attn dsa` 282.
+- FFN: `moestage pre` 2,005 (47.7 ms/layer) with `p1` 1,194 of it (the prelude: handle/env setup, post_ln
+  residency, two reads), `p4` (router proper) 216, `moekern loop` 1,365, `share` 518, `p2/p3` 241.
+
+Adding the four host-staging terms — KDA entry 1,172 + DSA entry 822 + FFN prelude 1,194 + MoE staging
+2,005 = **5,193 ms, 56% of a 9.2 s step** — versus expert kernels (event probe <2%) and router arithmetic
+(216 ms). That is the shape of the problem: this engine is host-bound at layer granularity, so tuning
+kernels or the collective cannot reach 11 ms/token. The levers are (a) stop redoing per-layer work —
+handle resolution, small-tensor deq, cache copies — and (b) move the staged work to the device.
+
+Cross-check on the slower leg: `serve_rss0` gave the same shape (prelude 1,021, moestage pre 1,926,
+proj 2,693 over 34 layers) at a 10.1 s step, so this is not a property of one run.
+
 ### Batched MoE: association-equivalent, ~25% off the FFN window, still not default
 
 `gate16mb1` (moebatch=1, digest=1, SERVE_DUMP=0, bfgb=16, nosync=1, idx=0) is the first hash-gated batched
