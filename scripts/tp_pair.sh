@@ -205,18 +205,23 @@ do_pair() {
   [ -n "${OWNER_FILE:-}" ] && SPLIT="table ${OWNER_FILE}"
   say "mode pair: rank0 on lefty (http $HTTP0) + rank1 on righty (http $HTTP1), tp port $TPPORT, expert split: $SPLIT"
   cleanup_ranks
+  # PER-RUN remote log names. The old fixed /tmp/tp2_rank0.log is shared by every process on the node: when two
+  # agents run pair jobs, one overwrites the other's log mid-run and the collected artifact belongs to neither.
+  RUNID=$(basename "$OUT")
+  RLOG0="/tmp/tp2_${RUNID}_rank0.log"
+  RLOG1="/tmp/tp2_${RUNID}_rank1.log"
   # rank 1 first: it connects to rank 0's rendezvous, so an early client cannot deadlock a later server
-  start_rank "$TS_R" 1 2 "$HTTP1" /tmp/tp2_rank1.log
-  start_rank "$TS_L" 0 2 "$HTTP0" /tmp/tp2_rank0.log
-  wait_listen "$TS_L"  /tmp/tp2_rank0.log rank0 || true
-  wait_listen "$TS_R" /tmp/tp2_rank1.log rank1 || true
+  start_rank "$TS_R" 1 2 "$HTTP1" "$RLOG1"
+  start_rank "$TS_L" 0 2 "$HTTP0" "$RLOG0"
+  wait_listen "$TS_L"  "$RLOG0" rank0 || true
+  wait_listen "$TS_R" "$RLOG1" rank1 || true
   say "curling ONLY rank 0 on lefty -- lefty is the endpoint; rank 0 pushes the request to rank 1 itself"
   ssh -o ConnectTimeout=8 "$TS_L" "curl -s -m 2400 -X POST 'http://127.0.0.1:$HTTP0/v1/generate?ids=$IDS&nsteps=$NSTEPS${EXTRA_Q:+&$EXTRA_Q}' > /tmp/tp2_r0_resp.json; echo \"   rank0 rc=\$? resp=\$(head -c 100 /tmp/tp2_r0_resp.json)\""
   for RK in 0 1; do
     H="$TS_L"; [ "$RK" = "1" ] && H="$TS_R"
-    ssh -o ConnectTimeout=8 "$H" "grep -E '^LOGITS |LOGITS_SUM|CHAIN_OK|CHAIN_FAIL|TP_RANK|TP_COMM|TP_PUSH' /tmp/tp2_rank$RK.log > /tmp/tp2_r${RK}_logits.txt 2>/dev/null; echo \"   rank$RK logits lines: \$(wc -l < /tmp/tp2_r${RK}_logits.txt)\""
+    ssh -o ConnectTimeout=8 "$H" "grep -E '^LOGITS |LOGITS_SUM|CHAIN_OK|CHAIN_FAIL|TP_RANK|TP_COMM|TP_PUSH' "$([ $RK = 0 ] && echo "$RLOG0" || echo "$RLOG1")" > /tmp/tp2_r${RK}_logits.txt 2>/dev/null; echo \"   rank$RK logits lines: \$(wc -l < /tmp/tp2_r${RK}_logits.txt)\""
     scp -q "$H:/tmp/tp2_r${RK}_logits.txt" "$OUT/rank${RK}_logits.txt"
-    scp -q "$H:/tmp/tp2_rank$RK.log" "$OUT/rank$RK.log"
+    scp -q "$H:$([ $RK = 0 ] && echo "$RLOG0" || echo "$RLOG1")" "$OUT/rank$RK.log"
     scp -q "$H:/tmp/tp2_chain$RK.txt" "$OUT/rank${RK}_chain.txt" 2>/dev/null || echo "   rank$RK: no chain file"
     echo "   rank$RK tail:"; ssh -o ConnectTimeout=8 "$H" "tail -3 /tmp/tp2_rank$RK.log" | sed 's/^/      /'
   done
