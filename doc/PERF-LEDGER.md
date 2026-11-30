@@ -81,3 +81,40 @@ doc/PORT-PLAN-GLM53-TF-DECODE.md says a single-stream decode is capped near 21.7
 reference engine reached 87 tok/s with SPECULATION (fewer rounds per token). MTP speculation is disabled in
 scripts/tp_rank.sh because of an rc=700 startup crash -- the same bug family fixed tonight -- and is worth 2-3x,
 against 15% for the batched path. Priority goes to MTP until it is either working or proven still broken.
+
+## MTP / speculation — reachable, then blocked at the deq stage (2026-11-29)
+
+`SKIP_MTP` was in NEITHER env list, so every previous "MTP test" silently ran the skipped path and reported
+success. Now forwarded from tp_pair.sh. With `SKIP_MTP=0` the stage actually executes:
+
+    TP_RANK_ENV ... skip_mtp=0 ...
+    DEQFAIL alloc q rc=700 len=16777216      (x3)
+    CHAIN_FAIL mtp stage deq
+
+rc=700 is CUDA_ERROR_ILLEGAL_ADDRESS surfacing at an ALLOCATION, i.e. the context is already broken by an earlier
+kernel that read a bad pointer. That is the same family as the two bugs fixed tonight (an mm_bf16 scratch refusal
+returning EMPTY vectors, and a missing row offset feeding row 0's data to every row) -- so it is likely the same
+kind of fix: find which of the 19 MTP tensors comes back empty and why.
+
+WHY THIS MATTERS MORE THAN THE BATCHED PATH: doc/PORT-PLAN-GLM53-TF-DECODE.md states a plain single-stream decode is
+capped near 21.7 tok/s by bytes/rank at the 235 GB/s floor, and the reference engine reached 87 tok/s with
+speculation (a drafter proposing up to 5 tokens, verified in one forward pass). Speculation is a 2-3x multiplier on
+rounds-per-token; batching is 1.5x on per-token cost. Neither reaches 45 tok/s while the base step is 8-9 s.
+
+## The honest position after tonight (3h of cluster time)
+
+    best verified step      8,067 ms/token   0.124 tok/s   (chain-verified, resident, syncs=194)
+    target                  22.2 ms/token    45 tok/s
+    gap                     ~363x
+
+The levers measured tonight, in order of size achieved:
+    residency             -25%   (bracketed C-R-R-C; best single 9,149 ms at rsmiss=0)
+    sync removal          -30%   then -12% (5,400 drains/token -> 194/step)
+    batching R=4          -37% per token at R=4 (1.58x), sub-linear because each row has its own expert stream
+    batched MoE path      +15% expected, NOT yet completing (down projection returns empty)
+    MTP speculation       2-3x expected, blocked at deq rc=700
+
+None of these is a path to 363x. The remaining gap is the host-orchestrated layer body: ~473 separately-timed
+regions per step, 194 syncs at ~5 ms each (978 ms), and every stage returning to the host. The next real step is a
+device-resident layer body (attention included) plus CUDA graph capture -- and note that CUDA graph capture already
+works in this repo (native/host/ridge_decode.vyb does cuStreamCreate -> cuStreamBeginCapture_v2 -> instantiate).
