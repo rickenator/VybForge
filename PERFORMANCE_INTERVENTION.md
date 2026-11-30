@@ -20,7 +20,7 @@ Base commit: 0bd7d5d; intervention commits: 6b6f5e1 and 7212f92. Worktree has co
 
 ## Current bottleneck and next action
 
-The best serving sample is now 9.70 s/token (about 0.103 tok/s) in `serve_cache16a` with the 16 GB bf16 cache (see the cache-budget section: that configuration is the only one that reproduces the historical gate hash), versus 22.22 ms for 45 tok/s and 11.11 ms for 90 tok/s. DSA `ph=mix` is ~0.5–1.7 s total across the 11 DSA layers; MLA is ~1 ms/layer with dumps disabled. The outer attention and FFN timers cover 95.7%/95.5% of serve_rss0 step 1 on ranks 0/1 (4,839+4,840 ms and 4,610+5,065 ms); the next section mines the existing stamps inside those two windows. Event probe totals show expert matvec is too small to explain the gap. Do not launch another pair job while `/tmp/vybforge_tppair.lock` is held.
+Serving is now quoted as a median over legs, not a best sample: `abmb_A` at moebatch=0 spans 9,167 / 9,189 / 12,235 ms step 1 (median 9,189) and the batched arm 8,420 / 8,466 / 12,562 (median 8,466) — about 0.106-0.118 tok/s, versus 22.22 ms for 45 tok/s and 11.11 ms for 90 tok/s. DSA `ph=mix` is ~0.5–1.7 s total across the 11 DSA layers; MLA is ~1 ms/layer with dumps disabled. The outer attention and FFN timers cover 95.7%/95.5% of serve_rss0 step 1 on ranks 0/1 (4,839+4,840 ms and 4,610+5,065 ms); the next section mines the existing stamps inside those two windows. Event probe totals show expert matvec is too small to explain the gap. Do not launch another pair job while `/tmp/vybforge_tppair.lock` is held.
 
 ### Inside the step: where the 10.1 s actually goes (step 1, rank 0, serve_rss0)
 
@@ -72,15 +72,26 @@ run; `gate16serv` is its exact control (identical except moebatch=0).
   `SEC_MOE2` total 4,939 vs 6,782; inside it `moestage loop` 961 vs 1,405 while host `pre` barely moves
   (2,956 vs 3,023). The step totals do not follow (32.8 vs 32.9 s) because digest overhead dominates
   outside the layer windows.
-- Speed, serving mode: `bnan_r4` 9,141 ms with batching vs `serve_cache16a` 9,702 ms without — one sample
-  each, so 6% is suggestive, not established.
-- Two reasons it stays OFF by default: the intermittent NaN is unresolved (five clean 45-layer attempts,
-  see `doc/RT-NAN-FINDING.md`, but the cluster is real and unreproduced), and the path declines on some
-  layers (`MOEB_E0` when a rank owns none of the top-8, `MOEB_SKIP` on non-uniform or partly resident
-  groups), so the measured gain is a lower bound on what a complete implementation would give — and also
-  not yet a gain you can quote.
-- To make it product: interleaved serving A/B (A B A B, ≥3 legs, digest off) at 16 GB, plus the 10-leg NaN
-  batch. Both are ~5 min per leg with the runners that already exist.
+- Speed, serving mode: interleaved A/B at 16 GB (`scripts/ab_moebatch.sh 3 45 2`, arms alternating
+  A B A B A B, digest off, same leg count each arm): A (moebatch=0) 9,189 / 12,235 / 9,167 ms, median
+  9,189; B (moebatch=1) 8,420 / 12,562 / 8,466 ms, median **8,466 (-7.9%)**. Paired by repetition the
+  delta is -769, +327, -701 ms — two of three pairs ~8% faster, and the +327 pair is the same slow mode
+  in both arms (12,235 and 12,562), so the arm is not what moved. Every leg was `CHAIN_OK` on both ranks;
+  every B leg declined at the same layer (ekey=101088: one `MOEB_E0`, one `MOEB_REFUSE`) and none produced
+  `MOEB_ACCNAN` or `MOEB_PROBE1`.
+- The A arm also shows 9,167 and 9,189 ms at moebatch=0, which supersedes the earlier framing that 9.70 s
+  (`serve_cache16a`) was "the best sample": the same config spans 9.17-12.24 s across legs, so quote
+  medians with the leg list, never the minimum. The slow mode appears in both arms and is not the knob
+  under test.
+- Why it stays OFF by default even though the speed is real: the intermittent NaN has not been reproduced in
+  eight 45-layer attempts since the 2026-11-29 cluster, but "not reproduced" is not "fixed" (see
+  `doc/RT-NAN-FINDING.md`); and one layer is given to the per-expert path on every run by construction
+  (layer 39's top-8 is all-odd under `stp=2`, so rank 0 owns none of it — `MOEB_E0` + `MOEB_REFUSE
+  ekey=101088`). So the measured -8% is a lower bound on a complete implementation, and it is not yet a
+  number to default on.
+- To promote it: one more interleaved A/B at `REPS=5` (n=5 per arm, ~55 min) to put a confidence interval
+  on the 8%, and the remaining legs of the NaN batch. Both use the runners that already exist; neither
+  needs new code.
 
 ### Cache budget and fidelity investigation (checkout bcd51c7)
 
