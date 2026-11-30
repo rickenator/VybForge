@@ -49,6 +49,14 @@ Priority by measured time, all in one step: KDA projection 2,693 > expert stagin
 prelude 1,021 > shared expert 954 > KDA recurrence 707. The 11.1 ms target therefore needs the projection
 window and the prelude cut, not more expert-kernel tuning.
 
+Neither rank is a straggler, measured the same way. Per-layer attn+ffn totals on step 1 agree to 4 ms across
+all 45 layers (rank0 9,679 vs rank1 9,675 of 10,110/10,126). The individual windows differ the other way
+round — rank0's attention is 229 ms larger in total, rank1's FFN 225 ms larger — with the biggest per-layer
+splits at layers 44 (-136/+130), 33 (+103/-149) and 40 (+79/-82). That is the phase boundary moving: the
+collective completes on one side of the attn/ffn stamp or the other, so the same wait is billed to attention
+on one rank and to the FFN on its peer. Read per-layer windows across ranks with that in mind; only the sum
+is comparable.
+
 ### Cache budget and fidelity investigation (checkout bcd51c7)
 
 **Resolved: the 12 GB bf16 cache budget was the fidelity deviation, and 16 GB reproduces the historical gate exactly.**
