@@ -118,3 +118,24 @@ None of these is a path to 363x. The remaining gap is the host-orchestrated laye
 regions per step, 194 syncs at ~5 ms each (978 ms), and every stage returning to the host. The next real step is a
 device-resident layer body (attention included) plus CUDA graph capture -- and note that CUDA graph capture already
 works in this repo (native/host/ridge_decode.vyb does cuStreamCreate -> cuStreamBeginCapture_v2 -> instantiate).
+
+## MTP deq rc=700 — the failure is POSITIONAL, not tensor-specific (2026-11-29)
+
+Instrumented all the stage deqs with (index, source bytes, returned pointer). Two runs, differing only in the ORDER
+of the three shared-expert deqs:
+
+    original order:  i=0..16 succeed (sources 8 KB .. 134 MB, pointers non-zero)
+                     i=18/19/20 (three 16 MB shared-expert projections) -> ptr = 0
+                     DEQFAIL alloc q rc=700 len=16777216
+    reordered first: i=18/19/20 succeed (pointers non-zero), then the rest run and
+                     "SETUP S3stage 19" prints -- the whole stage completes.
+
+CONCLUSION: the three tensors are fine and memory is not the limit (a 134 MB allocation succeeded before a 16 MB one
+failed). Something ACCUMULATES across the deq sequence that breaks a later cuMemAlloc_v2. Candidates, in order:
+the q source buffer in deq_bf16 is not freed on the success path; the device pool's size classes fragment; or a
+Vyb `freedom` block nested inside many calls misbehaves. Next step is to count live device bytes across the 19 deqs
+rather than guess.
+
+STATUS AFTER THE REORDER: the stage completes, and the NEXT setup step fails: "CHAIN_FAIL had_hoist". That is a
+different call (had_hoist(fhgen)) and may be a consequence of the reordered declarations, so it must be checked
+before it is believed.

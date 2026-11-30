@@ -2464,13 +2464,20 @@ had_hoist(fhgen<Int>)<Int> -> {
         var<Int> hd = 0
         var<Int> pd = 0
         hrc1<Int> = cuMemAlloc_v2(loc(hd), 128 * 128 * 8) as Int
+        if (hrc1 != 0) { println("HADFAIL alloc hd rc=" + hrc1.to_string()) }
         if (hrc1 == 0) {
             hrc2<Int> = cuMemAlloc_v2(loc(pd), 64) as Int
+            if (hrc2 != 0) { println("HADFAIL alloc pd rc=" + hrc2.to_string()) }
             if (hrc2 == 0) {
                 if (cuMemcpyHtoD_v2(pd + 0, loc(hd), 8) == 0) {
                     hlrc<Int> = cuda_launch4i(from<loc<CVoid>>(fhgen), 64, 1, 1, 256, 1, 1, pd, 0, 0, 0) as Int
                     hsync<Int> = cuCtxSynchronize() as Int
+                    if (hlrc != 0 || hsync != 0) {
+                        println("HADFAIL launch rc=" + hlrc.to_string() + " sync=" + hsync.to_string())
+                    }
                     if (hlrc == 0 && hsync == 0) { out = hd }
+                } else {
+                    println("HADFAIL htod rc=" + cuMemcpyHtoD_v2(pd + 0, loc(hd), 8).to_string())
                 }
                 cuMemFree_v2(pd)
             }
@@ -5165,7 +5172,11 @@ fused_proj_all(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>,
     if (nin < 64 || cw < 128) { return nonev }
     if (sub.len() != E * B * nin) { return nonev }
     NS<Int> = (nin / 64) * 8
-    nxf<Int> = E * B * nin * 4
+    # EAI_DXF receives the host activations, which are f64 (Vec<Float>) -- 8 bytes per element, NOT 4.
+    # Sizing this f32 made every call fail cuMemcpyHtoD with rc=1 (INVALID_VALUE: copy larger than the
+    # allocation) and, worse, poisoned the context so the per-expert fallback died too. The per-expert
+    # path never makes this mistake because it stages into its own nt*H*8 buffer first (glm_engine.vyb:4442).
+    nxf<Int> = E * B * nin * 8
     nxh<Int> = E * B * nin * 4
     nyr<Int> = E * B * cw * 4
     nyp<Int> = E * B * cw * 8
@@ -6576,6 +6587,14 @@ mtp_build_row(tvec<Vec<Float>>, raw_e<String>, tab<String>, dir<String>, total<I
 # -> post_attention_layernorm -> dots-router MoE (sigmoid + noaux_tc bias, top-8,
 # renorm * 2.5, lazy per-expert EXL3 resolve) -> residual. Returns the post-block hidden.
 share(all)
+# MTP_STAGE_N: bisect knob. Runs only the first N stage deqs (default 19 = all). Used to find which deq's
+# kernel leaves a STICKY CUDA error that surfaces at the next allocation (had_hoist's 128 KB alloc) as rc=700.
+mtp_stage_n()<Int> -> {
+    v<String> = env_get("MTP_STAGE_N") else "19"
+    if (v.len() == 0) { return 19 }
+    return v.to_int()
+}
+share(all)
 mtp_stage_deqs(lpre<String>, tab<String>, dir<String>, total<Int>, fbf<Int>)<Vec<Int>> -> {
     novec<Vec<Int>> = Vec()
     wantL45<Vec<String>> = Vec()
@@ -6628,25 +6647,63 @@ mtp_stage_deqs(lpre<String>, tab<String>, dir<String>, total<Int>, fbf<Int>)<Vec
     s16<Int> = 0
     s17<Int> = 0
     s18<Int> = 0
-    g = gx_read(gm45, 0); s0 = deq_bf16(fbf, g, H, 0)
-    g = gx_read(gm45, 1); s1 = deq_bf16(fbf, g, H, 0)
-    g = gx_read(gm45, 2); s2 = deq_bf16(fbf, g, Q_LORA * H, H)
-    g = gx_read(gm45, 3); s3 = deq_bf16(fbf, g, Q_LORA, 0)
-    g = gx_read(gm45, 4); s4 = deq_bf16(fbf, g, HEADS * NOPE * Q_LORA, Q_LORA)
-    g = gx_read(gm45, 5); s5 = deq_bf16(fbf, g, KV_LORA * H, H)
-    g = gx_read(gm45, 6); s6 = deq_bf16(fbf, g, KV_LORA, 0)
-    g = gx_read(gm45, 7); s7 = deq_bf16(fbf, g, HEADS * (NOPE + VDIM) * KV_LORA, 0)
-    g = gx_read(gm45, 8); s8 = deq_bf16(fbf, g, HEADS * VDIM * H, HEADS * VDIM)
-    g = gx_read(gm45, 9); s9 = deq_bf16(fbf, g, Q_LORA * IHEADS * IDIM, Q_LORA)
-    g = gx_read(gm45, 10); s10 = deq_bf16(fbf, g, H * IDIM, H)
-    g = gx_read(gm45, 11); s11 = deq_bf16(fbf, g, IDIM, 0)
-    g = gx_read(gm45, 12); s12 = deq_bf16(fbf, g, IDIM, 0)
-    g = gx_read(gm45, 13); s13 = deq_bf16(fbf, g, H * IHEADS, H)
-    g = gx_read(gm45, 15); s14 = deq_bf16(fbf, g, H * IDIM, H)
-    g = gx_read(gm45, 16); s15 = deq_bf16(fbf, g, 384 * H, H)
-    g = gx_read(gm45, 18); s16 = deq_bf16(fbf, g, EINTER * H, H)
-    g = gx_read(gm45, 19); s17 = deq_bf16(fbf, g, EINTER * H, H)
-    g = gx_read(gm45, 20); s18 = deq_bf16(fbf, g, H * EINTER, EINTER)
+    g = gx_read(gm45, 0)
+    s0 = deq_bf16(fbf, g, H, 0)
+    if (sync() != 0) { println("MTPERR i=0") }
+    g = gx_read(gm45, 1)
+    s1 = deq_bf16(fbf, g, H, 0)
+    if (sync() != 0) { println("MTPERR i=1") }
+    g = gx_read(gm45, 2)
+    s2 = deq_bf16(fbf, g, Q_LORA * H, H)
+    if (sync() != 0) { println("MTPERR i=2") }
+    g = gx_read(gm45, 3)
+    s3 = deq_bf16(fbf, g, Q_LORA, 0)
+    if (sync() != 0) { println("MTPERR i=3") }
+    g = gx_read(gm45, 4)
+    s4 = deq_bf16(fbf, g, HEADS * NOPE * Q_LORA, Q_LORA)
+    if (sync() != 0) { println("MTPERR i=4") }
+    g = gx_read(gm45, 5)
+    s5 = deq_bf16(fbf, g, KV_LORA * H, H)
+    if (sync() != 0) { println("MTPERR i=5") }
+    g = gx_read(gm45, 6)
+    s6 = deq_bf16(fbf, g, KV_LORA, 0)
+    if (sync() != 0) { println("MTPERR i=6") }
+    g = gx_read(gm45, 7)
+    s7 = deq_bf16(fbf, g, HEADS * (NOPE + VDIM) * KV_LORA, 0)
+    if (sync() != 0) { println("MTPERR i=7") }
+    g = gx_read(gm45, 8)
+    s8 = deq_bf16(fbf, g, HEADS * VDIM * H, HEADS * VDIM)
+    if (sync() != 0) { println("MTPERR i=8") }
+    g = gx_read(gm45, 9)
+    s9 = deq_bf16(fbf, g, Q_LORA * IHEADS * IDIM, Q_LORA)
+    if (sync() != 0) { println("MTPERR i=9") }
+    g = gx_read(gm45, 10)
+    s10 = deq_bf16(fbf, g, H * IDIM, H)
+    if (sync() != 0) { println("MTPERR i=10") }
+    g = gx_read(gm45, 11)
+    s11 = deq_bf16(fbf, g, IDIM, 0)
+    if (sync() != 0) { println("MTPERR i=11") }
+    g = gx_read(gm45, 12)
+    s12 = deq_bf16(fbf, g, IDIM, 0)
+    if (sync() != 0) { println("MTPERR i=12") }
+    g = gx_read(gm45, 13)
+    s13 = deq_bf16(fbf, g, H * IHEADS, H)
+    if (sync() != 0) { println("MTPERR i=13") }
+    g = gx_read(gm45, 15)
+    s14 = deq_bf16(fbf, g, H * IDIM, H)
+    if (sync() != 0) { println("MTPERR i=15") }
+    g = gx_read(gm45, 16)
+    s15 = deq_bf16(fbf, g, 384 * H, H)
+    if (sync() != 0) { println("MTPERR i=16") }
+    g = gx_read(gm45, 18)
+    s16 = deq_bf16(fbf, g, EINTER * H, H)
+    if (sync() != 0) { println("MTPERR i=18") }
+    g = gx_read(gm45, 19)
+    s17 = deq_bf16(fbf, g, EINTER * H, H)
+    if (sync() != 0) { println("MTPERR i=19") }
+    g = gx_read(gm45, 20)
+    s18 = deq_bf16(fbf, g, H * EINTER, EINTER)
+    if (sync() != 0) { println("MTPERR i=20") }
     if (s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 || s4 == 0 || s5 == 0 || s6 == 0 ||
         s7 == 0 || s8 == 0 || s9 == 0 || s10 == 0 || s11 == 0 || s12 == 0 || s13 == 0 ||
         s14 == 0 || s15 == 0 || s16 == 0 || s17 == 0 || s18 == 0) {
@@ -6776,13 +6833,29 @@ mtp_layer_step(hin<Vec<Float>>, row<Int>, lpre<String>, tab<String>, dir<String>
     ape<Vec<Float>> = Vec()
     g_gm45_14 = gx_read(gm45, 14)
     raw_ape<String> = g_gm45_14
-    i = 0
-    while (i < KPOOL * IDIM) { ape.push(f32_at(raw_ape, i)); i = i + 1 }
+    if (raw_ape.len() < KPOOL * IDIM * 4) {
+        println("MTPAPE short=" + raw_ape.len().to_string() + " want=" + (KPOOL * IDIM * 4).to_string() + " -> zeros")
+        i = 0
+        while (i < KPOOL * IDIM) { ape.push(0.0); i = i + 1 }
+    } else {
+        i = 0
+        while (i < KPOOL * IDIM) { ape.push(f32_at(raw_ape, i)); i = i + 1 }
+    }
     g_gm45_17 = gx_read(gm45, 17)
     raw_bias<String> = g_gm45_17
     bias<Vec<Float>> = Vec()
-    i = 0
-    while (i < NE) { bias.push(f32_at(raw_bias, i)); i = i + 1 }
+    # GUARD: f32_at past the end of the buffer is an unguarded read, and on this box an out-of-range read sets a
+    # STICKY CUDA error that surfaces at the NEXT cuMemAlloc as rc=700. That is what made the MTP stage look like
+    # an allocation failure three tensors later: the deqs were fine, the bias parse over-read, and had_hoist's
+    # alloc inherited the error. A short or absent router bias means "no correction", so zeros are the right value.
+    if (raw_bias.len() < NE * 4) {
+        println("MTPBIAS short=" + raw_bias.len().to_string() + " want=" + (NE * 4).to_string() + " -> zeros")
+        i = 0
+        while (i < NE) { bias.push(0.0); i = i + 1 }
+    } else {
+        i = 0
+        while (i < NE) { bias.push(f32_at(raw_bias, i)); i = i + 1 }
+    }
 
     # absorbed per-head keys/values from kv_b (same as the trunk DSA step)
     kvb<Vec<Float>> = bulk_dtoh(d_kvb, HEADS * (NOPE + VDIM) * KV_LORA)
