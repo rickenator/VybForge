@@ -5893,6 +5893,17 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     fmbRd<Int> = 0
     fmbAd<Int> = 0
     fltd<Int> = 0
+    # The BATCHED expert set. mvnodB_det / xhatB / yhatB / mvnodR are the SINGLE-expert kernels: they take
+    # one expert's operands and no expert index at all. fused_proj_all indexes every expert through pointer
+    # tables (slot 192 = E, slot 200 = blocksPerE) and its grid is E x the single grid, so it needs the `_e`
+    # twins. Loading the single-expert names here was the whole failure: stage 3 (the decode kernel) ran an
+    # E-times-too-large grid over per-expert buffers and died with CUDA_ERROR_ILLEGAL_ADDRESS (rc=700), which
+    # then poisoned the context and took the rank down. The `_e` entries only exist in the PTX since the
+    # 2026-11-29 rebuild (they were in exl3mv.vyb but had never been compiled into native/build/exl3mv.ptx).
+    exbd<Int> = 0
+    eybd<Int> = 0
+    embDd<Int> = 0
+    embRd<Int> = 0
     dQd<Int> = 0
     dLUTd<Int> = 0
     dsud<Int> = 0
@@ -5910,6 +5921,10 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         fmbRd = load_fn("native/build/exl3mv.ptx", "mvnodR")
         fmbAd = load_fn("native/build/exl3mv.ptx", "mvnodB")
         fltd = load_fn("native/build/exl3mv.ptx", "f16lut")
+        exbd = load_fn("native/build/exl3mv.ptx", "exl3xhat_e")
+        eybd = load_fn("native/build/exl3mv.ptx", "exl3yhat_e")
+        embDd = load_fn("native/build/exl3mv.ptx", "mvnodB_det_e")
+        embRd = load_fn("native/build/exl3mv.ptx", "mvnodR_e")
         dQd = dev_alloc(20971520)
         dLUTd = dev_alloc(262144)
         # sized from the GATE projection in tail_site (su 8192 / sv 4096) but the up/down projections
@@ -5924,6 +5939,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         dypd = dev_alloc(R * H * 8)
         pPd = dev_alloc(mvn_partial_bytes(R))
         if (fxbd == 0 || fybd == 0 || fmbDd == 0 || fmbRd == 0 || fmbAd == 0 || fltd == 0 ||
+            exbd == 0 || eybd == 0 || embDd == 0 || embRd == 0 ||
             dQd == 0 || dLUTd == 0 || dsud == 0 || dsvd == 0 || dsub64d == 0 || dxfd == 0 ||
             dxhd == 0 || dyrd == 0 || dypd == 0 || pPd == 0) {
             println("FDEC fail: setup incomplete, falling back to the deq path")
@@ -6189,7 +6205,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         # ekey (the GLOBAL per-layer key, lkey*NE*9), NOT lkey: moe_batched indexes the slab table exactly
         # like the per-expert path does at `4 + (ekey/9 + e)*18`, so passing the layer index alone made
         # ekey/9 == 0 and every lookup land in layer 0's row -- which is why the path refused on every group.
-        mbt = moe_batched(fxbd, fybd, fmbDd, fmbRd, fltd, fcast32, hdg32, mapdev, invbase, dLUTd, pb32, dsub64d,
+        mbt = moe_batched(exbd, eybd, embDd, embRd, fltd, fcast32, hdg32, mapdev, invbase, dLUTd, pb32, dsub64d,
                           vram, ekey, borrow(rsel), borrow(toksB), borrow(h2), borrow(rwt), borrow(accr),
                           H, EINTER, ROUTE_TOPK, stp, expLo, expHi)
         if (mbt == 2) {

@@ -81,6 +81,11 @@ stage() {
     rsync -a "$ROOT/$d/" "$TS_L:/srv/models/vybforge/$d/" || echo "   STAGE lefty $d FAILED"
     rsync -a "$ROOT/$d/" "$TS_R:/srv/models/vybforge/$d/" || echo "   STAGE righty $d FAILED"
   done
+  # native/build holds the PTX the engine loads by name. It is 3 GB of cubins/objects, so stage ONLY the .ptx
+  # files: a stale exl3mv.ptx silently costs you whatever entry point was added since it was last rebuilt
+  # (2026-11-29: the batched `_e` kernels were in the source for hours and in no node's PTX).
+  rsync -a --include='*.ptx' --exclude='*' "$ROOT/native/build/" "$TS_L:/srv/models/vybforge/native/build/" || echo "   STAGE lefty build FAILED"
+  rsync -a --include='*.ptx' --exclude='*' "$ROOT/native/build/" "$TS_R:/srv/models/vybforge/native/build/" || echo "   STAGE righty build FAILED"
   for H in "$TS_L" "$TS_R"; do
     ssh -o ConnectTimeout=8 "$H" 'md5sum /srv/models/vybforge/native/host/glm_serve.vyb' | sed "s|^|   $H |"
   done
