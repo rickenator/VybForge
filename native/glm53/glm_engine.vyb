@@ -5032,6 +5032,13 @@ moe_batched(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>, fcast32<Int>
     upd_tab(qdT, borrow(qd))
     upd_tab(sdT, borrow(sd2))
     upd_tab(vdT, borrow(vd2))
+    # PRE-RESERVE ALL THREE SHAPES. fused_proj_all grows its buffers per call, and a grow between the gate and the
+    # down projection frees and reallocates blocks that the previous projection's kernels were reading -- measured as
+    # the down projection returning len=0 and then a STICKY rc=700 corrupting every later call. Reserving the maximum
+    # of the three shapes up front means the three calls never resize, so no buffer is freed mid-sequence.
+    eai_reserve(E, nt, H, EINTER, 0)
+    eai_reserve(E, nt, H, EINTER, 1)
+    eai_reserve(E, nt, EINTER, H, 1)
     gv<Vec<Float>> = fused_proj_all(fxb, fyb, fmbDet, fmbRed, flt, fcast32, hdg32, mapdev, invbase, dLUT,
                                     qgT, sgT, vgT, E, nt, H, EINTER, borrow(sub), pb, dsub64)
     uv<Vec<Float>> = fused_proj_all(fxb, fyb, fmbDet, fmbRed, flt, fcast32, hdg32, mapdev, invbase, dLUT,
@@ -5118,10 +5125,25 @@ EAI_CXH<Int> = 0
 EAI_CYR<Int> = 0
 EAI_CYP<Int> = 0
 EAI_CP<Int> = 0
+# one-shot guard for the FPALL_REFUSE diagnostics (capped so a per-layer refusal cannot flood the log)
+EAI_DBG<Int> = 0
 
 eai_grow(cur<Int>, need<Int>)<Int> -> {
     if (cur >= need) { return cur }
     return need
+}
+
+# eai_reserve: ask eai_ensure for one projection shape without launching anything, so a caller can reserve the
+# maximum across several shapes before the first kernel runs.
+eai_reserve(E<Int>, B<Int>, nin<Int>, cw<Int>, dummy<Int>)<Int> -> {
+    if (E <= 0 || B <= 0 || nin < 64 || cw < 128) { return 0 }
+    NS<Int> = (nin / 64) * 8
+    nxf<Int> = E * B * nin * 4
+    nxh<Int> = E * B * nin * 4
+    nyr<Int> = E * B * cw * 4
+    nyp<Int> = E * B * cw * 8
+    np<Int> = E * NS * B * cw * 4
+    return eai_ensure(nxf, nxh, nyr, nyp, np)
 }
 
 eai_ensure(nxf<Int>, nxh<Int>, nyr<Int>, nyp<Int>, np<Int>)<Int> -> {
@@ -5166,11 +5188,26 @@ fused_proj_all(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>,
                qTab<Int>, suTab<Int>, svTab<Int>,
                E<Int>, B<Int>, nin<Int>, cw<Int>, sub<their<Vec<Float> const>>, pb<Int>, dsub64<Int>)<Vec<Float>> -> {
     nonev<Vec<Float>> = Vec()
-    if (fxb == 0 || fyb == 0 || fmbDet == 0 || fmbRed == 0 || flt == 0) { return nonev }
-    if (qTab == 0 || suTab == 0 || svTab == 0) { return nonev }
-    if (E <= 0 || B <= 0 || nin <= 0 || cw <= 0) { return nonev }
-    if (nin < 64 || cw < 128) { return nonev }
-    if (sub.len() != E * B * nin) { return nonev }
+    if (fxb == 0 || fyb == 0 || fmbDet == 0 || fmbRed == 0 || flt == 0) {
+        if (EAI_DBG < 6) { EAI_DBG = EAI_DBG + 1 ; println("FPALL_REFUSE fn=" + fxb.to_string() + "/" + fyb.to_string() + "/" + fmbDet.to_string() + "/" + fmbRed.to_string() + "/" + flt.to_string()) }
+        return nonev
+    }
+    if (qTab == 0 || suTab == 0 || svTab == 0) {
+        if (EAI_DBG < 6) { EAI_DBG = EAI_DBG + 1 ; println("FPALL_REFUSE tabs=" + qTab.to_string() + "/" + suTab.to_string() + "/" + svTab.to_string()) }
+        return nonev
+    }
+    if (E <= 0 || B <= 0 || nin <= 0 || cw <= 0) {
+        if (EAI_DBG < 6) { EAI_DBG = EAI_DBG + 1 ; println("FPALL_REFUSE dims E=" + E.to_string() + " B=" + B.to_string() + " nin=" + nin.to_string() + " cw=" + cw.to_string()) }
+        return nonev
+    }
+    if (nin < 64 || cw < 128) {
+        if (EAI_DBG < 6) { EAI_DBG = EAI_DBG + 1 ; println("FPALL_REFUSE small nin=" + nin.to_string() + " cw=" + cw.to_string()) }
+        return nonev
+    }
+    if (sub.len() != E * B * nin) {
+        if (EAI_DBG < 6) { EAI_DBG = EAI_DBG + 1 ; println("FPALL_REFUSE sublen=" + sub.len().to_string() + " need=" + (E * B * nin).to_string() + " E=" + E.to_string() + " B=" + B.to_string() + " nin=" + nin.to_string()) }
+        return nonev
+    }
     NS<Int> = (nin / 64) * 8
     # EAI_DXF receives the host activations, which are f64 (Vec<Float>) -- 8 bytes per element, NOT 4.
     # Sizing this f32 made every call fail cuMemcpyHtoD with rc=1 (INVALID_VALUE: copy larger than the
