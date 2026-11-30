@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# ab_moebatch.sh -- interleaved serving A/B for P6_MOE_BATCH, with the NaN probes riding along.
+#
+#   arm A = P6_MOE_BATCH=0 (production default)
+#   arm B = P6_MOE_BATCH=1 (batched expert path)
+#
+# Interleaved A B A B ... because the step time on this pair has run-to-run spread of 40% (serve_rss0 vs
+# serve_rss0_repeat, same config), so a block of A then a block of B measures the drift as much as the arm.
+# Serving mode: DIGEST=0 SERVE_DUMP=0, 16 GB bf16 cache (the only budget that reproduces the reference
+# chain -- 12 GB refuses tensors and shifts rounding by 1e-6).
+#
+# Every B leg is also a 45-layer P6_MOE_BATCH=1 run with the NaN probes armed, so this doubles as the
+# NaN hunt: if MOEB_ACCNAN or MOEB_PROBE1 appears in any leg, the loop stops and prints it, because the
+# fault is intermittent (see doc/RT-NAN-FINDING.md) and a clean leg proves nothing.
+#
+# Gates printed per leg: TP_RANK_ENV's moebatch value (the harness trap: a knob not forwarded is silently
+# inert), CHAIN_OK, t1 ms for both ranks, and the MOEB_E0/MOEB_SKIP decline counts.
+#
+# Usage: scripts/ab_moebatch.sh [REPS] [NLAY] [NSTEPS]     (default 3 45 2)
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+REPS="${1:-3}"
+NLAY="${2:-45}"
+NSTEPS="${3:-2}"
+export SERVE_DUMP=0 DIGEST=0 P6_BF16_ATTN=1 P6_BFCACHE_GB=16 VRAM_GB=82 VRAM_OD=0 IDX_REFRESH=0 \
+       P6_FPROJ_NOSYNC=1 GX_DIR=/srv/models/glm53-checkpoint
+
+t1_of() {  # $1 = artifacts dir
+  grep -h '^SEC STEP t=1' "$1"/rank0.log 2>/dev/null | sed -E 's/.* ms=([0-9]+).*/\1/' | head -1
+}
+probes_of() {  # $1 = artifact stamp, prints any probe lines
+  grep -hE 'MOEB_ACCNAN|MOEB_PROBE1' "$ROOT/artifacts/tp2/$1"/rank*.log 2>/dev/null
+}
+
+declare -a A_T1=() B_T1=()
+for i in $(seq 1 "$REPS"); do
+  for arm in A B; do
+    if [ "$arm" = A ]; then mb=0; else mb=1; fi
+    stamp="abmb_${arm}_${i}_$(date +%H%M%S)"
+    echo "== arm=$arm moebatch=$mb rep=$i stamp=$stamp"
+    P6_MOE_BATCH=$mb bash "$ROOT/scripts/hx_run.sh" pair "$NLAY" "$NSTEPS" "$stamp" > /tmp/abmb_${arm}_${i}.txt 2>&1
+    d="$ROOT/artifacts/tp2/$stamp"
+    echo -n "   env: "; grep -oE 'moebatch=[01]' "$d"/rank0.log 2>/dev/null | head -1
+    echo -n "   chain: "; for f in "$d"/rank*_chain.txt; do [ -f "$f" ] && echo -n "$(basename "$f") md5=$(md5sum < "$f" | cut -c1-12) "; done; echo
+    echo "   CHAIN_OK legs: $(grep -lc '^CHAIN_OK' "$d"/rank*.log 2>/dev/null | wc -l)/2"
+    echo "   declines: E0=$(grep -hc 'MOEB_E0' "$d"/rank*.log 2>/dev/null | paste -sd+ | bc 2>/dev/null || echo '?')"
+    if [ "$arm" = A ]; then A_T1+=("$(t1_of "$d")"); else B_T1+=("$(t1_of "$d")"); fi
+    echo "   rank0 t1 ms: $(t1_of "$d")   rank1 t1 ms: $(grep -h '^SEC STEP t=1' "$d"/rank1.log 2>/dev/null | sed -E 's/.* ms=([0-9]+).*/\1/' | head -1)"
+    hit=$(probes_of "$stamp")
+    if [ -n "$hit" ]; then
+      echo "BNAN_HIT in $stamp:"; printf '%s\n' "$hit"
+      exit 0
+    fi
+  done
+done
+echo
+echo "== medians (rank0 step-1 ms)"
+printf '  A (moebatch=0): %s\n' "$(printf '%s\n' "${A_T1[@]}" | sort -n | awk '{a[NR]=$1} END{print (NR%2? a[(NR+1)/2] : (a[NR/2]+a[NR/2+1])/2)}')"
+printf '  B (moebatch=1): %s\n' "$(printf '%s\n' "${B_T1[@]}" | sort -n | awk '{a[NR]=$1} END{print (NR%2? a[(NR+1)/2] : (a[NR/2]+a[NR/2+1])/2)}')"
+printf '  legs A: %s\n  legs B: %s\n' "${A_T1[*]}" "${B_T1[*]}"
+echo AB_DONE
