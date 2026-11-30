@@ -139,3 +139,22 @@ rather than guess.
 STATUS AFTER THE REORDER: the stage completes, and the NEXT setup step fails: "CHAIN_FAIL had_hoist". That is a
 different call (had_hoist(fhgen)) and may be a consequence of the reordered declarations, so it must be checked
 before it is believed.
+
+## COORDINATION NOTE — two agents, one pair lock (2026-11-29 evening)
+
+Pair jobs with tags `bfix`, `bfix2`, `bfix3`, `bfix4` were launched by something other than this session and repeatedly
+held /tmp/vybforge_tppair.lock, aborting this session's runs. Two consequences worth recording:
+
+1. The `bfix*` logs contain THIS tree's messages (`MOEB_FAIL down len=0`, `BDFAIL dtoh rc=700`), so they were running with
+   P6_MOE_BATCH=1. DO NOT DO THAT: the batched path corrupts the CUDA context when the down projection fails, so the
+   per-expert fallback dies too and the run reports a cascade rather than the single real failure. Keep it at the default 0.
+2. Any timing or chain result must name the tree state that produced it. This session's last verified numbers are from
+   commit b9783e5's tree; everything after that (b9783e5..ebaa8f1) is compiled but NOT cluster-gated, because the lock was
+   never free long enough.
+
+What IS gated and safe to quote:
+   chain 9b68b010ba0556 at 45x2 DIGEST=1 (STEP 175 default), 8,067 ms/token best, rsmiss=0 at 71 GB resident.
+
+What is NOT gated:
+   the MTP ape/gate shape fix (ebaa8f1) -- compiled only
+   the batched MoE pre-reserve (0d6e2f6) -- compiled only, and the down projection still fails inside its kernels
