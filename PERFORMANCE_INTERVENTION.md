@@ -20,7 +20,34 @@ Base commit: 0bd7d5d; intervention commits: 6b6f5e1 and 7212f92. Worktree has co
 
 ## Current bottleneck and next action
 
-The best serving sample is now 9.70 s/token (about 0.103 tok/s) in `serve_cache16a` with the 16 GB bf16 cache (see the cache-budget section: that configuration is the only one that reproduces the historical gate hash), versus 22.22 ms for 45 tok/s and 11.11 ms for 90 tok/s. DSA `ph=mix` is ~0.5–1.7 s total across the 11 DSA layers; MLA is ~1 ms/layer with dumps disabled. The outer attention and FFN timers cover 95.7%/95.5% of serve_rss0 step 1 on ranks 0/1 (4,839+4,840 ms and 4,610+5,065 ms). GPU, host and collective attribution within these intervals remains open. Event probe totals show expert matvec is too small to explain the gap. Next, account for the remaining time in the active single-expert path and compare both ranks’ late-arrival waits against actual collective time before selecting another code change. Do not launch another pair job while `/tmp/vybforge_tppair.lock` is held.
+The best serving sample is now 9.70 s/token (about 0.103 tok/s) in `serve_cache16a` with the 16 GB bf16 cache (see the cache-budget section: that configuration is the only one that reproduces the historical gate hash), versus 22.22 ms for 45 tok/s and 11.11 ms for 90 tok/s. DSA `ph=mix` is ~0.5–1.7 s total across the 11 DSA layers; MLA is ~1 ms/layer with dumps disabled. The outer attention and FFN timers cover 95.7%/95.5% of serve_rss0 step 1 on ranks 0/1 (4,839+4,840 ms and 4,610+5,065 ms); the next section mines the existing stamps inside those two windows. Event probe totals show expert matvec is too small to explain the gap. Do not launch another pair job while `/tmp/vybforge_tppair.lock` is held.
+
+### Inside the step: where the 10.1 s actually goes (step 1, rank 0, serve_rss0)
+
+Mined from the existing per-layer stamps in `artifacts/tp2/serve_rss0/rank0.log`, step 1 (the slice from
+`SEC STEP t=0` to `SEC STEP t=1`; a step's layer lines sit between its own two step prints). No new
+instrumentation, no new GPU time. Windows that overlap are named as such rather than added together.
+
+- `SEC LAYER` attn 4,839 ms (47.9% of 10,110) + ffn 4,840 ms (47.9%) leaves **431 ms (4.3%)** outside the
+  two outer windows — consistent with the 95.7%/95.5% coverage recorded above.
+- FFN, partitioned by `SEC_MOE2` over the 42 MoE layers (the 3 dense layers are the rest): router window
+  1,489 / experts 1,978 / shared expert 954 / combine+hc 45, total 4,466 ms (92% of the FFN window).
+- The router *window* is not router arithmetic. Its own stamps split it p1 1,021 / p2 137 / p3 84 /
+  p4 247 ms, and the code defines p4 as the router proper. So router math is 247 ms (5.9 ms/layer) and
+  **p1 — the per-call prelude: function-entry handle/env setup, post_ln residency, the two reads — is
+  1,021 ms, i.e. 24.3 ms/layer and 10% of the whole step.** That is host work repeated once per layer that
+  the model does not need repeated; it is the cheapest thing on this list to attack.
+- Attention: the KDA branch's `proj` window is the largest bucket at 2,693 ms over 34 layers (79 ms/layer,
+  26.6% of the step), then `rec` 707, `out` 158. The DSA branch is small (`p2attn dsa` 221,
+  `p2dsa` 1,053 across 44 prints).
+- Expert compute: `experts` 1,978 ms (19.6%), with `moestage pre` 1,926 and `moestage loop` 1,422 inside
+  that phase — the pre figures are host staging (dequantise + HtoD), and the P6_EVT device totals (~9/219/7
+  ms for xhat/matvec/yhat) say the kernels themselves are under 2% of the step. So "experts" is a staging
+  cost, not a matvec cost, which matches the earlier event-probe conclusion.
+
+Priority by measured time, all in one step: KDA projection 2,693 > expert staging+compute 1,978 > per-layer
+prelude 1,021 > shared expert 954 > KDA recurrence 707. The 11.1 ms target therefore needs the projection
+window and the prelude cut, not more expert-kernel tuning.
 
 ### Cache budget and fidelity investigation (checkout bcd51c7)
 
