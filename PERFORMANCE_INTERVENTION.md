@@ -1,6 +1,6 @@
 # Performance intervention ledger — GLM-5.3 Flash TP=2
 
-Base commit: ; intervention commits: , `0bd7d5d`. Worktree has concurrent engine/kernel diagnostics; preserve unrelated changes.
+Base commit: 0bd7d5d; intervention commits: 6b6f5e1 and 7212f92. Worktree has concurrent engine/kernel diagnostics; preserve unrelated changes.
 
 ## Measurement basis and prior figures
 
