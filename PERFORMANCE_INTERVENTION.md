@@ -57,6 +57,31 @@ collective completes on one side of the attn/ffn stamp or the other, so the same
 on one rank and to the FFN on its peer. Read per-layer windows across ranks with that in mind; only the sum
 is comparable.
 
+### Batched MoE: association-equivalent, ~25% off the FFN window, still not default
+
+`gate16mb1` (moebatch=1, digest=1, SERVE_DUMP=0, bfgb=16, nosync=1, idx=0) is the first hash-gated batched
+run; `gate16serv` is its exact control (identical except moebatch=0).
+
+- Fidelity: both ranks hash `1e0a4135e4e93d36392da3c185b63205` — consistent between ranks, but NOT the
+  reference `9b68b010…`. The numeric deviation is at most **4.4e-14 relative over 37 of 90 aggregate rows**
+  (worst l23s1), i.e. summation-association level, well inside the 1e-9 chain tolerance this gate documents
+  for splits of the same arithmetic. So the batched path is association-equivalent, not bit-identical —
+  which is a different and much smaller class than the 12 GB cache deviation (1.0e-6, a precision-path
+  change). Quote it that way; never as "matches the reference".
+- Speed, gate mode (digest on, so not a serving number): FFN window 5,533 ms vs 7,384 ms (-25%), and
+  `SEC_MOE2` total 4,939 vs 6,782; inside it `moestage loop` 961 vs 1,405 while host `pre` barely moves
+  (2,956 vs 3,023). The step totals do not follow (32.8 vs 32.9 s) because digest overhead dominates
+  outside the layer windows.
+- Speed, serving mode: `bnan_r4` 9,141 ms with batching vs `serve_cache16a` 9,702 ms without — one sample
+  each, so 6% is suggestive, not established.
+- Two reasons it stays OFF by default: the intermittent NaN is unresolved (five clean 45-layer attempts,
+  see `doc/RT-NAN-FINDING.md`, but the cluster is real and unreproduced), and the path declines on some
+  layers (`MOEB_E0` when a rank owns none of the top-8, `MOEB_SKIP` on non-uniform or partly resident
+  groups), so the measured gain is a lower bound on what a complete implementation would give — and also
+  not yet a gain you can quote.
+- To make it product: interleaved serving A/B (A B A B, ≥3 legs, digest off) at 16 GB, plus the 10-leg NaN
+  batch. Both are ~5 min per leg with the runners that already exist.
+
 ### Cache budget and fidelity investigation (checkout bcd51c7)
 
 **Resolved: the 12 GB bf16 cache budget was the fidelity deviation, and 16 GB reproduces the historical gate exactly.**

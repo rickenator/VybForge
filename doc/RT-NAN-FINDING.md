@@ -92,6 +92,27 @@ ids, and this layer's whole top-8 was odd, so the rank legitimately has nothing 
 path declines and the per-expert path + collective handle it. Keep the print — it is a gauge for how often
 a rank owns an empty group, and it must not be read as a failure.
 
+## Five 45-layer attempts since, none reproduced it (2026-11-30 13:00-13:26)
+
+`scripts/bnan_repeat.sh 4 45 2` ran four more 45-layer moebatch=1 legs with the probes armed
+(`bnan_r1_125900` .. `bnan_r4_131620`): no `MOEB_ACCNAN`, no `MOEB_PROBE1`, `CHAIN_OK` every time, step-1
+times 11,144 / 8,996 / 9,151 / 9,141 ms. With `bnan_a` that is five clean attempts at the config brt6
+failed in.
+
+Put the record in order before drawing a conclusion from that: brt45 (19:28) was CLEAN with the same knobs,
+brt6/7/8 (20:14, 20:24, 20:35) each logged `MOEB_ACCNAN`, brt9 (20:42, 10 layers) was clean, and every run
+since has been clean. The three failures sit inside a 21-minute window on 2026-11-29 — inside which no
+commit to `glm_engine.vyb` landed (0d6e2f6 17:55, 104b0ac 18:40, 47f863e 18:55) — so a transient worktree
+or PTX state that evening, or a genuinely rare condition, both remain open. Do NOT write this up as fixed:
+the honest statement is "not reproduced in five attempts since the cluster", and the way to close it is a
+larger batch (`bnan_repeat.sh 10 45 2`, ~5 min per leg) with the probes armed rather than another single
+run.
+
+Side note worth having: `bnan_r4` at 9,141 ms is the fastest 45-layer serving-mode step recorded so far,
+with `P6_MOE_BATCH=1` engaged. It is NOT a batching speedup yet — the batched path declines on some layers
+(`MOEB_E0`, `MOEB_SKIP`), the run is digest-off, and batched arithmetic has never been hash-gated. Price it
+with a DIGEST=1 leg against `9b68b010…` before quoting it.
+
 ## Where to look next, cheapest first
 
 1. Split `yv`'s pipeline: is `act` (the down projection's INPUT) already NaN, and what does the raw DtoH hold
