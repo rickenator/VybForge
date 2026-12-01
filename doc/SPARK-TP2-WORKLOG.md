@@ -670,3 +670,33 @@ VYBFORGE_BENCH_WORKLOAD=code \
 
 Repeat for math. For the six-trial speed report, set
 `VYBFORGE_BENCH_MODE=speculative` and use the existing six-file layout.
+
+### Explicit routed-expert collective stream
+
+- `P6_TP_ASYNC=1` gives each rank a nonblocking NCCL stream and one
+  readiness event. The legacy producer stream records the event after
+  the routed input is ready. The NCCL stream waits on the event and
+  reduces directly from device FFN output into the rank reduction
+  buffer. The host expert fallback uploads to the rank buffer and
+  uses the same event ordering. The legacy launch path is still
+  available for comparison.
+- The independent shared expert runs between collective submission
+  and result readback. The explicit path waits for the collective
+  stream, and rank-split shared mode also orders its next collective
+  after the routed one. `SEC_TPRED` identifies the stream and reports
+  residual waiting time. Copy, launch, wait, and readback errors now
+  fail decode. The launcher requires explicit-stream evidence from
+  both ranks when enabled.
+- Godzilla compiled the server. A CPU CUDA/NCCL mock verified the
+  event dependency, out-of-place reduction arguments, legacy fallback,
+  and failed-dependency handling. Mock launcher tests rejected a run
+  with missing explicit-stream evidence from either rank.
+- The Spark GPUs remain occupied by TensorFold. Run the full numerical
+  gate with and without the option before measuring the overlap and
+  residual waits with the same benchmark configuration.
+
+```sh
+GATE_FULL=1 P6_TP_ASYNC=1 P6_DEVFFN_LAYER=all GX_DIR=/srv/models/glm53-checkpoint \
+  P6_BF16_ATTN=1 P6_BFCACHE_GB=16 SKIP_MTP=1 VRAM_GB=82 \
+  bash scripts/tp_pair.sh pair 45 2 gate-tp-async-01
+```

@@ -40,14 +40,15 @@ extern "C" {
 }
 import vmath::{vexp, vsqrt}
 import glm_mtp_layout::{MtpTensorLayout, glm_mtp_layout, glm_mtp_f32_slot, glm_mtp_layout_check}
-import cuda_graph::{cuda_graph_begin, cuda_graph_kernel, cuda_graph_end, cuda_graph_replay, cuda_graph_release}
+import cuda_graph::{cuda_graph_begin, cuda_graph_kernel, cuda_graph_end, cuda_graph_replay, cuda_graph_release,
+    cuda_stream_nonblocking, cuda_stream_wait_event, cuda_stream_sync, cuda_stream_destroy}
 import time::{time_mono_millis}
 
 # The driver-API calls that bindings/cuda/cuda_binding.vyb already declares are IMPORTED
 # rather than re-declared: a second declaration in this file makes any module that imports
 # BOTH fail with "Duplicate symbol after splice: 'cuModuleLoadData'". Only the four
 # functions the binding does not carry are declared here.
-import cuda_binding::{cuMemHostAlloc, cuEventCreate, cuEventRecord, cuEventSynchronize, cuEventElapsedTime, cuMemFree_v2, cuMemAlloc_v2, cuMemcpyHtoD_v2, cuCtxSynchronize,
+import cuda_binding::{cuMemHostAlloc, cuEventCreate, cuEventRecord, cuEventSynchronize, cuEventElapsedTime, cuEventDestroy_v2, cuMemFree_v2, cuMemAlloc_v2, cuMemcpyHtoD_v2, cuCtxSynchronize,
                       cuModuleLoadData, cuModuleGetFunction}
 
 extern "C" {
@@ -5915,6 +5916,44 @@ kda_decode_device_accept(device<their<KdaDecodeDevice>>)<Bool> -> {
     return true
 }
 
+share(all)
+struct TpRoutedStream {
+    stream<Int>, ready_event<Int>
+}
+
+share(all)
+tp_routed_stream_open()<TpRoutedStream> -> {
+    stream<Int> = cuda_stream_nonblocking()
+    event<Int> = 0
+    if (stream != 0) {
+        freedom {
+            created<Int> = 0
+            if (cuEventCreate(loc(created), 2) == 0) { event = created }
+        }
+        if (event == 0) { cuda_stream_destroy(stream); stream = 0 }
+    }
+    return TpRoutedStream { stream = stream, ready_event = event }
+}
+
+share(all)
+tp_routed_stream_close(handle<TpRoutedStream>) -> {
+    if (handle.stream != 0) {
+        cuda_stream_sync(handle.stream)
+        freedom { cuEventDestroy_v2(handle.ready_event) }
+        cuda_stream_destroy(handle.stream)
+    }
+}
+
+tp_routed_submit(src<Int>, dst<Int>, count<Int>, comm<Int>, stream<Int>, event<Int>)<Int> -> {
+    if (stream != 0) {
+        event_rc<Int> = -1
+        freedom { event_rc = cuEventRecord(event, from<loc<CVoid>>(0)) as Int }
+        if (event_rc != 0 || cuda_stream_wait_event(stream, event) != 0) { return -1 }
+    }
+    freedom { return ncclAllReduce(src, dst, count, 8, 0, comm, stream) as Int }
+    return -1
+}
+
 # ============================================================ phase-2 MoE tail (one token)
 # tail_site's body for R = 1, with the map body passed in (no re-read per layer) and
 # no file writes. Resolves the hc_ffn triple + post LN from `gt` (the caller's layer
@@ -7228,26 +7267,37 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     if (tpc.len() >= 2) { tw = tpc.get(1) }
     tc<Int> = 0
     tdb<Int> = 0
-    trOn<Int> = 0
+    reduce_stream<Int> = 0
+    ready_event<Int> = 0
+    reduce_waited<Bool> = false
     tR0<Int> = time_mono_millis()
     tR1<Int> = tR0
-    if (tw > 1 && tpc.len() >= 2) {
+    if (tw > 1) {
+        if (tpc.len() < 3 || tpc.get(0) == 0 || tpc.get(2) == 0 || accr.len() != R * H) {
+            println("TPRED_FAIL missing rank buffer or wrong shape"); return nonev
+        }
         tc = tpc.get(0)
         tdb = tpc.get(2)
-        # Keep the candidate accumulator in the engine-owned TP buffer before NCCL; the arena remains scratch.
-        if (tc != 0 && tdb != 0 && accr.len() > 0) {
-            copyRc<Int> = 0
-            if (devAccr != 0) { copyRc = dffn_copy(tdb, devAccr, accr.len() * 8) } else { copyRc = bulk_htod(tdb, view(accr)) }
-            if (copyRc == 0) {
-                if (devAccr != 0) { sync() }
-                freedom { ncclAllReduce(tdb, tdb, accr.len(), 8, 0, tc, 0) }
-                trOn = 1
-                tR1 = time_mono_millis()
-            } else { println("TPRED htod failed") }
+        if (tpc.len() >= 7) { reduce_stream = tpc.get(5); ready_event = tpc.get(6) }
+        src<Int> = tdb
+        if (devAccr != 0 && reduce_stream != 0) {
+            src = devAccr
+        } else {
+            copy_rc<Int> = 0
+            if (devAccr != 0) {
+                copy_rc = dffn_copy(tdb, devAccr, accr.len() * 8)
+                if (copy_rc == 0) { copy_rc = sync() as Int }
+            } else {
+                copy_rc = bulk_htod(tdb, view(accr))
+            }
+            if (copy_rc != 0) { println("TPRED_FAIL stage input rc=" + copy_rc.to_string()); return nonev }
         }
+        reduce_rc<Int> = tp_routed_submit(src, tdb, accr.len(), tc, reduce_stream, ready_event)
+        if (reduce_rc != 0) { println("TPRED_FAIL submit rc=" + reduce_rc.to_string()); return nonev }
+        tR1 = time_mono_millis()
     }
-    if (devAccr != 0 && trOn == 0) {
-        sync()
+    if (devAccr != 0 && tw == 1) {
+        if (sync() != 0) { return nonev }
         accr = bulk_dtoh(devAccr, H)
         if (accr.len() != H) { return nonev }
     }
@@ -7279,7 +7329,11 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         if (shared.len() == 0) { shared = mm_host(sact, R, EINTER, d_sd, H, fgemm) }
     }
     if (SH_SPLIT == 1 && tpc.len() >= 5 && tpc.get(1) > 1) {
-        sRc<Int> = tp_share_rows(borrow(shared), tpc.get(0), tpc.get(4), smine, R * H)
+        if (reduce_stream != 0) {
+            if (cuda_stream_sync(reduce_stream) != 0) { println("TPRED_FAIL wait before shared exchange"); return nonev }
+            reduce_waited = true
+        }
+        if (tp_share_rows(borrow(shared), tpc.get(0), tpc.get(4), smine, R * H) != 0) { return nonev }
     }
 
     freedom {
@@ -7299,14 +7353,21 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     # layers and every prefill digest stayed correct).
     # COLLECT THE EARLY REDUCE. The launch (htod + ncclAllReduce) happened right after the expert loop; this
     # is only the wait and the read-back, moved past the shared-expert block on purpose.
-    if (trOn == 1) {
-        sync()
+    if (tw > 1) {
+        wait_start<Int> = time_mono_millis()
+        wait_rc<Int> = 0
+        if (reduce_stream == 0) { wait_rc = sync() as Int }
+        else if (!reduce_waited) { wait_rc = cuda_stream_sync(reduce_stream) }
+        if (wait_rc != 0) { println("TPRED_FAIL wait rc=" + wait_rc.to_string()); return nonev }
         tR2<Int> = time_mono_millis()
-        accr = bulk_dtoh(tdb, accr.len())
+        accr = bulk_dtoh(tdb, R * H)
+        if (accr.len() != R * H) { println("TPRED_FAIL readback"); return nonev }
         tR3<Int> = time_mono_millis()
+        stream_mode<String> = "legacy"
+        if (reduce_stream != 0) { stream_mode = "explicit" }
         println("SEC_TPRED htod=" + (tR1 - tR0).to_string() + " ar=" + (tR2 - tR1).to_string() +
                 " dtoh=" + (tR3 - tR2).to_string() + " tot=" + (tR3 - tR0).to_string() +
-                " n=" + accr.len().to_string())
+                " n=" + accr.len().to_string() + " stream=" + stream_mode + " tail_ms=" + (tR2 - wait_start).to_string())
         if (shadowAccr != 0) { freedom { ncclAllReduce(shadowAccr, shadowAccr, accr.len(), 8, 0, tc, 0) } ; sync() ; dffn_diff("sum_ar", -1, shadowAccr, view(accr)) ; accr = bulk_dtoh(shadowAccr, accr.len()) }
     }
 

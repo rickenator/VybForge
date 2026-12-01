@@ -1138,6 +1138,9 @@ main()<Int> -> {
     # `stp` stayed 1 and BOTH ranks processed ALL 288 experts (rshit+rsmiss=336 with half missing) -- a 2x
     # expert-work regression that survived four legs because the exchange just returned rc=1 and did nothing.
     tpc.push(0)
+    tpc.push(0)  // [5] optional routed expert collective stream
+    tpc.push(0)  // [6] legacy-stream input readiness event
+    routed_stream<TpRoutedStream> = TpRoutedStream { stream = 0, ready_event = 0 }
     if (tpWorld > 1) {
         tpPort<Int> = 18450
         tpv<String> = env_get("VYBFORGE_TP_PORT") else ""
@@ -1202,6 +1205,18 @@ main()<Int> -> {
         if (adbuf == 0) { println("TP_FAIL adbuf"); return 99 }
         atp.set(0, adbuf)
         tpc.set(4, adbuf)
+        if ((env_get("P6_TP_ASYNC") else "0") == "1") {
+            routed_stream = tp_routed_stream_open()
+            stream_ready<Vec<Float>> = Vec()
+            if (routed_stream.stream != 0) { stream_ready.push(1.0) } else { stream_ready.push(0.0) }
+            if (tp_share_rows(borrow(stream_ready), commh, tdbuf, 1, 1) != 0 || stream_ready.get(0) != tpWorld as Float) {
+                tp_routed_stream_close(routed_stream)
+                println("TP_FAIL routed stream setup"); return 99
+            }
+            tpc.set(5, routed_stream.stream)
+            tpc.set(6, routed_stream.ready_event)
+            println("TP_ROUTED_STREAM_READY rank=" + tpRank.to_string())
+        }
         println("TP_ADBUF bytes=" + (sv_R * sv_HC * sv_H * 8).to_string() + " floats=" + (sv_R * sv_HC * sv_H).to_string())
         println("TP_COMM ready rank=" + tpRank.to_string() + " comm=" + commh.to_string() + " dbuf=" + tdbuf.to_string() + " bytes=" + (sv_R * sv_H * 8).to_string())
     }
@@ -3707,6 +3722,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         ? -> { println("CHAIN_FAIL write"); return 26 }
                     }
                     if (trace_mem) { glm_memory_log(trace_rank, "after_decode", true) }
+                    tp_routed_stream_close(routed_stream)
                     dffn_graph_close()
                     if (gate_capture) { println("GLM_GATE_CAPTURE_OK rank=" + tpRank.to_string()) }
                     if (speculative) {
