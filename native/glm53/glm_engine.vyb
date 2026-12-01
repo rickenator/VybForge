@@ -40,7 +40,7 @@ extern "C" {
 }
 import vmath::{vexp, vsqrt}
 import glm_mtp_layout::{MtpTensorLayout, glm_mtp_layout, glm_mtp_f32_slot, glm_mtp_layout_check}
-import cuda_graph::{cuda_graph_begin, cuda_graph_kernel, cuda_graph_end, cuda_graph_replay, cuda_graph_release,
+import cuda_graph::{cuda_graph_begin, cuda_graph_kernel, cuda_graph_end, cuda_graph_enqueue, cuda_graph_replay, cuda_graph_release,
     cuda_stream_nonblocking, cuda_stream_wait_event, cuda_stream_sync, cuda_stream_destroy}
 import time::{time_mono_millis}
 
@@ -6208,6 +6208,7 @@ share(all) DFFN_SUM<Int> = 0
 share(all) DFFN_INPUT<Int> = 0
 DFFN_GRAPH_STREAM<Int> = 0
 DFFN_GRAPH_EXEC<Int> = 0
+DFFN_GRAPH_ASYNC_LOGGED<Int> = 0
 DFFN_HAT<Int> = 0
 DFFN_MAP<Int> = 0
 DFFN_INV<Int> = 0
@@ -6293,7 +6294,18 @@ dffn_replay(a<Int>)<Int> -> {
         DFFN_GRAPH_EXEC = executable
         println("DFFN_GRAPH_READY nodes=15")
     }
-    rc<Int> = cuda_graph_replay(DFFN_GRAPH_EXEC, DFFN_GRAPH_STREAM)
+    rc<Int> = 0
+    if ((env_get("P6_DFFN_GRAPH_ASYNC") else "0") == "1") {
+        // Route packing, parameter writes, replay and the routed NCCL
+        // readiness event share the legacy stream in submission order.
+        rc = cuda_graph_enqueue(DFFN_GRAPH_EXEC, 0)
+        if (rc == 0 && DFFN_GRAPH_ASYNC_LOGGED == 0) {
+            DFFN_GRAPH_ASYNC_LOGGED = 1
+            println("DFFN_GRAPH_ASYNC_OK")
+        }
+    } else {
+        rc = cuda_graph_replay(DFFN_GRAPH_EXEC, DFFN_GRAPH_STREAM)
+    }
     if (rc != 0) { println("DFFN_GRAPH_FAIL replay rc=" + rc.to_string()) }
     return rc
 }
@@ -6303,6 +6315,7 @@ dffn_graph_close() -> {
     cuda_graph_release(DFFN_GRAPH_EXEC, DFFN_GRAPH_STREAM)
     DFFN_GRAPH_EXEC = 0
     DFFN_GRAPH_STREAM = 0
+    DFFN_GRAPH_ASYNC_LOGGED = 0
 }
 
 dffn_setup(ekey<Int>, slab<their<Vec<Int>>>, h<Int>, map<Int>, inv<Int>)<Int> -> {

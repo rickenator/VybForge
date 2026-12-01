@@ -997,3 +997,62 @@ export TP_VYB_SHA256="${pin%% *}"
   next pinned pair gate and benchmark. TensorFold still occupies
   both GPUs. The full checkpoint gate, speculative token parity
   and 45 tokens/s target remain unverified.
+
+### Pinned native AArch64 compiler and client staged
+
+- Built from clean `git archive` snapshots of Vyb
+  `d78b0f697228666eb7c50e8bbc10efc8ac4278c2` and VybForge
+  `57a2382470666f4c394986a1c9bec56e7e6b23b7` on Lefty.
+  The latter is the source of the benchmark client.
+- The CPU-only build ran at nice 19 with two workers. It used the
+  existing LLVM 18.1.3, Catch2, libffi and terminfo files. The first
+  CMake checks needed explicit dependency paths, and the completed
+  build required no packages or system configuration changes.
+- The same compiler, stdlib, CUDA bindings, and benchmark client are
+  staged under `/srv/models/vybforge/toolchains/vyb-d78b0f69` on
+  both Sparks. Each node verified the executable hashes below and
+  passed the Vyb short-circuit and NaN regressions. A Lefty loopback
+  smoke test passed with 160 received and 144 measured synthetic
+  tokens. That test is only client validation.
+
+```sh
+cmake -S "$VYB_DIR" -B "$VYB_DIR/build" -DCMAKE_BUILD_TYPE=Release \
+  -DLLVM_DIR="$HOME/vybdeps/llvm18/usr/lib/llvm-18/lib/cmake/llvm" \
+  -DCatch2_DIR="$HOME/vybdeps/catch2/lib/cmake/Catch2" \
+  -DFFI_LIBRARIES=/usr/lib/aarch64-linux-gnu/libffi.so.8 \
+  -DTerminfo_LIBRARIES=/usr/lib/aarch64-linux-gnu/libtinfo.so.6 \
+  -DVYB_BINDGEN_LIBCLANG=OFF -DVYB_USE_OPENSSL=OFF -DVYB_USE_QT5=OFF
+nice -n 19 cmake --build "$VYB_DIR/build" --target vyb --parallel 2
+# Run from the VybForge source root to build the client.
+VYB_STDLIB="$VYB_DIR/stdlib" "$VYB_DIR/build/vyb" \
+  --module-path native/tokenizer --module-path native/json \
+  native/host/glm_bench.vyb --build /tmp/glm_bench
+```
+
+Set these launch pins on Godzilla before running the documented
+reference, candidate, and serving launches.
+
+```sh
+export TP_VYB_DIR=/srv/models/vybforge/toolchains/vyb-d78b0f69
+export TP_VYB_SHA256=6784618e01b581af52cbcdbc42a6569e564ba500b96be542fc6510747f12d99f
+export BENCH_CLIENT="$TP_VYB_DIR/glm_bench"
+# BENCH_CLIENT SHA-256: 6f22190290fbc480f6d6606a5dcbf72fe24846ad1ca6fd52055d240ad3b60385
+```
+
+### Queue FFN graph replay on the producer stream
+
+- With `P6_DFFN_GRAPH=1 P6_DFFN_GRAPH_ASYNC=1`, the graph is still
+  captured on a separate stream. Replay is enqueued on the legacy
+  stream alongside route packing and parameter writes. The existing
+  readiness event is recorded on that stream before the nonblocking
+  NCCL reduction consumes the output. This removes the graph
+  launcher's explicit host wait. The blocking replay remains the
+  default for A/B testing.
+- The server and CUDA regression compiled on Godzilla. A CPU-only
+  Vyb mock exercised the actual replay body and verified one
+  capture, the reference wait, legacy-stream queueing, and a failed
+  launch. The GPU test additionally queues two replays with
+  different mutable parameters before reading either result.
+- Run the GPU regression, then the pinned 45-layer full gate at
+  `DECODE_R=1` and `DECODE_R=2` before serving. Compare otherwise
+  identical runs with `P6_DFFN_GRAPH_ASYNC=0` and `1`.
