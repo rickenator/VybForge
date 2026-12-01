@@ -340,9 +340,13 @@ do_pair() {
   if [ "$client_rc" != 0 ]; then bad=1; fi
   for RK in 0 1; do
     if ! grep -q "$finish" "$OUT/rank${RK}.log" 2>/dev/null; then bad=1; fi
-    if [ "${P6_GPU_ROUTE_FFN:-0}" = 1 ] && ! grep -q '^DFFN_DEVICE_ROUTES_OK$' "$OUT/rank$RK.log"; then
-      echo "   rank$RK: missing device route-to-FFN handoff" >&2
-      bad=1
+    if [ "${P6_GPU_ROUTE_FFN:-0}" = 1 ]; then
+      local row_pattern="${DECODE_R:-1}"
+      if [[ -n "$workload" && "$mode" = speculative ]]; then row_pattern='[12]'; fi
+      if ! grep -Eq "^DFFN_DEVICE_ROUTES_OK rows=$row_pattern$" "$OUT/rank$RK.log"; then
+        echo "   rank$RK: missing device route-to-FFN handoff for the requested decode shape" >&2
+        bad=1
+      fi
     fi
     if [ "${P6_GPU_ROUTE:-0}" = 1 ] && ! grep -q '^GPU_ROUTE_OK topk=8$' "$OUT/rank$RK.log"; then
       echo "   rank$RK: missing GPU route execution" >&2

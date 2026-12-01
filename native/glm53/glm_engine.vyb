@@ -6210,6 +6210,8 @@ DFFN_HAT<Int> = 0
 DFFN_MAP<Int> = 0
 DFFN_INV<Int> = 0
 DFFN_SOURCE<Int> = 0
+DFFN_DESTINATION<Int> = 0
+DFFN_BATCH_OUT<Int> = 0
 DFFN_RESIDENT_LAYERS<Int> = 0
 DFFN_PACK<Int> = 0
 DFFN_PACK_LOGGED<Int> = 0
@@ -6372,6 +6374,7 @@ dffn_setup(ekey<Int>, slab<their<Vec<Int>>>, h<Int>, map<Int>, inv<Int>)<Int> ->
     DFFN_INV = inv
     DFFN_ARENA = a
     DFFN_SOURCE = src
+    DFFN_DESTINATION = out
     return 1
 }
 
@@ -6379,6 +6382,13 @@ dffn_source(a<Int>, src<Int>)<Int> -> {
     if (DFFN_SOURCE == src) { return 0 }
     if (wr_pdev(a + 3584, 0, src) != 0) { return -1 }
     DFFN_SOURCE = src
+    return 0
+}
+
+dffn_destination(a<Int>, dst<Int>)<Int> -> {
+    if (DFFN_DESTINATION == dst) { return 0 }
+    if (wr_pdev(a + 3328, 24, dst) != 0) { return -1 }
+    DFFN_DESTINATION = dst
     return 0
 }
 
@@ -6410,18 +6420,34 @@ dffn_full_residency(layer<Int>, slab<their<Vec<Int>>>, owner<their<Vec<Int>>>,
     return true
 }
 
-dffn_run_device_routes(pairs<Int>, hidden<Int>)<Int> -> {
+dffn_run_device_routes(pairs<Int>, hidden<Int>, rows<Int>)<Int> -> {
     a<Int> = DFFN_ARENA
+    if (a == 0 || pairs == 0 || hidden == 0 || rows < 1 || rows > 4) { return -1 }
     if (DFFN_PACK == 0) { DFFN_PACK = load_fn("native/build/glm_route_select.ptx", "glm_route_rank_pack") }
-    if (a == 0 || DFFN_PACK == 0 || dffn_source(a, hidden) != 0 ||
-        wr_pblock9(a + 25216, pairs, a + 4096, a + 25000, a + 25032, a + 25120, 0, 0, 0, 0) != 0 ||
-        launch_kernel(DFFN_PACK, 1, a + 25216) != 0 ||
-        dffn_launch(a) != 0) { return -1 }
-    if (DFFN_PACK_LOGGED == 0) {
-        DFFN_PACK_LOGGED = 1
-        println("DFFN_DEVICE_ROUTES_OK")
+    if (DFFN_PACK == 0) { return -1 }
+    output<Int> = a + 1048576
+    if (rows > 1) {
+        if (DFFN_BATCH_OUT == 0) { DFFN_BATCH_OUT = dev_alloc(4 * H * 8) }
+        if (DFFN_BATCH_OUT == 0) { return -1 }
+        output = DFFN_BATCH_OUT
     }
-    return a + 1048576
+    row<Int> = 0
+    while (row < rows) {
+        row_pairs<Int> = pairs + row * 2 * ROUTE_TOPK * 8
+        row_hidden<Int> = hidden + row * H * 8
+        row_output<Int> = output + row * H * 8
+        if (dffn_source(a, row_hidden) != 0 || dffn_destination(a, row_output) != 0 ||
+            wr_pblock9(a + 25216, row_pairs, a + 4096, a + 25000, a + 25032, a + 25120, 0, 0, 0, 0) != 0 ||
+            launch_kernel(DFFN_PACK, 1, a + 25216) != 0 ||
+            dffn_launch(a) != 0) { return -1 }
+        row = row + 1
+    }
+    bit<Int> = 1 << rows
+    if ((DFFN_PACK_LOGGED & bit) == 0) {
+        DFFN_PACK_LOGGED = DFFN_PACK_LOGGED | bit
+        println("DFFN_DEVICE_ROUTES_OK rows=" + rows.to_string())
+    }
+    return output
 }
 
 # 0 means preflight refused and the caller can use its existing path.
@@ -6466,7 +6492,7 @@ dffn_run(ekey<Int>, slab<their<Vec<Int>>>, input<their<Vec<Float> const>>,
         if (rc != 0) { return -1 }
     }
     if (bulk_htod(a + 25032, view(localWeights)) != 0 || bulk_htod(a + 32768, input) != 0 ||
-        dffn_source(a, a + 32768) != 0 || dffn_launch(a) != 0) { return -1 }
+        dffn_source(a, a + 32768) != 0 || dffn_destination(a, a + 1048576) != 0 || dffn_launch(a) != 0) { return -1 }
     println("DFFN_EXEC layer=" + layer.to_string() + " local=" + n.to_string())
     return a + 1048576
 }
@@ -6819,13 +6845,13 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         route_pairs<Int> = moe_route_gpu(lkey, g, view(h2), vgw, d_gw, fgemm, fcast32, fbpp, fgr)
         free_dev(d_gw)
         if (route_pairs == 0) { println("GPU_ROUTE_FAIL layer=" + lkey.to_string()); return nonev }
-        if (R == 1 && fdecOn == 1 && vramB > 0 && vgw != 0 &&
+        if (fdecOn == 1 && vramB > 0 && vgw != 0 &&
             (target == "all" || target == lkey.to_string()) &&
             (env_get("P6_GPU_ROUTE_FFN") else "0") == "1" &&
             (env_get("VYBFORGE_VRAM_OD") else "0") == "0" &&
             dffn_full_residency(lkey, vram, own, ownOn, myr, expLo, expHi, stp) &&
             dffn_setup(ekey, vram, hdg32, mapdev, invbase) == 1) {
-            devAccr = dffn_run_device_routes(route_pairs, ROUTE_ARENA + 128)
+            devAccr = dffn_run_device_routes(route_pairs, ROUTE_ARENA + 128, R)
             if (devAccr < 0) { println("GPU_ROUTE_FAIL device dispatch"); return nonev }
         }
         if (devAccr == 0) {
@@ -7417,8 +7443,8 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     }
     if (devAccr != 0 && tw == 1) {
         if (sync() != 0) { return nonev }
-        accr = bulk_dtoh(devAccr, H)
-        if (accr.len() != H) { return nonev }
+        accr = bulk_dtoh(devAccr, R * H)
+        if (accr.len() != R * H) { return nonev }
     }
     sgate<Vec<Float>> = vecf()
     if (vshg != 0) { sgate = mm_bf16(h2, R, H, vshg, EINTER, fcast32, fbpp, fgr) }
@@ -7490,8 +7516,15 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         if (shadowAccr != 0) { freedom { ncclAllReduce(shadowAccr, shadowAccr, accr.len(), 8, 0, tc, 0) } ; sync() ; dffn_diff("sum_ar", -1, shadowAccr, view(accr)) ; accr = bulk_dtoh(shadowAccr, accr.len()) }
     }
 
-    if (devAccr != 0 && accr.get(0) - accr.get(0) != 0.0) {
-        println("GPU_ROUTE_FAIL nonfinite device accumulation"); return nonev
+    if (devAccr != 0) {
+        row<Int> = 0
+        while (row < R) {
+            first_value<Float> = accr.get(row * H)
+            if (first_value - first_value != 0.0) {
+                println("GPU_ROUTE_FAIL nonfinite device accumulation row=" + row.to_string()); return nonev
+            }
+            row = row + 1
+        }
     }
     i = 0
     while (i < R * H) {

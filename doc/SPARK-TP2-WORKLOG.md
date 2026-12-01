@@ -761,3 +761,32 @@ GATE_FULL=1 P6_GPU_ROUTE=1 P6_GPU_ROUTE_FFN=1 P6_DEVFFN_LAYER=all \
 ```
 
 Compare with an otherwise identical capture using `P6_GPU_ROUTE_FFN=0`.
+
+### Resident FFN for target batches
+
+- The device router can now feed up to four rows into the resident FFN.
+  Decode reuses one FFN workspace in row order and redirects each
+  combine into a distinct row of a persistent 128 KiB output buffer.
+  The same device parameter-block addresses support graph replay.
+  Rank coordination reduces the complete batch in one operation.
+- The single-row and host-route paths retain their existing result
+  buffer. Switching widths rebinds the destination. Device route
+  failures are checked for every row after reduction. Incomplete
+  residency still uses the host dispatch path.
+- Godzilla compiled the server. A CPU fixture exercised the actual
+  Vyb dispatch with widths two, one, and four, verifying all row
+  addresses and reuse of one output allocation. A launcher mock
+  rejected single-row evidence in a two-row numerical trial.
+  TensorFold still occupies both Sparks, so the CUDA parity and
+  throughput remain unverified.
+
+```sh
+GATE_FULL=1 DECODE_R=2 P6_GPU_ROUTE=1 P6_GPU_ROUTE_FFN=1 P6_DEVFFN_LAYER=all \
+  P6_GPU_KDA=1 P6_GPU_DSA_MLA=1 P6_GPU_TARGET_HEAD=1 P6_TP_ASYNC=1 \
+  GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+  SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 gate-dffn-batch-01
+```
+
+Use an otherwise identical run with `P6_GPU_ROUTE_FFN=0` as the batch
+reference. Enable `P6_DFFN_GRAPH=1` in a separate candidate to isolate
+any graph effect.
