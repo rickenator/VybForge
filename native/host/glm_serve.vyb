@@ -39,6 +39,7 @@ import time::{time_mono_millis, time_epoch_secs}
 import json_parse
 import deq_cache::{cache_save, cache_load, deq_cache_dir}
 import glm_engine
+import glm_memory_trace::{glm_host_memory_fields}
 import glm_numerical_trace::{glm_gate_inputs, glm_gate_begin, glm_gate_write}
 import glm_engine::{mb16_setup, mm_bf16, res_upload, ev_report, ev_enable, tp_share_rows, sh_split_set, rt_dg_set}
 import cuda_binding::{cuMemFree_v2, cuMemAlloc_v2, cuMemcpyHtoD_v2, cuMemcpyDtoH_v2, cuCtxSynchronize, cuModuleLoadData, cuModuleGetFunction}
@@ -185,7 +186,17 @@ bd_stats()<String> -> {
            " lgchit=" + LGC_HIT.to_string() + " lgcmiss=" + LGC_MISS.to_string()
 }
 
+glm_memory_log(rank<String>, phase<String>, cuda<Bool>) -> {
+    fields<String> = glm_host_memory_fields()
+    if (cuda) { fields = fields + glm_device_memory_fields() }
+    println("GLM_MEMORY rank=" + rank + " phase=" + phase + fields)
+}
+
 main()<Int> -> {
+    mem_trace<String> = env_get("VYBFORGE_MEM_TRACE") else "0"
+    trace_mem<Bool> = mem_trace == "1"
+    trace_rank<String> = env_get("VYBFORGE_RANK") else "0"
+    if (trace_mem) { glm_memory_log(trace_rank, "start", false) }
     setupT<Int> = 0
     secP<Int> = 0
     # the per-layer d-dumps are offline-verification artifacts; in serve mode
@@ -637,6 +648,7 @@ main()<Int> -> {
     mlp<Vec<Float>> = Vec()
 
     if (tensor_init() != 0) { println("CHAIN_FAIL no cuda"); return 3 }
+    if (trace_mem) { glm_memory_log(trace_rank, "cuda_ready", true) }
     # Pay the driver's per-size-class allocation cost before the hot loop (round 169: a single 67 MB
     # cuMemAlloc blocked 901 ms and the unlucky call moved between runs).
     dev_warm_pool()
@@ -1232,6 +1244,7 @@ main()<Int> -> {
     odS<String> = env_get("VYBFORGE_VRAM_OD") else "0"
     odOn<Int> = 0
     if (odS == "1") { odOn = 1 }
+    if (trace_mem) { glm_memory_log(trace_rank, "before_residency", true) }
     if (vramB > 0) {
         if (odOn == 1) {
             # ON-DEMAND (STEP 87): allocate the slab and fill NOTHING here. The fill happens at routing
@@ -1249,6 +1262,7 @@ main()<Int> -> {
             vrl<Int> = 0
             while (vrl < nlay) {
                 vram_slab_layer(dir, tabs.get(vrl), total, vrl, sv_NE, expLo, expHi, stpV, vramB, borrow(vramT), borrow(ownT), tpRank)
+                if (trace_mem) { glm_memory_log(trace_rank, "slab_layer_" + vrl.to_string(), true) }
                 vrl = vrl + 1
             }
             sync()
@@ -1259,6 +1273,8 @@ main()<Int> -> {
             sealRc<Int> = vram_slab_seal()
         }
     }
+
+    if (trace_mem) { glm_memory_log(trace_rank, "after_residency", true) }
 
     # ---- rank 0 pushes the request to rank 1 (the single front-end, round 229) ----
     # The push lives INSIDE rank 0's TP branch, after its rendezvous listener is up and before the
@@ -1431,6 +1447,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         } else { println("LOGITS_FAIL resolve") }
                     }
 
+                    if (trace_mem) { glm_memory_log(trace_rank, "after_prefill", true) }
                     if (gate_capture) {
                         captured<Vec<Float>> = target_head_gate_logits(borrow(target), borrow(streams), sv_R - 1, fcast32, fbpp, fgr)
                         if (!glm_gate_write(gate_path, borrow(captured), 77440)) {
@@ -3497,6 +3514,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         f -> { write_str(f, lines); close(f) }
                         ? -> { println("CHAIN_FAIL write"); return 26 }
                     }
+                    if (trace_mem) { glm_memory_log(trace_rank, "after_decode", true) }
                     if (gate_capture) { println("GLM_GATE_CAPTURE_OK rank=" + tpRank.to_string()) }
                     if (greedy) {
                         println("GREEDY_OK tokens=" + (ids.len() - prefill_rows).to_string())

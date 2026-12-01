@@ -1,0 +1,41 @@
+// Linux reports process high-water RSS in KiB, independently of CUDA.
+import io::{open_read, read_all, close}
+
+share(all)
+glm_status_kib(status<String>, field<String>)<Int> -> {
+    key<String> = "\n" + field + ":"
+    start<Int> = status.index_of(key)
+    if (start < 0) { return -1 }
+    i<Int> = start + key.len()
+    while (i < status.len()) {
+        c<Int> = status.char_at(i) as Int
+        if (c != 9 && c != 32) { break }
+        i = i + 1
+    }
+    first<Int> = i
+    value<Int> = 0
+    while (i < status.len()) {
+        c<Int> = status.char_at(i) as Int
+        if (c < 48 || c > 57) { break }
+        digit<Int> = c - 48
+        if (value > (9223372036854775807 - digit) / 10) { return -1 }
+        value = value * 10 + digit
+        i = i + 1
+    }
+    if (i == first || status.substring(i, i + 4) != " kB\n") { return -1 }
+    return value
+}
+
+share(all)
+glm_host_memory_fields()<String> -> {
+    match (open_read("/proc/self/status")) {
+        f -> {
+            status<String> = read_all(f) else ""
+            close(f)
+            return " rss_kib=" + glm_status_kib(status, "VmRSS").to_string() +
+                " rss_peak_kib=" + glm_status_kib(status, "VmHWM").to_string()
+        }
+        ? -> { return " rss_kib=-1 rss_peak_kib=-1" }
+    }
+    return " rss_kib=-1 rss_peak_kib=-1"
+}

@@ -374,3 +374,28 @@ VYBFORGE_GATE_REFERENCE="$PWD/artifacts/tp2/gate-ref-01" \
 - Both Sparks still serve TensorFold. These changes remove a source of
   silent wrong weights and on-demand host allocations. The original
   startup termination and its peak memory still need a live reproduction.
+
+### Rank memory trace
+
+- The pair launcher now enables Vyb memory samples on benchmark and full
+  numerical gate runs. Use `MEM_TRACE=1` to enable them on a regular pair
+  run as well. The server logs startup, CUDA context creation, the
+  boundaries of expert residency, each eager-load layer, prefill, and
+  decode completion. There are no samples between measured output tokens.
+- `rank0.memory` and `rank1.memory` contain the samples alongside each run's
+  raw rank logs. `rss_peak_kib` is the Linux process RSS high-water mark
+  (`VmHWM`), and the final sample is required from each rank. CUDA's
+  `cuda_used_bytes` is device-wide memory at the sampling point on that
+  Spark. Use the maximum sample as a lower bound on the true device peak.
+  Host RSS and CUDA memory are separate observations of a shared-memory
+  device and must not be added together.
+- Godzilla compiled the server with the trace. A native Vyb check read
+  real process RSS and rejected missing, truncated, wrong-unit, and
+  overflowing fields. A mock pair accepted two valid rank samples and
+  rejected a missing rank sample and a failed rank-log copy, even when
+  the output stamp was reused.
+- Both Sparks still serve TensorFold. No model run or measured memory
+  peak was collected. The next eligible full-model run should retain both
+  rank logs even if startup terminates, so the last phase and slab layer
+  can be compared against the prefill and decode snapshots from a
+  successful run.

@@ -169,7 +169,7 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   local DO="VYBFORGE_SERVE_DUMP=${SERVE_DUMP:-1} VYBFORGE_DIGEST=${DIGEST:-1} VYBFORGE_IDX_REFRESH=${IDX_REFRESH:-1}"
   # Post-STEP-87 knobs. Full coverage on the pair is the EAGER slab (VRAM_OD=0); the rest default on in
   # tp_rank.sh and are forwarded so a pair A/B can turn any of them off.
-  local OD="VYBFORGE_WALL=${WALL:-0} VYBFORGE_VRAM_OD=${VRAM_OD:-0} VYBFORGE_VRAM_COPY=${VRAM_COPY:-0} VYBFORGE_RFSKIP=${RFSKIP:-1} VYBFORGE_UKMCACHE=${UKMCACHE:-1} P6_HCACHE_GB=${HCACHE_GB:-1} VYBFORGE_LGCACHE=${LGCACHE:-1} VYBFORGE_OWNER_FILE=${OWNER_FILE:-} VYBFORGE_ATTN_SPLIT=${ATTN_SPLIT:-0} VYBFORGE_SH_SPLIT=${SH_SPLIT:-0} VYBFORGE_RTDG=${RTDG:-0} VYBFORGE_DSYNC=${DSYNC:-0} VYBFORGE_DECODE_R=${DECODE_R:-1} VYB_STR_STATS=${STR_STATS:-} VYB_STR_DUMP=${STR_DUMP:-} VYB_POOL_CAP_MB=${POOL_CAP_MB:-} VYBFORGE_RSSPH=${RSSPH:-0} VYBFORGE_SLICE=${SLICE:-0} SKIP_MTP=${SKIP_MTP:-1} VYBFORGE_SKIP_MTP=${VYBFORGE_SKIP_MTP:-${SKIP_MTP:-1}} MTP_STAGE_N=${MTP_STAGE_N:-19} VYB_ALLOC_TRACE=${ALLOC_TRACE:-} VYB_NORECLAIM=${NORECLAIM:-} MALLOC_TRIM_THRESHOLD_=${TRIM_THRESHOLD:-} MALLOC_ARENA_MAX=${ARENA_MAX:-}"
+  local OD="VYBFORGE_WALL=${WALL:-0} VYBFORGE_VRAM_OD=${VRAM_OD:-0} VYBFORGE_VRAM_COPY=${VRAM_COPY:-0} VYBFORGE_RFSKIP=${RFSKIP:-1} VYBFORGE_UKMCACHE=${UKMCACHE:-1} P6_HCACHE_GB=${HCACHE_GB:-1} VYBFORGE_LGCACHE=${LGCACHE:-1} VYBFORGE_OWNER_FILE=${OWNER_FILE:-} VYBFORGE_ATTN_SPLIT=${ATTN_SPLIT:-0} VYBFORGE_SH_SPLIT=${SH_SPLIT:-0} VYBFORGE_RTDG=${RTDG:-0} VYBFORGE_DSYNC=${DSYNC:-0} VYBFORGE_DECODE_R=${DECODE_R:-1} VYB_STR_STATS=${STR_STATS:-} VYB_STR_DUMP=${STR_DUMP:-} VYB_POOL_CAP_MB=${POOL_CAP_MB:-} VYBFORGE_MEM_TRACE=${MEM_TRACE:-0} VYBFORGE_RSSPH=${RSSPH:-0} VYBFORGE_SLICE=${SLICE:-0} SKIP_MTP=${SKIP_MTP:-1} VYBFORGE_SKIP_MTP=${VYBFORGE_SKIP_MTP:-${SKIP_MTP:-1}} MTP_STAGE_N=${MTP_STAGE_N:-19} VYB_ALLOC_TRACE=${ALLOC_TRACE:-} VYB_NORECLAIM=${NORECLAIM:-} MALLOC_TRIM_THRESHOLD_=${TRIM_THRESHOLD:-} MALLOC_ARENA_MAX=${ARENA_MAX:-}"
   # WHERE THE WEIGHTS COME FROM. Default is the engine's own default, an NFS4 export at 45 MB/s
   # (192.168.1.253:/usr/export -> /mnt/apex) that the 164 GB checkpoint lives on. That is the single
   # biggest performance variable in this project: measured 20 s steps when the slab's pages are cached
@@ -248,6 +248,8 @@ run_pair_bench() {
 do_pair() {
   local workload="${BENCH_WORKLOAD:-}" client="${BENCH_CLIENT:-/srv/models/vybforge/glm_bench}"
   local finish="^CHAIN_OK" client_rc=0 quoted_client
+  local MEM_TRACE="${MEM_TRACE:-0}"
+  if [[ -n "$workload" || "${GATE_FULL:-0}" = 1 ]]; then MEM_TRACE=1; fi
   if [ -n "$workload" ]; then
     if [[ "$workload" != code && "$workload" != math ]] || [ "$NLAY" != 45 ]; then
       echo "BENCH_WORKLOAD requires code or math and all 45 layers" >&2
@@ -287,9 +289,8 @@ do_pair() {
   say "mode pair: rank0 on lefty (http $HTTP0) + rank1 on righty (http $HTTP1), tp port $TPPORT, expert split: $SPLIT"
   # PER-RUN remote log names. The old fixed /tmp/tp2_rank0.log is shared by every process on the node: when two
   # agents run pair jobs, one overwrites the other's log mid-run and the collected artifact belongs to neither.
-  RUNID=$(basename "$OUT")
-  RLOG0="/tmp/tp2_${RUNID}_rank0.log"
-  RLOG1="/tmp/tp2_${RUNID}_rank1.log"
+  RLOG0="/tmp/$RUN_OWNER.rank0.log"
+  RLOG1="/tmp/$RUN_OWNER.rank1.log"
   # rank 1 first: it connects to rank 0's rendezvous, so an early client cannot deadlock a later server
   start_rank "$TS_R" 1 2 "$HTTP1" "$RLOG1" || return 1
   start_rank "$TS_L" 0 2 "$HTTP0" "$RLOG0" || return 1
@@ -309,7 +310,7 @@ do_pair() {
     if [ "$RK" = "1" ]; then H="$TS_R"; RLOG="$RLOG1"; fi
     ssh -o ConnectTimeout=8 "$H" "grep -E '^LOGITS |LOGITS_SUM|CHAIN_OK|CHAIN_FAIL|GREEDY_OK|GREEDY_FAIL|TP_RANK|TP_COMM|TP_PUSH' $RLOG > /tmp/tp2_r${RK}_logits.txt 2>/dev/null; echo \"   rank$RK logits lines: \$(wc -l < /tmp/tp2_r${RK}_logits.txt)\""
     scp -q "$H:/tmp/tp2_r${RK}_logits.txt" "$OUT/rank${RK}_logits.txt"
-    scp -q "$H:$RLOG" "$OUT/rank$RK.log"
+    scp -q "$H:$RLOG" "$OUT/rank$RK.log" || client_rc=1
     scp -q "$H:/tmp/$RUN_OWNER.rank$RK.chain" "$OUT/rank${RK}_chain.txt" 2>/dev/null || echo "   rank$RK: no chain file"
     echo "   rank$RK tail:"; ssh -o ConnectTimeout=8 "$H" "tail -3 $RLOG" | sed 's/^/      /'
   done
@@ -318,6 +319,13 @@ do_pair() {
   if [ "$client_rc" != 0 ]; then bad=1; fi
   for RK in 0 1; do
     if ! grep -q "$finish" "$OUT/rank${RK}.log" 2>/dev/null; then bad=1; fi
+    if [ "$MEM_TRACE" = 1 ]; then
+      grep '^GLM_MEMORY ' "$OUT/rank$RK.log" >"$OUT/rank$RK.memory" || bad=1
+      if ! grep -Eq "^GLM_MEMORY rank=$RK phase=after_decode rss_kib=[1-9][0-9]* rss_peak_kib=[1-9][0-9]* cuda_used_bytes=[0-9]+ cuda_total_bytes=[1-9][0-9]* cuda_query_rc=0$" "$OUT/rank$RK.memory"; then
+        echo "   rank$RK: missing final memory sample" >&2
+        bad=1
+      fi
+    fi
     if [ "${GATE_FULL:-0}" = 1 ]; then
       H="$TS_L"
       if [ "$RK" = 1 ]; then H="$TS_R"; fi
