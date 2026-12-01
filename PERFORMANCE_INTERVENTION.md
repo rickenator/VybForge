@@ -18,12 +18,35 @@ Base commit: 0bd7d5d; intervention commits: 6b6f5e1 and 7212f92. Worktree has co
 5. **No benefit from `IDX_REFRESH=0` was isolated.** It is an existing flag and was not changed as a default. The older 8-second ledger figure is not reproduced under the current same-context, eager serving command.
 6. **Optional batch MoE is not production:** `P6_MOE_BATCH=1` produced NaNs. Default `P6_MOE_BATCH=0` remains active. The staged `_e_stage` kernel is isolated. Restored production kernel source validates with `PTX validated by ptxas (sm_86)`.
 
+## Where the remaining time is, and why the next step is a project rather than a patch
+
+Fast-leg serving decomposition (7,667 ms step), after the three wins above:
+
+| term | per step | note |
+|---|---|---|
+| KDA `proj` (34 layers) | ~1,670 ms | `mix` + `qkv` + `tail`; `qkvB` inner 1,047 of it |
+| `MOE2 experts` (42 layers) | ~1,700 ms | of which `moekern proj` ~740 and the rest staging |
+| `MOE2 shared` (42 layers) | ~1,400 ms | mostly overlapped with the collective now |
+| `moestage pre` (42 layers) | ~1,100-1,700 ms | prelude `p1` ~500 after the handle caching |
+| `MOE2 router` (42 layers) | ~780 ms | prelude + rms + hc_glue + router proper |
+| collective wait | 300-4,700 ms | overlapped up to the shared block; rest is peer skew |
+| attention `rec`/`out` + DSA | ~700 ms | |
+
+Every remaining large term is host-side per-layer staging, and the measured copy-class wins are exhausted
+(conv ring 2.2 ms/layer, buffer churn neutral, handle reloads −390 ms/step). The next real step is moving that
+staging to the device — the dynamic-route kernels in `native/kernels/exl3mv.vyb` (`exl3xhat_dyn`/`exl3yhat_dyn`,
+which read the expert id from device memory instead of a host-built pointer table) plus the graph-capture module
+in `native/host/graph_exl3.vyb`. Both are committed but **ungated**: no chain run has exercised them. That work
+is a project with its own gate, not a patch, and it should start by making one layer's expert path run entirely
+from device state and comparing that layer's digest against the current path.
+
 ## Current bottleneck and next action
 
-Serving is quoted as a median over legs, not a best sample: with the per-layer expert reduce overlapped (see
-the collective section) the serving step is now 8,231 / 8,232 / 8,309 / 8,603 ms over four legs at 16 GB —
-median 8,270 ms, sd 176 — where the same config before the change ranged 8,755-12,604 ms (median 8,935, sd
-2,172). That is about 0.12 tok/s, versus 22.22 ms for 45 tok/s and 11.11 ms for 90 tok/s. DSA `ph=mix` is ~0.5–1.7 s total across the 11 DSA layers; MLA is ~1 ms/layer with dumps disabled. The outer attention and FFN timers cover 95.7%/95.5% of serve_rss0 step 1 on ranks 0/1 (4,839+4,840 ms and 4,610+5,065 ms); the next section mines the existing stamps inside those two windows. Event probe totals show expert matvec is too small to explain the gap. Do not launch another pair job while `/tmp/vybforge_tppair.lock` is held.
+
+Serving is quoted as a median over legs, not a best sample: after the overlap, the module-handle caching and the
+conv-ring slices, serving legs at 16 GB measured 6,656 / 7,386 / 7,667 / 7,781 / 8,024 / 8,231 / 8,232 / 8,309 /
+8,703 ms with occasional collective-mode legs (10,101 / 11,691 / 11,990). Best recorded step 6,656 ms, fast
+cluster median ~7,900 ms, about 0.12-0.15 tok/s, versus 22.22 ms for 45 tok/s and 11.11 ms for 90 tok/s. DSA `ph=mix` is ~0.5–1.7 s total across the 11 DSA layers; MLA is ~1 ms/layer with dumps disabled. The outer attention and FFN timers cover 95.7%/95.5% of serve_rss0 step 1 on ranks 0/1 (4,839+4,840 ms and 4,610+5,065 ms); the next section mines the existing stamps inside those two windows. Event probe totals show expert matvec is too small to explain the gap. Do not launch another pair job while `/tmp/vybforge_tppair.lock` is held.
 
 ### Inside the step: where the 10.1 s actually goes (step 1, rank 0, serve_rss0)
 
