@@ -48,18 +48,18 @@ sampler() {  # $1 host  $2 outfile
   # power, utilisation, clocks, memory; the header is repeated once at start (first line is '#'), so summary
   # code must skip it.
   ssh -o ConnectTimeout=8 -o IdentitiesOnly=yes "$1" \
-    'nvidia-smi dmon -s pucm -d 1 -c 900' > "$2" 2>/dev/null
+    'nvidia-smi dmon -s pucm -d 1 -c 900 -o T' > "$2" 2>/dev/null
 }
-gpu_summary() {  # $1 dmon file
-  # dmon -s pucm column layout, measured on this fleet: 1=gpu 2=pwr(W) 3=gtemp(C) 4=mtemp 5=sm(%)
-  # 6=mem(%) 7..10=enc/dec/jpg/ofa 11=mclk 12=pclk 13=fb(MB). mclk reports '-' on GB10, so the SM clock is
-  # column 12. Header lines start with '#' and are skipped.
+gpu_summary() {  # $1 dmon file (with -o T)
+  # dmon -s pucm -o T column layout, measured on this fleet: 1=HH:MM:SS 2=gpu 3=pwr(W) 4=gtemp(C)
+  # 5=mtemp 6=sm(%) 7=mem(%) 8..11=enc/dec/jpg/ofa 12=mclk 13=pclk 14=fb(MB). mclk reports '-' on GB10, so
+  # the SM clock is column 13. Header lines start with '#' and are skipped.
   [ -s "$1" ] || { echo "no samples"; return; }
-  awk '$1!~/^#/ && $1~/^[0-9]+$/ {clk=$12; if(clk!="" && clk!="-"){if(mn==""||clk<mn)mn=clk; if(mx==""||clk>mx)mx=clk}
-                    if($2!=""){if(pw==""||$2>pw)pw=$2}
-                    if($3!=""){if(tm==""||$3>tm)tm=$3}
-                    if($5!=""){if(um==""||$5>um)um=$5}
-                    if($13!="-" && $13!=""){if(fb==""||$13>fb)fb=$13}
+  awk '$1!~/^#/ && $2~/^[0-9]+$/ {clk=$13; if(clk!="" && clk!="-"){if(mn==""||clk<mn)mn=clk; if(mx==""||clk>mx)mx=clk}
+                    if($3!=""){if(pw==""||$3>pw)pw=$3}
+                    if($4!=""){if(tm==""||$4>tm)tm=$4}
+                    if($6!=""){if(um==""||$6>um)um=$6}
+                    if($14!="-" && $14!=""){if(fb==""||$14>fb)fb=$14}
                     n++}
               END{printf "pclk_min=%s pclk_max=%s power_max=%sW temp_max=%sC sm_util_max=%s%% fb_max=%sMB samples=%d", mn, mx, pw, tm, um, fb, n}' "$1"
 }
