@@ -57,12 +57,17 @@ sampler_stop() {  # $1 host  $2 tag  $3 outfile
 }
 gpu_summary() {  # $1 probe file
   [ -s "$1" ] || { echo "no samples"; return; }
+  # cpu ticks are summed from POSITIVE per-sample deltas, not first->last: the first H line is taken before
+  # the engine starts and the last after it exits, so the counter is 0 at both ends and first->last printed
+  # "0->0" for every leg (a summary that looks like the process never ran). cached_min ignores 0 for the
+  # same reason -- Cached is read from /proc/meminfo on a node that briefly reports nothing.
   awk '
     $1=="G" { c=$6+0; if (c>0) { if (mn==""||c<mn) mn=c; if (mx==""||c>mx) mx=c }
-              if ($3+0>pw) pw=$3+0; if ($4+0>tm) tm=$4+0 }
-    $1=="H" { if (cf=="") { cf=$3+0; t0=$2 } cl=$3+0; t1=$2;
-              if (mi==""||$4+0<mi) mi=$4+0; if (maj=="") maj=$6+0 }
-    END { printf "gpu pclk=%s..%sMHz pwr_max=%sW temp_max=%sC | host cpu_ticks %s->%s (%s..%s) cached_min=%sKB", mn, mx, pw, tm, cf, cl, t0, t1, mi }
+              if ($3+0>pw) pw=$3+0; if ($4+0>tm) tm=$4+0; if ($5+0>um) um=$5+0 }
+    $1=="H" { if (hv!="") { d=$3+0-hv; if (d>0) cpu+=d } hv=$3+0
+              ck=$4+0; if (ck>0) { if (mi==""||ck<mi) mi=ck }
+              if (t0=="") { t0=$2 } t1=$2 }
+    END { printf "gpu pclk=%s..%sMHz util_max=%s%% pwr_max=%sW temp_max=%sC | host cpu=%.1fs (%s..%s) cached_min=%sKB", mn, mx, um, pw, tm, cpu/100, t0, t1, mi }
   ' "$1"
 }
 

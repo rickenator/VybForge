@@ -180,8 +180,10 @@ run; `gate16serv` is its exact control (identical except moebatch=0).
   (7,567 to 10,247 on the A arm alone) is the dominant feature of every measurement on this rig.
 - Every leg in both runs was `CHAIN_OK` on both ranks, and every B leg declined the same layer
   (`MOEB_E0`/`MOEB_REFUSE` ekey=101088) with no `MOEB_ACCNAN` or `MOEB_PROBE1` — 13 clean 45-layer attempts
-  at moebatch=1 now, the fault still unreproduced rather than fixed. A further paired set (2 reps, the
-  trace-instrumented run) gave A 10,807 / 8,372 and B 9,834 / 8,485 — deltas -973 and +113, same verdict.
+  at moebatch=1 now, the fault still unreproduced rather than fixed. Two further 2-rep sets: A 10,807 / 8,372
+  vs B 9,834 / 8,485 (deltas −973, +113) and A 9,843 / 8,081 vs B 8,915 / 9,167 (−928, +1,086). Pooled across
+  all nine paired legs the mean delta is **−58 ms (B marginally faster), 5 of 9 in B's favour** — the same
+  null result, now at n=9.
 - The A arm also shows 9,167 and 9,189 ms at moebatch=0, which supersedes the earlier framing that 9.70 s
   (`serve_cache16a`) was "the best sample": the same config spans 9.17-12.24 s across legs, so quote
   medians with the leg list, never the minimum. The slow mode appears in both arms and is not the knob
