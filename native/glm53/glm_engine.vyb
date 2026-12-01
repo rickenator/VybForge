@@ -5824,17 +5824,10 @@ share(all)
 # per-use expert path stops touching the checkpoint. Called per layer by glm_serve so no container crosses
 # a call boundary; the slab and its byte count live in the table's own header.
 #
-# Only the three trellis tensors per expert are resident (gate/up/down); their su/sv scale vectors are a few
-# KB each and stay on the string path. Anything that does not fit inside `budget` keeps the streaming path,
-# so a too-small budget degrades instead of failing.
-#
-# Table (flat Vec<Int>), owned by the caller:
-#   [0] = slab device pointer (0 = nothing allocated yet)
-#   [1] = bytes written
-#   [2] = layers
-#   [3] = experts per layer (NE)
-#   [4 + (layer*NE + e)*6 + k*2]     = ABSOLUTE device pointer for projection k (0=gate 1=up 2=down), 0 = not resident
-#   [4 + (layer*NE + e)*6 + k*2 + 1] = its byte length
+# Each resident expert has nine tensors (trellis, su, sv for gate/up/down).
+# The flat table starts with device base, bytes committed, layer count, and
+# experts per layer. Each expert then has nine (absolute pointer, byte count)
+# entries. Zero entries select the checkpoint streaming path.
 #
 # vram_slab_alloc -- allocate the slab if the table has none yet, return its device base (0 = nothing).
 # Split out of vram_slab_layer so the ON-DEMAND path (vram_slab_experts) can allocate without also
@@ -5891,67 +5884,16 @@ vram_slab_experts(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, ids<the
         if (owned == 1) {
             vix<Int> = 4 + (l * ne + e) * 18
             if (tbl.get(vix) == 0) {
-                epre<String> = lpre + "mlp.experts." + e.to_string() + "."
-                w<Vec<String>> = Vec()
-                w.push(epre + "gate_proj.trellis")
-                w.push(epre + "gate_proj.suh")
-                w.push(epre + "gate_proj.svh")
-                w.push(epre + "up_proj.trellis")
-                w.push(epre + "up_proj.suh")
-                w.push(epre + "up_proj.svh")
-                w.push(epre + "down_proj.trellis")
-                w.push(epre + "down_proj.suh")
-                w.push(epre + "down_proj.svh")
-                ge<GxLoc> = gx_resolve_tab(tab, dir, total, w)
-                nf<Int> = 0
-                k<Int> = 0
-                while (k < w.len()) { if (ge.found.get(k) == 1) { nf = nf + 1 }; k = k + 1 }
-                if (nf != w.len()) {
-                    println("VRAM_OD_FAIL resolve expert " + e.to_string() + " found=" + nf.to_string())
-                    VF_REFUSE = VF_REFUSE + 1
+                ge<GxLoc> = vram_resolve_expert(dir, tab, total, lpre, e)
+                next<Int> = vram_upload_expert(ge, l, e, base, used, budget, vix, tbl)
+                if (next > 0) {
+                    used = next
+                    nfill = nfill + 1
                 } else {
-                    # Pass 1: read all nine and price the padded upload. Reading first keeps the commit
-                    # all-or-nothing; it costs nothing extra in reads because a group is priced once.
-                    raws<Vec<String>> = Vec()
-                    need<Int> = 0
-                    bad<Int> = 0
-                    k = 0
-                    while (k < 9) {
-                        rd0<Int> = time_mono_millis()
-                        raw<String> = gx_read(ge, k)
-                        VF_RD = VF_RD + (time_mono_millis() - rd0)
-                        raws.push(raw)
-                        if (raw.len() == 0) { bad = 1 }
-                        pad<Int> = ((used + need + 255) / 256) * 256
-                        need = pad + raw.len() - used
-                        k = k + 1
-                    }
-                    if (bad == 1) {
-                        println("VRAM_OD_FAIL read expert " + e.to_string())
-                        VF_REFUSE = VF_REFUSE + 1
-                    } else {
-                        if (used + need <= budget) {
-                            k = 0
-                            while (k < 9) {
-                                raw2<String> = raws.get(k)
-                                pad2<Int> = ((used + 255) / 256) * 256
-                                used = pad2
-                                up0<Int> = time_mono_millis()
-                                cuMemcpyHtoD_v2(base + used, raw2, raw2.len())
-                                VF_UP = VF_UP + (time_mono_millis() - up0)
-                                tbl.set(vix + k * 2, base + used)
-                                tbl.set(vix + 1 + k * 2, raw2.len())
-                                used = used + raw2.len()
-                                k = k + 1
-                            }
-                            tbl.set(1, used)
-                            nfill = nfill + 1
-                        } else {
-                            # No room for a whole group: stop filling this process. Retrying here would
-                            # re-read 12.6 MB on every token to learn the same thing.
-                            VF_FULL = 1
-                            VF_REFUSE = VF_REFUSE + 1
-                        }
+                    VF_REFUSE = VF_REFUSE + 1
+                    if (next == -2) {
+                        VF_FULL = 1
+                        break
                     }
                 }
             }
@@ -5984,8 +5926,6 @@ share(vram_slab_seal)
 # slab did not move (copied=0), i.e. ~1.8 GB of dead host memory per layer, ~80 GB over the model. That is what
 # capped residency at a 47 GB slab on a 121 GiB box. Now the read lands in ONE runtime-owned scratch buffer
 # (__vyb_scratch_get) and is uploaded from that address, so nothing is allocated per tensor and nothing leaks.
-SLAB_DBG<Int> = 0   # refusals printed by slab_pread (first three only)
-
 extern "C" {
     vyb_pread_into(fd<Int>, off<Int>, dst<Int>, n<Int>)<CInt>
     vyb_scratch_get_to(out<loc<Int>>, n<Int>)<CInt>
@@ -6010,137 +5950,121 @@ slab_read_at(fd<Int>, off<Int>, dst<Int>, n<Int>)<Int> -> {
     return -1
 }
 
-slab_ptr()<Int> -> {
-    return slab_alloc(1)
-}
-
-# slab_pread: read tensor i of g into the shared scratch; returns the byte count, or -1 on failure.
-slab_pread(g<GxLoc>, i<Int>)<Int> -> {
-    # SLAB_DBG=1 prints the first few refusals: the first cut of this path returned without a word and the slab
-    # stayed at 0 GB, so a silent refusal is the failure mode to expect here.
-    if (i < 0 || i >= g.found.len()) {
-        if (SLAB_DBG < 3) { SLAB_DBG = SLAB_DBG + 1 ; println("SLABDBG i=" + i.to_string() + " rangoob foundlen=" + g.found.len().to_string()) }
-        return 0
-    }
-    if (g.found.get(i) != 1) {
-        if (SLAB_DBG < 3) { SLAB_DBG = SLAB_DBG + 1 ; println("SLABDBG i=" + i.to_string() + " notfound") }
-        return 0
-    }
-    want<Int> = g.nbytes.get(i)
-    if (want <= 0) {
-        if (SLAB_DBG < 3) { SLAB_DBG = SLAB_DBG + 1 ; println("SLABDBG i=" + i.to_string() + " want=" + want.to_string()) }
-        return 0
-    }
-    p<Int> = slab_alloc(want)
-    if (p == 0) {
-        if (SLAB_DBG < 3) { SLAB_DBG = SLAB_DBG + 1 ; println("SLABDBG i=" + i.to_string() + " scratch=0 want=" + want.to_string()) }
-        return -1
-    }
-    nb<Int> = -1
+slab_read_tensor(g<GxLoc>, i<Int>, scratch<Int>)<Int> -> {
     match (open_read(g.paths.get(i))) {
         f -> {
-            nb = slab_read_at(f.fd, g.off.get(i), p, want)
+            n<Int> = slab_read_at(f.fd, g.off.get(i), scratch, g.nbytes.get(i))
             close(f)
+            return n
         }
         ? -> { return -1 }
     }
-    if (nb != want) {
-        if (SLAB_DBG < 3) { SLAB_DBG = SLAB_DBG + 1 ; println("SLABDBG i=" + i.to_string() + " got=" + nb.to_string() + " want=" + want.to_string()) }
-        return -1
-    }
-    return nb
+    return -1
 }
 
-share(slab_pread)
+vram_resolve_expert(dir<String>, tab<String>, total<Int>, prefix<String>, expert<Int>)<GxLoc> -> {
+    epre<String> = prefix + "mlp.experts." + expert.to_string() + "."
+    names<Vec<String>> = Vec()
+    names.push(epre + "gate_proj.trellis")
+    names.push(epre + "gate_proj.suh")
+    names.push(epre + "gate_proj.svh")
+    names.push(epre + "up_proj.trellis")
+    names.push(epre + "up_proj.suh")
+    names.push(epre + "up_proj.svh")
+    names.push(epre + "down_proj.trellis")
+    names.push(epre + "down_proj.suh")
+    names.push(epre + "down_proj.svh")
+    return gx_resolve_tab(tab, dir, total, names)
+}
 
+# Reserve the aligned range before reading checkpoint data. Publish pointers
+# only after the complete group was copied. A failed group leaves both the
+# table and its reservation available to the next upload.
+vram_upload_expert(src<GxLoc>, layer<Int>, expert<Int>, base<Int>, used<Int>, budget<Int>,
+                   vix<Int>, tbl<their<Vec<Int>>>)<Int> -> {
+    offsets<[Int;9]> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    end<Int> = used
+    scratch_bytes<Int> = 0
+    k<Int> = 0
+    while (k < 9) {
+        size<Int> = src.nbytes.get(k)
+        if (src.found.get(k) != 1 || size <= 0) {
+            println("VRAM_RESOLVE_FAIL layer=" + layer.to_string() + " expert=" + expert.to_string() + " tensor=" + k.to_string())
+            return -1
+        }
+        offset<Int> = ((end + 255) / 256) * 256
+        if (offset > budget || size > budget - offset) { return -2 }
+        offsets[k] = offset
+        end = offset + size
+        if (size > scratch_bytes) { scratch_bytes = size }
+        k = k + 1
+    }
+    scratch<Int> = slab_alloc(scratch_bytes)
+    if (scratch == 0) {
+        println("VRAM_SCRATCH_FAIL bytes=" + scratch_bytes.to_string())
+        return -1
+    }
+    k = 0
+    while (k < 9) {
+        read_start<Int> = time_mono_millis()
+        nb<Int> = slab_read_tensor(src, k, scratch)
+        VF_RD = VF_RD + (time_mono_millis() - read_start)
+        if (nb != src.nbytes.get(k)) {
+            println("VRAM_READ_FAIL layer=" + layer.to_string() + " expert=" + expert.to_string() + " tensor=" + k.to_string())
+            return -1
+        }
+        upload_start<Int> = time_mono_millis()
+        upload_rc<Int> = upload_bytes_ptr(base + offsets[k], scratch, nb)
+        VF_UP = VF_UP + (time_mono_millis() - upload_start)
+        if (upload_rc != 0) {
+            println("VRAM_UPFAIL rc=" + upload_rc.to_string() + " l=" + layer.to_string() +
+                    " expert=" + expert.to_string() + " tensor=" + k.to_string())
+            return -1
+        }
+        k = k + 1
+    }
+    k = 0
+    while (k < 9) {
+        tbl.set(vix + k * 2, base + offsets[k])
+        tbl.set(vix + k * 2 + 1, src.nbytes.get(k))
+        k = k + 1
+    }
+    tbl.set(1, end)
+    return end
+}
+
+share(all)
 vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int>, expHi<Int>, stp<Int>, budget<Int>, tbl<their<Vec<Int>>>,
                  own<their<Vec<Int>>>, myr<Int>) -> {
     if (tbl.len() < 4 || budget <= 0) { return }
-    # STEP 100: with an ownership table the eager fill must cover the SAME experts the loop will use, so it
-    # walks 0..ne and skips the peer's half instead of walking the parity stride.
-    ownOn<Int> = 0
-    if (own.len() >= (l + 1) * ne) { ownOn = 1 }
-    # A table needs a full walk: leaving the parity stride on visits only even indices and silently fills
-    # HALF of each rank's half (measured: gb=38 / gb=32 per rank instead of ~35 each of a 70 GB need, and the
-    # un-filled half then streams -- the expert window went 626 -> 5,687 ms). ownOn forces step 1.
+    ownOn<Bool> = own.len() >= (l + 1) * ne
     stepF<Int> = stp
-    if (ownOn == 1) { stepF = 1 }
+    if (ownOn) { stepF = 1 }
     base<Int> = vram_slab_alloc(budget, tbl)
     if (base == 0) { return }
     used<Int> = tbl.get(1)
-    # COVERAGE COUNTERS (M1): "VRAM_READY gb=10" at NLAY=6 with a 24 GB budget means only ~46% of the
-    # 6 x 288 x 12.6 MB that residency could hold was actually uploaded, and the same ~50% appeared at
-    # 45 layers (37-45 GB of an 81 GB need). Guess-free diagnosis: count experts seen, experts with all
-    # three trellises resolved, and tensors actually copied.
     seenE<Int> = 0
-    fullE<Int> = 0
-    ncopy<Int> = 0
+    committed<Int> = 0
     lpre<String> = "model.language_model.layers." + l.to_string() + "."
-    e = expLo
-    if (e < 0) { e = 0 }
-    if (ownOn == 1) { e = 0 }
-    while (e < expHi) {
-        owned<Int> = 1
-        if (ownOn == 1) {
-            if (own.get(l * ne + e) != myr) { owned = 0 }
-        }
-        epre<String> = lpre + "mlp.experts." + e.to_string() + "."
-        w<Vec<String>> = Vec()
-        w.push(epre + "gate_proj.trellis")
-        w.push(epre + "gate_proj.suh")
-        w.push(epre + "gate_proj.svh")
-        w.push(epre + "up_proj.trellis")
-        w.push(epre + "up_proj.suh")
-        w.push(epre + "up_proj.svh")
-        w.push(epre + "down_proj.trellis")
-        w.push(epre + "down_proj.suh")
-        w.push(epre + "down_proj.svh")
-        ge<GxLoc> = gx_resolve_tab(tab, dir, total, w)
-        nf<Int> = 0
-        j<Int> = 0
-        while (j < 3) { if (ge.found.get(j * 3) == 1) { nf = nf + 1 }; j = j + 1 }
-        if (owned == 1) { seenE = seenE + 1 }
-        # STRIDE 18 (round 247): nine tensors per expert -- trellis, su, sv for gate/up/down. The su/sv
-        # pair used to stay on the String path and cost SIX res_get_host returns per expert per token
-        # (36,288 per token over 42 layers, ~3 s of pure lookup+copy). They are a few KB each, so keeping
-        # them resident next to their trellis costs almost nothing and removes the whole String round trip.
-        if (nf == 3 && owned == 1) {
-            fullE = fullE + 1
-            k<Int> = 0
-            while (k < 9) {
-                # STEP 131: the fill reads and uploads PACKED BYTES. The String path put every tensor payload through
-                # the runtime's string registry (refcount + tombstones + a global lock) for data with no string
-                # semantics, and was the run's dominant source of live strings (117k names, 71k paths, 361k live).
-                # The read/copy leak that blocked this is fixed in Vyb (arm-scoped payload reclaim, arm binding
-                # copy) and the 45-layer chain gates at 9b68b010 with both compiler changes in place.
-                # STEP 172: read into the shared scratch (no returned container, no leak); upload exactly nb bytes.
-                nb<Int> = slab_pread(ge, k)
-                # Align BEFORE the budget test: checking the unpadded `used` lets a padded upload land past
-                # the end of the slab (silent corruption of whatever the allocator put next).
-                pad<Int> = ((used + 255) / 256) * 256
-                if (nb > 0 && pad + nb <= budget) {
-                    used = pad
-                    ub<Int> = upload_bytes_ptr(base + used, slab_ptr(), nb)
-                    if (ub != 0) { println("VRAM_UPFAIL rc=" + ub.to_string() + " l=" + l.to_string()) }
-                    tbl.set(4 + ((l * ne + e) * 18 + k * 2), base + used)
-                    tbl.set(5 + ((l * ne + e) * 18 + k * 2), nb)
-                    ncopy = ncopy + 1
-                    used = used + nb
-                }
-                k = k + 1
+    expert<Int> = expLo
+    if (expert < 0 || ownOn) { expert = 0 }
+    while (expert < expHi) {
+        if (!ownOn || own.get(l * ne + expert) == myr) {
+            seenE = seenE + 1
+            vix<Int> = 4 + (l * ne + expert) * 18
+            ge<GxLoc> = vram_resolve_expert(dir, tab, total, lpre, expert)
+            next<Int> = vram_upload_expert(ge, l, expert, base, used, budget, vix, tbl)
+            if (next > 0) {
+                used = next
+                committed = committed + 1
             }
         }
-        e = e + stepF
+        expert = expert + stepF
     }
-    # STEP 171: RSS alongside used_gb. The fill dies at ~47 GB with 121 GiB free, so the question is whether HOST memory
-    # grows faster than the slab. If rss_mb stays slab+baseline the loss is inside the device allocator; if it climbs by
-    # more than the slab delta per layer, the reads leak on the host and that is the ceiling.
-    println("VRAM_LAY l=" + l.to_string() + " seen=" + seenE.to_string() + " full=" + fullE.to_string() +
-            " copied=" + ncopy.to_string() + " used_gb=" + (used / 1073741824).to_string() +
+    println("VRAM_LAY l=" + l.to_string() + " seen=" + seenE.to_string() + " full=" + committed.to_string() +
+            " copied=" + (committed * 9).to_string() + " used_gb=" + (used / 1073741824).to_string() +
             " rss_mb=" + rss_mb().to_string())
-    tbl.set(1, used)
 }
-share(vram_slab_layer)
 
 
 # Opt-in single decode layer. All projection blocks and operand tables live
