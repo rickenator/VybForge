@@ -143,11 +143,39 @@ inflates while making no progress), not of slower instructions — which is cons
 observation that the two ranks inflate different windows (rank0's attention vs rank1's FFN) around a
 collective.
 
-So the current, evidence-backed position: the decode step is entirely host-driven at ~1 core with no device
-I/O; the run-to-run spread comes from extra CPU/GPU time inside the step, most plausibly a spin-wait that
-gets longer when the peer or a kernel is late. Next: instrument the wait itself rather than the wrappers —
-count iterations of whatever polls in the collective/device-sync path, per step, and compare a 9 s and a 12 s
-leg.
+### Found it: the spread is the per-layer expert collective — and it is ~27% of a step
+
+`SEC_TPRED` (already in the engine: htod / allreduce / dtoh / total for the per-layer expert-output reduce at
+`glm_engine:6745`) cuts the step cleanly. Subtracting the 42 per-layer collectives from step 1 leaves the
+non-collective work:
+
+| leg | step 1 | allreduce (42 layers) | share | step − collective |
+|---|---|---|---|---|
+| abmb_A_2_204358 | 8,755 ms | 318 ms | 3.6% | 8,380 ms |
+| abmb_A_1_203228 | 8,935 ms | 1,965 ms | 22.0% | 6,921 ms |
+| abmb_B_1_202330 | 9,344 ms | 1,572 ms | 16.8% | 7,743 ms |
+| abmb_B_1_203807 | 12,402 ms | 3,825 ms | 30.8% | 8,535 ms |
+| abmb_A_1_201746 | 12,604 ms | 4,693 ms | 37.2% | 7,849 ms |
+
+**The work is roughly constant (6.9-8.5 s, sd 636 ms) and the collective swings 318 -> 4,693 ms (sd 1,766).**
+That is the run-to-run variance, exactly as the CPU-time signature predicted, and it is bigger than variance:
+on average the collective is **2,475 ms, 27% of a step**, for 42 reduces of a 32 KB f64 vector per step. Per
+layer that is 7.6 ms in the best leg and 112 ms in the worst — a peer-arrival/transport wait, not payload.
+
+Two levers, now cleanly separated and both quantified:
+
+1. **The collective (0.3-4.7 s/step).** Each layer does htod -> ncclAllReduce -> sync -> dtoh, serialised
+   inside the layer body. Even the best leg pays 318 ms for 42 of them. Overlapping the reduce for layer n
+   with the compute of layer n+1, or dropping the per-layer host round trip, attacks both the 27% mean and
+   the whole spread at once. This is the single largest addressable item found so far.
+2. **The host-work floor (6.9-8.5 s/step).** Per-layer staging as decomposed earlier (KDA entry 1,172, DSA
+   mx1 822, FFN prelude 1,194, MoE staging 2,005). Getting under ~8 s requires cutting that work, not tuning
+   the reduce.
+
+Note for whoever reads the attention code next: `asplit=0` in every production config, so the attention
+exchange (`tp_share_rows` at the two glm_serve call sites, now timed) never runs — attention is replicated on
+both ranks and the only per-layer collective is the expert reduce above.
+
 
 Separately, step 0 IS storage-bound: 134 GB at ~445 MB/s, consistently ~5 minutes per leg. That is why every
 measurement on this rig costs minutes of wall clock, and it is worth its own attack (resume/keep the slab
