@@ -42,11 +42,18 @@ TS_R=righty.tail62b3b3.ts.net
 # is inside step 1 and shows up as syncMs 3,408 vs 381 in one leg and as the attention window in another.
 # Clocks and temperature are the discriminator (throttle vs a second tenant vs allocator behaviour), and they
 # cannot be recovered after the run, so sample them while it runs.
-sampler() {  # $1 host  $2 outfile
-  # scripts/node_probe.sh prints one G (GPU) and one H (host) line per second on the node itself, so a
-  # single file answers both questions. It is staged to /tmp once before the loop: the repo copy is also
-  # rsynced to /srv/models/vybforge/scripts by tp_pair, but that happens inside the leg, after this starts.
-  ssh -o ConnectTimeout=8 -o IdentitiesOnly=yes "$1" 'bash /tmp/node_probe.sh' > "$2" 2>/dev/null
+sampler_start() {  # $1 host  $2 tag   -- launches ON the node, detached, logging there
+  # Launched detached on the node and stopped explicitly, NOT streamed over an ssh channel: killing the local
+  # ssh client leaves the remote loop running (the documented fleet trap), and the first version of this did
+  # exactly that -- the A_1 file ran for 20 minutes, straight through B_1 and A_2, so later legs' samples were
+  # written into an earlier leg's file. The remote PID goes in a file so the stop is exact.
+  ssh -o ConnectTimeout=8 -o IdentitiesOnly=yes "$1" \
+    "setsid nohup bash /tmp/node_probe.sh > /tmp/probe_$2.log 2>&1 < /dev/null & echo \$! > /tmp/probe_$2.pid" >/dev/null 2>&1
+}
+sampler_stop() {  # $1 host  $2 tag  $3 outfile
+  ssh -o ConnectTimeout=8 -o IdentitiesOnly=yes "$1" \
+    "p=\$(cat /tmp/probe_$2.pid 2>/dev/null); [ -n \"\$p\" ] && kill \$p 2>/dev/null; sleep 1; true" >/dev/null 2>&1
+  scp -q "$1:/tmp/probe_$2.log" "$3" 2>/dev/null || : > "$3"
 }
 gpu_summary() {  # $1 probe file
   [ -s "$1" ] || { echo "no samples"; return; }
@@ -70,10 +77,10 @@ for i in $(seq 1 "$REPS"); do
     d="$ROOT/artifacts/tp2/$stamp"
     mkdir -p "$d"
     echo "== arm=$arm moebatch=$mb rep=$i stamp=$stamp"
-    sampler "$TS_L" "$d/gpu_lefty.csv" & SPID_L=$!
-    sampler "$TS_R" "$d/gpu_righty.csv" & SPID_R=$!
+    sampler_start "$TS_L" "${stamp}_L"; sampler_start "$TS_R" "${stamp}_R"
     P6_MOE_BATCH=$mb bash "$ROOT/scripts/hx_run.sh" pair "$NLAY" "$NSTEPS" "$stamp" > /tmp/abmb_${arm}_${i}.txt 2>&1
-    kill "$SPID_L" "$SPID_R" 2>/dev/null; wait "$SPID_L" "$SPID_R" 2>/dev/null
+    sampler_stop "$TS_L" "${stamp}_L" "$d/gpu_lefty.csv"
+    sampler_stop "$TS_R" "${stamp}_R" "$d/gpu_righty.csv"
     echo "   gpu lefty: $(gpu_summary "$d/gpu_lefty.csv")"
     echo "   gpu righty: $(gpu_summary "$d/gpu_righty.csv")"
     echo -n "   env: "; grep -oE 'moebatch=[01]' "$d"/rank0.log 2>/dev/null | head -1
