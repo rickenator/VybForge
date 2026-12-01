@@ -1272,16 +1272,16 @@ wr_pfdev(p<Int>, off<Int>, v<Float>)<Int> -> {
 // the legacy stream. The enqueue variants allow independent work on a
 // nonblocking NCCL stream to keep running.
 bf16_cast_device(input<Int>, count<Int>, fcast<Int>)<Bool> -> {
-    return wr_pblock9(gbPB, input, gbA, count, 0, 0, 0, 0, 0, 0) == 0 &&
-        launch_kernel(fcast, (count + 255) / 256, gbPB) == 0
+    if (wr_pblock9(gbPB, input, gbA, count, 0, 0, 0, 0, 0, 0) != 0) { return false }
+    return launch_kernel(fcast, (count + 255) / 256, gbPB) == 0
 }
 
 bf16_project_cast(rows<Int>, width<Int>, weight<Int>, cols<Int>, project<Int>, reduce_fn<Int>, output<Int>)<Bool> -> {
     if (wr_pblock9(gbPB, gbA, weight, gbS, rows, cols, width, 0, GBKSP, 1) != 0) { return false }
     blocks<Int> = (((rows + 3) / 4) * cols + 255) / 256
     if (launch_kernel(project, blocks * GBKSP, gbPB) != 0) { return false }
-    return wr_pblock9(gbPB, gbS, output, rows, cols, 0, 0, GBKSP, 0, 0) == 0 &&
-        launch_kernel(reduce_fn, (rows * cols + 255) / 256, gbPB) == 0
+    if (wr_pblock9(gbPB, gbS, output, rows, cols, 0, 0, GBKSP, 0, 0) != 0) { return false }
+    return launch_kernel(reduce_fn, (rows * cols + 255) / 256, gbPB) == 0
 }
 
 bf16_device_fits(rows<Int>, width<Int>, cols<Int>)<Bool> -> {
@@ -1292,8 +1292,9 @@ bf16_device_fits(rows<Int>, width<Int>, cols<Int>)<Bool> -> {
 share(all)
 mm_bf16_d(aDev<Int>, rows<Int>, K<Int>, dB<Int>, N<Int>, fcast32<Int>, fbpp<Int>, fr<Int>, outDev<Int>)<Int> -> {
     if (aDev == 0 || dB == 0 || outDev == 0 || !bf16_device_fits(rows, K, N)) { return 0 }
-    if (sync() != 0 || !bf16_cast_device(aDev, rows * K, fcast32) ||
-        !bf16_project_cast(rows, K, dB, N, fbpp, fr, outDev)) { return 0 }
+    if (sync() != 0) { return 0 }
+    if (!bf16_cast_device(aDev, rows * K, fcast32)) { return 0 }
+    if (!bf16_project_cast(rows, K, dB, N, fbpp, fr, outDev)) { return 0 }
     return 1
 }
 
@@ -6591,24 +6592,24 @@ shared_device_launch(hidden<their<Vec<Float> const>>, gate_weight<Int>, up_weigh
     gated<Int> = up + 4 * EINTER * 8
     output<Int> = gated + 4 * EINTER * 8
     count<Int> = R * EINTER
-    if (hidden.len() != R * H || bulk_htod(input, hidden) != 0 ||
-        !bf16_cast_device(input, R * H, fcast) ||
-        !bf16_project_cast(R, H, gate_weight, EINTER, project, reduce_fn, gate) ||
-        !bf16_project_cast(R, H, up_weight, EINTER, project, reduce_fn, up) ||
-        wr_pblock9(scratch, gate, up, gated, count, 0, 0, 0, 0, 0) != 0 ||
-        wr_pfdev(scratch, 32, SWIGLU_LIMIT) != 0 ||
-        launch_kernel(SHARED_DEVICE_SWIGLU, (count + 255) / 256, scratch) != 0 ||
-        !bf16_cast_device(gated, count, fcast) ||
-        !bf16_project_cast(R, EINTER, down_weight, H, project, reduce_fn, output)) {
-        return 0
-    }
+    // Each CUDA operation depends on the previous one succeeding.
+    if (hidden.len() != R * H) { return 0 }
+    if (bulk_htod(input, hidden) != 0) { return 0 }
+    if (!bf16_cast_device(input, R * H, fcast)) { return 0 }
+    if (!bf16_project_cast(R, H, gate_weight, EINTER, project, reduce_fn, gate)) { return 0 }
+    if (!bf16_project_cast(R, H, up_weight, EINTER, project, reduce_fn, up)) { return 0 }
+    if (wr_pblock9(scratch, gate, up, gated, count, 0, 0, 0, 0, 0) != 0) { return 0 }
+    if (wr_pfdev(scratch, 32, SWIGLU_LIMIT) != 0) { return 0 }
+    if (launch_kernel(SHARED_DEVICE_SWIGLU, (count + 255) / 256, scratch) != 0) { return 0 }
+    if (!bf16_cast_device(gated, count, fcast)) { return 0 }
+    if (!bf16_project_cast(R, EINTER, down_weight, H, project, reduce_fn, output)) { return 0 }
     return output
 }
 
 shared_device_combine(routed<Int>, shared<Int>, count<Int>)<Vec<Float>> -> {
     params<Int> = SHARED_DEVICE_ARENA + 128
-    if (wr_pblock9(params, routed, shared, count, 0, 0, 0, 0, 0, 0) != 0 ||
-        launch_kernel(SHARED_DEVICE_COMBINE, (count + 255) / 256, params) != 0) { return Vec<Float>() }
+    if (wr_pblock9(params, routed, shared, count, 0, 0, 0, 0, 0, 0) != 0) { return Vec<Float>() }
+    if (launch_kernel(SHARED_DEVICE_COMBINE, (count + 255) / 256, params) != 0) { return Vec<Float>() }
     return bulk_dtoh(shared, count)
 }
 

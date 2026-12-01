@@ -959,3 +959,17 @@ export TP_VYB_SHA256="${pin%% *}"
 - After the GPU pair is free, compare the full numerical capture
   with an otherwise identical run at `P6_HOST_EMBED=0`. Repeat at
   `DECODE_R=2` and use `SEC steppre` to compare embedding time.
+
+### Fail fast for dependent CUDA operations
+
+- The pinned compiler evaluates both operands of Boolean operators.
+  The shared FFN setup and BF16 projection paths now check each
+  copy, fence and launch before starting dependent CUDA work.
+- A CPU-only Vyb mock extracted the production helper bodies. Before
+  this fix, an upload failure at operation 1 still ran 20 operations.
+  After the fix, forcing each of the 20 dispatch failures, two
+  combine failures and seven BF16 projection failures stopped at
+  the failing operation. Successful dispatch and combine retained
+  the expected destinations and counts. The full server compiled.
+- Both Spark GPUs were occupied by TensorFold, at PIDs 2691365
+  and 1915987. No model job ran.
