@@ -1,6 +1,6 @@
 // Compare two consecutive GPU KDA updates with an independent scalar loop.
 import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod,
-                bulk_dtoh, upload_bytes_ptr, launch1, htod}
+                bulk_dtoh, upload_bytes_ptr, launch1, htod, htod_i}
 import vmath::{vexp, vsqrt}
 
 reference_step(q<their<Vec<Float> const>>, k<their<Vec<Float> const>>, v<their<Vec<Float> const>>,
@@ -115,15 +115,19 @@ check_prepare(kda_module<Int>)<Int> -> {
     data<Int> = dev_alloc(input_len * 8)
     ring<Int> = dev_alloc(history.len() * 8)
     wdev<Int> = dev_alloc(weights.len() * 8)
-    params<Int> = dev_alloc(88)
-    if (data == 0 || ring == 0 || wdev == 0 || params == 0) { return 12 }
+    next_ring<Int> = dev_alloc(history.len() * 8)
+    params<Int> = dev_alloc(112)
+    if (data == 0 || ring == 0 || wdev == 0 || next_ring == 0 || params == 0) { return 12 }
     args<[Int;8]> = [data, ring, ring + ring_size * 8, ring + 2 * ring_size * 8, wdev, heads, width, taps]
     address<Int> = 0
     freedom { address = addr(args) }
     if (upload_bytes_ptr(params, address, 64) != 0 || htod(params + 64, scale) != 0 ||
         htod(params + 72, 1e-6) != 0 || htod(params + 80, -5.0) != 0 ||
         bulk_htod(ring, borrow(history)) != 0 || bulk_htod(wdev, borrow(weights)) != 0) { return 13 }
+    if (htod_i(params + 88, next_ring) != 0 || htod_i(params + 96, next_ring + ring_size * 8) != 0 ||
+        htod_i(params + 104, next_ring + 2 * ring_size * 8) != 0) { return 13 }
     for (step in 0..1) {
+        saved<Vec<Float>> = history.slice(0, history.len())
         input<Vec<Float>> = Vec()
         for (i in 0..input_len - 1) {
             value<Float> = ((i % 13 - 6 + step) as Float) / 4.0
@@ -133,8 +137,17 @@ check_prepare(kda_module<Int>)<Int> -> {
         expected<Vec<Float>> = reference_prepare(borrow(input), borrow(history), borrow(weights), heads, width, taps, scale)
         if (bulk_htod(data, borrow(input)) != 0 || launch1(prep, heads, 256, params) != 0) { return 14 }
         actual<Vec<Float>> = bulk_dtoh(data, input_len)
-        actual_ring<Vec<Float>> = bulk_dtoh(ring, history.len())
-        if (!same_values(borrow(expected), borrow(actual)) || !same_values(borrow(history), borrow(actual_ring))) { return 15 }
+        actual_ring<Vec<Float>> = bulk_dtoh(next_ring, history.len())
+        untouched<Vec<Float>> = bulk_dtoh(ring, history.len())
+        if (!same_values(borrow(expected), borrow(actual)) || !same_values(borrow(history), borrow(actual_ring)) ||
+            !same_values(borrow(saved), borrow(untouched))) { return 15 }
+        old_ring<Int> = ring
+        ring = next_ring
+        next_ring = old_ring
+        if (htod_i(params + 8, ring) != 0 || htod_i(params + 16, ring + ring_size * 8) != 0 ||
+            htod_i(params + 24, ring + 2 * ring_size * 8) != 0 || htod_i(params + 88, next_ring) != 0 ||
+            htod_i(params + 96, next_ring + ring_size * 8) != 0 ||
+            htod_i(params + 104, next_ring + 2 * ring_size * 8) != 0) { return 16 }
     }
     println("KDA_PREPARE_GPU_OK inputs and convolution histories match across two steps")
     return 0
@@ -173,14 +186,14 @@ main()<Int> -> {
 
     dstate<Int> = dev_alloc(cells * 8)
     scratch<Int> = dev_alloc((lanes * 5 + heads) * 8)
-    params<Int> = dev_alloc(72)
+    params<Int> = dev_alloc(80)
     if (dstate == 0 || scratch == 0 || params == 0) { return 3 }
     span<Int> = lanes * 8
-    args<[Int;9]> = [dstate, scratch, scratch + span, scratch + span * 2,
-        scratch + span * 3, scratch + span * 5, scratch + span * 4, heads, width]
+    args<[Int;10]> = [dstate, scratch, scratch + span, scratch + span * 2,
+        scratch + span * 3, scratch + span * 5, scratch + span * 4, heads, width, dstate]
     address<Int> = 0
     freedom { address = addr(args) }
-    if (upload_bytes_ptr(params, address, 72) != 0 || bulk_htod(dstate, borrow(state)) != 0 ||
+    if (upload_bytes_ptr(params, address, 80) != 0 || bulk_htod(dstate, borrow(state)) != 0 ||
         bulk_htod(scratch, borrow(q)) != 0 || bulk_htod(scratch + span, borrow(k)) != 0 ||
         bulk_htod(scratch + span * 3, borrow(decay)) != 0 ||
         bulk_htod(scratch + span * 5, borrow(beta)) != 0) { return 4 }
@@ -197,6 +210,27 @@ main()<Int> -> {
             !same_values(borrow(state), borrow(actual_state))) { return 6 }
         step = step + 1
     }
-    println("KDA_GPU_OK output and state match across two steps")
+    fork<Int> = dev_alloc(cells * 8)
+    if (fork == 0 || htod_i(params + 72, fork) != 0) { return 7 }
+    alternative<Vec<Float>> = state.slice(0, state.len())
+    v.set(0, -5.0)
+    if (bulk_htod(scratch + span * 2, borrow(v)) != 0 ||
+        launch1(kernel_addr, heads, 256, params) != 0) { return 8 }
+    forked<Vec<Float>> = reference_step(borrow(q), borrow(k), borrow(v), borrow(decay), borrow(beta), borrow(alternative), heads, width)
+    actual_fork<Vec<Float>> = bulk_dtoh(fork, cells)
+    actual_source<Vec<Float>> = bulk_dtoh(dstate, cells)
+    fork_output<Vec<Float>> = bulk_dtoh(scratch + span * 4, lanes)
+    if (!same_values(borrow(alternative), borrow(actual_fork)) || !same_values(borrow(state), borrow(actual_source)) ||
+        !same_values(borrow(forked), borrow(fork_output))) { return 9 }
+
+    // Reject the fork, then process a different input from the committed bank.
+    v.set(0, 3.0)
+    if (htod_i(params + 72, dstate) != 0 || bulk_htod(scratch + span * 2, borrow(v)) != 0 ||
+        launch1(kernel_addr, heads, 256, params) != 0) { return 10 }
+    replayed<Vec<Float>> = reference_step(borrow(q), borrow(k), borrow(v), borrow(decay), borrow(beta), borrow(state), heads, width)
+    replay_output<Vec<Float>> = bulk_dtoh(scratch + span * 4, lanes)
+    replay_state<Vec<Float>> = bulk_dtoh(dstate, cells)
+    if (!same_values(borrow(state), borrow(replay_state)) || !same_values(borrow(replayed), borrow(replay_output))) { return 17 }
+    println("KDA_GPU_OK recurrence, fork isolation, and rejection replay match")
     return check_prepare(kda_module)
 }

@@ -594,3 +594,36 @@ GATE_FULL=1 DECODE_R=2 P6_GPU_KDA=1 P6_GPU_DSA_MLA=1 P6_GPU_TARGET_HEAD=1 \
 VYBFORGE_GATE_REFERENCE="$PWD/artifacts/tp2/gate-target-seq-01" \
   VYBFORGE_GATE_CANDIDATE="$PWD/artifacts/tp2/gate-target-batch-01" /tmp/vybforge-glm-gate
 ```
+
+### Speculative target-state rollback
+
+- The KDA preparation and recurrence kernels can read the active bank
+  and write the tentative row directly into the alternate bank. Rejection
+  keeps the active recurrence and convolution history. Acceptance switches
+  banks. The extra bank is allocated for the two-row gate and adds roughly
+  291 MiB per rank. It requires no whole-cache copy per target window.
+- `GATE_ROLLBACK=1 DECODE_R=2 GATE_FULL=1` runs the 20-token prefill,
+  evaluates the first fixture token in a target batch with an intentionally
+  wrong second token, retains the first row, and replays the correct
+  second token at the original position. KDA discards the tentative bank.
+  DSA limits its reads to the logical prefix and overwrites the rejected
+  row at the same position. The trace remains comparable with the
+  standard two-step sequential capture.
+- The server and focused Vyb CUDA test compiled. The CUDA regression
+  checks rejection and replay, including unchanged source histories.
+  Both Sparks assembled the updated kernels for SM 12.1 with zero spills.
+  The CPU bank-mapping fixture passed and a mock launcher rejected a
+  missing rollback marker. No full-model rollback check ran while
+  TensorFold occupied both GPUs.
+- Next connect the native drafter and greedy acceptance decision to
+  the two-row target window. Compare actual emitted tokens against
+  greedy, in addition to the focused rollback gate.
+
+```sh
+GATE_FULL=1 GATE_ROLLBACK=1 DECODE_R=2 P6_GPU_KDA=1 P6_GPU_DSA_MLA=1 \
+  P6_GPU_TARGET_HEAD=1 GX_DIR=/srv/models/glm53-checkpoint \
+  P6_BF16_ATTN=1 P6_BFCACHE_GB=16 SKIP_MTP=1 VRAM_GB=82 \
+  bash scripts/tp_pair.sh pair 45 2 gate-target-rollback-01
+VYBFORGE_GATE_REFERENCE="$PWD/artifacts/tp2/gate-target-seq-01" \
+  VYBFORGE_GATE_CANDIDATE="$PWD/artifacts/tp2/gate-target-rollback-01" /tmp/vybforge-glm-gate
+```

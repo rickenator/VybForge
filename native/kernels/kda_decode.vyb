@@ -11,18 +11,20 @@ kda_recur_step(p<Int>) -> {
     out<Int> = ld_i64(p + 48)
     heads<Int> = ld_i64(p + 56)
     width<Int> = ld_i64(p + 64)
+    next_state<Int> = ld_i64(p + 72)
     h<Int> = blk_x()
     b<Int> = tid_x()
     if (h < heads && b < width) {
         row<Int> = h * width
         sb<Int> = state + (row * width + b) * 8
+        next_sb<Int> = next_state + (row * width + b) * 8
         kb<Float> = 0.0
         a<Int> = 0
         while (a < width) {
             ka<Int> = (row + a) * 8
             cell<Int> = sb + a * width * 8
             s<Float> = ld_f64(cell) * ld_f64(decay + ka)
-            st_f64(cell, s)
+            st_f64(next_sb + a * width * 8, s)
             kb = kb + s * ld_f64(k + ka)
             a = a + 1
         }
@@ -31,7 +33,7 @@ kda_recur_step(p<Int>) -> {
         a = 0
         while (a < width) {
             qa<Int> = (row + a) * 8
-            cell2<Int> = sb + a * width * 8
+            cell2<Int> = next_sb + a * width * 8
             updated<Float> = ld_f64(cell2) + ld_f64(k + qa) * delta
             st_f64(cell2, updated)
             value = value + updated * ld_f64(q + qa)
@@ -42,7 +44,7 @@ kda_recur_step(p<Int>) -> {
 }
 
 // Apply the causal depthwise convolution and advance one channel's history.
-kda_conv_next(input<Int>, history<Int>, weights<Int>, channels<Int>, channel<Int>, taps<Int>)<Float> -> {
+kda_conv_next(input<Int>, history<Int>, next_history<Int>, weights<Int>, channels<Int>, channel<Int>, taps<Int>)<Float> -> {
     current<Float> = ld_f64(input + channel * 8)
     sum<Float> = 0.0
     tap<Int> = 0
@@ -51,7 +53,7 @@ kda_conv_next(input<Int>, history<Int>, weights<Int>, channels<Int>, channel<Int
         old<Float> = ld_f64(cell)
         next<Float> = current
         if (tap + 1 < taps - 1) { next = ld_f64(cell + channels * 8) }
-        st_f64(cell, next)
+        st_f64(next_history + (tap * channels + channel) * 8, next)
         sum = sum + old * ld_f64(weights + (channel * taps + tap) * 8)
         tap = tap + 1
     }
@@ -72,6 +74,9 @@ kda_prepare_step(p<Int>) -> {
     scale<Float> = ld_f64(p + 64)
     eps<Float> = ld_f64(p + 72)
     gate_limit<Float> = ld_f64(p + 80)
+    next_q<Int> = ld_i64(p + 88)
+    next_k<Int> = ld_i64(p + 96)
+    next_v<Int> = ld_i64(p + 104)
     channels<Int> = heads * width
     lane_bytes<Int> = channels * 8
     head<Int> = blk_x()
@@ -79,9 +84,9 @@ kda_prepare_step(p<Int>) -> {
     index<Int> = head * width + tid
     beta<Int> = q + 5 * lane_bytes + head * 8
     if (tid < width) {
-        qval<Float> = kda_conv_next(q, ringq, weights, channels, index, taps)
-        kval<Float> = kda_conv_next(q + lane_bytes, ringk, weights + taps * lane_bytes, channels, index, taps)
-        vval<Float> = kda_conv_next(q + 2 * lane_bytes, ringv, weights + 2 * taps * lane_bytes, channels, index, taps)
+        qval<Float> = kda_conv_next(q, ringq, next_q, weights, channels, index, taps)
+        kval<Float> = kda_conv_next(q + lane_bytes, ringk, next_k, weights + taps * lane_bytes, channels, index, taps)
+        vval<Float> = kda_conv_next(q + 2 * lane_bytes, ringv, next_v, weights + 2 * taps * lane_bytes, channels, index, taps)
         st_shared_f64(tid, qval)
         st_shared_f64(width + tid, kval)
         st_f64(q + (2 * channels + index) * 8, vval)

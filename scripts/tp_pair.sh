@@ -133,7 +133,10 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   # is verified by its listener, not by this call's exit status.
   local H=$1 R=$2 W=$3 P=$4 LOG=$5
   local PUSH="" EC="" CAPTURE=""
-  if [ "${GATE_FULL:-0}" = 1 ]; then CAPTURE="VYBFORGE_GATE_OUT=/tmp/$RUN_OWNER.rank$R.numeric"; fi
+  if [ "${GATE_FULL:-0}" = 1 ]; then
+    CAPTURE="VYBFORGE_GATE_OUT=/tmp/$RUN_OWNER.rank$R.numeric"
+    if [ "${GATE_ROLLBACK:-0}" = 1 ]; then CAPTURE="$CAPTURE VYBFORGE_GATE_ROLLBACK=1"; fi
+  fi
   if [ "$R" = "0" ] && [ "$W" != "1" ]; then PUSH="VYBFORGE_TP_HTTP_PEER=$TS_R_ROCE VYBFORGE_TP_HTTP_PORT=$HTTP1"; fi
   # Expert residency (round 232): P6_ECACHE_GB keeps the routed-expert packed bytes in HOST RAM, keyed
   # per (layer, expert, slot). It defaults OFF in the engine, which is why every step in rounds 226-231
@@ -341,7 +344,12 @@ do_pair() {
     if [ "${GATE_FULL:-0}" = 1 ]; then
       H="$TS_L"
       if [ "$RK" = 1 ]; then H="$TS_R"; fi
-      if [ "${DECODE_R:-1}" = 2 ] && ! grep -q "^GLM_TARGET_BATCH_CHAIN_OK rank=$RK rows=2$" "$OUT/rank$RK.log"; then
+      if [ "${GATE_ROLLBACK:-0}" = 1 ]; then
+        if ! grep -q "^GLM_TARGET_ROLLBACK_OK rank=$RK rejected=1920 replayed=1919$" "$OUT/rank$RK.log"; then
+          echo "   rank$RK: missing target rollback capture" >&2
+          bad=1
+        fi
+      elif [ "${DECODE_R:-1}" = 2 ] && ! grep -q "^GLM_TARGET_BATCH_CHAIN_OK rank=$RK rows=2$" "$OUT/rank$RK.log"; then
         echo "   rank$RK: missing two-row target capture" >&2
         bad=1
       fi
@@ -370,6 +378,11 @@ do_gate() {
     [ -f "$OUT/$f.txt" ] && echo "   $f: $(grep -c '^phase1 layer' "$OUT/$f.txt") layers, md5 $(md5sum "$OUT/$f.txt" | cut -d' ' -f1)"
   done
 }
+
+if [[ "${GATE_ROLLBACK:-0}" = 1 && ( "${GATE_FULL:-0}" != 1 || "${DECODE_R:-1}" != 2 ) ]]; then
+  echo "GATE_ROLLBACK requires GATE_FULL=1 and DECODE_R=2" >&2
+  exit 2
+fi
 
 if [[ "${GATE_FULL:-0}" = 1 && "$MODE" != pair ]]; then
   echo "GATE_FULL requires pair mode" >&2

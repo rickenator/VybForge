@@ -5802,14 +5802,14 @@ dsa_mla_device_step(device<their<DsaMlaDevice> const>, slot<Int>, rows<Int>,
 share(all)
 struct KdaDecodeDevice {
     state<Int>, buffers<Int>, history<Int>, weights<Int>, slots<Int>,
-    prepare_fn<Int>, kernel_fn<Int>
+    prepare_fn<Int>, kernel_fn<Int>, banks<Int>, bank<Int>
 }
 
 share(all)
 kda_decode_device_init(initial<their<Vec<Float> const>>, ringq<their<Vec<Float> const>>,
-                       ringk<their<Vec<Float> const>>, ringv<their<Vec<Float> const>>)<KdaDecodeDevice> -> {
+                       ringk<their<Vec<Float> const>>, ringv<their<Vec<Float> const>>, forkable<Bool>)<KdaDecodeDevice> -> {
     empty<KdaDecodeDevice> = KdaDecodeDevice { state = 0, buffers = 0, history = 0, weights = 0, slots = 0,
-        prepare_fn = 0, kernel_fn = 0 }
+        prepare_fn = 0, kernel_fn = 0, banks = 0, bank = 0 }
     lane<Int> = HEADS * KD
     cells<Int> = lane * KD
     slots<Int> = initial.len() / cells
@@ -5822,38 +5822,52 @@ kda_decode_device_init(initial<their<Vec<Float> const>>, ringq<their<Vec<Float> 
     prepare_fn<Int> = module_func(mod_addr, "kda_prepare_step")
     kernel_fn<Int> = module_func(mod_addr, "kda_recur_step")
     if (prepare_fn == 0 || kernel_fn == 0) { return empty }
-    state<Int> = dev_alloc(initial.len() * 8)
+    banks<Int> = 1
+    if (forkable) { banks = 2 }
+    transitions<Int> = banks * banks
+    state<Int> = dev_alloc(initial.len() * banks * 8)
     if (state == 0) { return empty }
-    scratch<Int> = dev_alloc(slots * 256 + (lane * 5 + HEADS) * 8)
+    scratch<Int> = dev_alloc(slots * transitions * 256 + (lane * 5 + HEADS) * 8)
     if (scratch == 0) { free_dev(state); return empty }
-    history<Int> = dev_alloc((3 * ring_items + slots * slot_weights) * 8)
+    history<Int> = dev_alloc((3 * banks * ring_items + slots * slot_weights) * 8)
     if (history == 0) { free_dev(state); free_dev(scratch); return empty }
-    weights<Int> = history + 3 * ring_items * 8
+    weights<Int> = history + 3 * banks * ring_items * 8
     if (bulk_htod(state, initial) != 0 || bulk_htod(history, ringq) != 0 ||
         bulk_htod(history + ring_items * 8, ringk) != 0 || bulk_htod(history + 2 * ring_items * 8, ringv) != 0) {
         free_dev(history); free_dev(state); free_dev(scratch); return empty
     }
     s<Int> = 0
-    q_ptr<Int> = scratch + slots * 256
+    q_ptr<Int> = scratch + slots * transitions * 256
     span<Int> = lane * 8
+    ring_bytes<Int> = ring_items * 8
+    slot_state_bytes<Int> = cells * 8
     scale<Float> = 1.0 / vsqrt(KD as Float, 40)
     while (s < slots) {
-        recur<Int> = scratch + s * 256
-        prep<Int> = recur + 128
-        rq<Int> = history + s * (CONV_K - 1) * span
-        rc<Int> = wr_pblock9(recur, state + s * cells * 8,
-            q_ptr, q_ptr + span, q_ptr + 2 * span, q_ptr + 3 * span,
-            q_ptr + 5 * span, q_ptr + 4 * span, HEADS, KD)
-        if (rc != 0 || wr_pblock9(prep, q_ptr, rq, rq + ring_items * 8, rq + 2 * ring_items * 8,
-            weights + s * slot_weights * 8, HEADS, KD, CONV_K, 0) != 0 ||
-            wr_pfdev(prep, 64, scale) != 0 || wr_pfdev(prep, 72, L2_EPS) != 0 ||
-            wr_pfdev(prep, 80, GATE_LB) != 0) {
-            free_dev(history); free_dev(state); free_dev(scratch); return empty
+        path<Int> = 0
+        while (path < transitions) {
+            source_bank<Int> = path / banks
+            dest_bank<Int> = path % banks
+            recur<Int> = scratch + (s * transitions + path) * 256
+            prep<Int> = recur + 128
+            rq<Int> = history + source_bank * 3 * ring_bytes + s * (CONV_K - 1) * span
+            next_q<Int> = history + dest_bank * 3 * ring_bytes + s * (CONV_K - 1) * span
+            rc<Int> = wr_pblock9(recur, state + (source_bank * slots + s) * slot_state_bytes,
+                q_ptr, q_ptr + span, q_ptr + 2 * span, q_ptr + 3 * span,
+                q_ptr + 5 * span, q_ptr + 4 * span, HEADS, KD)
+            if (rc != 0 || wr_pdev(recur, 72, state + (dest_bank * slots + s) * slot_state_bytes) != 0 ||
+                wr_pblock9(prep, q_ptr, rq, rq + ring_bytes, rq + 2 * ring_bytes,
+                    weights + s * slot_weights * 8, HEADS, KD, CONV_K, 0) != 0 ||
+                wr_pfdev(prep, 64, scale) != 0 || wr_pfdev(prep, 72, L2_EPS) != 0 ||
+                wr_pfdev(prep, 80, GATE_LB) != 0 || wr_pdev(prep, 88, next_q) != 0 ||
+                wr_pdev(prep, 96, next_q + ring_bytes) != 0 || wr_pdev(prep, 104, next_q + 2 * ring_bytes) != 0) {
+                free_dev(history); free_dev(state); free_dev(scratch); return empty
+            }
+            path = path + 1
         }
         s = s + 1
     }
     return KdaDecodeDevice { state = state, buffers = scratch, history = history, weights = weights, slots = slots,
-        prepare_fn = prepare_fn, kernel_fn = kernel_fn }
+        prepare_fn = prepare_fn, kernel_fn = kernel_fn, banks = banks, bank = 0 }
 }
 
 share(all)
@@ -5873,18 +5887,32 @@ kda_decode_device_weights(device<their<KdaDecodeDevice> const>, slot<Int>,
 share(all)
 kda_decode_device_step(device<their<KdaDecodeDevice> const>, slot<Int>,
     q<their<Vec<Float> const>>, k<their<Vec<Float> const>>, v<their<Vec<Float> const>>,
-    decay_input<their<Vec<Float> const>>, beta_input<their<Vec<Float> const>>)<Vec<Float>> -> {
+    decay_input<their<Vec<Float> const>>, beta_input<their<Vec<Float> const>>, tentative<Bool>)<Vec<Float>> -> {
     lane<Int> = HEADS * KD
     if (device.state == 0 || slot < 0 || slot >= device.slots || q.len() != lane ||
         k.len() != lane || v.len() != lane || decay_input.len() != lane || beta_input.len() != HEADS) { return Vec<Float>() }
-    start<Int> = device.buffers + device.slots * 256
+    if (tentative && device.banks != 2) { return Vec<Float>() }
+    dest_bank<Int> = device.bank
+    if (tentative) { dest_bank = 1 - device.bank }
+    transitions<Int> = device.banks * device.banks
+    start<Int> = device.buffers + device.slots * transitions * 256
     span<Int> = lane * 8
     if (bulk_htod(start, q) != 0 || bulk_htod(start + span, k) != 0 || bulk_htod(start + 2 * span, v) != 0 ||
         bulk_htod(start + 3 * span, decay_input) != 0 || bulk_htod(start + 5 * span, beta_input) != 0) { return Vec<Float>() }
-    recur<Int> = device.buffers + slot * 256
+    path<Int> = device.bank * device.banks + dest_bank
+    recur<Int> = device.buffers + (slot * transitions + path) * 256
     if (launch_kernel(device.prepare_fn, HEADS, recur + 128) != 0 ||
         launch_kernel(device.kernel_fn, HEADS, recur) != 0) { return Vec<Float>() }
     return bulk_dtoh(start + 4 * span, lane)
+}
+
+// A speculative window processes its known first row in place and writes
+// the tentative second row into the other bank. Switching banks commits it.
+share(all)
+kda_decode_device_accept(device<their<KdaDecodeDevice>>)<Bool> -> {
+    if (device.banks != 2) { return false }
+    device.bank = 1 - device.bank
+    return true
 }
 
 # ============================================================ phase-2 MoE tail (one token)
