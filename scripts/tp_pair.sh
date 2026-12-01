@@ -122,7 +122,7 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   local VR="VYBFORGE_VRAM_GB=${VRAM_GB:-${VYBFORGE_VRAM_GB:-0}}"
   # M0 experiment passthrough: 1 = drop the five blocking syncs inside one fused projection
   # (default stream is already ordered). Measured A/B; arithmetic unchanged.
-  local NS="P6_FPROJ_NOSYNC=${P6_FPROJ_NOSYNC:-1} P6_MOE_BATCH=${P6_MOE_BATCH:-0} P6_EVT=${P6_EVT:-0}"
+  local NS="P6_FPROJ_NOSYNC=${P6_FPROJ_NOSYNC:-1} P6_MOE_BATCH=${P6_MOE_BATCH:-0} P6_EVT=${P6_EVT:-0} P6_FFNSYNC=${P6_FFNSYNC:-0}"
   local BF="P6_BF16_ATTN=${P6_BF16_ATTN:-0} P6_BFCACHE_GB=${P6_BFCACHE_GB:-0}"
   # Ref-vs-A-vs-B mode for the four small KDA GEMM inputs (VYBFORGE_BF16_CHECK=1). Verification only:
   # it pays the f64 deq calls the flat cache removes, so its timings are NOT serving timings.
@@ -133,7 +133,7 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   local DO="VYBFORGE_SERVE_DUMP=${SERVE_DUMP:-1} VYBFORGE_DIGEST=${DIGEST:-1} VYBFORGE_IDX_REFRESH=${IDX_REFRESH:-1}"
   # Post-STEP-87 knobs. Full coverage on the pair is the EAGER slab (VRAM_OD=0); the rest default on in
   # tp_rank.sh and are forwarded so a pair A/B can turn any of them off.
-  local OD="VYBFORGE_VRAM_OD=${VRAM_OD:-0} VYBFORGE_VRAM_COPY=${VRAM_COPY:-0} VYBFORGE_RFSKIP=${RFSKIP:-1} VYBFORGE_UKMCACHE=${UKMCACHE:-1} P6_HCACHE_GB=${HCACHE_GB:-1} VYBFORGE_LGCACHE=${LGCACHE:-1} VYBFORGE_OWNER_FILE=${OWNER_FILE:-} VYBFORGE_ATTN_SPLIT=${ATTN_SPLIT:-0} VYBFORGE_SH_SPLIT=${SH_SPLIT:-0} VYBFORGE_RTDG=${RTDG:-0} VYBFORGE_DSYNC=${DSYNC:-0} VYBFORGE_DECODE_R=${DECODE_R:-1} VYB_STR_STATS=${STR_STATS:-} VYB_STR_DUMP=${STR_DUMP:-} VYB_POOL_CAP_MB=${POOL_CAP_MB:-} VYBFORGE_RSSPH=${RSSPH:-0} VYBFORGE_SLICE=${SLICE:-0} SKIP_MTP=${SKIP_MTP:-1} VYBFORGE_SKIP_MTP=${VYBFORGE_SKIP_MTP:-${SKIP_MTP:-1}} MTP_STAGE_N=${MTP_STAGE_N:-19} VYB_ALLOC_TRACE=${ALLOC_TRACE:-} VYB_NORECLAIM=${NORECLAIM:-} MALLOC_TRIM_THRESHOLD_=${TRIM_THRESHOLD:-} MALLOC_ARENA_MAX=${ARENA_MAX:-}"
+  local OD="VYBFORGE_WALL=${WALL:-0} VYBFORGE_VRAM_OD=${VRAM_OD:-0} VYBFORGE_VRAM_COPY=${VRAM_COPY:-0} VYBFORGE_RFSKIP=${RFSKIP:-1} VYBFORGE_UKMCACHE=${UKMCACHE:-1} P6_HCACHE_GB=${HCACHE_GB:-1} VYBFORGE_LGCACHE=${LGCACHE:-1} VYBFORGE_OWNER_FILE=${OWNER_FILE:-} VYBFORGE_ATTN_SPLIT=${ATTN_SPLIT:-0} VYBFORGE_SH_SPLIT=${SH_SPLIT:-0} VYBFORGE_RTDG=${RTDG:-0} VYBFORGE_DSYNC=${DSYNC:-0} VYBFORGE_DECODE_R=${DECODE_R:-1} VYB_STR_STATS=${STR_STATS:-} VYB_STR_DUMP=${STR_DUMP:-} VYB_POOL_CAP_MB=${POOL_CAP_MB:-} VYBFORGE_RSSPH=${RSSPH:-0} VYBFORGE_SLICE=${SLICE:-0} SKIP_MTP=${SKIP_MTP:-1} VYBFORGE_SKIP_MTP=${VYBFORGE_SKIP_MTP:-${SKIP_MTP:-1}} MTP_STAGE_N=${MTP_STAGE_N:-19} VYB_ALLOC_TRACE=${ALLOC_TRACE:-} VYB_NORECLAIM=${NORECLAIM:-} MALLOC_TRIM_THRESHOLD_=${TRIM_THRESHOLD:-} MALLOC_ARENA_MAX=${ARENA_MAX:-}"
   # WHERE THE WEIGHTS COME FROM. Default is the engine's own default, an NFS4 export at 45 MB/s
   # (192.168.1.253:/usr/export -> /mnt/apex) that the 164 GB checkpoint lives on. That is the single
   # biggest performance variable in this project: measured 20 s steps when the slab's pages are cached
