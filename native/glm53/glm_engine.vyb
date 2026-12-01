@@ -970,6 +970,21 @@ share(all) ev_report()<String> -> {
 }
 
 share(all) FMB_DET<Int> = 0
+# FUSED-DECODE KERNEL HANDLES, LOADED ONCE. load_fn() re-reads the whole PTX and calls cuModuleLoadData
+# (a full module load); the same file already records that calling it per expert cost ~1.2 s/layer
+# (glm_engine:4177). The fused-decode block called it TEN times per layer per step, which is most of the
+# ~24-28 ms/layer `moestage p1` prelude -- a sixth of the step spent re-loading modules whose handles never
+# change. These are lazy: first use loads, every later layer reuses.
+share(all) FBD_XHAT<Int> = 0
+share(all) FBD_YHAT<Int> = 0
+share(all) FBD_MVDET<Int> = 0
+share(all) FBD_MVR<Int> = 0
+share(all) FBD_MVA<Int> = 0
+share(all) FBD_LT<Int> = 0
+share(all) FBD_XHAT_E<Int> = 0
+share(all) FBD_YHAT_E<Int> = 0
+share(all) FBD_MVDET_E<Int> = 0
+share(all) FBD_MVR_E<Int> = 0
 share(all) KMB_N<Int> = 0
 share(all) KMB_MS<Int> = 0
 share(all) KMB_RED_MS<Int> = 0
@@ -6005,16 +6020,28 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     dypd<Int> = 0
     pPd<Int> = 0
     if (fdecOn == 1) {
-        fxbd = load_fn("native/build/exl3mv.ptx", "xhatB")
-        fybd = load_fn("native/build/exl3mv.ptx", "yhatB")
-        fmbDd = load_fn("native/build/exl3mv.ptx", "mvnodB_det")
-        fmbRd = load_fn("native/build/exl3mv.ptx", "mvnodR")
-        fmbAd = load_fn("native/build/exl3mv.ptx", "mvnodB")
-        fltd = load_fn("native/build/exl3mv.ptx", "f16lut")
-        exbd = load_fn("native/build/exl3mv.ptx", "exl3xhat_e")
-        eybd = load_fn("native/build/exl3mv.ptx", "exl3yhat_e")
-        embDd = load_fn("native/build/exl3mv.ptx", "mvnodB_det_e")
-        embRd = load_fn("native/build/exl3mv.ptx", "mvnodR_e")
+        # Cached module handles (see the FBD_* globals): load_fn re-reads the PTX and reloads the module, so
+        # ten calls per layer per step was the p1 prelude.
+        if (FBD_XHAT == 0) { FBD_XHAT = load_fn("native/build/exl3mv.ptx", "xhatB") }
+        if (FBD_YHAT == 0) { FBD_YHAT = load_fn("native/build/exl3mv.ptx", "yhatB") }
+        if (FBD_MVDET == 0) { FBD_MVDET = load_fn("native/build/exl3mv.ptx", "mvnodB_det") }
+        if (FBD_MVR == 0) { FBD_MVR = load_fn("native/build/exl3mv.ptx", "mvnodR") }
+        if (FBD_MVA == 0) { FBD_MVA = load_fn("native/build/exl3mv.ptx", "mvnodB") }
+        if (FBD_LT == 0) { FBD_LT = load_fn("native/build/exl3mv.ptx", "f16lut") }
+        if (FBD_XHAT_E == 0) { FBD_XHAT_E = load_fn("native/build/exl3mv.ptx", "exl3xhat_e") }
+        if (FBD_YHAT_E == 0) { FBD_YHAT_E = load_fn("native/build/exl3mv.ptx", "exl3yhat_e") }
+        if (FBD_MVDET_E == 0) { FBD_MVDET_E = load_fn("native/build/exl3mv.ptx", "mvnodB_det_e") }
+        if (FBD_MVR_E == 0) { FBD_MVR_E = load_fn("native/build/exl3mv.ptx", "mvnodR_e") }
+        fxbd = FBD_XHAT
+        fybd = FBD_YHAT
+        fmbDd = FBD_MVDET
+        fmbRd = FBD_MVR
+        fmbAd = FBD_MVA
+        fltd = FBD_LT
+        exbd = FBD_XHAT_E
+        eybd = FBD_YHAT_E
+        embDd = FBD_MVDET_E
+        embRd = FBD_MVR_E
         dQd = dev_alloc(20971520)
         dLUTd = dev_alloc(262144)
         # sized from the GATE projection in tail_site (su 8192 / sv 4096) but the up/down projections
