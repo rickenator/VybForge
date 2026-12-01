@@ -168,6 +168,33 @@ largest varying one — and it is not only variance: **on average it is 2,082 ms
 reduces of a 32 KB f64 vector per step. That is 2.8 ms per layer in the best leg and 112 ms in the worst: a
 peer-arrival/transport wait, not payload.
 
+### The prelude was partly module reloads: p1 −44%, and a correction to my own commit message
+
+`load_fn()` re-reads the PTX and calls `cuModuleLoadData` on every call, and the fused-decode setup block
+called it ten times per layer per step. Those handles never change, so they are now `share(all)` globals
+loaded once and reused (`glm_engine:972`, lazy on first use):
+
+| window | before (4 legs) | after (3 legs) |
+|---|---|---|
+| `SEC moestage p1` (prelude) | 976 / 858 / 834 / 874 ms | 687 / 460 / 339 ms |
+
+p1 falls from ~885 ms to ~495 ms per step, about **−390 ms (−44%)**. That is real and it is mechanism-level
+measured, but I have to correct the commit message that introduced it: I wrote that the ten module loads were
+"most of the p1 prelude" and expected ~1.1 s. They are about 40% of it — a 162 KB PTX is cheap enough that the
+driver appears to reuse the compiled module, leaving only the file read plus `cuModuleLoadData` bookkeeping at
+~0.6 ms per call. The change is still worth keeping (free, arithmetic-neutral), it just is not the second I
+thought it was.
+
+Two things this also clarified, both visible in the same legs:
+
+- The step-time effect is smaller than the p1 effect, because the residual variance is still there: the two
+  fastest legs ever recorded came after this change (`abmb_A_2_221105` 7,667 ms, `abmb_B_1_220523` 7,781 ms)
+  but a 10,101 ms leg sits in the same set.
+- There are **two** slow modes, not one. The 10,101 ms leg has `ar` 1,338 (collective) **and** p1 687; the
+  11,990 ms leg has `ar` 166 but `moestage pre` 2,845 — i.e. its staging itself inflated. So the collective
+  explains the variance when `ar` is large, and something in the host staging path explains it when `pre` is
+  large. The overlap fixed the first; the second is untouched.
+
 ### The overlap works: 1.5 s of collective wait removed, hash unchanged
 
 `tpred_overlap1` is the same config as `gate16serv` (digest=1, bfgb=16, nosync=1, idx=0, moebatch=0) with the
