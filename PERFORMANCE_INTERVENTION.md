@@ -111,8 +111,48 @@ process count, on the same timeline as the GPU lines. The discriminator is the C
 time: same ticks with longer wall means the process was descheduled or waiting; ~30% more ticks for the same
 work means slower instruction throughput (CPU clock, SMT/neighbour contention, or a slower memory path).
 
-Until that lands, the 27-35% spread is unexplained and it is the single biggest obstacle to measuring
-anything smaller than ~15% on this rig.
+### The step is gated by checkpoint reads from the SSD, not by compute (2026-11-30, 4 legs)
+
+Clean per-leg node telemetry (detached probe, exact stop, one leg per file) across four legs of the same
+workload — same 45 layers, same two decode steps, identical `rd_bytes` in the engine log:
+
+| leg | step 1 | node read rate during the run | CPU ticks/s | GPU clock | checkpoint read per leg |
+|---|---|---|---|---|---|
+| abmb_A_2_191703 | 8,372 ms | 486 MB/s | 73.2 | ~2,410 MHz | 133.8 GB |
+| abmb_B_2_192234 | 8,485 ms | 466 MB/s | 76.4 | ~2,410 MHz | 133.8 GB |
+| abmb_B_1_191121 | 9,834 ms | 448 MB/s | 78.6 | ~2,410 MHz | 133.8 GB |
+| abmb_A_1_190541 | 10,807 ms | 404 MB/s | 78.7 | ~2,410 MHz | 133.8 GB |
+
+Three things fall out of that table:
+
+1. **The ordering is exactly monotone**: step time goes 8.4 -> 8.5 -> 9.8 -> 10.8 s as the read rate goes
+   486 -> 466 -> 448 -> 404 MB/s. GPU clock, temperature and CPU ticks/s are flat across all four, so the
+   slow mode is not the GPU, not host CPU and not the peer — it is how fast the checkpoint device delivers
+   bytes during that leg. That is the 27-35% spread: SSD read variance.
+2. **Each leg reads the entire checkpoint.** 133.8 GB per leg, identical to 0.1% across legs, on a node whose
+   page cache peaks at 34 GB and then collapses to ~2 GB mid-run. So the weights are streamed from the block
+   device every leg (the USB-enclosed SSD this fleet already documents a 480 Mb/s fallback trap for); ~7.4 GB
+   per layer-step cannot stay cached in a 121 GB unified pool that also holds an 82 GB slab.
+3. **Per-step traffic lands where the model says it should.** read rate x step time = 4.07 / 3.95 / 4.41 /
+   4.37 GB per step, against the 4.23 GB/token routed-expert figure derived independently from the
+   checkpoint's own `config.json`. So the step time is, to first order, `4.2 GB / read rate`: at 486 MB/s
+   that is 8.4 s, and at DRAM speed (235 GB/s) it would be 18 ms. **The ~500x gap to the 11.1 ms target is
+   the storage path, not the kernels** — which is why the expert kernels measure under 2% (P6_EVT) and why
+   the "host staging" terms in the previous section are large: they are the dequantise + HtoD of bytes that
+   just arrived from the SSD.
+
+This identifies the constraint; it does not yet name the defect. Residency is supposed to hold ~82 GB per node
+in VRAM (`VRAM_GB=82`) and the resolver reports `rsmiss=0`, so the open question is why the owned expert
+bytes still come off the block device. Candidates, in order of suspicion: the slab covers less of the owned
+set than its banner implies; the staging path copies through page cache and evicts itself (Cached collapsing
+from 34 GB to 2 GB during a run is consistent with that); or the per-step reads are for tensors no residency
+class covers. The next measurement should be `GXREAD` bytes attributable to a single step against `/proc/
+diskstats` in the same window, so "reads per step" is counted rather than inferred from rate x time.
+
+Caveat kept explicit: the probe window is the engine-active interval (GPU clock > 2 GHz), which is longer
+than one step, so the per-step traffic above is inferred from rate x step time, not counted directly. The
+monotone ordering and the 133.8 GB per leg are measured, not inferred.
+
 
 
 ### Batched MoE: association-equivalent, ~25% off the FFN window, still not default
@@ -140,7 +180,8 @@ run; `gate16serv` is its exact control (identical except moebatch=0).
   (7,567 to 10,247 on the A arm alone) is the dominant feature of every measurement on this rig.
 - Every leg in both runs was `CHAIN_OK` on both ranks, and every B leg declined the same layer
   (`MOEB_E0`/`MOEB_REFUSE` ekey=101088) with no `MOEB_ACCNAN` or `MOEB_PROBE1` — 13 clean 45-layer attempts
-  at moebatch=1 now, the fault still unreproduced rather than fixed.
+  at moebatch=1 now, the fault still unreproduced rather than fixed. A further paired set (2 reps, the
+  trace-instrumented run) gave A 10,807 / 8,372 and B 9,834 / 8,485 — deltas -973 and +113, same verdict.
 - The A arm also shows 9,167 and 9,189 ms at moebatch=0, which supersedes the earlier framing that 9.70 s
   (`serve_cache16a`) was "the best sample": the same config spans 9.17-12.24 s across legs, so quote
   medians with the leg list, never the minimum. The slow mode appears in both arms and is not the knob
