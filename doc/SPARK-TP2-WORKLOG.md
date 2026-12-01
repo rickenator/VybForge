@@ -878,3 +878,18 @@ export TP_VYB_DIR=/srv/models/vybforge/toolchains/vyb-49c77d34
 pin=$(sha256sum < "$SPARK_VYB_ARTIFACT/build/vyb")
 export TP_VYB_SHA256="${pin%% *}"
 ```
+
+### Keep decode layer probes behind profiling
+
+- Greedy and speculative serving now skip the diagnostic 16,384-entry
+  vector scan, allocator trim, RSS read, and adjacent layer timing logs.
+  The scan result was unused. Disabled digests now skip the empty
+  output write and chain-string append. Teacher-forced requests retain
+  the probes. Set `P6_LAYER_PROFILE=1` to restore them in serving.
+  Prefill memory management and final rank memory capture are unchanged.
+- Godzilla's pinned Vyb compiler emitted an optimized server object.
+  A CPU-only Vyb fixture called the production scan 7,200 times for
+  117,964,800 vector gets and measured 95 ms on Godzilla. This is the
+  scan in isolation. No Spark throughput measurement was taken.
+- Compare speculative serving with `P6_LAYER_PROFILE=0` and `1`
+  after the numerical gate. Record rank memory peaks in both runs.

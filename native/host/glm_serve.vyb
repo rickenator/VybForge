@@ -874,6 +874,7 @@ main()<Int> -> {
                     query_flags<String> = "&" + q + "&"
                     speculative<Bool> = query_flags.index_of("&generate=speculative&") >= 0
                     greedy<Bool> = speculative || query_flags.index_of("&generate=greedy&") >= 0
+                    profile_layers<Bool> = !greedy || (env_get("P6_LAYER_PROFILE") else "0") == "1"
                     gate_path<String> = env_get("VYBFORGE_GATE_OUT") else ""
                     gate_capture<Bool> = gate_path.len() != 0
                     if (gate_capture && (greedy || nlay != sv_NLAY || nsteps != 2 || skipM != "1" ||
@@ -3460,33 +3461,30 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             if (rssPhaseOn == 1) {
                                 println("RSSPH n=" + n.to_string() + " at=end mb=" + rss_mb().to_string())
                             }
-                            println("SEC LAYER n=" + n.to_string() + " attn=" + (secFF - secT2).to_string() +
-                                    " ffn=" + ffNow.to_string() + " call=" + ffC.to_string())
-                            println("step" + t.to_string() + " layer " + n.to_string() + " done")
-                            # NOT "mlpmoe": this window is the whole FFN branch (dense for n<3, MoE
-                            # otherwise) plus its wrappers. moe_tail_step's own cost is SEC_MOE2, which
-                            # measures 135-413 ms while this reads 900-6000 -- i.e. most of this window
-                            # is NOT the MoE. Kept as SEC layerbody for continuity with old logs.
-                            println("SEC layerbody n=" + n.to_string() + " " + (now_ms() - secT).to_string())
+                            if (profile_layers) {
+                                println("SEC LAYER n=" + n.to_string() + " attn=" + (secFF - secT2).to_string() +
+                                        " ffn=" + ffNow.to_string() + " call=" + ffC.to_string())
+                                println("step" + t.to_string() + " layer " + n.to_string() + " done")
+                                println("SEC layerbody n=" + n.to_string() + " " + (now_ms() - secT).to_string())
+                            }
                             secT = now_ms()
-                            dg2<String> = ""
-                            if (digOn == 1) { dg2 = digest("l" + n.to_string() + "s" + t.to_string() + " s2", streams2) }
-                            println(dg2)
-                            lines = lines + dg2 + "\n"
                             if (digOn == 1) {
+                                dg2<String> = digest("l" + n.to_string() + "s" + t.to_string() + " s2", streams2)
+                                println(dg2)
+                                lines = lines + dg2 + "\n"
                                 lines = lines + digest("l" + n.to_string() + "s" + t.to_string() + "attn", attn) + "\n"
-                                # DSA layers no longer build `mlp` here (moe_tail_step owns the FFN), so only
-                                # emit the digest when there is something to digest -- an empty Vec digests to
-                                # n=0/sum=0, which a cross-run comparison reads as a 100% deviation.
+                                # DSA's FFN owns its MLP instead of returning it to this loop.
                                 if (mlp.len() > 0) {
                                     lines = lines + digest("l" + n.to_string() + "s" + t.to_string() + "mlp", mlp) + "\n"
                                 }
                             }
-                            println("SEC ioF1 " + (now_ms() - secT).to_string())
-                            secT = now_ms()
-                            gs<Float> = slowget(borrow(streams2), 16384)
-                            println("SLOWGET streams2 " + (now_ms() - secT).to_string())
-                            secT = now_ms()
+                            if (profile_layers) {
+                                println("SEC ioF1 " + (now_ms() - secT).to_string())
+                                secT = now_ms()
+                                gs<Float> = slowget(borrow(streams2), 16384)
+                                println("SLOWGET streams2 " + (now_ms() - secT).to_string())
+                                secT = now_ms()
+                            }
                             if (dump_on == 1) {
                                 dd<Int> = dump_to("d" + t.to_string() + "l" + n.to_string() + "s2", streams2)
                             dd = dump_to("d" + t.to_string() + "l" + n.to_string() + "s1", streams1)
@@ -3508,11 +3506,13 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             } else if (gate_capture && !glm_gate_write(gate_path, borrow(streams), sv_HC * sv_H)) {
                                 println("GLM_GATE_CAPTURE_FAIL decode layer " + n.to_string()); return 8
                             }
-                            println("SEC ioF2 " + (now_ms() - secT).to_string())
-                            secT = now_ms()
-                            i = trim_heap()
-                            println("SEC ioF3 " + (now_ms() - secT).to_string())
-                            println("RSS step" + t.to_string() + " n=" + n.to_string() + " " + rss_mb().to_string() + "MB")
+                            if (profile_layers) {
+                                println("SEC ioF2 " + (now_ms() - secT).to_string())
+                                secT = now_ms()
+                                i = trim_heap()
+                                println("SEC ioF3 " + (now_ms() - secT).to_string())
+                                println("RSS step" + t.to_string() + " n=" + n.to_string() + " " + rss_mb().to_string() + "MB")
+                            }
                             n = n + 1
                         }
 
