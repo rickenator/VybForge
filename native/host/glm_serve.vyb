@@ -1527,6 +1527,22 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     # index R=20 loops over the R=1 serve intermediates (the
                     # out-of-bounds slow path: zeros + the 20x slowdown).
                     set_engine_R(decodeR)
+                    kda_device<KdaDecodeDevice> = KdaDecodeDevice { state = 0, buffers = 0, slots = 0, kernel_fn = 0 }
+                    use_gpu_kda<Bool> = (env_get("P6_GPU_KDA") else "0") == "1"
+                    if (use_gpu_kda) {
+                        if (decodeR == 1) { kda_device = kda_decode_device_init(borrow(stAll)) }
+                        ready_kda<Vec<Float>> = Vec()
+                        if (kda_device.state != 0) { ready_kda.push(1.0) } else { ready_kda.push(0.0) }
+                        if (tpWorld > 1 && tp_share_rows(borrow(ready_kda), tpc.get(0), tpc.get(2), 1, 1) != 0) {
+                            println("GPU_KDA_FAIL readiness exchange"); return 8
+                        }
+                        if (ready_kda.get(0) != (tpWorld as Float)) {
+                            println("GPU_KDA_FAIL requires one decode row and a resident recurrence state"); return 8
+                        }
+                        println("GPU_KDA_READY slots=" + kda_device.slots.to_string() +
+                            " state_bytes=" + (stAll.len() * 8).to_string())
+                        stAll = Vec<Float>()
+                    }
                     scale_iq = 1.0 / vsqrt(sv_IDIM as Float, 40)
                     sc_scale = 1.0 / vsqrt(sv_NOPE as Float, 40)
                     wscale = 1.0 / vsqrt(sv_IHEADS as Float, 40)
@@ -3043,8 +3059,16 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 # no copy back, and no state riding along in the result -- those three copies were 335 MB
                                 # per step measured by the allocation tally (glm_serve:2970 + glm_engine:4988 + :5046).
                                 secA1 = now_ms()
-                                att0<Vec<Float>> = delta_rule_step(borrow(qn), kn2, vc, gdec, bet, borrow(stAll),
-                                                                   kslot * sv_HEADS * sv_KD * sv_KD)
+                                att0<Vec<Float>> = Vec()
+                                if (use_gpu_kda) {
+                                    att0 = kda_decode_device_step(borrow(kda_device), kslot, borrow(qn), borrow(kn2), borrow(vc), borrow(gdec), borrow(bet))
+                                    if (att0.len() != sv_HEADS * sv_KD) {
+                                        println("GPU_KDA_FAIL decode layer " + n.to_string()); return 8
+                                    }
+                                } else {
+                                    att0 = delta_rule_step(borrow(qn), kn2, vc, gdec, bet, borrow(stAll),
+                                                           kslot * sv_HEADS * sv_KD * sv_KD)
+                                }
 
                                 # STEP 167: R>1 invariants, printed once per layer when sv_R > 1. The batched-decode path
                                 # dies with rc=700 (a broken CUDA context) right after this block, and neither memcheck

@@ -244,3 +244,40 @@ P6_GPU_TARGET_HEAD=1 BENCH_WORKLOAD=code BENCH_CLIENT=/path/on/lefty/glm_bench \
   P6_BF16_ATTN=1 P6_BFCACHE_GB=16 SKIP_MTP=1 VRAM_GB=82 \
   bash scripts/tp_pair.sh pair 45 160 unique-code-device-trial-1
 ```
+
+### Device-resident KDA decode state
+
+- Added opt-in `P6_GPU_KDA=1` for one-row decode. Prefill still computes
+  the initial host state. The decode handoff uploads that state once and
+  releases the host vector. Each KDA layer updates its resident GPU slot
+  in place, with adjacent threads handling adjacent value columns. The
+  kernel preserves the scalar reduction order and takes the existing host
+  exponential of the vector log decay. Per-layer Q/K/V, decay, and beta
+  still cross to the device, and the result crosses back for the host
+  gated norm and projection. The 272 MiB of carried state stays on device.
+- Compiled the serving path and native CUDA test driver. Lefty's and
+  Righty's CUDA 13 assemblers accepted the kernel for SM 12.1 with no
+  register spills and no barriers. PTX contains separate binary64 multiply
+  and add instructions. The driver checks every output and updated state
+  entry against a scalar Vyb oracle over two consecutive steps.
+- TensorFold still occupies both Sparks. The GPU test driver and the
+  45-layer numerical and throughput comparisons still need execution
+  on available hardware.
+
+```sh
+make -f native/Makefile VYB="$VYB" "$PWD/native/build/kda_decode.ptx"
+"$VYB" --module-path native/tensor --module-path "$VYB_CUDA_BINDINGS" \
+  native/host/test_kda_decode_gpu.vyb
+P6_GPU_KDA=1 BENCH_WORKLOAD=code BENCH_CLIENT=/path/on/lefty/glm_bench \
+  GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+  SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 160 unique-code-kda-trial-1
+```
+
+- Vyb's parser rejected a normal `borrow(...)` at the beginning of a
+  continuation line in the new call. The ownership lookahead started
+  from raw input position rather than the actual identifier after
+  whitespace. Fixed in `rickenator/Vyb:codex/multiline-borrow` at
+  `e11115d8`. The two-keyword regression failed on the prior compiler
+  and passed on the fixed compiler. The ownership and parser suites
+  passed 74/74 and 50/50, respectively. The previous runtime read
+  ownership regression still passes with both fixes.

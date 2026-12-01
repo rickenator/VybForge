@@ -1,0 +1,41 @@
+// GLM KDA uses vector decay, with state laid out [head, key, value].
+// Consecutive threads own consecutive value columns in one head.
+kda_recur_step(p<Int>) -> {
+    state<Int> = ld_i64(p)
+    q<Int> = ld_i64(p + 8)
+    k<Int> = ld_i64(p + 16)
+    v<Int> = ld_i64(p + 24)
+    decay<Int> = ld_i64(p + 32)
+    beta<Int> = ld_i64(p + 40)
+    out<Int> = ld_i64(p + 48)
+    heads<Int> = ld_i64(p + 56)
+    width<Int> = ld_i64(p + 64)
+    h<Int> = blk_x()
+    b<Int> = tid_x()
+    if (h < heads && b < width) {
+        row<Int> = h * width
+        sb<Int> = state + (row * width + b) * 8
+        kb<Float> = 0.0
+        a<Int> = 0
+        while (a < width) {
+            ka<Int> = (row + a) * 8
+            cell<Int> = sb + a * width * 8
+            s<Float> = ld_f64(cell) * ld_f64(decay + ka)
+            st_f64(cell, s)
+            kb = kb + s * ld_f64(k + ka)
+            a = a + 1
+        }
+        delta<Float> = (ld_f64(v + (row + b) * 8) - kb) * ld_f64(beta + h * 8)
+        value<Float> = 0.0
+        a = 0
+        while (a < width) {
+            qa<Int> = (row + a) * 8
+            cell2<Int> = sb + a * width * 8
+            updated<Float> = ld_f64(cell2) + ld_f64(k + qa) * delta
+            st_f64(cell2, updated)
+            value = value + updated * ld_f64(q + qa)
+            a = a + 1
+        }
+        st_f64(out + (row + b) * 8, value)
+    }
+}

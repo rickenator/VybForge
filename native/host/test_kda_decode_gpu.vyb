@@ -1,0 +1,108 @@
+// Compare two consecutive GPU KDA updates with an independent scalar loop.
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod,
+                bulk_dtoh, upload_bytes_ptr, launch1}
+
+reference_step(q<their<Vec<Float> const>>, k<their<Vec<Float> const>>, v<their<Vec<Float> const>>,
+               decay<their<Vec<Float> const>>, beta<their<Vec<Float> const>>,
+               state<their<Vec<Float>>>, heads<Int>, width<Int>)<Vec<Float>> -> {
+    out<Vec<Float>> = Vec()
+    h<Int> = 0
+    while (h < heads) {
+        b<Int> = 0
+        while (b < width) {
+            kb<Float> = 0.0
+            a<Int> = 0
+            while (a < width) {
+                p<Int> = (h * width + a) * width + b
+                state.set(p, state.get(p) * decay.get(h * width + a))
+                kb = kb + state.get(p) * k.get(h * width + a)
+                a = a + 1
+            }
+            dl<Float> = (v.get(h * width + b) - kb) * beta.get(h)
+            y<Float> = 0.0
+            a = 0
+            while (a < width) {
+                p2<Int> = (h * width + a) * width + b
+                state.set(p2, state.get(p2) + k.get(h * width + a) * dl)
+                y = y + state.get(p2) * q.get(h * width + a)
+                a = a + 1
+            }
+            out.push(y)
+            b = b + 1
+        }
+        h = h + 1
+    }
+    return out
+}
+
+same_values(want<their<Vec<Float> const>>, got<their<Vec<Float> const>>)<Bool> -> {
+    if (want.len() != got.len()) { return false }
+    i<Int> = 0
+    while (i < want.len()) {
+        diff<Float> = want.get(i) - got.get(i)
+        if (diff != diff || diff < -1e-12 || diff > 1e-12) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+main()<Int> -> {
+    if (tensor_init() != 0) { println("KDA_GPU_FAIL no CUDA device"); return 1 }
+    kda_module<Int> = module_load_path("native/build/kda_decode.ptx")
+    if (kda_module == 0) { return 2 }
+    kernel_addr<Int> = module_func(kda_module, "kda_recur_step")
+    if (kernel_addr == 0) { return 2 }
+
+    heads<Int> = 3
+    width<Int> = 5
+    lanes<Int> = heads * width
+    cells<Int> = lanes * width
+    state<Vec<Float>> = Vec()
+    q<Vec<Float>> = Vec()
+    k<Vec<Float>> = Vec()
+    v<Vec<Float>> = Vec()
+    decay<Vec<Float>> = Vec()
+    beta<Vec<Float>> = Vec()
+    i<Int> = 0
+    while (i < cells) { state.push(((i % 11 - 5) as Float) / 16.0); i = i + 1 }
+    i = 0
+    while (i < lanes) {
+        q.push(((i % 7 - 3) as Float) / 8.0)
+        k.push(((i % 9 - 4) as Float) / 8.0)
+        v.push(((i % 5 - 2) as Float) / 4.0)
+        decay.push(((4 + i % 4) as Float) / 8.0)
+        i = i + 1
+    }
+    beta.push(0.25)
+    beta.push(0.5)
+    beta.push(0.75)
+
+    dstate<Int> = dev_alloc(cells * 8)
+    scratch<Int> = dev_alloc((lanes * 5 + heads) * 8)
+    params<Int> = dev_alloc(72)
+    if (dstate == 0 || scratch == 0 || params == 0) { return 3 }
+    span<Int> = lanes * 8
+    args<[Int;9]> = [dstate, scratch, scratch + span, scratch + span * 2,
+        scratch + span * 3, scratch + span * 5, scratch + span * 4, heads, width]
+    address<Int> = 0
+    freedom { address = addr(args) }
+    if (upload_bytes_ptr(params, address, 72) != 0 || bulk_htod(dstate, borrow(state)) != 0 ||
+        bulk_htod(scratch, borrow(q)) != 0 || bulk_htod(scratch + span, borrow(k)) != 0 ||
+        bulk_htod(scratch + span * 3, borrow(decay)) != 0 ||
+        bulk_htod(scratch + span * 5, borrow(beta)) != 0) { return 4 }
+
+    step<Int> = 0
+    while (step < 2) {
+        v.set(step, v.get(step) + 0.5)
+        if (bulk_htod(scratch + span * 2, borrow(v)) != 0 ||
+            launch1(kernel_addr, heads, 256, params) != 0) { return 5 }
+        expected<Vec<Float>> = reference_step(borrow(q), borrow(k), borrow(v), borrow(decay), borrow(beta), borrow(state), heads, width)
+        output<Vec<Float>> = bulk_dtoh(scratch + span * 4, lanes)
+        actual_state<Vec<Float>> = bulk_dtoh(dstate, cells)
+        if (!same_values(borrow(expected), borrow(output)) ||
+            !same_values(borrow(state), borrow(actual_state))) { return 6 }
+        step = step + 1
+    }
+    println("KDA_GPU_OK output and state match across two steps")
+    return 0
+}
