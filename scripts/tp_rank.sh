@@ -26,13 +26,40 @@ PUSH_PORT="${VYBFORGE_TP_HTTP_PORT:-}"
 ENG=/srv/models/vybforge
 cd "$ENG" || exit 1
 
-# --- host-local path resolution ---
-if [ -x "$ENG/vyb" ]; then BIN="$ENG/vyb"; else BIN="$HOME/Projects/Vyb/build2/vyb"; fi
-if [ -d "$HOME/Projects/Vyb/stdlib/network" ]; then
-  NET="$HOME/Projects/Vyb/stdlib/network"; CUDA="$HOME/Projects/Vyb/bindings/cuda"; STD="$HOME/Projects/Vyb/stdlib"
+# TP_VYB_DIR selects a Spark-native build with its matching stdlib and bindings.
+if [[ -n "${TP_VYB_DIR:-}" || -n "${TP_VYB_SHA256:-}" ]]; then
+  if [[ "${TP_VYB_DIR:-}" != /* || ! "${TP_VYB_SHA256:-}" =~ ^[a-f0-9]{64}$ ]]; then
+    echo "TP_FAIL invalid toolchain pin" >&2
+    exit 1
+  fi
+  BIN="$TP_VYB_DIR/build/vyb"
+  STD="$TP_VYB_DIR/stdlib"
+  CUDA="$TP_VYB_DIR/bindings/cuda"
 else
-  NET=/tmp/nccltest/stdlib/network; CUDA=/tmp/nccltest/bindings/cuda; STD=/tmp/nccltest/stdlib
+  if [ -x "$ENG/vyb" ]; then BIN="$ENG/vyb"; else BIN="$HOME/Projects/Vyb/build2/vyb"; fi
+  if [ -d "$HOME/Projects/Vyb/stdlib/network" ]; then
+    STD="$HOME/Projects/Vyb/stdlib"
+    CUDA="$HOME/Projects/Vyb/bindings/cuda"
+  else
+    STD=/tmp/nccltest/stdlib
+    CUDA=/tmp/nccltest/bindings/cuda
+  fi
 fi
+NET="$STD/network"
+if [[ ! -x "$BIN" || ! -d "$NET" || ! -d "$CUDA" ]]; then
+  echo "TP_FAIL incomplete toolchain at $BIN (stdlib $STD, CUDA $CUDA)" >&2
+  exit 1
+fi
+if ! bin_sum=$(sha256sum < "$BIN"); then
+  echo "TP_FAIL cannot hash compiler $BIN" >&2
+  exit 1
+fi
+bin_sha256=${bin_sum%% *}
+if [[ -n "${TP_VYB_SHA256:-}" && "$bin_sha256" != "$TP_VYB_SHA256" ]]; then
+  echo "TP_FAIL compiler SHA-256 mismatch at $BIN (got $bin_sha256)" >&2
+  exit 1
+fi
+printf 'TP_TOOLCHAIN rank=%s sha256=%s bin=%q stdlib=%q cuda=%q\n' "$RANK" "$bin_sha256" "$BIN" "$STD" "$CUDA"
 # Model dir: PREFER A LOCAL COPY ON BOTH NODES. lefty used to read /mnt/apex, which is apex's
 # /usr/export over Wi-Fi NFS at a measured 38.9 MB/s (dd iflag=direct) against 2.8 GB/s for righty's
 # local NVMe -- that asymmetry alone produced ~1 s/layer of all-reduce barrier idle and made every

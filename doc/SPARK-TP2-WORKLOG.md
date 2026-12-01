@@ -846,3 +846,35 @@ and compare both ranks with the native numerical verifier. Repeat at
   and retained the TensorFold process guard. `bash -n` passed.
   Read-only live probes found TensorFold GPU PIDs 2691365 on Lefty and
   1915987 on Righty. Available RAM was 13,408,348 and 12,177,524 kB.
+
+### Pin the rank compiler used for verification
+
+- The installed `/srv/models/vybforge/vyb` executable differs between
+  Lefty and Righty. Lefty reported SHA-256
+  `360ba4d9625034c3a28f0e7fb4ad09af69d3192d72c6d0870d421dcfa8d384ec`
+  and Righty reported
+  `e6f30fa28d638277c27a622ef69c5cc88fca85ba8444ae211aac587967ce8a1d`.
+  The hashes do not establish whether either executable contains the
+  compiler fixes used by the numerical gate.
+- Pair and single launchers accept `TP_VYB_DIR` (absolute path to the
+  same Spark-native Vyb package staged on each relevant node) and
+  `TP_VYB_SHA256` (SHA-256 of its `build/vyb`). The rank uses the
+  package's `stdlib` and `bindings/cuda` and refuses to run on a
+  compiler hash mismatch. Every rank logs the binary hash and effective
+  library paths even when using the historical fallback.
+- A test with a fake compiler verified matching-hash startup with the
+  selected import paths, mismatch refusal, and quoting of the path
+  forwarded through SSH. Both launchers passed `bash -n`.
+
+For a release trial, build Vyb for AArch64 from
+`49c77d345f3a2ccbbb2af02cf329ab7762ee8022` or a tested descendant and
+stage that same build with its stdlib and CUDA bindings at a dedicated
+path on both Sparks. Set the pin before running the documented reference,
+candidate and serving commands. Record the Vyb source commit alongside
+the VybForge commit and retain each rank's `TP_TOOLCHAIN` line.
+
+```sh
+export TP_VYB_DIR=/srv/models/vybforge/toolchains/vyb-49c77d34
+pin=$(sha256sum < "$SPARK_VYB_ARTIFACT/build/vyb")
+export TP_VYB_SHA256="${pin%% *}"
+```

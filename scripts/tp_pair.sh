@@ -205,11 +205,15 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   # rsynced over the 192.168.192.x rail at ~280 MB/s); set GX_DIR to it to take the network out.
   local GD=""
   if [ -n "${GX_DIR:-}" ]; then printf -v GD 'VYBFORGE_GX_DIR=%q' "$GX_DIR"; fi
+  local toolchain=""
+  if [ -n "${TP_VYB_DIR:-}" ]; then
+    printf -v toolchain 'TP_VYB_DIR=%q TP_VYB_SHA256=%q' "$TP_VYB_DIR" "$TP_VYB_SHA256"
+  fi
   local runner quoted_runner
   runner='set -e; printf "%s\n" "$$" > "$1"; exec ./scripts/tp_rank.sh'
   printf -v quoted_runner '%q' "$runner"
   OWNED_HOSTS[$R]=$H
-  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge || exit 1; RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/$RUN_OWNER.rank$R.chain VYBFORGE_PAIR_OWNER=$RUN_OWNER $PUSH $EC $CT $VR $NS $BF $BC $DO $OD $GD $CAPTURE nohup setsid bash -c $quoted_runner bash /tmp/$RUN_OWNER.rank$R.pid > '$LOG' 2>&1 < /dev/null &" || return 1
+  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge || exit 1; RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/$RUN_OWNER.rank$R.chain VYBFORGE_PAIR_OWNER=$RUN_OWNER $PUSH $EC $CT $VR $NS $BF $BC $DO $OD $GD $CAPTURE $toolchain nohup setsid bash -c $quoted_runner bash /tmp/$RUN_OWNER.rank$R.pid > '$LOG' 2>&1 < /dev/null &" || return 1
   echo "   rank $R ($H) launched, log $LOG"
 }
 
@@ -435,6 +439,13 @@ fi
 if [[ "${GATE_FULL:-0}" = 1 && "$MODE" != pair ]]; then
   echo "GATE_FULL requires pair mode" >&2
   exit 2
+fi
+
+if [[ "$MODE" != gate && ( -n "${TP_VYB_DIR:-}" || -n "${TP_VYB_SHA256:-}" ) ]]; then
+  if [[ "${TP_VYB_DIR:-}" != /* || ! "${TP_VYB_SHA256:-}" =~ ^[a-f0-9]{64}$ ]]; then
+    echo "TP_VYB_DIR must be absolute and TP_VYB_SHA256 must be a lowercase SHA-256" >&2
+    exit 2
+  fi
 fi
 
 case "$MODE" in
