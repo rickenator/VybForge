@@ -151,16 +151,19 @@ non-collective work:
 
 | leg | step 1 | allreduce (42 layers) | share | step − collective |
 |---|---|---|---|---|
-| abmb_A_2_204358 | 8,755 ms | 318 ms | 3.6% | 8,380 ms |
-| abmb_A_1_203228 | 8,935 ms | 1,965 ms | 22.0% | 6,921 ms |
-| abmb_B_1_202330 | 9,344 ms | 1,572 ms | 16.8% | 7,743 ms |
-| abmb_B_1_203807 | 12,402 ms | 3,825 ms | 30.8% | 8,535 ms |
-| abmb_A_1_201746 | 12,604 ms | 4,693 ms | 37.2% | 7,849 ms |
+| abmb_B_2_204932 | 9,793 ms | 118 ms | 1.2% | 9,675 ms |
+| abmb_A_2_204358 | 8,755 ms | 318 ms | 3.6% | 8,437 ms |
+| abmb_B_1_202330 | 9,344 ms | 1,572 ms | 16.8% | 7,772 ms |
+| abmb_A_1_203228 | 8,935 ms | 1,965 ms | 22.0% | 6,970 ms |
+| abmb_B_1_203807 | 12,402 ms | 3,825 ms | 30.8% | 8,577 ms |
+| abmb_A_1_201746 | 12,604 ms | 4,693 ms | 37.2% | 7,911 ms |
 
-**The work is roughly constant (6.9-8.5 s, sd 636 ms) and the collective swings 318 -> 4,693 ms (sd 1,766).**
-That is the run-to-run variance, exactly as the CPU-time signature predicted, and it is bigger than variance:
-on average the collective is **2,475 ms, 27% of a step**, for 42 reduces of a 32 KB f64 vector per step. Per
-layer that is 7.6 ms in the best leg and 112 ms in the worst — a peer-arrival/transport wait, not payload.
+Across the six legs: **corr(step, collective) = 0.873 and corr(step, work) = 0.139.** The step tracks the
+collective and not the work. Work sits at 8,224 ms mean (sd 911, range 6,970-9,675); the collective sits at
+2,082 ms mean (sd 1,849, range 118-4,693). So the collective is both the correlated term and the single
+largest varying one — and it is not only variance: **on average it is 2,082 ms, ~20% of a step**, for 42
+reduces of a 32 KB f64 vector per step. That is 2.8 ms per layer in the best leg and 112 ms in the worst: a
+peer-arrival/transport wait, not payload.
 
 Two levers, now cleanly separated and both quantified:
 
