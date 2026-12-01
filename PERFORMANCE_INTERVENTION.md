@@ -193,7 +193,9 @@ Two things this also clarified, both visible in the same legs:
 - There are **two** slow modes, not one. The 10,101 ms leg has `ar` 1,338 (collective) **and** p1 687; the
   11,990 ms leg has `ar` 166 but `moestage pre` 2,845 — i.e. its staging itself inflated. So the collective
   explains the variance when `ar` is large, and something in the host staging path explains it when `pre` is
-  large. The overlap fixed the first; the second is untouched.
+  large. The overlap fixed the first; the second is untouched. The per-leg GPU telemetry agrees: that 11,990
+  ms leg is the only one whose lefty peak utilisation fell to **29%** (96% on every other leg), i.e. the GPU
+  was waiting on the host rather than the reverse. Use peak `sm%` as the discriminator between the two modes.
 
 Gate on the same tree: `fbdgate1` and `fbdgate2` (DIGEST=1, bfgb=16, nosync=1, idx=0) both hash
 **9b68b010 on both ranks**, so the module-handle caching is arithmetically invisible as intended — that is two
