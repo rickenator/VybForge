@@ -1,0 +1,138 @@
+# Reusable graph capture for the dynamic expert decode kernels.
+# The caller owns stable device pointer tables and a device route-id table. Each
+# kernel pblock contains the route-id table pointer at +208. Graph replay reads
+# current IDs inside the kernels, so replay never depends on host-built expert
+# addresses. Keep a distinct stable pblock for each captured kernel node.
+share(all) cuStreamCreate(stream<loc<Int>>, flags<CUInt>)<CInt>
+share(all) cuStreamBeginCapture_v2(stream<Int>, mode<CInt>)<CInt>
+share(all) cuStreamEndCapture(stream<Int>, graph<loc<Int>>)<CInt>
+share(all) cuGraphInstantiateWithFlags(exec<loc<Int>>, graph<Int>, flags<Int>)<CInt>
+share(all) cuGraphLaunch(exec<Int>, stream<Int>)<CInt>
+share(all) cuGraphDestroy(graph<Int>)<CInt>
+share(all) cuGraphExecDestroy(exec<Int>)<CInt>
+share(all) cuStreamDestroy_v2(stream<Int>)<CInt>
+share(all) cuLaunchKernel(func<loc<CVoid>>, gx<CUInt>, gy<CUInt>, gz<CUInt>, bx<CUInt>, by<CUInt>, bz<CUInt>, shared<CUInt>, stream<loc<CVoid>>, params<loc<CVoid>>, extra<loc<CVoid>>)<CInt>
+share(all) cuStreamSynchronize(stream<loc<CVoid>>)<CInt>
+share(all) cuMemAllocHost_v2(hostPtr<loc<Int>>, bytes<Int>)<CInt>
+share(all) cuMemFreeHost(hostPtr<Int>)<CInt>
+
+share(all) EXL3_GRAPH_STREAM<Int> = 0
+share(all) EXL3_GRAPH_EXEC<Int> = 0
+share(all) EXL3_GRAPH_ARGS<Int> = 0
+
+# Return the 64-bit handles across freedom scopes; assigning an outer Vyb
+# variable from inside freedom does not propagate.
+share(all)
+graph_exl3_make_stream()<Int> -> {
+    freedom { h<Int> = 0; rc<CInt> = cuStreamCreate(loc(h), 0); if (rc != 0) { return rc as Int }; return h }
+    return 0
+}
+
+share(all)
+graph_exl3_alloc_args()<Int> -> {
+    freedom { h<Int> = 0; rc<CInt> = cuMemAllocHost_v2(loc(h), 64); if (rc != 0) { return rc as Int }; return h }
+    return 0
+}
+
+share(all)
+graph_exl3_end_capture(stream<Int>)<Int> -> {
+    freedom { h<Int> = 0; rc<CInt> = cuStreamEndCapture(stream, loc(h)); if (rc != 0) { return rc as Int }; return h }
+    return 0
+}
+
+share(all)
+graph_exl3_instantiate(graph<Int>)<Int> -> {
+    freedom { h<Int> = 0; rc<CInt> = cuGraphInstantiateWithFlags(loc(h), graph, 0); if (rc != 0) { return rc as Int }; return h }
+    return 0
+}
+
+share(all)
+graph_exl3_release()<Int> -> {
+    if (EXL3_GRAPH_STREAM != 0) {
+        freedom { rc<CInt> = cuStreamSynchronize(from<loc<CVoid>>(EXL3_GRAPH_STREAM)); if (rc != 0) { return rc as Int } }
+    }
+    if (EXL3_GRAPH_EXEC != 0) {
+        freedom { rc<CInt> = cuGraphExecDestroy(EXL3_GRAPH_EXEC); if (rc != 0) { return rc as Int } }
+        EXL3_GRAPH_EXEC = 0
+    }
+    if (EXL3_GRAPH_ARGS != 0) {
+        freedom { rc<CInt> = cuMemFreeHost(EXL3_GRAPH_ARGS); if (rc != 0) { return rc as Int } }
+        EXL3_GRAPH_ARGS = 0
+    }
+    if (EXL3_GRAPH_STREAM != 0) {
+        freedom { rc<CInt> = cuStreamDestroy_v2(EXL3_GRAPH_STREAM); if (rc != 0) { return rc as Int } }
+        EXL3_GRAPH_STREAM = 0
+    }
+    return 0
+}
+
+share(graph_exl3_release)
+share(all)
+graph_exl3_capture(fx<Int>, gx<Int>, px<Int>, fm<Int>, gm<Int>, pm<Int>,
+                   fr<Int>, gr<Int>, pr<Int>, fy<Int>, gy<Int>, py<Int>)<Int> -> {
+    if (fx == 0 || fm == 0 || fr == 0 || fy == 0 ||
+        gx <= 0 || gm <= 0 || gr <= 0 || gy <= 0 ||
+        px == 0 || pm == 0 || pr == 0 || py == 0) { return 1 }
+    if (EXL3_GRAPH_EXEC != 0) {
+        r<Int> = graph_exl3_release()
+        if (r != 0) { return r }
+    }
+    if (EXL3_GRAPH_STREAM == 0) {
+        EXL3_GRAPH_STREAM = graph_exl3_make_stream()
+        if (EXL3_GRAPH_STREAM <= 0) { return 10 }
+    }
+    if (EXL3_GRAPH_ARGS == 0) {
+        EXL3_GRAPH_ARGS = graph_exl3_alloc_args()
+        if (EXL3_GRAPH_ARGS <= 0) { return 11 }
+        i<Int> = 0
+        while (i < 4) {
+            freedom {
+                at(from<loc<Int>>(EXL3_GRAPH_ARGS + i * 8)) = 0
+                at(from<loc<Int>>(EXL3_GRAPH_ARGS + 32 + i * 8)) = EXL3_GRAPH_ARGS + i * 8
+            }
+            i = i + 1
+        }
+    }
+    graph<Int> = 0
+    exec<Int> = 0
+    freedom { rc<CInt> = cuStreamBeginCapture_v2(EXL3_GRAPH_STREAM, 2); if (rc != 0) { return rc as Int } }
+    # xhat, fused 4-bit matvec, fixed-order reduction, yhat. The route table
+    # and expert pointer tables are device data referenced by each pblock.
+    freedom {
+        at(from<loc<Int>>(EXL3_GRAPH_ARGS)) = px
+        rc<CInt> = cuLaunchKernel(from<loc<CVoid>>(fx), gx, 1, 1, 256, 1, 1, 0, from<loc<CVoid>>(EXL3_GRAPH_STREAM), from<loc<CVoid>>(EXL3_GRAPH_ARGS + 32), from<loc<CVoid>>(0))
+        if (rc != 0) { return rc as Int }
+        at(from<loc<Int>>(EXL3_GRAPH_ARGS)) = pm
+        rc = cuLaunchKernel(from<loc<CVoid>>(fm), gm, 1, 1, 256, 1, 1, 0, from<loc<CVoid>>(EXL3_GRAPH_STREAM), from<loc<CVoid>>(EXL3_GRAPH_ARGS + 32), from<loc<CVoid>>(0))
+        if (rc != 0) { return rc as Int }
+        at(from<loc<Int>>(EXL3_GRAPH_ARGS)) = pr
+        rc = cuLaunchKernel(from<loc<CVoid>>(fr), gr, 1, 1, 256, 1, 1, 0, from<loc<CVoid>>(EXL3_GRAPH_STREAM), from<loc<CVoid>>(EXL3_GRAPH_ARGS + 32), from<loc<CVoid>>(0))
+        if (rc != 0) { return rc as Int }
+        at(from<loc<Int>>(EXL3_GRAPH_ARGS)) = py
+        rc = cuLaunchKernel(from<loc<CVoid>>(fy), gy, 1, 1, 256, 1, 1, 0, from<loc<CVoid>>(EXL3_GRAPH_STREAM), from<loc<CVoid>>(EXL3_GRAPH_ARGS + 32), from<loc<CVoid>>(0))
+        if (rc != 0) { return rc as Int }
+    }
+    graph = graph_exl3_end_capture(EXL3_GRAPH_STREAM)
+    if (graph <= 0) { return 12 }
+    exec = graph_exl3_instantiate(graph)
+    freedom { cuGraphDestroy(graph) }
+    if (exec <= 0) { return 13 }
+    EXL3_GRAPH_EXEC = exec
+    return 0
+}
+
+share(graph_exl3_capture)
+share(all)
+graph_exl3_launch()<Int> -> {
+    if (EXL3_GRAPH_EXEC == 0 || EXL3_GRAPH_STREAM == 0) { return 1 }
+    freedom { rc<CInt> = cuGraphLaunch(EXL3_GRAPH_EXEC, EXL3_GRAPH_STREAM); return rc as Int }
+    return 1
+}
+
+share(graph_exl3_launch)
+share(all)
+graph_exl3_sync()<Int> -> {
+    if (EXL3_GRAPH_STREAM == 0) { return 1 }
+    freedom { rc<CInt> = cuStreamSynchronize(from<loc<CVoid>>(EXL3_GRAPH_STREAM)); return rc as Int }
+    return 1
+}

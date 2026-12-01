@@ -1,0 +1,370 @@
+// Synthetic packed-data setup. Production parameter layout; harness-only +208 seed.
+kb_init(p<Int>) -> {
+    i<Int> = blk_x() * dim_x() + tid_x()
+    cw<Int> = ld_i64(p + 24)
+    nin<Int> = ld_i64(p + 176)
+    B<Int> = ld_i64(p + 168)
+    q<Int> = ld_i64(p + 40)
+    td<Int> = ld_i64(p + 48)
+    inv<Int> = ld_i64(p + 56)
+    x<Int> = ld_i64(p + 8)
+    seed<Int> = ld_i64(p + 208)
+    if (i < nin * cw / 8) {
+        v<Int> = ((i + seed) * 1664525 + 1013904223) & 4294967295
+        st_u32(q + i * 4, v as UInt32)
+    }
+    if (i < 256) {
+        st_u32(inv + i * 4, ((i * 73 + seed) % 256) as UInt32)
+        n0<Int> = (i * 17 + seed) % 256
+        n1<Int> = (n0 + 53) % 256
+        n2<Int> = (n0 + 101) % 256
+        n3<Int> = (n0 + 167) % 256
+        st_u32(td + 16 + i * 16, (n0 | (n1 << 16)) as UInt32)
+        st_u32(td + 20 + i * 16, (n2 | (n3 << 16)) as UInt32)
+        st_u32(td + 24 + i * 16, 50462976 as UInt32)
+        st_u32(td + 28 + i * 16, 0 as UInt32)
+    }
+    if (i < B * nin) { st_f32(x + i * 4, ((i % 23) as Float32) * 0.03125 - 0.34375) }
+}
+kb_geometry(p<Int>) -> {
+    cw<Int> = ld_i64(p + 24)
+    nbc128<Int> = cw / 128
+    nbc16<Int> = cw / 16
+    logical<Int> = blk_x() / 8
+    cta<Int> = blk_x() % 8
+    rb64<Int> = logical / nbc128
+    nb128<Int> = logical - rb64 * nbc128
+    within<Int> = tid_x()
+    q<Int> = ld_i64(p + 40)
+    td<Int> = ld_i64(p + 48)
+    T<Int> = ld_i64(p + 0)
+    X<Int> = ld_i64(p + 8)
+    inv<Int> = ld_i64(p + 56)
+    LUT<Int> = ld_i64(p + 144)
+    B<Int> = ld_i64(p + 168)
+    nin<Int> = ld_i64(p + 176)
+    # ---- decode the packed weights ONCE ----
+    k<Int> = within
+    while (k < 1024) {
+        eK<Int> = k
+        bK<Int> = eK / 128
+        cK<Int> = eK - bK * 128
+        rowK<Int> = rb64 * 64 + cta * 8 + bK
+        colK<Int> = nb128 * 128 + cK
+        kb16K<Int> = rowK / 16
+        r16K<Int> = rowK - kb16K * 16
+        nb16K<Int> = colK / 16
+        c16K<Int> = colK - nb16K * 16
+        tile16K<Int> = kb16K * nbc16 + nb16K
+        slotK<UInt32> = ld_u32(inv + (r16K * 16 + c16K) * 4)
+        baseK<Int> = td + 16 + (slotK as Int) * 16
+        w16K<Int> = 0
+        iK<Int> = 0
+        while (iK < 4) {
+            nidxK<Int> = ld_u16(baseK + iK * 2) as Int
+            ppK<Int> = (ld_i8(baseK + 8 + iK) as Int) & 255
+            wbK<Int> = q + tile16K * 128 + (nidxK / 4) * 2 + (nidxK % 4) / 2
+            byK<Int> = (ld_i8(wbK) as Int) & 255
+            shK<Int> = ((nidxK % 4) % 2) * 4
+            nibK<Int> = (byK >> shK) & 15
+            w16K = w16K | (nibK << (ppK * 4))
+            iK = iK + 1
+        }
+        prodK<Int> = (w16K * 3417055213) & 4294967295
+        yK<Int> = (prodK & 2415890431) ^ 996162400
+        loK<Float> = ld_f32n(LUT + (yK & 65535) * 4) as Float
+        hiK<Float> = ld_f32n(LUT + ((yK >> 16) & 65535) * 4) as Float
+        st_shared_f32(bK * 512 + cK * 4, (loK + hiK) as Float32)
+        k = k + dim_x()
+    }
+
+    inbase<Int> = rb64 * 64 + cta * 8
+    kernel_barrier()
+
+    # ---- B dots over the SAME slab: the weights are not re-read ----
+    if (within < 128) {
+        d<Int> = within
+        cb<Int> = nb128 * 128 + d
+        b2<Int> = 0
+        while (b2 < B) {
+            xb<Int> = X + b2 * nin * 4
+            acc<Float32> = 0.0
+            j<Int> = 0
+            while (j < 8) {
+                acc = acc + ld_shared_f32(j * 512 + d * 4) * ld_f32n(xb + (inbase + j) * 4)
+                j = j + 1
+            }
+            # DETERMINISTIC: write this CTA's partial instead of an atomic add. The 8 k-split
+            # CTAs each own one slot, so every value is written exactly once and mvnodR sums
+            # them in a fixed order -- bit-identical across runs.
+            P<Int> = ld_i64(p + 184)
+            # the k-split is rb64 (0..511) x cta (0..7) = 4096 contributions per output, NOT 8.
+            slot<Int> = rb64 * 8 + cta
+            if (cb < cw) { st_f32(P + ((slot * B + b2) * cw + cb) * 4, acc) }
+            b2 = b2 + 1
+        }
+    }
+}
+
+kb_headers(p<Int>) -> {
+    cw<Int> = ld_i64(p + 24)
+    nbc128<Int> = cw / 128
+    nbc16<Int> = cw / 16
+    logical<Int> = blk_x() / 8
+    cta<Int> = blk_x() % 8
+    rb64<Int> = logical / nbc128
+    nb128<Int> = logical - rb64 * nbc128
+    within<Int> = tid_x()
+    q<Int> = ld_i64(p + 40)
+    td<Int> = ld_i64(p + 48)
+    T<Int> = ld_i64(p + 0)
+    X<Int> = ld_i64(p + 8)
+    inv<Int> = ld_i64(p + 56)
+    LUT<Int> = ld_i64(p + 144)
+    B<Int> = ld_i64(p + 168)
+    nin<Int> = ld_i64(p + 176)
+    h<Int> = within
+    while (h < 128) {
+        rr<Int> = (cta % 2) * 8 + h / 16
+        cc<Int> = h % 16
+        sl<Int> = ld_u32(inv + (rr * 16 + cc) * 4) as Int
+        hp<Int> = td + 16 + sl * 16
+        st_shared_u32(4096 + h * 12, ld_u32(hp))
+        st_shared_u32(4100 + h * 12, ld_u32(hp + 4))
+        st_shared_u32(4104 + h * 12, ld_u32(hp + 8))
+        h = h + dim_x()
+    }
+    kernel_barrier()
+    # ---- decode the packed weights ONCE ----
+    k<Int> = within
+    while (k < 1024) {
+        eK<Int> = k
+        bK<Int> = eK / 128
+        cK<Int> = eK - bK * 128
+        rowK<Int> = rb64 * 64 + cta * 8 + bK
+        colK<Int> = nb128 * 128 + cK
+        kb16K<Int> = rowK / 16
+        r16K<Int> = rowK - kb16K * 16
+        nb16K<Int> = colK / 16
+        c16K<Int> = colK - nb16K * 16
+        tile16K<Int> = kb16K * nbc16 + nb16K
+        hh<Int> = bK * 16 + c16K
+        hw0<Int> = ld_shared_u32(4096 + hh * 12) as Int
+        hw1<Int> = ld_shared_u32(4100 + hh * 12) as Int
+        hp4<Int> = ld_shared_u32(4104 + hh * 12) as Int
+        w16K<Int> = 0
+        ni0<Int> = (hw0 >> 0) & 65535
+        bv0<Int> = (ld_i8(q + tile16K * 128 + ni0 / 2) as Int) & 255
+        nv0<Int> = (bv0 >> ((ni0 % 2) * 4)) & 15
+        w16K = w16K | (nv0 << (((hp4 >> 0) & 255) * 4))
+        ni1<Int> = (hw0 >> 16) & 65535
+        bv1<Int> = (ld_i8(q + tile16K * 128 + ni1 / 2) as Int) & 255
+        nv1<Int> = (bv1 >> ((ni1 % 2) * 4)) & 15
+        w16K = w16K | (nv1 << (((hp4 >> 8) & 255) * 4))
+        ni2<Int> = (hw1 >> 0) & 65535
+        bv2<Int> = (ld_i8(q + tile16K * 128 + ni2 / 2) as Int) & 255
+        nv2<Int> = (bv2 >> ((ni2 % 2) * 4)) & 15
+        w16K = w16K | (nv2 << (((hp4 >> 16) & 255) * 4))
+        ni3<Int> = (hw1 >> 16) & 65535
+        bv3<Int> = (ld_i8(q + tile16K * 128 + ni3 / 2) as Int) & 255
+        nv3<Int> = (bv3 >> ((ni3 % 2) * 4)) & 15
+        w16K = w16K | (nv3 << (((hp4 >> 24) & 255) * 4))
+        prodK<Int> = (w16K * 3417055213) & 4294967295
+        yK<Int> = (prodK & 2415890431) ^ 996162400
+        loK<Float> = ld_f32n(LUT + (yK & 65535) * 4) as Float
+        hiK<Float> = ld_f32n(LUT + ((yK >> 16) & 65535) * 4) as Float
+        st_shared_f32(bK * 512 + cK * 4, (loK + hiK) as Float32)
+        k = k + dim_x()
+    }
+
+    inbase<Int> = rb64 * 64 + cta * 8
+    kernel_barrier()
+
+    # ---- B dots over the SAME slab: the weights are not re-read ----
+    if (within < 128) {
+        d<Int> = within
+        cb<Int> = nb128 * 128 + d
+        b2<Int> = 0
+        while (b2 < B) {
+            xb<Int> = X + b2 * nin * 4
+            acc<Float32> = 0.0
+            j<Int> = 0
+            while (j < 8) {
+                acc = acc + ld_shared_f32(j * 512 + d * 4) * ld_f32n(xb + (inbase + j) * 4)
+                j = j + 1
+            }
+            # DETERMINISTIC: write this CTA's partial instead of an atomic add. The 8 k-split
+            # CTAs each own one slot, so every value is written exactly once and mvnodR sums
+            # them in a fixed order -- bit-identical across runs.
+            P<Int> = ld_i64(p + 184)
+            # the k-split is rb64 (0..511) x cta (0..7) = 4096 contributions per output, NOT 8.
+            slot<Int> = rb64 * 8 + cta
+            if (cb < cw) { st_f32(P + ((slot * B + b2) * cw + cb) * 4, acc) }
+            b2 = b2 + 1
+        }
+    }
+}
+
+kb_staged(p<Int>) -> {
+    cw<Int> = ld_i64(p + 24)
+    nbc128<Int> = cw / 128
+    nbc16<Int> = cw / 16
+    logical<Int> = blk_x() / 8
+    cta<Int> = blk_x() % 8
+    rb64<Int> = logical / nbc128
+    nb128<Int> = logical - rb64 * nbc128
+    within<Int> = tid_x()
+    q<Int> = ld_i64(p + 40)
+    td<Int> = ld_i64(p + 48)
+    T<Int> = ld_i64(p + 0)
+    X<Int> = ld_i64(p + 8)
+    inv<Int> = ld_i64(p + 56)
+    LUT<Int> = ld_i64(p + 144)
+    B<Int> = ld_i64(p + 168)
+    nin<Int> = ld_i64(p + 176)
+    h<Int> = within
+    while (h < 128) {
+        rr<Int> = (cta % 2) * 8 + h / 16
+        cc<Int> = h % 16
+        sl<Int> = ld_u32(inv + (rr * 16 + cc) * 4) as Int
+        hp<Int> = td + 16 + sl * 16
+        st_shared_u32(4096 + h * 12, ld_u32(hp))
+        st_shared_u32(4100 + h * 12, ld_u32(hp + 4))
+        st_shared_u32(4104 + h * 12, ld_u32(hp + 8))
+        h = h + dim_x()
+    }
+    z<Int> = within
+    while (z < 64) {
+        tile<Int> = (rb64 * 4 + cta / 2) * nbc16 + nb128 * 8 + z / 8
+        qp<Int> = q + tile * 128 + (z % 8) * 16
+        st_shared_u32(8192 + z * 16, ld_v4_u32(qp, 0))
+        st_shared_u32(8196 + z * 16, ld_v4_u32(qp, 1))
+        st_shared_u32(8200 + z * 16, ld_v4_u32(qp, 2))
+        st_shared_u32(8204 + z * 16, ld_v4_u32(qp, 3))
+        z = z + dim_x()
+    }
+    kernel_barrier()
+    # ---- decode the packed weights ONCE ----
+    k<Int> = within
+    while (k < 1024) {
+        eK<Int> = k
+        bK<Int> = eK / 128
+        cK<Int> = eK - bK * 128
+        rowK<Int> = rb64 * 64 + cta * 8 + bK
+        colK<Int> = nb128 * 128 + cK
+        kb16K<Int> = rowK / 16
+        r16K<Int> = rowK - kb16K * 16
+        nb16K<Int> = colK / 16
+        c16K<Int> = colK - nb16K * 16
+        tile16K<Int> = kb16K * nbc16 + nb16K
+        hh<Int> = bK * 16 + c16K
+        hw0<Int> = ld_shared_u32(4096 + hh * 12) as Int
+        hw1<Int> = ld_shared_u32(4100 + hh * 12) as Int
+        hp4<Int> = ld_shared_u32(4104 + hh * 12) as Int
+        w16K<Int> = 0
+        ni0<Int> = (hw0 >> 0) & 65535
+        bv0<Int> = ld_shared_u32(8192 + (cK / 16) * 128 + (ni0 / 8) * 4) as Int
+        nv0<Int> = (bv0 >> ((ni0 % 8) * 4)) & 15
+        w16K = w16K | (nv0 << (((hp4 >> 0) & 255) * 4))
+        ni1<Int> = (hw0 >> 16) & 65535
+        bv1<Int> = ld_shared_u32(8192 + (cK / 16) * 128 + (ni1 / 8) * 4) as Int
+        nv1<Int> = (bv1 >> ((ni1 % 8) * 4)) & 15
+        w16K = w16K | (nv1 << (((hp4 >> 8) & 255) * 4))
+        ni2<Int> = (hw1 >> 0) & 65535
+        bv2<Int> = ld_shared_u32(8192 + (cK / 16) * 128 + (ni2 / 8) * 4) as Int
+        nv2<Int> = (bv2 >> ((ni2 % 8) * 4)) & 15
+        w16K = w16K | (nv2 << (((hp4 >> 16) & 255) * 4))
+        ni3<Int> = (hw1 >> 16) & 65535
+        bv3<Int> = ld_shared_u32(8192 + (cK / 16) * 128 + (ni3 / 8) * 4) as Int
+        nv3<Int> = (bv3 >> ((ni3 % 8) * 4)) & 15
+        w16K = w16K | (nv3 << (((hp4 >> 24) & 255) * 4))
+        prodK<Int> = (w16K * 3417055213) & 4294967295
+        yK<Int> = (prodK & 2415890431) ^ 996162400
+        loK<Float> = ld_f32n(LUT + (yK & 65535) * 4) as Float
+        hiK<Float> = ld_f32n(LUT + ((yK >> 16) & 65535) * 4) as Float
+        st_shared_f32(bK * 512 + cK * 4, (loK + hiK) as Float32)
+        k = k + dim_x()
+    }
+
+    inbase<Int> = rb64 * 64 + cta * 8
+    kernel_barrier()
+
+    # ---- B dots over the SAME slab: the weights are not re-read ----
+    if (within < 128) {
+        d<Int> = within
+        cb<Int> = nb128 * 128 + d
+        b2<Int> = 0
+        while (b2 < B) {
+            xb<Int> = X + b2 * nin * 4
+            acc<Float32> = 0.0
+            j<Int> = 0
+            while (j < 8) {
+                acc = acc + ld_shared_f32(j * 512 + d * 4) * ld_f32n(xb + (inbase + j) * 4)
+                j = j + 1
+            }
+            # DETERMINISTIC: write this CTA's partial instead of an atomic add. The 8 k-split
+            # CTAs each own one slot, so every value is written exactly once and mvnodR sums
+            # them in a fixed order -- bit-identical across runs.
+            P<Int> = ld_i64(p + 184)
+            # the k-split is rb64 (0..511) x cta (0..7) = 4096 contributions per output, NOT 8.
+            slot<Int> = rb64 * 8 + cta
+            if (cb < cw) { st_f32(P + ((slot * B + b2) * cw + cb) * 4, acc) }
+            b2 = b2 + 1
+        }
+    }
+}
+
+kb_nodecode(p<Int>) -> {
+    cw<Int> = ld_i64(p + 24)
+    nbc128<Int> = cw / 128
+    nbc16<Int> = cw / 16
+    logical<Int> = blk_x() / 8
+    cta<Int> = blk_x() % 8
+    rb64<Int> = logical / nbc128
+    nb128<Int> = logical - rb64 * nbc128
+    within<Int> = tid_x()
+    q<Int> = ld_i64(p + 40)
+    td<Int> = ld_i64(p + 48)
+    T<Int> = ld_i64(p + 0)
+    X<Int> = ld_i64(p + 8)
+    inv<Int> = ld_i64(p + 56)
+    LUT<Int> = ld_i64(p + 144)
+    B<Int> = ld_i64(p + 168)
+    nin<Int> = ld_i64(p + 176)
+    # ---- decode the packed weights ONCE ----
+    k<Int> = within
+    while (k < 1024) {
+        eK<Int> = k
+        bK<Int> = eK / 128
+        cK<Int> = eK - bK * 128
+        st_shared_f32(bK * 512 + cK * 4, 0.5)
+        k = k + dim_x()
+    }
+
+    inbase<Int> = rb64 * 64 + cta * 8
+    kernel_barrier()
+
+    # ---- B dots over the SAME slab: the weights are not re-read ----
+    if (within < 128) {
+        d<Int> = within
+        cb<Int> = nb128 * 128 + d
+        b2<Int> = 0
+        while (b2 < B) {
+            xb<Int> = X + b2 * nin * 4
+            acc<Float32> = 0.0
+            j<Int> = 0
+            while (j < 8) {
+                acc = acc + ld_shared_f32(j * 512 + d * 4) * ld_f32n(xb + (inbase + j) * 4)
+                j = j + 1
+            }
+            # DETERMINISTIC: write this CTA's partial instead of an atomic add. The 8 k-split
+            # CTAs each own one slot, so every value is written exactly once and mvnodR sums
+            # them in a fixed order -- bit-identical across runs.
+            P<Int> = ld_i64(p + 184)
+            # the k-split is rb64 (0..511) x cta (0..7) = 4096 contributions per output, NOT 8.
+            slot<Int> = rb64 * 8 + cta
+            if (cb < cw) { st_f32(P + ((slot * B + b2) * cw + cb) * 4, acc) }
+            b2 = b2 + 1
+        }
+    }
+}

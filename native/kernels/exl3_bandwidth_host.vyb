@@ -1,0 +1,346 @@
+// Standalone CUDA host harness, intentionally in the owned kernel namespace.
+// No engine imports, checkpoint, or engine knobs. KB_BASE/KB_TEST select isolated PTX.
+// Reports effective packed bytes / elapsed time, NOT physical DRAM traffic.
+import io::{open_read, read_all, close}
+import env::{env_get}
+import time::{time_mono_millis}
+import graph_exl3::{graph_exl3_capture, graph_exl3_launch, graph_exl3_sync, graph_exl3_release}
+extern "C" {
+ cuStreamCreate(stream<loc<Int>>, flags<CUInt>)<CInt>
+ cuStreamBeginCapture_v2(stream<Int>, mode<CInt>)<CInt>
+ cuStreamEndCapture(stream<Int>, graph<loc<Int>>)<CInt>
+ cuGraphInstantiateWithFlags(exec<loc<Int>>, graph<Int>, flags<Int>)<CInt>
+ cuGraphLaunch(exec<Int>, stream<Int>)<CInt>
+ cuGraphDestroy(graph<Int>)<CInt>
+ cuGraphExecDestroy(exec<Int>)<CInt>
+ cuMemAllocHost_v2(hostPtr<loc<Int>>, bytes<Int>)<CInt>
+ cuStreamDestroy_v2(stream<Int>)<CInt>
+ cuMemFreeHost(hostPtr<Int>)<CInt>
+ cuInit(flags<CUInt>)<CInt>
+ cuDeviceGet(device<loc<CInt>>, ordinal<CInt>)<CInt>
+ cuCtxCreate_v2(ctx<loc<loc<CVoid>>>, flags<CUInt>, dev<CInt>)<CInt>
+ cuModuleLoadData(mod<loc<loc<CVoid>>>, image<CString>)<CInt>
+ cuModuleGetFunction(hfunc<loc<loc<CVoid>>>, mod<loc<CVoid>>, name<CString>)<CInt>
+ cuMemAlloc_v2(dptr<loc<Int>>, bytes<Int>)<CInt>
+ cuMemFree_v2(dptr<Int>)<CInt>
+ cuMemsetD8_v2(dptr<Int>, value<CUInt>, count<Int>)<CInt>
+ cuMemcpyHtoD_v2(dst<Int>, src<loc<CVoid>>, count<Int>)<CInt>
+ cuMemcpyDtoH_v2(dst<loc<CVoid>>, src<Int>, count<Int>)<CInt>
+ cuMemcpyDtoD_v2(dst<Int>, src<Int>, count<Int>)<CInt>
+ cuCtxSynchronize()<CInt>
+ cuEventCreate(ev<loc<Int>>, flags<CUInt>)<CInt>
+ cuEventRecord(ev<Int>, stream<loc<CVoid>>)<CInt>
+ cuEventSynchronize(ev<Int>)<CInt>
+ cuEventElapsedTime(ms<loc<Float32>>, start<Int>, end<Int>)<CInt>
+ cuEventDestroy_v2(ev<Int>)<CInt>
+ cuda_launch4i(f<loc<CVoid>>, gx<CUInt>, gy<CUInt>, gz<CUInt>, bx<CUInt>, by<CUInt>, bz<CUInt>, a<Int>, b<Int>, c<Int>, d<Int>)<CInt>
+ malloc(n<Int>)<loc<CVoid>>
+ free(p<loc<CVoid>>)<CVoid>
+ memcmp(a<loc<CVoid>>, b<loc<CVoid>>, n<Int>)<CInt>
+ abort()<CVoid>
+}
+check(rc<Int>, label<String>) -> {
+ if (rc != 0) { println("FAIL " + label + " rc=" + rc.to_string()); freedom { abort() } }
+}
+alloc(n<Int>)<Int> -> { freedom { p<Int> = 0; check(cuMemAlloc_v2(loc(p), n) as Int, "alloc"); return p } }
+put(p<Int>, off<Int>, v<Int>) -> { freedom { check(cuMemcpyHtoD_v2(p + off, loc(v), 8) as Int, "put") } }
+launch(f<Int>, grid<Int>, block<Int>, p<Int>) -> {
+ freedom { check(cuda_launch4i(from<loc<CVoid>>(f), grid as CUInt, 1, 1, block as CUInt, 1, 1, p, 0, 0, 0) as Int, "launch") }
+}
+waitgpu() -> { freedom { check(cuCtxSynchronize() as Int, "sync") } }
+loadmod(path<String>)<Int> -> {
+ text<String> = ""
+ match (open_read(path)) { f -> { match (read_all(f)) { s -> { text = s } ? -> { return 0 } } close(f) } ? -> { return 0 } }
+ freedom { m<loc<CVoid>> = from<loc<CVoid>>(0); check(cuModuleLoadData(loc(m), text) as Int, "load " + path); return addr(m) }
+}
+getfn(m<Int>, name<String>)<Int> -> {
+ freedom { f<loc<CVoid>> = from<loc<CVoid>>(0); check(cuModuleGetFunction(loc(f), from<loc<CVoid>>(m), name) as Int, name); return addr(f) }
+}
+main()<Int> -> {
+ freedom {
+  check(cuInit(0) as Int, "init")
+  dev<CInt> = 0
+  check(cuDeviceGet(loc(dev), 0) as Int, "device")
+  ctx<loc<CVoid>> = from<loc<CVoid>>(0)
+  check(cuCtxCreate_v2(loc(ctx), 0, dev) as Int, "context")
+ }
+ bp<String> = env_get("KB_BASE") else "/tmp/vyb-kernel-bench/base.ptx"
+ tp<String> = env_get("KB_TEST") else "/tmp/vyb-kernel-bench/test.ptx"
+ m<Int> = loadmod(bp)
+ mt<Int> = loadmod(tp)
+ cp<String> = env_get("KB_CANDIDATE") else "/tmp/vyb-kernel-bench/candidate.ptx"
+ mc<Int> = loadmod(cp)
+ if (m == 0 || mt == 0 || mc == 0) { println("FAIL missing PTX"); return 1 }
+ base<Int> = getfn(m, "mvnodB_det")
+ init<Int> = getfn(mt, "kb_init")
+ lutfn<Int> = getfn(m, "f16lut")
+ red<Int> = getfn(m, "mvnodR")
+ redCandidate<Int> = getfn(mc, "mvnodR")
+ cw<Int> = 2048
+ nin<Int> = 4096
+ B<Int> = 1
+ ns<Int> = nin / 8
+ grid<Int> = ns * cw / 128
+ packed<Int> = nin * cw / 2
+ partialbytes<Int> = ns * B * cw * 4
+ p<Int> = alloc(256)
+ q<Int> = alloc(packed)
+ td<Int> = alloc(4112)
+ inv<Int> = alloc(1024)
+ x<Int> = alloc(B * nin * 4)
+ lut<Int> = alloc(65536 * 4)
+ partial<Int> = alloc(partialbytes)
+ out<Int> = alloc(B * cw * 4)
+ lp<Int> = alloc(8)
+ rp<Int> = alloc(40)
+ put(p, 0, out); put(p, 8, x); put(p, 24, cw)
+ put(p, 40, q); put(p, 48, td); put(p, 56, inv)
+ put(p, 144, lut); put(p, 168, B); put(p, 176, nin); put(p, 184, partial)
+ put(lp, 0, lut)
+ launch(lutfn, 256, 256, lp)
+ put(rp, 0, out); put(rp, 8, partial); put(rp, 16, B); put(rp, 24, cw); put(rp, 32, ns)
+ names<Vec<String>> = Vec()
+ names.push("baseline"); names.push("candidate")
+ blocks<Vec<Int>> = Vec()
+ blocks.push(128); blocks.push(256); blocks.push(512); blocks.push(1024)
+ freedom {
+  reference<loc<CVoid>> = malloc(partialbytes)
+  got<loc<CVoid>> = malloc(partialbytes)
+  refout<loc<CVoid>> = malloc(B * cw * 4)
+  gotout<loc<CVoid>> = malloc(B * cw * 4)
+  ev0<Int> = 0
+  ev1<Int> = 0
+  check(cuEventCreate(loc(ev0), 0) as Int, "event")
+  check(cuEventCreate(loc(ev1), 0) as Int, "event")
+  seed<Int> = 1
+  while (seed <= 5) {
+   put(p, 208, seed)
+   launch(init, (nin * cw / 8 + 255) / 256, 256, p)
+   launch(base, grid, 256, p)
+   waitgpu()
+   check(cuMemcpyDtoH_v2(reference, partial, partialbytes) as Int, "reference")
+   launch(red, (B * cw + 255) / 256, 256, rp)
+   waitgpu()
+   check(cuMemcpyDtoH_v2(refout, out, B * cw * 4) as Int, "reference output")
+   v<Int> = 0
+   while (v < names.len()) {
+    name<String> = names.get(v)
+    if ((seed % 2) == 0) { if (v == 0) { name = "candidate" } else { name = "baseline" } }
+    f<Int> = base
+    rf<Int> = red
+    if (name == "candidate") { f = getfn(mc, "mvnodB_det"); rf = redCandidate }
+    bi<Int> = 0
+    while (bi < blocks.len()) {
+     block<Int> = blocks.get(bi)
+     if (name == "candidate" || block == 256) {
+      check(cuMemsetD8_v2(partial, 165, partialbytes) as Int, "poison")
+      launch(f, grid, block, p)
+      waitgpu()
+      check(cuMemcpyDtoH_v2(got, partial, partialbytes) as Int, "partials")
+      partialok<Int> = memcmp(reference, got, partialbytes) as Int
+      launch(rf, (B * cw + 255) / 256, 256, rp)
+      waitgpu()
+      check(cuMemcpyDtoH_v2(gotout, out, B * cw * 4) as Int, "output")
+      outputok<Int> = memcmp(refout, gotout, B * cw * 4) as Int
+      if (partialok != 0 || outputok != 0) { println("FAIL bits " + name + " block=" + block.to_string()); return 2 }
+      r<Int> = 0
+      while (r < 3) { launch(f, grid, block, p); r = r + 1 }
+      waitgpu()
+      rounds<Int> = 30
+      check(cuEventRecord(ev0, from<loc<CVoid>>(0)) as Int, "record")
+      wall0<Int> = time_mono_millis()
+      r = 0
+      while (r < rounds) { launch(f, grid, block, p); r = r + 1 }
+      check(cuEventRecord(ev1, from<loc<CVoid>>(0)) as Int, "record")
+      check(cuEventSynchronize(ev1) as Int, "event sync")
+      wallms<Float> = (time_mono_millis() - wall0) as Float / (rounds as Float)
+      elapsed<Float32> = 0.0 as Float32
+      check(cuEventElapsedTime(loc(elapsed), ev0, ev1) as Int, "elapsed")
+      ms<Float> = (elapsed as Float) / (rounds as Float)
+      gbps<Float> = (packed as Float) / (ms * 1000000.0)
+      println("KB seed=" + seed.to_string() + " name=" + name + " grid=" + grid.to_string() + " block=" + block.to_string() + " ms=" + ms.to_string() + " wall_ms=" + wallms.to_string() + " packed_GBs=" + gbps.to_string() + " partial_cmp=" + partialok.to_string() + " output_cmp=" + outputok.to_string())
+     }
+     bi = bi + 1
+    }
+    v = v + 1
+   }
+   seed = seed + 1
+  }
+  # Device-side routing check: route slot 0 maps to expert id 1 in stable pointer tables.
+  pd<Int> = alloc(256)
+  qtab<Int> = alloc(16)
+  idtab<Int> = alloc(8)
+  dpartial<Int> = alloc(partialbytes)
+  dout<Int> = alloc(B * cw * 4)
+  put(qtab, 8, q)
+  put(idtab, 0, 1)
+  put(pd, 0, dout); put(pd, 8, x); put(pd, 24, cw); put(pd, 32, ns)
+  put(pd, 40, qtab); put(pd, 48, td); put(pd, 56, inv); put(pd, 144, lut)
+  put(pd, 168, B); put(pd, 176, nin); put(pd, 184, dpartial)
+  put(pd, 192, 1); put(pd, 200, grid); put(pd, 208, idtab)
+  # Staged expert variants: same tile/header reuse as mvnodB_det, with the
+  # expert dimension resolved from pointer tables and, for dyn, device IDs.
+  feStage<Int> = getfn(mc, "mvnodB_det_e")
+  put(qtab, 0, q)
+  launch(feStage, grid, 256, pd)
+  waitgpu()
+  check(cuMemcpyDtoH_v2(got, dpartial, partialbytes) as Int, "staged expert partials")
+  if ((memcmp(reference, got, partialbytes) as Int) != 0) { println("FAIL staged expert partials"); return 3 }
+  put(rp, 0, dout); put(rp, 8, dpartial); put(rp, 16, B); put(rp, 24, cw); put(rp, 32, ns)
+  launch(redCandidate, (B * cw + 255) / 256, 256, rp)
+  waitgpu()
+  check(cuMemcpyDtoH_v2(gotout, dout, B * cw * 4) as Int, "staged expert output")
+  if ((memcmp(refout, gotout, B * cw * 4) as Int) != 0) { println("FAIL staged expert output"); return 4 }
+  fdyn<Int> = getfn(mc, "mvnodB_det_dyn_stage")
+  launch(fdyn, grid, 256, pd)
+  waitgpu()
+  check(cuMemcpyDtoH_v2(got, dpartial, partialbytes) as Int, "dynamic route partials")
+  if ((memcmp(reference, got, partialbytes) as Int) != 0) { println("FAIL dynamic route partials"); return 5 }
+  put(rp, 0, dout); put(rp, 8, dpartial); put(rp, 16, B); put(rp, 24, cw); put(rp, 32, ns)
+  launch(redCandidate, (B * cw + 255) / 256, 256, rp)
+  waitgpu()
+  check(cuMemcpyDtoH_v2(gotout, dout, B * cw * 4) as Int, "dynamic route output")
+  if ((memcmp(refout, gotout, B * cw * 4) as Int) != 0) { println("FAIL dynamic route output"); return 6 }
+  r<Int> = 0
+  while (r < 3) { launch(fdyn, grid, 256, pd); r = r + 1 }
+  waitgpu()
+  rounds<Int> = 30
+  check(cuEventRecord(ev0, from<loc<CVoid>>(0)) as Int, "dynamic stage record")
+  r = 0
+  while (r < rounds) { launch(fdyn, grid, 256, pd); r = r + 1 }
+  check(cuEventRecord(ev1, from<loc<CVoid>>(0)) as Int, "dynamic stage record")
+  check(cuEventSynchronize(ev1) as Int, "dynamic stage sync")
+  elapsed<Float32> = 0.0 as Float32
+  check(cuEventElapsedTime(loc(elapsed), ev0, ev1) as Int, "dynamic stage elapsed")
+  stageMs<Float> = (elapsed as Float) / (rounds as Float)
+  stageGbps<Float> = (packed as Float) / (stageMs * 1000000.0)
+  println("KB dynamic_stage grid=" + grid.to_string() + " block=256 ms=" + stageMs.to_string() + " packed_GBs=" + stageGbps.to_string())
+  # Replay an xhat -> dynamic matvec -> reduce -> yhat graph. Zero H/su/sv
+  # makes the expected graph output exactly zero while the dynamic matvec test
+  # above separately checks nonzero weights, IDs, partials, and reduction.
+  hzero<Int> = alloc(128 * 128 * 4)
+  suzero<Int> = alloc(nin * 2)
+  svzero<Int> = alloc(cw * 2)
+  sutab<Int> = alloc(16)
+  svtab<Int> = alloc(16)
+  dxh<Int> = alloc(nin * 4)
+  dgraphY<Int> = alloc(cw * 8)
+  px<Int> = alloc(256)
+  prg<Int> = alloc(256)
+  pyg<Int> = alloc(256)
+  put(sutab, 8, suzero); put(svtab, 8, svzero)
+  check(cuMemsetD8_v2(hzero, 0, 128 * 128 * 4) as Int, "graph H zero")
+  check(cuMemsetD8_v2(suzero, 0, nin * 2) as Int, "graph su zero")
+  check(cuMemsetD8_v2(svzero, 0, cw * 2) as Int, "graph sv zero")
+  put(px, 0, dxh); put(px, 8, x); put(px, 16, hzero); put(px, 24, cw)
+  put(px, 32, sutab); put(px, 168, B); put(px, 176, nin); put(px, 208, idtab)
+  put(pd, 0, dout); put(pd, 8, dxh); put(pd, 24, cw); put(pd, 32, ns)
+  put(pd, 40, qtab); put(pd, 48, td); put(pd, 56, inv); put(pd, 144, lut)
+  put(pd, 168, B); put(pd, 176, nin); put(pd, 184, dpartial)
+  put(pd, 192, 1); put(pd, 200, grid); put(pd, 208, idtab)
+  put(prg, 0, dout); put(prg, 8, dpartial); put(prg, 24, cw); put(prg, 32, ns)
+  put(prg, 168, B); put(prg, 192, 1)
+  put(pyg, 0, dout); put(pyg, 8, dgraphY); put(pyg, 16, hzero); put(pyg, 24, cw)
+  put(pyg, 64, svtab); put(pyg, 168, B); put(pyg, 208, idtab)
+  fxg<Int> = getfn(mc, "exl3xhat_dyn")
+  fmg<Int> = getfn(mc, "mvnodB_det_dyn_stage")
+  frg<Int> = getfn(mc, "mvnodR_e")
+  fyg<Int> = getfn(mc, "exl3yhat_dyn")
+  grc<Int> = graph_exl3_capture(fxg, nin / 128, px, fmg, grid, pd,
+                                frg, (B * cw + 255) / 256, prg,
+                                fyg, cw / 128, pyg)
+  if (grc != 0) { println("FAIL graph capture rc=" + grc.to_string()); return 5 }
+  grc = graph_exl3_launch()
+  if (grc != 0) { println("FAIL graph launch rc=" + grc.to_string()); return 6 }
+  grc = graph_exl3_sync()
+  if (grc != 0) { println("FAIL graph sync rc=" + grc.to_string()); return 7 }
+  first<Float> = 1.0
+  freedom { check(cuMemcpyDtoH_v2(loc(first), dgraphY, 8) as Int, "graph result") }
+  if (first != 0.0) { println("FAIL graph result value=" + first.to_string()); return 8 }
+  grc = graph_exl3_release()
+  if (grc != 0) { println("FAIL graph release rc=" + grc.to_string()); return 9 }
+  cuMemFree_v2(hzero); cuMemFree_v2(suzero); cuMemFree_v2(svzero)
+  cuMemFree_v2(sutab); cuMemFree_v2(svtab); cuMemFree_v2(dxh); cuMemFree_v2(dgraphY)
+  cuMemFree_v2(px); cuMemFree_v2(prg); cuMemFree_v2(pyg)
+  cuMemFree_v2(pd); cuMemFree_v2(qtab); cuMemFree_v2(idtab); cuMemFree_v2(dpartial); cuMemFree_v2(dout)
+  # Two-expert launch validates both grid expert indexing and the [E][NS][B][cw]
+  # partial layout used by the engine's batched projection.
+  E2<Int> = 2
+  x2<Int> = alloc(E2 * B * nin * 4)
+  out2<Int> = alloc(E2 * B * cw * 4)
+  part2<Int> = alloc(E2 * partialbytes)
+  qtab2<Int> = alloc(E2 * 8)
+  idtab2<Int> = alloc(E2 * 8)
+  p2<Int> = alloc(256)
+  rp2<Int> = alloc(256)
+  check(cuMemcpyDtoD_v2(x2, x, B * nin * 4) as Int, "copy expert 0 x")
+  check(cuMemcpyDtoD_v2(x2 + B * nin * 4, x, B * nin * 4) as Int, "copy expert 1 x")
+  put(qtab2, 0, q); put(qtab2, 8, q)
+  put(idtab2, 0, 0); put(idtab2, 4, 1)
+  put(p2, 0, out2); put(p2, 8, x2); put(p2, 24, cw); put(p2, 32, ns)
+  put(p2, 40, qtab2); put(p2, 48, td); put(p2, 56, inv); put(p2, 144, lut)
+  put(p2, 168, B); put(p2, 176, nin); put(p2, 184, part2)
+  put(p2, 192, E2); put(p2, 200, grid); put(p2, 208, idtab2)
+  put(rp2, 0, out2); put(rp2, 8, part2); put(rp2, 24, cw); put(rp2, 32, ns)
+  put(rp2, 168, B); put(rp2, 192, E2)
+  got2<loc<CVoid>> = malloc(E2 * partialbytes)
+  gotout2<loc<CVoid>> = malloc(E2 * B * cw * 4)
+  feOld<Int> = getfn(mc, "mvnodB_det_e_gather_ref")
+  feDynStage<Int> = getfn(mc, "mvnodB_det_dyn_stage")
+  redE<Int> = getfn(mc, "mvnodR_e")
+  launch(feOld, E2 * grid, 256, p2)
+  waitgpu()
+  check(cuMemcpyDtoH_v2(got2, part2, E2 * partialbytes) as Int, "old expert partials")
+  if ((memcmp(reference, got2, partialbytes) as Int) != 0 ||
+      (memcmp(reference, from<loc<CVoid>>(addr(got2) + partialbytes), partialbytes) as Int) != 0) { println("FAIL old expert partials"); return 10 }
+  launch(feStage, E2 * grid, 256, p2)
+  waitgpu()
+  check(cuMemcpyDtoH_v2(got2, part2, E2 * partialbytes) as Int, "staged expert partials E2")
+  if ((memcmp(reference, got2, partialbytes) as Int) != 0 ||
+      (memcmp(reference, from<loc<CVoid>>(addr(got2) + partialbytes), partialbytes) as Int) != 0) { println("FAIL staged expert partials E2"); return 11 }
+  launch(feDynStage, E2 * grid, 256, p2)
+  waitgpu()
+  check(cuMemcpyDtoH_v2(got2, part2, E2 * partialbytes) as Int, "dynamic staged expert partials E2")
+  if ((memcmp(reference, got2, partialbytes) as Int) != 0 ||
+      (memcmp(reference, from<loc<CVoid>>(addr(got2) + partialbytes), partialbytes) as Int) != 0) { println("FAIL dynamic staged expert partials E2"); return 12 }
+  launch(redE, E2 * (B * cw + 255) / 256, 256, rp2)
+  waitgpu()
+  check(cuMemcpyDtoH_v2(gotout2, out2, E2 * B * cw * 4) as Int, "staged expert reduction E2")
+  if ((memcmp(refout, gotout2, B * cw * 4) as Int) != 0 ||
+      (memcmp(refout, from<loc<CVoid>>(addr(gotout2) + B * cw * 4), B * cw * 4) as Int) != 0) { println("FAIL staged expert reduction E2"); return 13 }
+  r = 0
+  while (r < 3) { launch(feOld, E2 * grid, 256, p2); r = r + 1 }
+  waitgpu()
+  rounds = 30
+  check(cuEventRecord(ev0, from<loc<CVoid>>(0)) as Int, "old batched record")
+  r = 0
+  while (r < rounds) { launch(feOld, E2 * grid, 256, p2); r = r + 1 }
+  check(cuEventRecord(ev1, from<loc<CVoid>>(0)) as Int, "old batched record")
+  check(cuEventSynchronize(ev1) as Int, "old batched sync")
+  elapsed = 0.0 as Float32
+  check(cuEventElapsedTime(loc(elapsed), ev0, ev1) as Int, "old batched elapsed")
+  oldMs<Float> = (elapsed as Float) / (rounds as Float)
+  oldGbps<Float> = (packed as Float) * 2.0 / (oldMs * 1000000.0)
+  println("KB batched_old E=2 grid=" + (E2 * grid).to_string() + " block=256 ms=" + oldMs.to_string() + " packed_GBs=" + oldGbps.to_string())
+  r = 0
+  while (r < 3) { launch(feStage, E2 * grid, 256, p2); r = r + 1 }
+  waitgpu()
+  check(cuEventRecord(ev0, from<loc<CVoid>>(0)) as Int, "staged batched record")
+  r = 0
+  while (r < rounds) { launch(feStage, E2 * grid, 256, p2); r = r + 1 }
+  check(cuEventRecord(ev1, from<loc<CVoid>>(0)) as Int, "staged batched record")
+  check(cuEventSynchronize(ev1) as Int, "staged batched sync")
+  elapsed = 0.0 as Float32
+  check(cuEventElapsedTime(loc(elapsed), ev0, ev1) as Int, "staged batched elapsed")
+  stageMs = (elapsed as Float) / (rounds as Float)
+  stageGbps = (packed as Float) * 2.0 / (stageMs * 1000000.0)
+  println("KB batched_stage E=2 grid=" + (E2 * grid).to_string() + " block=256 ms=" + stageMs.to_string() + " packed_GBs=" + stageGbps.to_string())
+  cuMemFree_v2(x2); cuMemFree_v2(out2); cuMemFree_v2(part2); cuMemFree_v2(qtab2); cuMemFree_v2(idtab2)
+  cuMemFree_v2(p2); cuMemFree_v2(rp2)
+  free(got2); free(gotout2)
+  cuEventDestroy_v2(ev0); cuEventDestroy_v2(ev1)
+  free(reference); free(got); free(refout); free(gotout)
+ }
+ println("KB_PASS")
+ return 0
+}
