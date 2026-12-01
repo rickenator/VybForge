@@ -351,3 +351,26 @@ GATE_FULL=1 GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 
 VYBFORGE_GATE_REFERENCE="$PWD/artifacts/tp2/gate-ref-01" \
   VYBFORGE_GATE_CANDIDATE="$PWD/artifacts/tp2/gate-gpu-head-01" /tmp/vybforge-glm-gate
 ```
+
+### Transactional expert residency
+
+- Eager residency recorded device pointers even when CUDA reported a
+  failed copy. The on-demand path also ignored copy status and built nine
+  temporary Strings per expert. Both paths now price the aligned group from
+  metadata, read through one reusable scratch buffer, and publish all
+  nine pointers only after every copy succeeds. A failed group leaves its
+  entries and the committed-byte counter untouched, so the streaming
+  fallback remains available. Eager fill skips unowned experts before
+  their metadata lookup.
+- A CPU fixture ran the Vyb upload transaction with injected short reads
+  and copy failures on the ninth tensor. Neither failure exposed any
+  pointer, an undersized budget performed no reads or copies, and a
+  retry committed the expected aligned table entries and byte count.
+- The rank wrapper previously overwrote the launcher checkpoint path
+  with its default. It now preserves the explicit path and logs it in
+  `TP_CHECKPOINT`, or exits before starting the engine if the index is
+  unreadable. A mock rank received a path with spaces intact and rejected
+  an unreadable index before launching.
+- Both Sparks still serve TensorFold. These changes remove a source of
+  silent wrong weights and on-demand host allocations. The original
+  startup termination and its peak memory still need a live reproduction.

@@ -37,12 +37,19 @@ fi
 # /usr/export over Wi-Fi NFS at a measured 38.9 MB/s (dd iflag=direct) against 2.8 GB/s for righty's
 # local NVMe -- that asymmetry alone produced ~1 s/layer of all-reduce barrier idle and made every
 # pair measurement meaningless. /mnt/apex stays only as a fallback.
-if [ -d /srv/models/glm53-checkpoint ]; then
+if [ -n "${VYBFORGE_GX_DIR:-}" ]; then
+  GX="$VYBFORGE_GX_DIR"
+  if [ ! -r "$GX/model.safetensors.index.json" ]; then
+    echo "TP_FAIL checkpoint index is unreadable in $GX" >&2
+    exit 1
+  fi
+elif [ -d /srv/models/glm53-checkpoint ]; then
   GX=/srv/models/glm53-checkpoint
 else
   GX=/mnt/apex/rick/vybforge/glm53-checkpoint
 fi
 
+printf 'TP_CHECKPOINT rank=%s dir=%s\n' "$RANK" "$GX"
 rm -f "$CHAIN"
 
 # THE COMMENTS MUST STAY OUT OF THE CONTINUATION. A `#` line inside a backslash-continued

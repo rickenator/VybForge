@@ -177,7 +177,7 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   # Both nodes now carry a LOCAL copy at /srv/models/glm53-checkpoint (righty's pre-existing, lefty's
   # rsynced over the 192.168.192.x rail at ~280 MB/s); set GX_DIR to it to take the network out.
   local GD=""
-  if [ -n "${GX_DIR:-}" ]; then GD="VYBFORGE_GX_DIR=$GX_DIR"; fi
+  if [ -n "${GX_DIR:-}" ]; then printf -v GD 'VYBFORGE_GX_DIR=%q' "$GX_DIR"; fi
   local runner quoted_runner
   runner='set -e; printf "%s\n" "$$" > "$1"; exec ./scripts/tp_rank.sh'
   printf -v quoted_runner '%q' "$runner"
