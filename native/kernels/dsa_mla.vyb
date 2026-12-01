@@ -1,0 +1,144 @@
+// Absorbed MLA for one decode row. Keep the cache in its 512-wide latent
+// representation, so there are no [context, heads, head_width] K/V tensors.
+import vmath::{vexp}
+
+// q[head, query], UK[latent, head, query], absorbed[head, latent],
+// heads, query width, latent width. One warp owns each output element.
+dsa_mla_absorb(p<Int>) -> {
+    q<Int> = ld_i64(p)
+    uk<Int> = ld_i64(p + 8)
+    out<Int> = ld_i64(p + 16)
+    heads<Int> = ld_i64(p + 24)
+    qdim<Int> = ld_i64(p + 32)
+    latent<Int> = ld_i64(p + 40)
+    lane<Int> = tid_x() % 32
+    idx<Int> = blk_x() * 8 + tid_x() / 32
+    if (idx < heads * latent) {
+        head<Int> = idx / latent
+        d<Int> = idx % latent
+        start<Int> = head * qdim
+        kb<Int> = uk + (d * heads * qdim + start) * 8
+        sum<Float> = 0.0
+        c<Int> = lane
+        while (c < qdim) {
+            sum = sum + ld_f64(q + (start + c) * 8) * ld_f64(kb + c * 8)
+            c = c + 32
+        }
+        sum = sum + shfl_down_f64(sum, 16)
+        sum = sum + shfl_down_f64(sum, 8)
+        sum = sum + shfl_down_f64(sum, 4)
+        sum = sum + shfl_down_f64(sum, 2)
+        sum = sum + shfl_down_f64(sum, 1)
+        if (lane == 0) { st_f64(out + idx * 8, sum) }
+    }
+}
+
+// absorbed[head, latent], ckv[rows, latent], mask[rows],
+// mix[head, latent], rows, latent width, scale (f64).
+// One CTA per head, using scores in shared memory (up to 512 rows).
+dsa_mla_mix(p<Int>) -> {
+    q<Int> = ld_i64(p)
+    ckv<Int> = ld_i64(p + 8)
+    mask<Int> = ld_i64(p + 16)
+    out<Int> = ld_i64(p + 24)
+    rows<Int> = ld_i64(p + 32)
+    latent<Int> = ld_i64(p + 40)
+    scale<Float> = ld_f64(p + 48)
+    tid<Int> = tid_x()
+    lane<Int> = tid % 32
+    head<Int> = blk_x()
+    pos<Int> = tid / 32
+    while (pos < rows) {
+        if (ld_f64(mask + pos * 8) != 0.0) {
+            qs<Int> = q + head * latent * 8
+            ks<Int> = ckv + pos * latent * 8
+            dot<Float> = 0.0
+            d<Int> = lane
+            while (d < latent) {
+                dot = dot + ld_f64(qs + d * 8) * ld_f64(ks + d * 8)
+                d = d + 32
+            }
+            dot = dot + shfl_down_f64(dot, 16)
+            dot = dot + shfl_down_f64(dot, 8)
+            dot = dot + shfl_down_f64(dot, 4)
+            dot = dot + shfl_down_f64(dot, 2)
+            dot = dot + shfl_down_f64(dot, 1)
+            if (lane == 0) { st_shared_f64(pos, dot * scale) }
+        } else if (lane == 0) {
+            st_shared_f64(pos, 0.0)
+        }
+        pos = pos + 8
+    }
+    kernel_barrier()
+    if (tid == 0) {
+        mx<Float> = -1e30
+        i<Int> = 0
+        while (i < rows) {
+            if (ld_f64(mask + i * 8) != 0.0) {
+                x<Float> = ld_shared_f64(i)
+                if (x > mx) { mx = x }
+            }
+            i = i + 1
+        }
+        total<Float> = 0.0
+        i = 0
+        while (i < rows) {
+            if (ld_f64(mask + i * 8) != 0.0) {
+                prob<Float> = vexp(ld_shared_f64(i) - mx)
+                st_shared_f64(i, prob)
+                total = total + prob
+            }
+            i = i + 1
+        }
+        st_shared_f64(rows, total)
+    }
+    kernel_barrier()
+    denom<Float> = ld_shared_f64(rows)
+    j<Int> = tid
+    while (j < rows) {
+        probability<Float> = 0.0
+        if (denom != 0.0) { probability = ld_shared_f64(j) / denom }
+        st_shared_f64(j, probability)
+        j = j + dim_x()
+    }
+    kernel_barrier()
+    comp<Int> = tid
+    while (comp < latent) {
+        value<Float> = 0.0
+        if (denom != 0.0) {
+            r<Int> = 0
+            while (r < rows) {
+                w<Float> = ld_shared_f64(r)
+                if (w != 0.0) { value = value + w * ld_f64(ckv + (r * latent + comp) * 8) }
+                r = r + 1
+            }
+        }
+        st_f64(out + (head * latent + comp) * 8, value)
+        comp = comp + dim_x()
+    }
+}
+
+// mix[head, latent], UV[latent, head, value], output[head, value],
+// heads, value width, latent width.
+dsa_mla_value(p<Int>) -> {
+    mix<Int> = ld_i64(p)
+    uv<Int> = ld_i64(p + 8)
+    out<Int> = ld_i64(p + 16)
+    heads<Int> = ld_i64(p + 24)
+    vdim<Int> = ld_i64(p + 32)
+    latent<Int> = ld_i64(p + 40)
+    head<Int> = blk_x()
+    i<Int> = tid_x()
+    while (i < vdim) {
+        col<Int> = head * vdim + i
+        sum<Float> = 0.0
+        k<Int> = 0
+        while (k < latent) {
+            sum = sum + ld_f64(mix + (head * latent + k) * 8) *
+                        ld_f64(uv + (k * heads * vdim + col) * 8)
+            k = k + 1
+        }
+        st_f64(out + col * 8, sum)
+        i = i + dim_x()
+    }
+}

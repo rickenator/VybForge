@@ -5694,6 +5694,66 @@ delta_rule_step(q<Vec<Float>>, k<Vec<Float>>, v<Vec<Float>>, g<Vec<Float>>,
     return out
 }
 
+// Scratch for one absorbed MLA decode row. The per-layer UK/UV weights
+// are already resident in the server's existing DSA cache.
+share(all)
+struct DsaMlaDevice {
+    scratch<Int>, capacity<Int>, absorb_fn<Int>, mix_fn<Int>, value_fn<Int>
+}
+
+share(all)
+dsa_mla_device_init(capacity<Int>)<DsaMlaDevice> -> {
+    empty<DsaMlaDevice> = DsaMlaDevice { scratch = 0, capacity = 0, absorb_fn = 0, mix_fn = 0, value_fn = 0 }
+    if (capacity < 1 || capacity > 512) { return empty }
+    mod_addr<Int> = module_load_path("native/build/dsa_mla.ptx")
+    if (mod_addr == 0) { return empty }
+    absorb_fn<Int> = module_func(mod_addr, "dsa_mla_absorb")
+    mix_fn<Int> = module_func(mod_addr, "dsa_mla_mix")
+    value_fn<Int> = module_func(mod_addr, "dsa_mla_value")
+    if (absorb_fn == 0 || mix_fn == 0 || value_fn == 0) { return empty }
+    values<Int> = HEADS * (NOPE + VDIM + 2 * KV_LORA) + capacity * (KV_LORA + 1)
+    scratch<Int> = dev_alloc(384 + values * 8)
+    if (scratch == 0) { return empty }
+    return DsaMlaDevice { scratch = scratch, capacity = capacity,
+        absorb_fn = absorb_fn, mix_fn = mix_fn, value_fn = value_fn }
+}
+
+share(all)
+dsa_mla_device_step(device<their<DsaMlaDevice> const>, query<their<Vec<Float> const>>,
+    ckv<their<Vec<Float> const>>, selected<their<Vec<Int> const>>, uk<Int>, uv<Int>, scale<Float>)<Vec<Float>> -> {
+    rows<Int> = selected.len()
+    if (device.scratch == 0 || rows < 1 || rows > device.capacity ||
+        ckv.len() != rows * KV_LORA || query.len() != HEADS * NOPE || uk == 0 || uv == 0) {
+        return Vec<Float>()
+    }
+    mask<Vec<Float>> = Vec()
+    i<Int> = 0
+    while (i < rows) {
+        if (selected.get(i) < 0) { mask.push(0.0) } else { mask.push(1.0) }
+        i = i + 1
+    }
+    p<Int> = device.scratch
+    q<Int> = p + 384
+    ck<Int> = q + HEADS * NOPE * 8
+    m<Int> = ck + device.capacity * KV_LORA * 8
+    q_abs<Int> = m + device.capacity * 8
+    mix<Int> = q_abs + HEADS * KV_LORA * 8
+    out<Int> = mix + HEADS * KV_LORA * 8
+    if (bulk_htod(q, query) != 0 || bulk_htod(ck, ckv) != 0 || bulk_htod(m, borrow(mask)) != 0) {
+        return Vec<Float>()
+    }
+    if (wr_pblock9(p, q, uk, q_abs, HEADS, NOPE, KV_LORA, 0, 0, 0) != 0 ||
+        wr_pblock9(p + 128, q_abs, ck, m, mix, rows, KV_LORA, 0, 0, 0) != 0 ||
+        wr_pfdev(p + 128, 48, scale) != 0 ||
+        wr_pblock9(p + 256, mix, uv, out, HEADS, VDIM, KV_LORA, 0, 0, 0) != 0) {
+        return Vec<Float>()
+    }
+    if (launch_kernel(device.absorb_fn, (HEADS * KV_LORA + 7) / 8, p) != 0 ||
+        launch_kernel(device.mix_fn, HEADS, p + 128) != 0 ||
+        launch_kernel(device.value_fn, HEADS, p + 256) != 0) { return Vec<Float>() }
+    return bulk_dtoh(out, HEADS * VDIM)
+}
+
 // Decode-only GPU recurrence. The prefill owns the initial CPU state; upload
 // it once, then address the device's state slot directly for each layer.
 share(all)

@@ -1543,6 +1543,20 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             " state_bytes=" + (stAll.len() * 8).to_string())
                         stAll = Vec<Float>()
                     }
+                    dsa_device<DsaMlaDevice> = DsaMlaDevice { scratch = 0, capacity = 0, absorb_fn = 0, mix_fn = 0, value_fn = 0 }
+                    use_gpu_dsa_mla<Bool> = (env_get("P6_GPU_DSA_MLA") else "0") == "1"
+                    if (use_gpu_dsa_mla) {
+                        if (decodeR == 1) { dsa_device = dsa_mla_device_init(sv_CAPT) }
+                        ready_dsa<Vec<Float>> = Vec()
+                        if (dsa_device.scratch != 0) { ready_dsa.push(1.0) } else { ready_dsa.push(0.0) }
+                        if (tpWorld > 1 && tp_share_rows(borrow(ready_dsa), tpc.get(0), tpc.get(2), 1, 1) != 0) {
+                            println("GPU_DSA_MLA_FAIL readiness exchange"); return 8
+                        }
+                        if (ready_dsa.get(0) != (tpWorld as Float)) {
+                            println("GPU_DSA_MLA_FAIL requires one decode row and at most 512 context rows"); return 8
+                        }
+                        println("GPU_DSA_MLA_READY capacity=" + dsa_device.capacity.to_string())
+                    }
                     scale_iq = 1.0 / vsqrt(sv_IDIM as Float, 40)
                     sc_scale = 1.0 / vsqrt(sv_NOPE as Float, 40)
                     wscale = 1.0 / vsqrt(sv_IHEADS as Float, 40)
@@ -2410,77 +2424,85 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 println("SEC p2dsa ph=mla ms=" + (now_ms() - secM).to_string())
                                 secM = now_ms()
                                 # ---- masked MLA over the selected cache rows
-                                Kv<Vec<Float>> = mm_host(ckv_t, nckv, sv_KV_LORA, d_ukm, sv_HEADS * sv_NOPE, fgemm)
-                                Vm<Vec<Float>> = mm_host(ckv_t, nckv, sv_KV_LORA, d_uvm, sv_HEADS * sv_VDIM, fgemm)
-                                probs<Vec<Float>> = Vec()
-                                d2 = 0
-                                while (d2 < sv_R * sv_HEADS * nckv) { probs.push(0.0); d2 = d2 + 1 }
-                                hh = 0
-                                while (hh < sv_HEADS) {
-                                    mx = 0.0 - 1e30
-                                    i = 0
-                                    while (i < nckv) {
-                                        if (sel.get(i) >= 0) {
-                                            dot = 0.0
-                                            c = 0
-                                            while (c < sv_NOPE) {
-                                                dot = dot + qfull.get(hh * sv_NOPE + c) * Kv.get((i * sv_HEADS + hh) * sv_NOPE + c)
-                                                c = c + 1
-                                            }
-                                            sv = dot * sc_scale
-                                            if (sv > mx) { mx = sv }
-                                        }
-                                        i = i + 1
-                                    }
-                                    sm = 0.0
-                                    i = 0
-                                    while (i < nckv) {
-                                        if (sel.get(i) >= 0) {
-                                            dot = 0.0
-                                            c = 0
-                                            while (c < sv_NOPE) {
-                                                dot = dot + qfull.get(hh * sv_NOPE + c) * Kv.get((i * sv_HEADS + hh) * sv_NOPE + c)
-                                                c = c + 1
-                                            }
-                                            sm = sm + vexp(dot * sc_scale - mx)
-                                        }
-                                        i = i + 1
-                                    }
-                                    i = 0
-                                    while (i < nckv) {
-                                        if (sel.get(i) >= 0) {
-                                            dot = 0.0
-                                            c = 0
-                                            while (c < sv_NOPE) {
-                                                dot = dot + qfull.get(hh * sv_NOPE + c) * Kv.get((i * sv_HEADS + hh) * sv_NOPE + c)
-                                                c = c + 1
-                                            }
-                                            probs.set(hh * nckv + i, vexp(dot * sc_scale - mx) / sm)
-                                        }
-                                        i = i + 1
-                                    }
-                                    hh = hh + 1
-                                }
                                 ao<Vec<Float>> = Vec()
-                                d2 = 0
-                                while (d2 < sv_R * sv_HEADS * sv_VDIM) { ao.push(0.0); d2 = d2 + 1 }
-                                hh = 0
-                                while (hh < sv_HEADS) {
-                                    c = 0
-                                    while (c < sv_VDIM) {
-                                        acc = 0.0
+                                if (use_gpu_dsa_mla) {
+                                    ao = dsa_mla_device_step(borrow(dsa_device), borrow(qfull), borrow(ckv_t), borrow(sel),
+                                                             d_ukm, d_uvm, sc_scale)
+                                    if (ao.len() != sv_HEADS * sv_VDIM) {
+                                        println("GPU_DSA_MLA_FAIL decode layer " + n.to_string()); return 8
+                                    }
+                                } else {
+                                    Kv<Vec<Float>> = mm_host(ckv_t, nckv, sv_KV_LORA, d_ukm, sv_HEADS * sv_NOPE, fgemm)
+                                    Vm<Vec<Float>> = mm_host(ckv_t, nckv, sv_KV_LORA, d_uvm, sv_HEADS * sv_VDIM, fgemm)
+                                    probs<Vec<Float>> = Vec()
+                                    d2 = 0
+                                    while (d2 < sv_R * sv_HEADS * nckv) { probs.push(0.0); d2 = d2 + 1 }
+                                    hh = 0
+                                    while (hh < sv_HEADS) {
+                                        mx = 0.0 - 1e30
                                         i = 0
                                         while (i < nckv) {
-                                            pv<Float> = probs.get(hh * nckv + i)
-                                            if (pv != 0.0) {
-                                                acc = acc + pv * Vm.get((i * sv_HEADS + hh) * sv_VDIM + c)
+                                            if (sel.get(i) >= 0) {
+                                                dot = 0.0
+                                                c = 0
+                                                while (c < sv_NOPE) {
+                                                    dot = dot + qfull.get(hh * sv_NOPE + c) * Kv.get((i * sv_HEADS + hh) * sv_NOPE + c)
+                                                    c = c + 1
+                                                }
+                                                sv = dot * sc_scale
+                                                if (sv > mx) { mx = sv }
                                             }
                                             i = i + 1
                                         }
-                                        ao.set(hh * sv_VDIM + c, acc)
-                                        c = c + 1
+                                        sm = 0.0
+                                        i = 0
+                                        while (i < nckv) {
+                                            if (sel.get(i) >= 0) {
+                                                dot = 0.0
+                                                c = 0
+                                                while (c < sv_NOPE) {
+                                                    dot = dot + qfull.get(hh * sv_NOPE + c) * Kv.get((i * sv_HEADS + hh) * sv_NOPE + c)
+                                                    c = c + 1
+                                                }
+                                                sm = sm + vexp(dot * sc_scale - mx)
+                                            }
+                                            i = i + 1
+                                        }
+                                        i = 0
+                                        while (i < nckv) {
+                                            if (sel.get(i) >= 0) {
+                                                dot = 0.0
+                                                c = 0
+                                                while (c < sv_NOPE) {
+                                                    dot = dot + qfull.get(hh * sv_NOPE + c) * Kv.get((i * sv_HEADS + hh) * sv_NOPE + c)
+                                                    c = c + 1
+                                                }
+                                                probs.set(hh * nckv + i, vexp(dot * sc_scale - mx) / sm)
+                                            }
+                                            i = i + 1
+                                        }
+                                        hh = hh + 1
                                     }
-                                    hh = hh + 1
+                                    d2 = 0
+                                    while (d2 < sv_R * sv_HEADS * sv_VDIM) { ao.push(0.0); d2 = d2 + 1 }
+                                    hh = 0
+                                    while (hh < sv_HEADS) {
+                                        c = 0
+                                        while (c < sv_VDIM) {
+                                            acc = 0.0
+                                            i = 0
+                                            while (i < nckv) {
+                                                pv<Float> = probs.get(hh * nckv + i)
+                                                if (pv != 0.0) {
+                                                    acc = acc + pv * Vm.get((i * sv_HEADS + hh) * sv_VDIM + c)
+                                                }
+                                                i = i + 1
+                                            }
+                                            ao.set(hh * sv_VDIM + c, acc)
+                                            c = c + 1
+                                        }
+                                        hh = hh + 1
+                                    }
                                 }
                                 attn = vecf()
                                 if (vdo != 0) { attn = mm_bf16(ao, sv_R, sv_HEADS * sv_VDIM, vdo, sv_H, fcast32, fbpp, fgr) }

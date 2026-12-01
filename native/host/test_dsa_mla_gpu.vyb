@@ -1,0 +1,132 @@
+// Compare absorbed CUDA MLA against explicit K and V expansion in Vyb.
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod,
+                bulk_dtoh, upload_bytes_ptr, launch1, htod}
+import vmath::{vexp}
+
+main()<Int> -> {
+    if (tensor_init() != 0) { println("DSA_MLA_GPU_FAIL no CUDA device"); return 1 }
+    mod_addr<Int> = module_load_path("native/build/dsa_mla.ptx")
+    if (mod_addr == 0) { return 2 }
+    qa_fn<Int> = module_func(mod_addr, "dsa_mla_absorb")
+    mix_fn<Int> = module_func(mod_addr, "dsa_mla_mix")
+    out_fn<Int> = module_func(mod_addr, "dsa_mla_value")
+    if (qa_fn == 0 || mix_fn == 0 || out_fn == 0) { return 2 }
+
+    heads<Int> = 2
+    qdim<Int> = 3
+    vdim<Int> = 4
+    latent<Int> = 5
+    rows<Int> = 11
+    scale<Float> = 0.5
+    q<Vec<Float>> = Vec()
+    ck<Vec<Float>> = Vec()
+    mask<Vec<Float>> = Vec()
+    uk<Vec<Float>> = Vec()
+    uv<Vec<Float>> = Vec()
+    for (i in 0..heads * qdim - 1) { q.push(((i % 7 - 3) as Float) / 4.0) }
+    for (i in 0..rows * latent - 1) { ck.push(((i % 11 - 5) as Float) / 4.0) }
+    for (i in 0..rows - 1) {
+        if (i % 3 == 1) { mask.push(0.0) } else { mask.push(1.0) }
+    }
+    for (i in 0..latent * heads * qdim - 1) { uk.push(((i % 5 - 2) as Float) / 8.0) }
+    for (i in 0..latent * heads * vdim - 1) { uv.push(((i % 13 - 6) as Float) / 8.0) }
+
+    // Separate expansion for every row, then the same masked/scaled softmax
+    // and weighted reduction the eager server uses.
+    want<Vec<Float>> = Vec()
+    h<Int> = 0
+    while (h < heads) {
+        scores<Vec<Float>> = Vec()
+        mx<Float> = -1e30
+        r<Int> = 0
+        while (r < rows) {
+            dot<Float> = 0.0
+            j<Int> = 0
+            while (j < qdim) {
+                key<Float> = 0.0
+                d<Int> = 0
+                while (d < latent) {
+                    key = key + ck.get(r * latent + d) * uk.get(d * heads * qdim + h * qdim + j)
+                    d = d + 1
+                }
+                dot = dot + key * q.get(h * qdim + j)
+                j = j + 1
+            }
+            score<Float> = dot * scale
+            scores.push(score)
+            if (mask.get(r) != 0.0 && score > mx) { mx = score }
+            r = r + 1
+        }
+        weights<Vec<Float>> = Vec()
+        denom<Float> = 0.0
+        r = 0
+        while (r < rows) {
+            w<Float> = 0.0
+            if (mask.get(r) != 0.0) { w = vexp(scores.get(r) - mx) }
+            weights.push(w)
+            denom = denom + w
+            r = r + 1
+        }
+        col<Int> = 0
+        while (col < vdim) {
+            ans<Float> = 0.0
+            r = 0
+            while (r < rows) {
+                val<Float> = 0.0
+                d2<Int> = 0
+                while (d2 < latent) {
+                    val = val + ck.get(r * latent + d2) * uv.get(d2 * heads * vdim + h * vdim + col)
+                    d2 = d2 + 1
+                }
+                ans = ans + (weights.get(r) / denom) * val
+                r = r + 1
+            }
+            want.push(ans)
+            col = col + 1
+        }
+        h = h + 1
+    }
+
+    dq<Int> = dev_alloc(q.len() * 8)
+    dk<Int> = dev_alloc(uk.len() * 8)
+    dv<Int> = dev_alloc(uv.len() * 8)
+    dc<Int> = dev_alloc(ck.len() * 8)
+    dm<Int> = dev_alloc(mask.len() * 8)
+    da<Int> = dev_alloc(heads * latent * 8)
+    dl<Int> = dev_alloc(heads * latent * 8)
+    dout<Int> = dev_alloc(heads * vdim * 8)
+    p<Int> = dev_alloc(384)
+    if (dq == 0 || dk == 0 || dv == 0 || dc == 0 || dm == 0 || da == 0 || dl == 0 || dout == 0 || p == 0) { return 3 }
+    if (bulk_htod(dq, borrow(q)) != 0 || bulk_htod(dk, borrow(uk)) != 0 ||
+        bulk_htod(dv, borrow(uv)) != 0 || bulk_htod(dc, borrow(ck)) != 0 ||
+        bulk_htod(dm, borrow(mask)) != 0) { return 4 }
+    q_args<[Int;6]> = [dq, dk, da, heads, qdim, latent]
+    mix_args<[Int;6]> = [da, dc, dm, dl, rows, latent]
+    v_args<[Int;6]> = [dl, dv, dout, heads, vdim, latent]
+    aq<Int> = 0
+    am<Int> = 0
+    av<Int> = 0
+    freedom { aq = addr(q_args); am = addr(mix_args); av = addr(v_args) }
+    if (upload_bytes_ptr(p, aq, 48) != 0 || upload_bytes_ptr(p + 128, am, 48) != 0 ||
+        htod(p + 176, scale) != 0 || upload_bytes_ptr(p + 256, av, 48) != 0) { return 5 }
+
+    if (launch1(qa_fn, (heads * latent + 7) / 8, 256, p) != 0 ||
+        launch1(mix_fn, heads, 256, p + 128) != 0 ||
+        launch1(out_fn, heads, 256, p + 256) != 0) { return 6 }
+    got<Vec<Float>> = bulk_dtoh(dout, heads * vdim)
+    if (got.len() != want.len()) { return 7 }
+    for (i in 0..want.len() - 1) {
+        delta<Float> = want.get(i) - got.get(i)
+        if (delta != delta || delta < -1e-10 || delta > 1e-10) { return 8 }
+    }
+
+    for (i in 0..rows - 1) { mask.set(i, 0.0) }
+    if (bulk_htod(dm, borrow(mask)) != 0 ||
+        launch1(mix_fn, heads, 256, p + 128) != 0 ||
+        launch1(out_fn, heads, 256, p + 256) != 0) { return 9 }
+    empty_mask<Vec<Float>> = bulk_dtoh(dout, heads * vdim)
+    if (empty_mask.len() != heads * vdim) { return 10 }
+    for (i in 0..empty_mask.len() - 1) { if (empty_mask.get(i) != 0.0) { return 10 } }
+    println("DSA_MLA_GPU_OK masked output matches expanded K/V and empty mask yields zero")
+    return 0
+}

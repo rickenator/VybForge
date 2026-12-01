@@ -281,3 +281,32 @@ P6_GPU_KDA=1 BENCH_WORKLOAD=code BENCH_CLIENT=/path/on/lefty/glm_bench \
   and passed on the fixed compiler. The ownership and parser suites
   passed 74/74 and 50/50, respectively. The previous runtime read
   ownership regression still passes with both fixes.
+
+### Absorbed MLA over the latent cache
+
+- Added opt-in `P6_GPU_DSA_MLA=1` to the single-row DSA decode path.
+  It applies the existing UK projection to the query, scores the
+  selected cache rows in latent space, and applies UV after the
+  weighted reduction. It never constructs the expanded K and V
+  tensors. At 242 cache rows, those two old tensors account for
+  60.5 MiB per DSA layer. The original index mask and expanded
+  path remain available for comparison. The feature currently
+  supports contexts up to 512 rows, including both frozen prompts
+  and their 160-token runs. Cache upload and the final output
+  projection still cross the host/device boundary.
+- The native CUDA test compares with independently expanded K/V
+  using different query, latent and value dimensions, checks a
+  sparse mask, and requires an all-masked result of zero. The
+  test driver and server compiled in Vyb. Both Sparks assembled
+  the generated PTX for SM 12.1 without spills. The CUDA test
+  and the 45-layer numerical and timing gates have not run,
+  since both GPUs still serve TensorFold.
+
+```sh
+make -f native/Makefile VYB="$VYB" "$PWD/native/build/dsa_mla.ptx"
+"$VYB" --module-path native/tensor --module-path native/kernels \
+  --module-path "$VYB_CUDA_BINDINGS" native/host/test_dsa_mla_gpu.vyb
+P6_GPU_DSA_MLA=1 BENCH_WORKLOAD=code BENCH_CLIENT=/path/on/lefty/glm_bench \
+  GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+  SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 160 unique-code-mla-trial-1
+```
