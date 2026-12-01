@@ -56,12 +56,35 @@ say() { echo "== $*"; }
 RUN_OWNER="vybforge-pair-$$-$RANDOM-$RANDOM"
 declare -a OWNED_HOSTS=()
 
+check_gpu_idle() {
+  local host pid_list
+  for host in "$@"; do
+    if ! pid_list=$(ssh -o ConnectTimeout=5 "$host" \
+      'nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits'); then
+      echo "ABORT: cannot inspect GPU compute processes on $host" >&2
+      return 1
+    fi
+    if [[ -n "${pid_list//[[:space:]]/}" ]]; then
+      echo "ABORT: GPU compute processes on $host: $pid_list" >&2
+      return 1
+    fi
+  done
+}
+
 check_rank_idle() {
-  local host=$1
-  if ! ssh -o ConnectTimeout=5 "$host" 'pgrep -f "[g]lm_serve[.]vyb" >/dev/null; case $? in 1) exit 0 ;; *) exit 1 ;; esac'; then
-    echo "ABORT: cannot confirm there is no running GLM rank on $host" >&2
-    return 1
-  fi
+  local host
+  for host in "$@"; do
+    if ! ssh -o ConnectTimeout=5 "$host" \
+      'pgrep -f "[g]lm_serve[.]vyb" >/dev/null; case $? in 1) exit 0 ;; *) exit 1 ;; esac'; then
+      echo "ABORT: cannot confirm there is no running GLM rank on $host" >&2
+      return 1
+    fi
+    if ! ssh -o ConnectTimeout=5 "$host" \
+      'pgrep -x tensorfold >/dev/null; case $? in 1) exit 0 ;; *) exit 1 ;; esac'; then
+      echo "ABORT: cannot confirm there is no running TensorFold process on $host" >&2
+      return 1
+    fi
+  done
 }
 
 cleanup_ranks() {
@@ -205,9 +228,10 @@ wait_listen() {  # $1=host $2=log $3=label
 }
 
 do_single() {
-  check_rank_idle "$TS_L" && check_rank_idle "$TS_R" || return 1
-  mkdir -p "$OUT"
+  check_gpu_idle "$TS_L" && check_rank_idle "$TS_L" "$TS_R" || return 1
+  mkdir -p "$OUT" || return 1
   stage || return 1
+  check_gpu_idle "$TS_L" && check_rank_idle "$TS_L" "$TS_R" || return 1
   say "mode single: world=1 on lefty (baseline; the network is never touched)"
   start_rank "$TS_L" 0 1 "$HTTP0" /tmp/tp2_single.log || return 1
   wait_listen "$TS_L" /tmp/tp2_single.log rank0 || return 1
@@ -293,17 +317,10 @@ do_pair() {
     SERVE_DUMP=0
     IDX_REFRESH=0
   fi
-  if [[ -n "$workload" || "${GATE_FULL:-0}" = 1 ]]; then
-    for H in "$TS_L" "$TS_R"; do
-      if ! ssh -o ConnectTimeout=5 "$H" 'pgrep -x tensorfold >/dev/null; test "$?" -eq 1'; then
-        echo "ABORT: cannot confirm Spark is free of TensorFold on $H" >&2
-        return 1
-      fi
-    done
-  fi
-  check_rank_idle "$TS_L" && check_rank_idle "$TS_R" || return 1
-  mkdir -p "$OUT"
+  check_gpu_idle "$TS_L" "$TS_R" && check_rank_idle "$TS_L" "$TS_R" || return 1
+  mkdir -p "$OUT" || return 1
   stage || return 1
+  check_gpu_idle "$TS_L" "$TS_R" && check_rank_idle "$TS_L" "$TS_R" || return 1
   # The split is per-expert: with OWNER_FILE set it is the census table (NOT contiguous ranges), without it the
   # parity split (e % world). Say which, or the banner claims a range split that is not what runs.
   SPLIT="parity (e % world)"

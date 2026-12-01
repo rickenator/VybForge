@@ -834,3 +834,15 @@ and compare both ranks with the native numerical verifier. Repeat at
   `stage` function with mocked SSH and rsync. It accepted clean staging
   and rejected a missing local PTX, Righty's module copy failure, and
   Righty's PTX copy failure. No remote GPU job was started by the fixture.
+
+### GPU occupancy preflight
+
+- Every pair launch now checks both GPUs before staging and again
+  immediately before launch. Single mode checks its execution GPU on
+  Lefty. The preflight fails closed if SSH or the driver query fails,
+  and retains the process checks for models still initializing.
+- A shell mock accepted empty and whitespace-only GPU process lists,
+  rejected two compute PIDs on Righty, rejected a failed GPU query,
+  and retained the TensorFold process guard. `bash -n` passed.
+  Read-only live probes found TensorFold GPU PIDs 2691365 on Lefty and
+  1915987 on Righty. Available RAM was 13,408,348 and 12,177,524 kB.
