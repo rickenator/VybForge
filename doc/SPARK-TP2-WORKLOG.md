@@ -627,3 +627,46 @@ GATE_FULL=1 GATE_ROLLBACK=1 DECODE_R=2 P6_GPU_KDA=1 P6_GPU_DSA_MLA=1 \
 VYBFORGE_GATE_REFERENCE="$PWD/artifacts/tp2/gate-target-seq-01" \
   VYBFORGE_GATE_CANDIDATE="$PWD/artifacts/tp2/gate-target-rollback-01" /tmp/vybforge-glm-gate
 ```
+
+### Native prompt-lookup speculative serving
+
+- `generate=speculative` drafts one token from the longest matching
+  suffix of the prompt and committed output. The continuation must
+  have already occurred in that history. When a draft is available and
+  two output slots remain, the target evaluates the pending and draft
+  tokens as a causal two-row batch. It emits the first target
+  prediction and emits the second only if the first matches the draft.
+- Acceptance switches the KDA bank and advances the logical DSA cache
+  by two rows. Rejection leaves the committed bank in place and
+  advances by one, so the next append overwrites the rejected row.
+  Both ranks derive the same draft and reconcile predictions through
+  the batched vocabulary head. The server reports drafted and accepted
+  counts. The FFN work cache grows only when its row capacity increases
+  and frees the previous allocation before growing.
+- The native Vyb draft test passed for order, match, rejection, EOS
+  and output budget. Both the server and the benchmark client compiled
+  on Godzilla. Loopback tests verified mode selection, complete traces,
+  and exact parity across 160 synthetic emitted IDs, and rejected a
+  one-token mismatch and an incomplete trace.
+- The Sparks still serve TensorFold. Live speculative parity and
+  acceptance rates remain pending. Prompt lookup is the drafter on
+  this path. The checkpoint MTP layer remains separate.
+
+```sh
+"$VYB" --module-path native/tokenizer --module-path native/json \
+  native/host/glm_bench.vyb --build /tmp/vybforge-spec-bench
+# Use the Spark-native bench executable on Lefty.
+for mode in greedy speculative; do
+  BENCH_MODE="$mode" BENCH_WORKLOAD=code BENCH_CLIENT=/srv/models/vybforge/glm_bench \
+    P6_GPU_KDA=1 P6_GPU_DSA_MLA=1 P6_GPU_TARGET_HEAD=1 \
+    GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+    SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 160 "parity-code-$mode-01"
+done
+VYBFORGE_BENCH_WORKLOAD=code \
+  VYBFORGE_BENCH_PARITY_GREEDY="$PWD/artifacts/tp2/parity-code-greedy-01/bench.json" \
+  VYBFORGE_BENCH_PARITY_SPECULATIVE="$PWD/artifacts/tp2/parity-code-speculative-01/bench.json" \
+  /tmp/vybforge-spec-bench
+```
+
+Repeat for math. For the six-trial speed report, set
+`VYBFORGE_BENCH_MODE=speculative` and use the existing six-file layout.

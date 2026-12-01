@@ -39,6 +39,7 @@ import time::{time_mono_millis, time_epoch_secs}
 import json_parse
 import deq_cache::{cache_save, cache_load, deq_cache_dir}
 import glm_engine
+import glm_speculative::{GlmVerifiedTokens, glm_lookup_draft, glm_verify_window, glm_eos}
 import glm_memory_trace::{glm_host_memory_fields}
 import glm_numerical_trace::{glm_gate_inputs, glm_gate_begin, glm_gate_write}
 import glm_engine::{mb16_setup, mm_bf16, res_upload, ev_report, ev_enable, tp_share_rows, sh_split_set, rt_dg_set}
@@ -870,7 +871,9 @@ main()<Int> -> {
                     }
 
 
-                    greedy<Bool> = ("&" + q + "&").index_of("&generate=greedy&") >= 0
+                    query_flags<String> = "&" + q + "&"
+                    speculative<Bool> = query_flags.index_of("&generate=speculative&") >= 0
+                    greedy<Bool> = speculative || query_flags.index_of("&generate=greedy&") >= 0
                     gate_path<String> = env_get("VYBFORGE_GATE_OUT") else ""
                     gate_capture<Bool> = gate_path.len() != 0
                     if (gate_capture && (greedy || nlay != sv_NLAY || nsteps != 2 || skipM != "1" ||
@@ -981,6 +984,7 @@ main()<Int> -> {
                         dR<Int> = 1
                         if (drv.len() > 0) { dR = drv.to_int() }
                         if (dR < 1 || dR > 4) { dR = 1 }
+                        if (speculative && dR < 2) { dR = 2 }
                         mbrc<Int> = mb16_setup(dR * 16384, 8 * dR * 16384)
                         if (fbpp == 0 || mbrc != 0) {
                             println("BF16_ATTN disabled: fp=" + fbpp.to_string() + " setup=" + mbrc.to_string())
@@ -1063,6 +1067,9 @@ main()<Int> -> {
     if (dcrS.len() > 0) { decodeR = dcrS.to_int() }
     use_gpu_kda<Bool> = (env_get("P6_GPU_KDA") else "0") == "1"
     use_gpu_dsa_mla<Bool> = (env_get("P6_GPU_DSA_MLA") else "0") == "1"
+    if (speculative && (!use_gpu_kda || !use_gpu_dsa_mla)) {
+        println("SPECULATIVE_FAIL requires device KDA and DSA"); return 8
+    }
     batch_gate<Bool> = gate_capture && decodeR == 2
     rollback_gate<Bool> = (env_get("VYBFORGE_GATE_ROLLBACK") else "0") == "1"
     if (rollback_gate && !batch_gate) { println("CHAIN_FAIL rollback fixture requires two-row gate"); return 8 }
@@ -1206,7 +1213,7 @@ main()<Int> -> {
     if (greedy || gate_capture) {
         if (bfOn == 1) { target = target_head_load(dir, total, tpRank, tpWorld, fbf, gate_capture) }
         ready<Vec<Float>> = Vec()
-        can_start<Bool> = target.weight != 0
+        can_start<Bool> = target.weight != 0 && (!speculative || target.gpu != 0)
         if (can_start && gate_capture) { can_start = tpWorld == 2 && glm_gate_begin(gate_path, tpRank) }
         if (can_start) { ready.push(1.0) } else { ready.push(0.0) }
         if (tpWorld > 1 && tp_share_rows(borrow(ready), tpc.get(0), tpc.get(2), 1, 1) != 0) {
@@ -1485,7 +1492,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     if (greedy) {
                         first_token<Int> = target_head_greedy(borrow(target), borrow(streams), sv_R - 1, fcast32, fbpp, fgr, tpc.get(0))
                         if (first_token < 0) { println("GREEDY_FAIL target head during prefill"); return 8 }
-                        first_eos<Bool> = first_token == 154820 || first_token == 154827 || first_token == 154829
+                        first_eos<Bool> = glm_eos(first_token)
                         if (first_eos) { decode_steps = 0 }
                         if (tpRank == 0) {
                             header<String> = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n"
@@ -1596,7 +1603,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     set_engine_R(decodeR)
                     kda_device<KdaDecodeDevice> = KdaDecodeDevice { state = 0, buffers = 0, history = 0, weights = 0, slots = 0, prepare_fn = 0, kernel_fn = 0, banks = 0, bank = 0 }
                     if (use_gpu_kda) {
-                        kda_device = kda_decode_device_init(borrow(stAll), borrow(ringQ), borrow(ringK), borrow(ringV), batch_gate)
+                        kda_device = kda_decode_device_init(borrow(stAll), borrow(ringQ), borrow(ringK), borrow(ringV), batch_gate || speculative)
                         ready_kda<Vec<Float>> = Vec()
                         if (kda_device.state != 0) { ready_kda.push(1.0) } else { ready_kda.push(0.0) }
                         if (tpWorld > 1 && tp_share_rows(borrow(ready_kda), tpc.get(0), tpc.get(2), 1, 1) != 0) {
@@ -1688,8 +1695,25 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
 
                     deferred_trace<Vec<Float>> = Vec()
                     decode_pos<Int> = prefill_rows
+                    draft_attempts<Int> = 0
+                    draft_accepted<Int> = 0
                     t = 0
                     while (t < decode_steps) {
+                        proposal<Int> = -1
+                        remaining<Int> = nsteps - (ids.len() - prefill_rows)
+                        if (speculative) {
+                            if (remaining <= 0) { break }
+                            if (ids.len() != decode_pos + 1) {
+                                println("SPECULATIVE_FAIL token cursor"); return 8
+                            }
+                            next_rows<Int> = 1
+                            if (remaining > 1) {
+                                proposal = glm_lookup_draft(borrow(ids))
+                                if (proposal >= 0) { next_rows = 2; draft_attempts = draft_attempts + 1 }
+                            }
+                            if (sv_R != next_rows) { sv_R = next_rows; set_engine_R(next_rows) }
+                        }
+                        committed_rows<Int> = sv_R
                         stT<Int> = now_ms()
                         stTm<Int> = time_mono_millis()
                         # STEP 94: the per-token PROLOGUE is 13 s/step of the steady 29 s step and has never
@@ -1721,7 +1745,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         tid = ids.get(decode_pos)
                         # STEP 117: with sv_R > 1 this step decodes sv_R consecutive tokens, so the embedding
                         # block must hold sv_R rows -- one read per token id, concatenated in row order.
-                        if (decode_pos + sv_R > ids.len()) {
+                        if (decode_pos + sv_R > ids.len() && proposal < 0) {
                             println("DECODE_R tokens short: have=" + ids.len().to_string() + " need=" + (decode_pos + sv_R).to_string())
                             return 8
                         }
@@ -1746,8 +1770,15 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 } else {
                                     rj<Int> = 0
                                     while (rj < sv_R) {
-                                        tj<Int> = ids.get(decode_pos + rj)
-                                        if (rollback_gate && t == 0 && rj == 1) { tj = 1920 }
+                                        tj<Int> = tid
+                                        if (rj > 0) {
+                                            if (proposal >= 0) {
+                                                tj = proposal
+                                            } else {
+                                                tj = ids.get(decode_pos + rj)
+                                            }
+                                            if (rollback_gate && t == 0 && rj == 1) { tj = 1920 }
+                                        }
                                         match (read_at(f, emb_off + tj * sv_H * 2, sv_H * 2)) {
                                             s -> { raw_emb = raw_emb + s }
                                             ? -> { return 9 }
@@ -2299,7 +2330,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 qa_ln<Vec<Float>> = Vec()
                                 qfull<Vec<Float>> = Vec()
                                 qDev<Int> = 0
-                                if (devRms == 1) {
+                                if (devRms == 1 && sv_R == 1) {
                                     bulk_htod(ddA, view(h_a))
                                     bulk_htod(ddW, view(qaln_w))
                                     if (mm_bf16_d(ddA, sv_R, sv_H, vqa, sv_Q_LORA, fcast32, fbpp, fgr, dd1) == 1) {
@@ -3212,7 +3243,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                             decay_row<Vec<Float>> = fraw.slice(batch_row * channels, channels)
                                             beta_row<Vec<Float>> = bet.slice(batch_row * sv_HEADS, sv_HEADS)
                                             result<Vec<Float>> = kda_decode_device_step(borrow(kda_device), kslot, borrow(q_row),
-                                                borrow(k_row), borrow(v_row), borrow(decay_row), borrow(beta_row), batch_gate && batch_row == 1)
+                                                borrow(k_row), borrow(v_row), borrow(decay_row), borrow(beta_row), (batch_gate || speculative) && batch_row == 1)
                                             if (result.len() != channels) {
                                                 println("GPU_KDA_FAIL batch row " + batch_row.to_string()); return 8
                                             }
@@ -3495,14 +3526,30 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             }
                         }
                         if (greedy) {
-                            next_token<Int> = target_head_greedy(borrow(target), borrow(streams), 0, fcast32, fbpp, fgr, tpc.get(0))
-                            if (next_token < 0) { println("GREEDY_FAIL target head during decode"); return 8 }
-                            if (next_token == 154820 || next_token == 154827 || next_token == 154829) { break }
-                            ids.push(next_token)
-                            if (client_stream) {
-                                event<String> = "{\"token_id\":" + next_token.to_string() + "}\n"
-                                client_stream = http_send_all(conn.fd, event) == event.len()
+                            predicted<Vec<Int>> = Vec()
+                            if (speculative && sv_R == 2) {
+                                predicted = target_head_batch_greedy(borrow(target), borrow(streams), 0, 2, tpc.get(0))
+                            } else {
+                                predicted.push(target_head_greedy(borrow(target), borrow(streams), 0, fcast32, fbpp, fgr, tpc.get(0)))
                             }
+                            verified<GlmVerifiedTokens> = glm_verify_window(proposal, borrow(predicted), remaining)
+                            committed_rows = verified.committed_rows
+                            if (committed_rows == 0) { println("GREEDY_FAIL target verification"); return 8 }
+                            if (committed_rows == 2) {
+                                if (!kda_decode_device_accept(borrow(kda_device))) { return 8 }
+                                draft_accepted = draft_accepted + 1
+                            }
+                            emitted_index<Int> = 0
+                            while (emitted_index < verified.emitted.len()) {
+                                next_token<Int> = verified.emitted.get(emitted_index)
+                                ids.push(next_token)
+                                if (client_stream) {
+                                    event<String> = "{\"token_id\":" + next_token.to_string() + "}\n"
+                                    client_stream = http_send_all(conn.fd, event) == event.len()
+                                }
+                                emitted_index = emitted_index + 1
+                            }
+                            if (verified.stopped) { break }
                         }
 
                         # ============================================================ MTP head (layer 45)
@@ -3643,8 +3690,9 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             // discarded, and the next DSA append overwrites its row.
                             sv_R = 1
                             set_engine_R(1)
+                            committed_rows = 1
                         }
-                        decode_pos = decode_pos + sv_R
+                        decode_pos = decode_pos + committed_rows
                         t = t + 1
                     }
                     if (rollback_gate) {
@@ -3661,7 +3709,10 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     if (trace_mem) { glm_memory_log(trace_rank, "after_decode", true) }
                     dffn_graph_close()
                     if (gate_capture) { println("GLM_GATE_CAPTURE_OK rank=" + tpRank.to_string()) }
-                    if (greedy) {
+                    if (speculative) {
+                        println("SPECULATIVE_OK drafted=" + draft_attempts.to_string() + " accepted=" +
+                            draft_accepted.to_string() + " tokens=" + (ids.len() - prefill_rows).to_string())
+                    } else if (greedy) {
                         println("GREEDY_OK tokens=" + (ids.len() - prefill_rows).to_string())
                     } else { println("CHAIN_OK 45 layers x 2 teacher-forced decode steps, all caches carried") }
                     # How much of the rank's attention set actually went resident: a budget that stops

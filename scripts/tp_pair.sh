@@ -239,10 +239,10 @@ do_single() {
 }
 
 run_pair_bench() {
-  local client=$1 workload=$2 quoted_client remote_trace rc=0
+  local client=$1 workload=$2 mode=$3 quoted_client remote_trace rc=0
   printf -v quoted_client '%q' "$client"
   remote_trace="/tmp/$RUN_OWNER.bench.json"
-  ssh -o ConnectTimeout=8 "$TS_L" "VYBFORGE_BENCH_WORKLOAD=$workload VYBFORGE_BENCH_PORT=$HTTP0 VYBFORGE_BENCH_TRACE=$remote_trace $quoted_client" >"$OUT/client.log" 2>&1 || rc=$?
+  ssh -o ConnectTimeout=8 "$TS_L" "VYBFORGE_BENCH_WORKLOAD=$workload VYBFORGE_BENCH_MODE=$mode VYBFORGE_BENCH_PORT=$HTTP0 VYBFORGE_BENCH_TRACE=$remote_trace $quoted_client" >"$OUT/client.log" 2>&1 || rc=$?
   scp -q "$TS_L:$remote_trace" "$OUT/bench.json" || rc=1
   cat "$OUT/client.log"
   return "$rc"
@@ -250,7 +250,7 @@ run_pair_bench() {
 
 do_pair() {
   local workload="${BENCH_WORKLOAD:-}" client="${BENCH_CLIENT:-/srv/models/vybforge/glm_bench}"
-  local finish="^CHAIN_OK" client_rc=0 quoted_client
+  local finish="^CHAIN_OK" client_rc=0 quoted_client mode="${BENCH_MODE:-greedy}"
   local MEM_TRACE="${MEM_TRACE:-0}"
   if [[ -n "$workload" || "${GATE_FULL:-0}" = 1 ]]; then MEM_TRACE=1; fi
   if [ -n "$workload" ]; then
@@ -264,7 +264,17 @@ do_pair() {
     SERVE_DUMP=0
     DIGEST=0
     IDX_REFRESH=0
-    finish="^GREEDY_OK"
+    case "$mode" in
+      greedy) finish="^GREEDY_OK" ;;
+      speculative)
+        if [[ "${P6_GPU_KDA:-0}" != 1 || "${P6_GPU_DSA_MLA:-0}" != 1 || "${P6_GPU_TARGET_HEAD:-0}" != 1 ]]; then
+          echo "Speculative benchmarking requires device KDA, DSA, and target head" >&2
+          return 1
+        fi
+        finish="^SPECULATIVE_OK "
+        ;;
+      *) echo "BENCH_MODE must be greedy or speculative" >&2; return 1 ;;
+    esac
   fi
   if [ "${GATE_FULL:-0}" = 1 ]; then
     if [[ -n "$workload" || "$NLAY" != 45 || "$NSTEPS" != 2 ]]; then
@@ -311,7 +321,7 @@ do_pair() {
   if [ "$ready" = "1" ]; then
     say "querying rank 0 on lefty; it forwards the request to rank 1"
     if [ -n "$workload" ]; then
-      run_pair_bench "$client" "$workload" || client_rc=$?
+      run_pair_bench "$client" "$workload" "$mode" || client_rc=$?
     else
       ssh -o ConnectTimeout=8 "$TS_L" "curl -s -m 2400 -X POST 'http://127.0.0.1:$HTTP0/v1/generate?ids=$IDS&nsteps=$NSTEPS${EXTRA_Q:+&$EXTRA_Q}' > /tmp/tp2_r0_resp.json; echo \"   rank0 rc=\$? resp=\$(head -c 100 /tmp/tp2_r0_resp.json)\""
     fi

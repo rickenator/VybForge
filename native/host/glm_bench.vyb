@@ -91,7 +91,7 @@ bench_print(label<String>, m<their<GlmBenchMetrics> const>) -> {
         " tokens_per_second=" + m.tokens_per_second.to_string())
 }
 
-bench_run(label<String>, ip<String>, port<Int>, path<String>)<Int> -> {
+bench_run(label<String>, mode<String>, ip<String>, port<Int>, path<String>)<Int> -> {
     input<String> = glm53_benchmark_ids(label)
     if (input.len() == 0 || port < 1 || port > 65535 || path.len() == 0) {
         println("Supply a code or math workload, a TCP port, and a trace path")
@@ -106,7 +106,7 @@ bench_run(label<String>, ip<String>, port<Int>, path<String>)<Int> -> {
         if (ch == " ") { ids = ids + "," } else { ids = ids + ch }
         pos = pos + 1
     }
-    request<String> = "POST /v1/generate?generate=greedy&ids=" + ids + "&nsteps=160 HTTP/1.1\r\nHost: " +
+    request<String> = "POST /v1/generate?generate=" + mode + "&ids=" + ids + "&nsteps=160 HTTP/1.1\r\nHost: " +
         ip + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
     fd<Int> = socket_open(2, 1, 0) else -1
     if (fd < 0) { println("Cannot open benchmark socket"); return 3 }
@@ -163,7 +163,7 @@ bench_run(label<String>, ip<String>, port<Int>, path<String>)<Int> -> {
 
     completed<String> = "false"
     if (valid) { completed = "true" }
-    trace<String> = "{\"complete\":" + completed + ",\"workload\":\"" + label + "\",\"mode\":\"greedy\"" +
+    trace<String> = "{\"complete\":" + completed + ",\"workload\":\"" + label + "\",\"mode\":\"" + mode + "\"" +
         ",\"started_ms\":" + started.to_string() + ",\"token_ids\":" + bench_numbers(borrow(tokens)) +
         ",\"arrival_ms\":" + bench_numbers(borrow(arrivals)) + "}\n"
     if (!bench_write(path, trace)) { println("Cannot save trace"); return 2 }
@@ -174,7 +174,7 @@ bench_run(label<String>, ip<String>, port<Int>, path<String>)<Int> -> {
     return 0
 }
 
-bench_report_one(path<String>, label<String>, starts<their<Vec<Int>>>)<Float> -> {
+bench_report_one(path<String>, label<String>, mode<String>, starts<their<Vec<Int>>>)<Float> -> {
     raw<String> = ""
     match (open_read(path)) {
         f -> { raw = read_all(f) else ""; close(f) }
@@ -184,7 +184,7 @@ bench_report_one(path<String>, label<String>, starts<their<Vec<Int>>>)<Float> ->
         doc -> {
             root<Int> = doc.root
             if (doc.kind(doc.get(root, "complete")) != "true" || doc.sval(doc.get(root, "workload")) != label ||
-                doc.sval(doc.get(root, "mode")) != "greedy") { return -1.0 }
+                doc.sval(doc.get(root, "mode")) != mode) { return -1.0 }
             ts<Int> = doc.get(root, "arrival_ms")
             ids<Int> = doc.get(root, "token_ids")
             started_id<Int> = doc.get(root, "started_ms")
@@ -221,12 +221,12 @@ bench_report_one(path<String>, label<String>, starts<their<Vec<Int>>>)<Float> ->
     return -1.0
 }
 
-bench_report(dir<String>, label<String>)<Int> -> {
+bench_report(dir<String>, label<String>, mode<String>)<Int> -> {
     base<String> = dir + "/" + label
     starts<Vec<Int>> = Vec()
-    a<Float> = bench_report_one(base + "-1.json", label, borrow(starts))
-    b<Float> = bench_report_one(base + "-2.json", label, borrow(starts))
-    c<Float> = bench_report_one(base + "-3.json", label, borrow(starts))
+    a<Float> = bench_report_one(base + "-1.json", label, mode, borrow(starts))
+    b<Float> = bench_report_one(base + "-2.json", label, mode, borrow(starts))
+    c<Float> = bench_report_one(base + "-3.json", label, mode, borrow(starts))
     if (a <= 0.0 || b <= 0.0 || c <= 0.0) {
         println("FAIL " + label + " requires three complete, timed trials")
         return 1
@@ -239,16 +239,73 @@ bench_report(dir<String>, label<String>)<Int> -> {
     return 0
 }
 
+bench_trace_ids(path<String>, label<String>, mode<String>)<Vec<Int>> -> {
+    raw<String> = ""
+    match (open_read(path)) {
+        f -> { raw = read_all(f) else ""; close(f) }
+        ? -> { return Vec<Int>() }
+    }
+    match (json_parse_strict(raw)) {
+        doc -> {
+            root<Int> = doc.root
+            ids<Int> = doc.get(root, "token_ids")
+            if (doc.kind(doc.get(root, "complete")) != "true" || doc.sval(doc.get(root, "workload")) != label ||
+                doc.sval(doc.get(root, "mode")) != mode || doc.kind(ids) != "array" || doc.len(ids) > 160) {
+                return Vec<Int>()
+            }
+            vals<Vec<Int>> = Vec()
+            i<Int> = 0
+            while (i < doc.len(ids)) {
+                token<Int> = doc.elem(ids, i)
+                if (doc.kind(token) != "number") { return Vec<Int>() }
+                id<Int> = doc.int(token)
+                if (doc.num(token) != (id as Float) || id < 0 || id >= 154880 ||
+                    id == 154820 || id == 154827 || id == 154829) { return Vec<Int>() }
+                vals.push(id)
+                i = i + 1
+            }
+            return vals
+        }
+        ? -> { return Vec<Int>() }
+    }
+    return Vec<Int>()
+}
+
+bench_parity(label<String>, greedy_path<String>, spec_path<String>)<Int> -> {
+    greedy<Vec<Int>> = bench_trace_ids(greedy_path, label, "greedy")
+    speculative<Vec<Int>> = bench_trace_ids(spec_path, label, "speculative")
+    if (greedy.len() == 0 || greedy.len() != speculative.len()) {
+        println("BENCH_PARITY_FAIL missing trace or different token counts"); return 1
+    }
+    i<Int> = 0
+    while (i < greedy.len()) {
+        if (greedy.get(i) != speculative.get(i)) {
+            println("BENCH_PARITY_FAIL token=" + i.to_string()); return 1
+        }
+        i = i + 1
+    }
+    println("BENCH_PARITY_OK workload=" + label + " tokens=" + greedy.len().to_string())
+    return 0
+}
+
 main()<Int> -> {
+    mode<String> = env_get("VYBFORGE_BENCH_MODE") else "greedy"
+    if (mode != "greedy" && mode != "speculative") { println("Benchmark mode must be greedy or speculative"); return 2 }
+    label<String> = env_get("VYBFORGE_BENCH_WORKLOAD") else ""
+    greedy_path<String> = env_get("VYBFORGE_BENCH_PARITY_GREEDY") else ""
+    spec_path<String> = env_get("VYBFORGE_BENCH_PARITY_SPECULATIVE") else ""
+    if (greedy_path != "" || spec_path != "") {
+        if ((label != "code" && label != "math") || greedy_path == "" || spec_path == "") { return 2 }
+        return bench_parity(label, greedy_path, spec_path)
+    }
     report<String> = env_get("VYBFORGE_BENCH_REPORT_DIR") else ""
     if (report != "") {
-        code<Int> = bench_report(report, "code")
-        math<Int> = bench_report(report, "math")
+        code<Int> = bench_report(report, "code", mode)
+        math<Int> = bench_report(report, "math", mode)
         return code + math
     }
-    label<String> = env_get("VYBFORGE_BENCH_WORKLOAD") else ""
     ip<String> = env_get("VYBFORGE_BENCH_IP") else "127.0.0.1"
     port<Int> = (env_get("VYBFORGE_BENCH_PORT") else "18660").to_int()
     path<String> = env_get("VYBFORGE_BENCH_TRACE") else ""
-    return bench_run(label, ip, port, path)
+    return bench_run(label, mode, ip, port, path)
 }

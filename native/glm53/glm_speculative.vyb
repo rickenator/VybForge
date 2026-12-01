@@ -1,0 +1,58 @@
+// One-token draft and greedy verification for a two-row target window.
+share(all)
+glm_eos(token<Int>)<Bool> -> {
+    return token == 154820 || token == 154827 || token == 154829
+}
+
+share(all)
+glm_lookup_draft(ids<their<Vec<Int> const>>)<Int> -> {
+    end<Int> = ids.len()
+    // Longest suffix wins. On ties use the most recent occurrence with
+    // an observed continuation. Search only tokens already in the stream.
+    n<Int> = 8
+    if (end - 1 < n) { n = end - 1 }
+    while (n >= 2) {
+        suffix<Int> = end - n
+        previous<Int> = suffix - 1
+        while (previous >= 0) {
+            i<Int> = 0
+            while (i < n && ids.get(previous + i) == ids.get(suffix + i)) { i = i + 1 }
+            if (i == n) {
+                choice<Int> = ids.get(previous + n)
+                if (choice >= 0 && choice < 154880 && !glm_eos(choice)) { return choice }
+            }
+            previous = previous - 1
+        }
+        n = n - 1
+    }
+    return -1
+}
+
+share(all)
+struct GlmVerifiedTokens {
+    emitted<Vec<Int>>, committed_rows<Int>, stopped<Bool>
+}
+
+share(all)
+glm_verify_window(draft<Int>, predicted<their<Vec<Int> const>>, remaining<Int>)<GlmVerifiedTokens> -> {
+    bad<GlmVerifiedTokens> = GlmVerifiedTokens { emitted = Vec(), committed_rows = 0, stopped = true }
+    rows<Int> = 1
+    if (draft >= 0) { rows = 2 }
+    if (remaining < rows || predicted.len() != rows) { return bad }
+    first<Int> = predicted.get(0)
+    if (first < 0 || first >= 154880) { return bad }
+    result<GlmVerifiedTokens> = GlmVerifiedTokens { emitted = Vec(), committed_rows = 1, stopped = false }
+    if (glm_eos(first)) { result.stopped = true; return result }
+    result.emitted.push(first)
+    if (rows == 2 && first == draft) {
+        bonus<Int> = predicted.get(1)
+        if (bonus < 0 || bonus >= 154880) { return bad }
+        result.committed_rows = 2
+        if (glm_eos(bonus)) {
+            result.stopped = true
+        } else {
+            result.emitted.push(bonus)
+        }
+    }
+    return result
+}
