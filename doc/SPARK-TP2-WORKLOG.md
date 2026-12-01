@@ -973,3 +973,27 @@ export TP_VYB_SHA256="${pin%% *}"
   the expected destinations and counts. The full server compiled.
 - Both Spark GPUs were occupied by TensorFold, at PIDs 2691365
   and 1915987. No model job ran.
+
+### Fix the Vyb compiler's eager Boolean evaluation
+
+- Compiler commit `d78b0f697228666eb7c50e8bbc10efc8ac4278c2` on
+  `rickenator/Vyb:codex/multiline-borrow` makes `&&` and `||`
+  short-circuit. The older compiler called the actual
+  `glm_gate_write` helper even when `gate_capture` was false.
+  On the fixed compiler, disabled capture wrote no file and
+  enabled capture wrote exactly one 8-byte element. The existing
+  explicit checks in the dependent shared FFN CUDA calls remain.
+- The focused regression failed on `49c77d34` and passed in JIT
+  and AOT after the fix. The canonical Vyb runner passed 17
+  expression, 74 ownership and 9 type tests. The same runner on
+  the older compiler failed the new test and passed the other 99.
+- Godzilla incrementally rebuilt the x86-64 compiler and emitted the
+  optimized server object with it. A fresh `glm53-ptx` output
+  directory produced all 13 modules, which both Sparks assembled
+  with `/usr/local/cuda/bin/ptxas -arch=sm_121`. The native
+  benchmark client passed loopback streaming for greedy and
+  speculative mode and rejected a missing completion record.
+- Build the native AArch64 compiler from this Vyb commit for the
+  next pinned pair gate and benchmark. TensorFold still occupies
+  both GPUs. The full checkpoint gate, speculative token parity
+  and 45 tokens/s target remain unverified.
