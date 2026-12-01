@@ -6209,6 +6209,10 @@ DFFN_GRAPH_EXEC<Int> = 0
 DFFN_HAT<Int> = 0
 DFFN_MAP<Int> = 0
 DFFN_INV<Int> = 0
+DFFN_SOURCE<Int> = 0
+DFFN_RESIDENT_LAYERS<Int> = 0
+DFFN_PACK<Int> = 0
+DFFN_PACK_LOGGED<Int> = 0
 DFFN_SLAB_BYTES<Int> = 0
 
 dffn_blocks(pb<Int>, input<Int>, output<Int>, xp<Int>, yr<Int>, partial<Int>,
@@ -6309,7 +6313,12 @@ dffn_setup(ekey<Int>, slab<their<Vec<Int>>>, h<Int>, map<Int>, inv<Int>)<Int> ->
     names<Vec<String>> = Vec()
     names.push("exl3xhat_dyn"); names.push("mvnodB_det_dyn_stage")
     names.push("mvnodR_dyn"); names.push("exl3yhat_dyn")
-    names.push("exl3_swiglu32"); names.push("exl3_combine_ordered")
+    names.push("exl3_swiglu32")
+    if ((env_get("P6_GPU_ROUTE_FFN") else "0") == "1") {
+        names.push("exl3_combine_ordered_checked")
+    } else {
+        names.push("exl3_combine_ordered")
+    }
     names.push("exl3_route_input"); names.push("f16lut")
     handles<Vec<Int>> = Vec()
     i<Int> = 0
@@ -6340,7 +6349,8 @@ dffn_setup(ekey<Int>, slab<their<Vec<Int>>>, h<Int>, map<Int>, inv<Int>)<Int> ->
     rc = rc + dffn_blocks(a + 1024, xf, up, xp, yr, partial, h, map, inv, lut, tabs + 6912, ids, 4096, 2048)
     rc = rc + dffn_blocks(a + 2048, act, rows, xp, yr, partial, h, map, inv, lut, tabs + 13824, ids, 2048, 4096)
     rc = rc + wr_pblock9(a + 3072, gate, up, act, 16384, 0, 0, 0, 0, 0)
-    rc = rc + wr_pblock9(a + 3328, rows, wts, ids, out, 4096, 8, 0, 0, 0)
+    rc = rc + wr_pfdev(a + 25120, 0, 0.0)
+    rc = rc + wr_pblock9(a + 3328, rows, wts, ids, out, 4096, 8, a + 25120, 0, 0)
     rc = rc + wr_pblock9(a + 3584, src, xf, 4096, 8, 0, 0, 0, 0, 0)
     rc = rc + wr_pblock9(a + 3840, lut, 0, 0, 0, 0, 0, 0, 0, 0)
     if (rc != 0 || launch_kernel(handles.get(7), 256, a + 3840) != 0) {
@@ -6361,7 +6371,57 @@ dffn_setup(ekey<Int>, slab<their<Vec<Int>>>, h<Int>, map<Int>, inv<Int>)<Int> ->
     DFFN_MAP = map
     DFFN_INV = inv
     DFFN_ARENA = a
+    DFFN_SOURCE = src
     return 1
+}
+
+dffn_source(a<Int>, src<Int>)<Int> -> {
+    if (DFFN_SOURCE == src) { return 0 }
+    if (wr_pdev(a + 3584, 0, src) != 0) { return -1 }
+    DFFN_SOURCE = src
+    return 0
+}
+
+dffn_launch(a<Int>)<Int> -> {
+    if ((env_get("P6_DFFN_GRAPH") else "0") == "1") { return dffn_replay(a) }
+    return dffn_submit(0, a)
+}
+
+// Validate the entire rank-owned table once per layer. The device path
+// relies on zero pointers denoting only peer-owned experts.
+dffn_full_residency(layer<Int>, slab<their<Vec<Int>>>, owner<their<Vec<Int>>>,
+                   ownOn<Int>, rank<Int>, first<Int>, end<Int>, stride<Int>)<Bool> -> {
+    if (layer < 0 || layer >= NLAY || stride < 1 || slab.len() < 4 + (layer + 1) * 288 * 18) { return false }
+    bit<Int> = 1 << layer
+    if ((DFFN_RESIDENT_LAYERS & bit) != 0 && DFFN_SLAB == slab.get(0)) { return true }
+    expert<Int> = 0
+    while (expert < 288) {
+        owned<Bool> = expert >= first && expert < end && (expert - first) % stride == 0
+        if (owned && ownOn == 1) { owned = owner.get(layer * 288 + expert) == rank }
+        base<Int> = 4 + (layer * 288 + expert) * 18
+        field<Int> = 0
+        while (field < 9) {
+            if ((slab.get(base + field * 2) != 0) != owned) { return false }
+            field = field + 1
+        }
+        expert = expert + 1
+    }
+    DFFN_RESIDENT_LAYERS = DFFN_RESIDENT_LAYERS | bit
+    return true
+}
+
+dffn_run_device_routes(pairs<Int>, hidden<Int>)<Int> -> {
+    a<Int> = DFFN_ARENA
+    if (DFFN_PACK == 0) { DFFN_PACK = load_fn("native/build/glm_route_select.ptx", "glm_route_rank_pack") }
+    if (a == 0 || DFFN_PACK == 0 || dffn_source(a, hidden) != 0 ||
+        wr_pblock9(a + 25216, pairs, a + 4096, a + 25000, a + 25032, a + 25120, 0, 0, 0, 0) != 0 ||
+        launch_kernel(DFFN_PACK, 1, a + 25216) != 0 ||
+        dffn_launch(a) != 0) { return -1 }
+    if (DFFN_PACK_LOGGED == 0) {
+        DFFN_PACK_LOGGED = 1
+        println("DFFN_DEVICE_ROUTES_OK")
+    }
+    return a + 1048576
 }
 
 # 0 means preflight refused and the caller can use its existing path.
@@ -6405,13 +6465,8 @@ dffn_run(ekey<Int>, slab<their<Vec<Int>>>, input<their<Vec<Float> const>>,
         rc<CInt> = cuMemcpyHtoD_v2(a + 25000, from<loc<CVoid>>(addr(ids)), 32)
         if (rc != 0) { return -1 }
     }
-    if (bulk_htod(a + 25032, view(localWeights)) != 0 || bulk_htod(a + 32768, input) != 0) { return -1 }
-    graph_enabled<String> = env_get("P6_DFFN_GRAPH") else "0"
-    if (graph_enabled == "1") {
-        if (dffn_replay(a) != 0) { return -1 }
-    } else {
-        if (dffn_submit(0, a) != 0) { return -1 }
-    }
+    if (bulk_htod(a + 25032, view(localWeights)) != 0 || bulk_htod(a + 32768, input) != 0 ||
+        dffn_source(a, a + 32768) != 0 || dffn_launch(a) != 0) { return -1 }
     println("DFFN_EXEC layer=" + layer.to_string() + " local=" + n.to_string())
     return a + 1048576
 }
@@ -6442,15 +6497,15 @@ ROUTE_BIASES<Int> = 0
 ROUTE_DEVICE_LOGGED<Int> = 0
 
 moe_route_gpu(layer<Int>, geometry<GxLoc>, hidden<their<Vec<Float> const>>, packed_gate<Int>, decoded_gate<Int>,
-              fgemm<Int>, fcast32<Int>, fbpp<Int>, fgr<Int>)<Vec<Float>> -> {
+              fgemm<Int>, fcast32<Int>, fbpp<Int>, fgr<Int>)<Int> -> {
     if (R < 1 || R > 4 || layer < 0 || layer >= NLAY || hidden.len() != R * H || NE != 288) {
-        return Vec<Float>()
+        return 0
     }
     if (ROUTE_ARENA == 0) {
         ROUTE_SELECT = load_fn("native/build/glm_route_select.ptx", "glm_route_select")
-        if (ROUTE_SELECT == 0) { return Vec<Float>() }
+        if (ROUTE_SELECT == 0) { return 0 }
         ROUTE_ARENA = dev_alloc(128 + (4 * (H + NE + 2 * ROUTE_TOPK) + NLAY * NE) * 8)
-        if (ROUTE_ARENA == 0) { return Vec<Float>() }
+        if (ROUTE_ARENA == 0) { return 0 }
     }
     device_hidden<Int> = ROUTE_ARENA + 128
     device_logits<Int> = device_hidden + 4 * H * 8
@@ -6459,27 +6514,27 @@ moe_route_gpu(layer<Int>, geometry<GxLoc>, hidden<their<Vec<Float> const>>, pack
     bit<Int> = 1 << layer
     if ((ROUTE_BIASES & bit) == 0) {
         raw<String> = gx_read(geometry, 1)
-        if (raw.len() != NE * 4) { return Vec<Float>() }
+        if (raw.len() != NE * 4) { return 0 }
         values<Vec<Float>> = Vec()
         i<Int> = 0
         while (i < NE) { values.push(f32_at(raw, i)); i = i + 1 }
-        if (bulk_htod(bias, borrow(values)) != 0) { return Vec<Float>() }
+        if (bulk_htod(bias, borrow(values)) != 0) { return 0 }
         ROUTE_BIASES = ROUTE_BIASES | bit
     }
     if (packed_gate != 0) {
         if (bulk_htod(device_hidden, hidden) != 0 ||
             mm_bf16_d(device_hidden, R, H, packed_gate, NE, fcast32, fbpp, fgr, device_logits) != 1) {
-            return Vec<Float>()
+            return 0
         }
     } else {
-        if (decoded_gate == 0) { return Vec<Float>() }
+        if (decoded_gate == 0) { return 0 }
         host_logits<Vec<Float>> = mm_host(hidden, R, H, decoded_gate, NE, fgemm)
-        if (host_logits.len() != R * NE || bulk_htod(device_logits, borrow(host_logits)) != 0) { return Vec<Float>() }
+        if (host_logits.len() != R * NE || bulk_htod(device_logits, borrow(host_logits)) != 0) { return 0 }
     }
     if (wr_pblock9(ROUTE_ARENA, device_logits, bias, pairs, 0, 0, 0, 0, 0, 0) != 0 ||
         wr_pfdev(ROUTE_ARENA, 24, ROUTED_SCALE) != 0 ||
-        launch_kernel(ROUTE_SELECT, R, ROUTE_ARENA) != 0) { return Vec<Float>() }
-    return bulk_dtoh(pairs, R * ROUTE_TOPK * 2)
+        launch_kernel(ROUTE_SELECT, R, ROUTE_ARENA) != 0) { return 0 }
+    return pairs
 }
 
 share(all)
@@ -6717,6 +6772,25 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     mdenv<String> = env_get("P6_MOEDET") else ""
     if (mdenv == "1") { println("MID n=" + QNLAY.to_string() + " h2=" + digest("h2", h2)) }
 
+    # STRIDED OWNERSHIP (round 231): a CONTIGUOUS half is the worst partition for this model -- the
+    # routed tokens skew toward the high expert indices, so rank 1 measured 274 ms for its 144 experts
+    # while one node needed 271 ms for all 288, and rank 0 idled ~1.6 s/layer in the all-reduce. With
+    # stp = world the rank takes every world-th expert inside its window, which flattens the skew by
+    # construction (still a disjoint, complete partition). Set VYBFORGE_EP_CONTIG=1 to restore the old
+    # contiguous split for an A/B.
+    stp<Int> = 1
+    if (tpc.len() >= 4) {
+        if (tpc.get(3) == 1 && tpc.get(1) > 1) { stp = tpc.get(1) }
+    }
+    # STEP 100: cost-balanced ownership. `own` carries a per-(layer, expert) owner rank built from a measured
+    # routing census. Parity (stp = world) equalises the COUNT of owned experts, not their routing mass: the
+    # census shows single layers where one rank owns 38 of the 48 routed groups and the other 10, and the
+    # per-layer all-reduce turns that into idle time on the light rank (rank0 measured 1.0-1.5 s/step waiting).
+    # With a table, both ranks scan all NE experts and skip what they do not own (one Vec.get + compare, ~nothing
+    # beside the ~5 ms an owned expert costs), so the loop stays a plain sequential walk.
+    ownOn<Int> = 0
+    if (own.len() >= (lkey + 1) * NE && NE > 0) { ownOn = 1 }
+    if (ownOn == 1) { stp = 1 }
     # ---- router (same code path as L3_MOE_ROUTE_VYB) ----
     want<Vec<String>> = Vec()
     want.push(lpre + "mlp.gate.weight")
@@ -6739,21 +6813,36 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     bias<Vec<Float>> = Vec()
     rsel<Vec<Int>> = Vec()
     rwt<Vec<Float>> = Vec()
+    devAccr<Int> = 0
+    target<String> = env_get("P6_DEVFFN_LAYER") else ""
     if (use_gpu_route) {
-        routed<Vec<Float>> = moe_route_gpu(lkey, g, view(h2), vgw, d_gw, fgemm, fcast32, fbpp, fgr)
+        route_pairs<Int> = moe_route_gpu(lkey, g, view(h2), vgw, d_gw, fgemm, fcast32, fbpp, fgr)
         free_dev(d_gw)
-        if (routed.len() != R * ROUTE_TOPK * 2) { println("GPU_ROUTE_FAIL layer=" + lkey.to_string()); return nonev }
-        i = 0
-        while (i < routed.len()) {
-            candidate<Float> = routed.get(i)
-            wt<Float> = routed.get(i + 1)
-            if (candidate < 0.0 || candidate >= NE as Float || candidate - candidate != 0.0 ||
-                wt < 0.0 || wt - wt != 0.0) {
-                println("GPU_ROUTE_FAIL invalid candidate layer=" + lkey.to_string()); return nonev
+        if (route_pairs == 0) { println("GPU_ROUTE_FAIL layer=" + lkey.to_string()); return nonev }
+        if (R == 1 && fdecOn == 1 && vramB > 0 && vgw != 0 &&
+            (target == "all" || target == lkey.to_string()) &&
+            (env_get("P6_GPU_ROUTE_FFN") else "0") == "1" &&
+            (env_get("VYBFORGE_VRAM_OD") else "0") == "0" &&
+            dffn_full_residency(lkey, vram, own, ownOn, myr, expLo, expHi, stp) &&
+            dffn_setup(ekey, vram, hdg32, mapdev, invbase) == 1) {
+            devAccr = dffn_run_device_routes(route_pairs, ROUTE_ARENA + 128)
+            if (devAccr < 0) { println("GPU_ROUTE_FAIL device dispatch"); return nonev }
+        }
+        if (devAccr == 0) {
+            routed<Vec<Float>> = bulk_dtoh(route_pairs, R * ROUTE_TOPK * 2)
+            if (routed.len() != R * ROUTE_TOPK * 2) { return nonev }
+            i = 0
+            while (i < routed.len()) {
+                candidate<Float> = routed.get(i)
+                wt<Float> = routed.get(i + 1)
+                if (candidate < 0.0 || candidate >= NE as Float || candidate - candidate != 0.0 ||
+                    wt < 0.0 || wt - wt != 0.0) {
+                    println("GPU_ROUTE_FAIL invalid candidate layer=" + lkey.to_string()); return nonev
+                }
+                rsel.push(candidate as Int)
+                rwt.push(wt)
+                i = i + 2
             }
-            rsel.push(candidate as Int)
-            rwt.push(wt)
-            i = i + 2
         }
         if (ROUTE_DEVICE_LOGGED == 0) {
             ROUTE_DEVICE_LOGGED = 1
@@ -6882,25 +6971,6 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     tkCpy<Int> = 0
     # EXPERT-PARALLEL: this rank processes only the experts it owns. glm_serve passes [0,NE) for
     # single-node (unchanged behaviour) and [rank*NE/2, (rank+1)*NE/2) at TP=2.
-    # STRIDED OWNERSHIP (round 231): a CONTIGUOUS half is the worst partition for this model -- the
-    # routed tokens skew toward the high expert indices, so rank 1 measured 274 ms for its 144 experts
-    # while one node needed 271 ms for all 288, and rank 0 idled ~1.6 s/layer in the all-reduce. With
-    # stp = world the rank takes every world-th expert inside its window, which flattens the skew by
-    # construction (still a disjoint, complete partition). Set VYBFORGE_EP_CONTIG=1 to restore the old
-    # contiguous split for an A/B.
-    stp<Int> = 1
-    if (tpc.len() >= 4) {
-        if (tpc.get(3) == 1 && tpc.get(1) > 1) { stp = tpc.get(1) }
-    }
-    # STEP 100: cost-balanced ownership. `own` carries a per-(layer, expert) owner rank built from a measured
-    # routing census. Parity (stp = world) equalises the COUNT of owned experts, not their routing mass: the
-    # census shows single layers where one rank owns 38 of the 48 routed groups and the other 10, and the
-    # per-layer all-reduce turns that into idle time on the light rank (rank0 measured 1.0-1.5 s/step waiting).
-    # With a table, both ranks scan all NE experts and skip what they do not own (one Vec.get + compare, ~nothing
-    # beside the ~5 ms an owned expert costs), so the loop stays a plain sequential walk.
-    ownOn<Int> = 0
-    if (own.len() >= (lkey + 1) * NE && NE > 0) { ownOn = 1 }
-    if (ownOn == 1) { stp = 1 }
     # ---- ON-DEMAND residency (STEP 87): fill the slab with the experts THIS token routed to ----
     # DECODE ONLY (R == 1). A prefill routes most experts in the layer, so a fill there would spend the
     # whole slab on groups the decode never touches again -- which is exactly the eager-slab failure of
@@ -6922,10 +6992,8 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     mbt<Int> = 0
     # DEFAULT 0 until the path is chain-gated: an unvalidated numeric path must never be the default (the
     # project rule). Flip to 1 only after 6-layer and 45x2 gates pass with it ON.
-    devAccr<Int> = 0
     shadowAccr<Int> = 0
-    target<String> = env_get("P6_DEVFFN_LAYER") else ""
-    if (R == 1 && fdecOn == 1 && vramB > 0 && (target == "all" || target == lkey.to_string() || target == "shadow:" + lkey.to_string())) {
+    if (devAccr == 0 && R == 1 && fdecOn == 1 && vramB > 0 && (target == "all" || target == lkey.to_string() || target == "shadow:" + lkey.to_string())) {
         devAccr = dffn_run(ekey, vram, view(h2), view(rsel), view(rwt), own, ownOn, myr,
                            expLo, expHi, stp, hdg32, mapdev, invbase)
         if (devAccr < 0) { println("DFFN launch failed"); return nonev }
@@ -7422,6 +7490,9 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         if (shadowAccr != 0) { freedom { ncclAllReduce(shadowAccr, shadowAccr, accr.len(), 8, 0, tc, 0) } ; sync() ; dffn_diff("sum_ar", -1, shadowAccr, view(accr)) ; accr = bulk_dtoh(shadowAccr, accr.len()) }
     }
 
+    if (devAccr != 0 && accr.get(0) - accr.get(0) != 0.0) {
+        println("GPU_ROUTE_FAIL nonfinite device accumulation"); return nonev
+    }
     i = 0
     while (i < R * H) {
         mlp.push(accr.get(i) + shared.get(i))

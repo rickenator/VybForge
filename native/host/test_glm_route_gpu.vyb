@@ -1,8 +1,47 @@
 import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod,
-                bulk_dtoh, upload_bytes_ptr, launch1, htod}
+                bulk_dtoh, upload_bytes_ptr, launch1, htod, htod_i}
+import cuda_binding::{cuMemcpyDtoH_v2}
 import vmath::{vexp}
 
 score(logit<Float>)<Float> -> { return 1.0 / (1.0 + vexp(0.0 - logit)) }
+
+check_rank_pack(cuda_module<Int>, pairs<Int>)<Int> -> {
+    pack<Int> = module_func(cuda_module, "glm_route_rank_pack")
+    table<Int> = dev_alloc(288 * 8)
+    ids<Int> = dev_alloc(32)
+    weights<Int> = dev_alloc(64)
+    status<Int> = dev_alloc(8)
+    params<Int> = dev_alloc(40)
+    if (pack == 0 || table == 0 || ids == 0 || weights == 0 || status == 0 || params == 0) { return 7 }
+    empty_table<Vec<Float>> = Vec()
+    for (i in 0..287) { empty_table.push(0.0) }
+    if (bulk_htod(table, borrow(empty_table)) != 0) { return 7 }
+    for (i in 0..3) {
+        if (htod_i(table + i * 16, 1) != 0) { return 7 }
+    }
+    args<[Int;5]> = [pairs, table, ids, weights, status]
+    addr_args<Int> = 0
+    freedom { addr_args = addr(args) }
+    if (upload_bytes_ptr(params, addr_args, 40) != 0 || launch1(pack, 1, 256, params) != 0) { return 8 }
+    actual<[UInt32;8]> = [0, 0, 0, 0, 0, 0, 0, 0]
+    copy_rc<Int> = -1
+    freedom { copy_rc = cuMemcpyDtoH_v2(from<loc<CVoid>>(addr(actual)), ids, 32) as Int }
+    if (copy_rc != 0) { return 8 }
+    result<Vec<Float>> = bulk_dtoh(weights, 8)
+    if (result.len() != 8) { return 8 }
+    for (i in 0..7) {
+        if (i < 4) {
+            if (actual[i] as Int != i * 2 || result.get(i) != 0.3125) { return 9 }
+        } else {
+            if (actual[i] as Int != 4294967295 || result.get(i) != 0.0) { return 9 }
+        }
+    }
+    if (htod(pairs, -1.0) != 0 || launch1(pack, 1, 256, params) != 0) { return 10 }
+    failed<Vec<Float>> = bulk_dtoh(status, 1)
+    if (failed.len() != 1 || failed.get(0) == failed.get(0)) { return 10 }
+    println("GLM_ROUTE_PACK_GPU_OK rank ordering, padding and invalid route sentinel")
+    return 0
+}
 
 main()<Int> -> {
     if (tensor_init() != 0) { return 1 }
@@ -71,5 +110,5 @@ main()<Int> -> {
         }
     }
     println("GLM_ROUTE_GPU_OK four rows, cross-warp ties, expert 287, and normalized weights")
-    return 0
+    return check_rank_pack(cuda_module, out)
 }

@@ -729,3 +729,35 @@ GATE_FULL=1 P6_GPU_ROUTE=1 GX_DIR=/srv/models/glm53-checkpoint \
   P6_BF16_ATTN=1 P6_BFCACHE_GB=16 SKIP_MTP=1 VRAM_GB=82 \
   bash scripts/tp_pair.sh pair 45 2 gate-route-gpu-01
 ```
+
+### Device route-to-FFN handoff
+
+- `P6_GPU_ROUTE_FFN=1` connects the GPU router to the resident FFN for
+  single-row decode with BF16 router weights and complete eager expert
+  residency. The route selection stays on device. A Vyb kernel packs
+  rank-local experts in ascending ID order with the existing empty-slot
+  sentinel. The FFN reads the activation already uploaded by the router.
+  Parameter-block addresses remain stable for graph replay.
+- A host precheck verifies all nine tensors for every expected local
+  expert and verifies that peer slots are empty. The existing host
+  dispatch remains available for incomplete residency, multi-row batches,
+  and other unsupported cases. Invalid device routes propagate through
+  the checked combine and fail decode. The original EXL3 combine ABI
+  remains available for existing callers.
+- The server and GPU pack regression compiled on Godzilla. The CPU
+  residency precheck passed striped and custom ownership cases and
+  rejected missing or unexpected entries. Both Sparks assembled the
+  pack and checked combine for SM 12.1 with zero spills. GPU runtime
+  parity and timing remain pending while TensorFold holds both devices.
+
+```sh
+make -f native/Makefile VYB="$VYB" \
+  "$PWD/native/build/glm_route_select.ptx" "$PWD/native/build/exl3mv.ptx"
+"$VYB" --module-path native/tensor --module-path native/kernels \
+  --module-path "$VYB_CUDA_BINDINGS" native/host/test_glm_route_gpu.vyb
+GATE_FULL=1 P6_GPU_ROUTE=1 P6_GPU_ROUTE_FFN=1 P6_DEVFFN_LAYER=all \
+  GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+  SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 gate-route-ffn-01
+```
+
+Compare with an otherwise identical capture using `P6_GPU_ROUTE_FFN=0`.
