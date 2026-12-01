@@ -202,11 +202,19 @@ Gate on the same tree: `fbdgate1` and `fbdgate2` (DIGEST=1, bfgb=16, nosync=1, i
 independent verifications on the final code, not one.
 
 Gate-mode step time, though, is 22,795 / 29,635 ms across those two runs (and 31,000 / 31,110 / 32,929 across
-the earlier ones), with syncs 194 everywhere, syncMs 226 / 226 / 223 / 2,048, and every gemm and byte counter
-within noise. So the 22.8 s leg was variance, not an effect of this change: the module caching's step-time
-effect is **not distinguishable from noise in gate mode**, and the only claim it earns there is the p1 window
-(−390 ms, measured directly). Gate-mode spread of 22.8-32.9 s across five runs is itself worth knowing — the
-digest body is a large, unstamped term that swings by more than the host changes being measured.
+the earlier ones). **The missing 8 s is the step prologue, and `SEC STEP` does not include it**: `fbdgate1`
+prints `SEC steppre 11688` immediately before the layers and `SEC steplayers 22789`, and its `SEC STEP t=1`
+reads 22,795 — i.e. step == layers, with 11,688 ms of per-token prologue outside the reported step. The same
+pair in `tpred_overlap1` is prologue 19,420 / layers 31,104. Serving legs print no `steppre` line at all and
+have step == layers to within 2 ms (7,667 vs 7,665), so the prologue is a gate-mode-only cost — consistent with
+its description in the source ("resident-cache bookkeeping and the long-lived String refresh") which is what
+digest-on runs do differently.
+
+Consequence, recorded so nobody re-derives it: gate-mode `SEC STEP` values are **not** performance numbers,
+and gate-vs-gate step comparisons carry an 8-19 s term that is not in the step at all. The p1 (−390 ms) and
+collective (−1,506 ms) results are unaffected — both are measured inside the layers — but any future gate
+timing must quote `steppre` alongside `step`.
+
 
 
 
