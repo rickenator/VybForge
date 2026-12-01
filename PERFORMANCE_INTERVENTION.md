@@ -91,10 +91,29 @@ But the sampler is also not evidence of the absence of throttling: `power_max` n
 where 82 GB is written to VRAM and 45 layers run, so a 2 s poll almost never lands inside the ~1 s of
 compute per leg. Treat the telemetry as "no thermal event visible", not "throttling excluded".
 
-So the 27-35% spread stands unexplained and it is the single biggest obstacle to measuring anything smaller
-than ~15% on this rig. The next attempt must sample fast enough to see the step: `nvidia-smi dmon -s pucm -d 1`
-(1 s, streaming) or per-step clock reads inside the engine itself, and it should record the wall time of each
-`SEC STEP` line against the sampler's timeline so the two can be aligned afterwards.
+A 1 s sampler on a matched fast/slow pair does exclude it. `abmb_A_1_182015` at 9,308 ms and
+`abmb_A_2_183122` at 12,463 ms ran with per-second GPU sampling: SM clock stayed at 2,405-2,509 MHz in BOTH
+legs, temperature 45-47 C in both, power 15-17 W in both. What differs is not the GPU at all — it is
+uniform inflation of the work, on both ranks and both windows:
+
+| leg | rank0 attn/ffn | rank1 attn/ffn | rd_bytes r0/r1 |
+|---|---|---|---|
+| A_1 9,308 ms | 4,215 / 4,614 | 3,342 / 5,480 | 135.0 / 129.2 GB |
+| A_2 12,463 ms | 5,573 / 6,263 | 4,045 / 7,806 | 134.8 / 129.2 GB |
+
+Same bytes read, same clocks, both ranks slower: so the extra ~1.3-2.3 s per rank is not GPU DVFS, not
+thermal, not a straggler peer, and not extra work. `syncMs` moves in both directions (rank0 341 -> 235,
+rank1 2,029 -> 3,597), so it is not a sync stall either.
+
+That leaves host CPU time or the memory subsystem, which is what `scripts/node_probe.sh` now samples once a
+second per node: `glm_serve` utime+stime, `Cached`, `Dirty`, `pgmajfault`, checkpoint-device read sectors and
+process count, on the same timeline as the GPU lines. The discriminator is the CPU-tick delta against wall
+time: same ticks with longer wall means the process was descheduled or waiting; ~30% more ticks for the same
+work means slower instruction throughput (CPU clock, SMT/neighbour contention, or a slower memory path).
+
+Until that lands, the 27-35% spread is unexplained and it is the single biggest obstacle to measuring
+anything smaller than ~15% on this rig.
+
 
 ### Batched MoE: association-equivalent, ~25% off the FFN window, still not default
 
