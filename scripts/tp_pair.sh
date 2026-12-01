@@ -234,7 +234,38 @@ do_single() {
   say "collected $OUT/single_logits.txt"
 }
 
+run_pair_bench() {
+  local client=$1 workload=$2 quoted_client remote_trace rc=0
+  printf -v quoted_client '%q' "$client"
+  remote_trace="/tmp/$RUN_OWNER.bench.json"
+  ssh -o ConnectTimeout=8 "$TS_L" "VYBFORGE_BENCH_WORKLOAD=$workload VYBFORGE_BENCH_PORT=$HTTP0 VYBFORGE_BENCH_TRACE=$remote_trace $quoted_client" >"$OUT/client.log" 2>&1 || rc=$?
+  scp -q "$TS_L:$remote_trace" "$OUT/bench.json" || rc=1
+  cat "$OUT/client.log"
+  return "$rc"
+}
+
 do_pair() {
+  local workload="${BENCH_WORKLOAD:-}" client="${BENCH_CLIENT:-/srv/models/vybforge/glm_bench}"
+  local finish="^CHAIN_OK" client_rc=0 quoted_client
+  if [ -n "$workload" ]; then
+    if [[ "$workload" != code && "$workload" != math ]] || [ "$NLAY" != 45 ]; then
+      echo "BENCH_WORKLOAD requires code or math and all 45 layers" >&2
+      return 1
+    fi
+    printf -v quoted_client '%q' "$client"
+    ssh -o ConnectTimeout=5 "$TS_L" "test -x $quoted_client" || { echo "Lefty is missing the benchmark client" >&2; return 1; }
+    for H in "$TS_L" "$TS_R"; do
+      if ! ssh -o ConnectTimeout=5 "$H" 'pgrep -x tensorfold >/dev/null; test "$?" -eq 1'; then
+        echo "ABORT: cannot confirm Spark is free of TensorFold on $H" >&2
+        return 1
+      fi
+    done
+    # Benchmark the streaming path without teacher-forced verification work.
+    SERVE_DUMP=0
+    DIGEST=0
+    IDX_REFRESH=0
+    finish="^GREEDY_OK"
+  fi
   check_rank_idle "$TS_L" && check_rank_idle "$TS_R" || return 1
   mkdir -p "$OUT"
   stage
@@ -256,27 +287,31 @@ do_pair() {
   wait_listen "$TS_R" "$RLOG1" rank1 || ready=0
   if [ "$ready" = "1" ]; then
     say "querying rank 0 on lefty; it forwards the request to rank 1"
-    ssh -o ConnectTimeout=8 "$TS_L" "curl -s -m 2400 -X POST 'http://127.0.0.1:$HTTP0/v1/generate?ids=$IDS&nsteps=$NSTEPS${EXTRA_Q:+&$EXTRA_Q}' > /tmp/tp2_r0_resp.json; echo \"   rank0 rc=\$? resp=\$(head -c 100 /tmp/tp2_r0_resp.json)\""
+    if [ -n "$workload" ]; then
+      run_pair_bench "$client" "$workload" || client_rc=$?
+    else
+      ssh -o ConnectTimeout=8 "$TS_L" "curl -s -m 2400 -X POST 'http://127.0.0.1:$HTTP0/v1/generate?ids=$IDS&nsteps=$NSTEPS${EXTRA_Q:+&$EXTRA_Q}' > /tmp/tp2_r0_resp.json; echo \"   rank0 rc=\$? resp=\$(head -c 100 /tmp/tp2_r0_resp.json)\""
+    fi
   fi
   for RK in 0 1; do
     H="$TS_L"; RLOG="$RLOG0"
     if [ "$RK" = "1" ]; then H="$TS_R"; RLOG="$RLOG1"; fi
-    ssh -o ConnectTimeout=8 "$H" "grep -E '^LOGITS |LOGITS_SUM|CHAIN_OK|CHAIN_FAIL|TP_RANK|TP_COMM|TP_PUSH' $RLOG > /tmp/tp2_r${RK}_logits.txt 2>/dev/null; echo \"   rank$RK logits lines: \$(wc -l < /tmp/tp2_r${RK}_logits.txt)\""
+    ssh -o ConnectTimeout=8 "$H" "grep -E '^LOGITS |LOGITS_SUM|CHAIN_OK|CHAIN_FAIL|GREEDY_OK|GREEDY_FAIL|TP_RANK|TP_COMM|TP_PUSH' $RLOG > /tmp/tp2_r${RK}_logits.txt 2>/dev/null; echo \"   rank$RK logits lines: \$(wc -l < /tmp/tp2_r${RK}_logits.txt)\""
     scp -q "$H:/tmp/tp2_r${RK}_logits.txt" "$OUT/rank${RK}_logits.txt"
     scp -q "$H:$RLOG" "$OUT/rank$RK.log"
     scp -q "$H:/tmp/$RUN_OWNER.rank$RK.chain" "$OUT/rank${RK}_chain.txt" 2>/dev/null || echo "   rank$RK: no chain file"
     echo "   rank$RK tail:"; ssh -o ConnectTimeout=8 "$H" "tail -3 $RLOG" | sed 's/^/      /'
   done
-  # same rule as do_single: CHAIN_OK in BOTH rank logs is the authority, not curl's exit code.
-  # A rank that dies mid-step still leaves curl 0 and a response body behind.
+  # Require both ranks to finish, in addition to any client-side verification.
   local bad=$((1 - ready))
+  if [ "$client_rc" != 0 ]; then bad=1; fi
   for RK in 0 1; do
-    if ! grep -q "^CHAIN_OK" "$OUT/rank${RK}.log" 2>/dev/null; then bad=1; fi
+    if ! grep -q "$finish" "$OUT/rank${RK}.log" 2>/dev/null; then bad=1; fi
   done
   say "collected under $OUT"
   if [ "$bad" = "1" ]; then
-    echo "   RUN FAILED: a rank log lacks CHAIN_OK"
-    grep -hE "CHAIN_FAIL|EXL3FAIL|MMSYNC|FDEC_FAIL|Segmentation" "$OUT"/rank*.log 2>/dev/null | tail -3 | sed 's/^/      /'
+    echo "   RUN FAILED: readiness, client, or rank verification failed (expected $finish)"
+    grep -hE "CHAIN_FAIL|GREEDY_FAIL|EXL3FAIL|MMSYNC|FDEC_FAIL|Segmentation" "$OUT"/rank*.log 2>/dev/null | tail -3 | sed 's/^/      /'
     return 1
   fi
 }

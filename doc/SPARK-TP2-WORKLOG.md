@@ -168,3 +168,47 @@ Retain the gate artifacts and report any arithmetic change.
 - The pair still has TensorFold resident. Do not replace its binaries or
   launch a VybForge model while the pair is unavailable. The next
   independent work is the Vyb streaming benchmark client and verifier.
+
+### Caller-timed Vyb benchmark
+
+- The shared frozen input fixture supplies the same token IDs to the Vyb
+  tokenizer check and to `native/host/glm_bench.vyb`. Re-ran tokenizer
+  verification with the fixed Vyb runtime and both contexts matched (60/82).
+- The client sends the fixed 160-token greedy request, timestamps complete
+  NDJSON token records with a local monotonic clock, and saves raw token IDs
+  and receipt times. It requires the explicit completion event. The first
+  16 emitted tokens are warmup, TTFT is measured from before request send,
+  and throughput and nearest-rank p50/p95 use the following intervals.
+- The report requires `code-1.json` through `code-3.json` and
+  `math-1.json` through `math-3.json` in one directory. It rejects incomplete,
+  malformed, short, or duplicate traces. Its ≥45 check applies separately
+  to each workload's median. This is the throughput portion of the gate.
+  Numerical parity, speculative/greedy equality, and per-rank memory
+  evidence still need live model runs.
+- Built the standalone client on Godzilla and tested it over loopback with
+  split HTTP/NDJSON, 160 valid tokens, incomplete and short streams,
+  invalid token framing, and trailing tokens after completion. The
+  arithmetic checks reproduced 50 tokens/s medians and rejected an
+  under-target median, a missing trial, and a copied trial. Mocked shell
+  checks confirmed the pair launcher refuses occupied hosts, stores the
+  client's trace and output, and propagates its failure.
+
+Reproduce the client build from the VybForge worktree root with the pinned
+Vyb runtime fix. To time from Lefty's loopback, use a build for Lefty's
+architecture and set `BENCH_CLIENT` to its absolute path on Lefty.
+
+```sh
+"$VYB" --module-path native/tokenizer --module-path native/json \
+  native/host/glm_bench.vyb --build /tmp/vybforge-glm-bench
+BENCH_WORKLOAD=code BENCH_CLIENT=/path/on/lefty/glm_bench \
+  GX_DIR=/srv/models/glm53-checkpoint   P6_BF16_ATTN=1 P6_BFCACHE_GB=16 SKIP_MTP=1 VRAM_GB=82 \
+  bash scripts/tp_pair.sh pair 45 160 unique-code-trial-1
+VYBFORGE_BENCH_REPORT_DIR=/path/to/six/traces /tmp/vybforge-glm-bench
+```
+
+The launcher writes `bench.json`, `client.log`, and both raw rank logs
+under the run's artifact directory. Keep the original directories and
+copy each `bench.json` under its corresponding name for the report. The
+clean-build and GPU staging procedure for the final signed-off run is
+still pending. TensorFold remains resident on the pair. No model or CUDA
+benchmark ran there in this step.

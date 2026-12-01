@@ -1,0 +1,254 @@
+// Native client and throughput verifier for the GLM-5.3 NDJSON token stream.
+import env::{env_get}
+import io::{open_read, open_write, read_all, write_str, close}
+import http::{http_send_all}
+import network::{socket_open, socket_set_timeout, socket_connect, socket_recv, socket_close}
+import time::{time_mono_millis}
+import json_parse
+import glm53_benchmark_fixture::{glm53_benchmark_ids}
+
+share(all)
+struct GlmBenchMetrics {
+    emitted<Int>, measured<Int>, ttft_ms<Int>, p50_ms<Int>, p95_ms<Int>, tokens_per_second<Float>
+}
+
+// These are caller-side arrival times. Tokens delivered together can have a
+// zero interval. The first measured interval starts at the final warmup token.
+share(all)
+glm_bench_metrics(arrivals<their<Vec<Int> const>>, started<Int>)<GlmBenchMetrics> -> {
+    bad<GlmBenchMetrics> = GlmBenchMetrics { emitted = 0, measured = 0, ttft_ms = 0,
+        p50_ms = 0, p95_ms = 0, tokens_per_second = 0.0 }
+    n<Int> = arrivals.len()
+    if (n < 144 || n > 160 || started < 0 || arrivals.get(0) < started) { return bad }
+    elapsed<Int> = arrivals.get(n - 1) - arrivals.get(15)
+    if (elapsed <= 0) { return bad }
+    gaps<Vec<Int>> = Vec()
+    i<Int> = 1
+    while (i < n) {
+        delta<Int> = arrivals.get(i) - arrivals.get(i - 1)
+        if (delta < 0) { return bad }
+        if (i >= 16) {
+            pos<Int> = gaps.len()
+            gaps.push(delta)
+            while (pos > 0 && gaps.get(pos - 1) > delta) {
+                gaps.set(pos, gaps.get(pos - 1))
+                pos = pos - 1
+            }
+            gaps.set(pos, delta)
+        }
+        i = i + 1
+    }
+    measured<Int> = n - 16
+    return GlmBenchMetrics { emitted = n, measured = measured, ttft_ms = arrivals.get(0) - started,
+        p50_ms = gaps.get((measured + 1) / 2 - 1), p95_ms = gaps.get((95 * measured + 99) / 100 - 1),
+        tokens_per_second = 1000.0 * (measured as Float) / (elapsed as Float) }
+}
+
+bench_token(frame<their<String> const>)<Int> -> {
+    prefix<String> = "{\"token_id\":"
+    n<Int> = frame.len()
+    if (n <= prefix.len() + 1 || n > prefix.len() + 7) { return -1 }
+    if (frame.substring(0, prefix.len()) != prefix || frame.substring(n - 1, n) != "}") { return -1 }
+    i<Int> = prefix.len()
+    id<Int> = 0
+    if (n - 1 - i > 1 && (frame.char_at(i) as Int) == 48) { return -1 }
+    while (i < n - 1) {
+        byte<Int> = frame.char_at(i) as Int
+        if (byte < 48 || byte > 57) { return -1 }
+        id = id * 10 + byte - 48
+        i = i + 1
+    }
+    if (id >= 154880 || id == 154820 || id == 154827 || id == 154829) { return -1 }
+    return id
+}
+
+bench_write(path<String>, text<String>)<Bool> -> {
+    match (open_write(path)) {
+        f -> {
+            written<Int> = write_str(f, text) else -1
+            close(f)
+            return written == text.len()
+        }
+        ? -> { return false }
+    }
+    return false
+}
+
+bench_numbers(v<their<Vec<Int> const>>)<String> -> {
+    text<String> = "["
+    i<Int> = 0
+    while (i < v.len()) {
+        if (i > 0) { text = text + "," }
+        text = text + v.get(i).to_string()
+        i = i + 1
+    }
+    return text + "]"
+}
+
+bench_print(label<String>, m<their<GlmBenchMetrics> const>) -> {
+    println("BENCH " + label + " emitted=" + m.emitted.to_string() + " measured=" + m.measured.to_string() +
+        " ttft_ms=" + m.ttft_ms.to_string() + " p50_ms=" + m.p50_ms.to_string() + " p95_ms=" + m.p95_ms.to_string() +
+        " tokens_per_second=" + m.tokens_per_second.to_string())
+}
+
+bench_run(label<String>, ip<String>, port<Int>, path<String>)<Int> -> {
+    input<String> = glm53_benchmark_ids(label)
+    if (input.len() == 0 || port < 1 || port > 65535 || path.len() == 0) {
+        println("Supply a code or math workload, a TCP port, and a trace path")
+        return 2
+    }
+    if (!bench_write(path, "{\"complete\":false}\n")) { println("Cannot create trace"); return 2 }
+
+    ids<String> = ""
+    pos<Int> = 0
+    while (pos < input.len()) {
+        ch<String> = input.substring(pos, pos + 1)
+        if (ch == " ") { ids = ids + "," } else { ids = ids + ch }
+        pos = pos + 1
+    }
+    request<String> = "POST /v1/generate?generate=greedy&ids=" + ids + "&nsteps=160 HTTP/1.1\r\nHost: " +
+        ip + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    fd<Int> = socket_open(2, 1, 0) else -1
+    if (fd < 0) { println("Cannot open benchmark socket"); return 3 }
+    if (!(socket_set_timeout(fd, 600000) else false) || !(socket_connect(fd, ip, port) else false)) {
+        socket_close(fd)
+        println("Cannot connect benchmark socket")
+        return 3
+    }
+
+    started<Int> = time_mono_millis()
+    if (http_send_all(fd, request) != request.len()) { socket_close(fd); return 3 }
+    arrivals<Vec<Int>> = Vec()
+    tokens<Vec<Int>> = Vec()
+    pending<String> = ""
+    header<Bool> = false
+    done<Bool> = false
+    valid<Bool> = true
+    while (valid) {
+        received<String> = socket_recv(fd, 16384) else "<transport error>"
+        arrival<Int> = time_mono_millis()
+        if (received.len() == 0) { break }
+        if (received == "<transport error>") { valid = false; break }
+        pending = pending + received
+        if (!header) {
+            end<Int> = pending.index_of("\r\n\r\n")
+            if (end >= 0) {
+                meta<String> = pending.substring(0, end)
+                valid = meta.index_of("HTTP/1.1 200 ") == 0 &&
+                    meta.index_of("\r\nContent-Type: application/x-ndjson") >= 0 &&
+                    meta.index_of("\r\nTransfer-Encoding:") < 0
+                pending = pending.substring(end + 4, pending.len())
+                header = true
+            } else if (pending.len() > 65536) { valid = false }
+        }
+        if (valid && header) {
+            eol<Int> = pending.index_of("\n")
+            while (valid && eol >= 0) {
+                frame<String> = pending.substring(0, eol)
+                pending = pending.substring(eol + 1, pending.len())
+                if (done) { valid = false }
+                else if (frame == "{\"done\":true}") { done = true }
+                else {
+                    id<Int> = bench_token(borrow(frame))
+                    if (id < 0 || tokens.len() >= 160) { valid = false }
+                    else { tokens.push(id); arrivals.push(arrival) }
+                }
+                eol = pending.index_of("\n")
+            }
+            if (pending.len() > 32) { valid = false }
+        }
+    }
+    socket_close(fd)
+    valid = valid && header && done && pending.len() == 0
+
+    completed<String> = "false"
+    if (valid) { completed = "true" }
+    trace<String> = "{\"complete\":" + completed + ",\"workload\":\"" + label + "\",\"mode\":\"greedy\"" +
+        ",\"started_ms\":" + started.to_string() + ",\"token_ids\":" + bench_numbers(borrow(tokens)) +
+        ",\"arrival_ms\":" + bench_numbers(borrow(arrivals)) + "}\n"
+    if (!bench_write(path, trace)) { println("Cannot save trace"); return 2 }
+    if (!valid) { println("Invalid or incomplete token stream"); return 4 }
+    m<GlmBenchMetrics> = glm_bench_metrics(borrow(arrivals), started)
+    if (m.measured == 0) { println("Too few tokens or invalid receipt timing"); return 5 }
+    bench_print(label, borrow(m))
+    return 0
+}
+
+bench_report_one(path<String>, label<String>, starts<their<Vec<Int>>>)<Float> -> {
+    raw<String> = ""
+    match (open_read(path)) {
+        f -> { raw = read_all(f) else ""; close(f) }
+        ? -> { return -1.0 }
+    }
+    match (json_parse_strict(raw)) {
+        doc -> {
+            root<Int> = doc.root
+            if (doc.kind(doc.get(root, "complete")) != "true" || doc.sval(doc.get(root, "workload")) != label ||
+                doc.sval(doc.get(root, "mode")) != "greedy") { return -1.0 }
+            ts<Int> = doc.get(root, "arrival_ms")
+            ids<Int> = doc.get(root, "token_ids")
+            started_id<Int> = doc.get(root, "started_ms")
+            if (doc.kind(ts) != "array" || doc.kind(ids) != "array" || doc.kind(started_id) != "number" ||
+                doc.len(ts) != doc.len(ids) || doc.len(ts) > 160) { return -1.0 }
+            started<Int> = doc.int(started_id)
+            if (doc.num(started_id) != (started as Float)) { return -1.0 }
+            i<Int> = 0
+            while (i < starts.len()) {
+                if (starts.get(i) == started) { return -1.0 }
+                i = i + 1
+            }
+            arrivals<Vec<Int>> = Vec()
+            i = 0
+            while (i < doc.len(ts)) {
+                tm<Int> = doc.elem(ts, i)
+                token<Int> = doc.elem(ids, i)
+                if (doc.kind(tm) != "number" || doc.kind(token) != "number") { return -1.0 }
+                id<Int> = doc.int(token)
+                if (id < 0 || id >= 154880 || id == 154820 || id == 154827 || id == 154829) { return -1.0 }
+                arrival<Int> = doc.int(tm)
+                if (doc.num(tm) != (arrival as Float) || doc.num(token) != (id as Float)) { return -1.0 }
+                arrivals.push(arrival)
+                i = i + 1
+            }
+            m<GlmBenchMetrics> = glm_bench_metrics(borrow(arrivals), started)
+            if (m.measured == 0) { return -1.0 }
+            starts.push(started)
+            bench_print(path, borrow(m))
+            return m.tokens_per_second
+        }
+        ? -> { return -1.0 }
+    }
+    return -1.0
+}
+
+bench_report(dir<String>, label<String>)<Int> -> {
+    base<String> = dir + "/" + label
+    starts<Vec<Int>> = Vec()
+    a<Float> = bench_report_one(base + "-1.json", label, borrow(starts))
+    b<Float> = bench_report_one(base + "-2.json", label, borrow(starts))
+    c<Float> = bench_report_one(base + "-3.json", label, borrow(starts))
+    if (a <= 0.0 || b <= 0.0 || c <= 0.0) {
+        println("FAIL " + label + " requires three complete, timed trials")
+        return 1
+    }
+    if (a > b) { swap<Float> = a; a = b; b = swap }
+    if (b > c) { b = c }
+    if (a > b) { b = a }
+    println("BENCH_MEDIAN " + label + " tokens_per_second=" + b.to_string())
+    if (b < 45.0) { return 1 }
+    return 0
+}
+
+main()<Int> -> {
+    report<String> = env_get("VYBFORGE_BENCH_REPORT_DIR") else ""
+    if (report != "") {
+        code<Int> = bench_report(report, "code")
+        math<Int> = bench_report(report, "math")
+        return code + math
+    }
+    label<String> = env_get("VYBFORGE_BENCH_WORKLOAD") else ""
+    ip<String> = env_get("VYBFORGE_BENCH_IP") else "127.0.0.1"
+    port<Int> = (env_get("VYBFORGE_BENCH_PORT") else "18660").to_int()
+    path<String> = env_get("VYBFORGE_BENCH_TRACE") else ""
+    return bench_run(label, ip, port, path)
+}
