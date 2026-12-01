@@ -36,6 +36,7 @@ import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod
 # (1.0 + 2.0 as int64 = +inf). Getting that wrong cost a full round of bogus "desync" results.
 extern "C" {
     ncclAllReduce(sbuf<Int>, rbuf<Int>, count<Int>, dt<Int>, op<Int>, comm<Int>, stream<Int>)<CInt>
+    ncclAllGather(sbuf<Int>, rbuf<Int>, count<Int>, dt<Int>, comm<Int>, stream<Int>)<CInt>
 }
 import vmath::{vexp, vsqrt}
 import time::{time_mono_millis}
@@ -1871,6 +1872,12 @@ set_engine_R(n<Int>)<Int> -> {
     # The importer's `R = 1` only shadows — the engine's fns read their own
     # module global, so the rebinding must happen here.
     R = n
+    return 0
+}
+
+share(all)
+set_engine_CAPT(rows<Int>)<Int> -> {
+    CAPT = rows
     return 0
 }
 
@@ -8065,4 +8072,165 @@ tp_share_rows(v<their<Vec<Float>>>, comm<Int>, db<Int>, mine<Int>, nwant<Int>)<I
     i = 0
     while (i < n) { v.set(i, acc.get(i)) ; i = i + 1 }
     return 0
+}
+
+// The target LM head consumes the mean of the four residual streams, followed by
+// the checkpoint's final RMSNorm and its untied, vocabulary-parallel BF16 head.
+share(all)
+struct TargetHead {
+    weight<Int>, exchange<Int>, norm<Vec<Float>>, first<Int>, count<Int>, world<Int>
+}
+
+share(all)
+target_head_load(dir<String>, shards<Int>, rank<Int>, world<Int>, fbf<Int>)<TargetHead> -> {
+    empty<TargetHead> = TargetHead { weight = 0, exchange = 0, norm = Vec(), first = 0, count = 0, world = 0 }
+    if (world < 1 || world > 154880 || rank < 0 || rank >= world) { return empty }
+
+    want<Vec<String>> = Vec()
+    want.push("model.language_model.norm.weight")
+    want.push("lm_head.weight")
+    src<GxLoc> = gx_resolve(dir, shards, want)
+    if (src.found.get(0) != 1 || src.found.get(1) != 1) { return empty }
+    if (src.dts.get(0) != "BF16" || src.dts.get(1) != "BF16") { return empty }
+    row_bytes<Int> = 4096 * 2
+    if (src.nbytes.get(0) != row_bytes || src.nbytes.get(1) != 154880 * row_bytes) { return empty }
+
+    raw_norm<String> = gx_read(src, 0)
+    if (raw_norm.len() != row_bytes) { return empty }
+    device_norm<Int> = deq_bf16(fbf, raw_norm, 4096, 0)
+    if (device_norm == 0) { return empty }
+    norm<Vec<Float>> = bulk_dtoh(device_norm, 4096)
+    free_dev(device_norm)
+    if (norm.len() != 4096) { return empty }
+
+    first<Int> = (154880 * rank) / world
+    count<Int> = (154880 * (rank + 1)) / world - first
+    weight<Int> = dev_alloc(count * row_bytes)
+    if (weight == 0) { return empty }
+    row<Int> = 0
+    while (row < count) {
+        rows<Int> = count - row
+        if (rows > 2048) { rows = 2048 }
+        raw<String> = gx_read_at(src.paths.get(1), src.off.get(1) + (first + row) * row_bytes, rows * row_bytes)
+        if (raw.len() != rows * row_bytes || bulk_htod_str(weight + row * row_bytes, borrow(raw)) != 0) {
+            free_dev(weight)
+            return empty
+        }
+        row = row + rows
+    }
+
+    exchange<Int> = 0
+    if (world > 1) {
+        // Two outgoing f64 values followed by two received values per rank.
+        exchange = dev_alloc((2 + 2 * world) * 8)
+        if (exchange == 0) { free_dev(weight); return empty }
+    }
+    return TargetHead { weight = weight, exchange = exchange, norm = norm, first = first, count = count, world = world }
+}
+
+share(all)
+target_head_mean(streams<their<Vec<Float> const>>, row<Int>, width<Int>, lanes<Int>)<Vec<Float>> -> {
+    hidden<Vec<Float>> = Vec()
+    if (row < 0 || lanes < 1 || width < 1 || row >= streams.len() / lanes / width) { return hidden }
+    start<Int> = row * lanes * width
+    col<Int> = 0
+    while (col < width) {
+        total<Float> = 0.0
+        lane<Int> = 0
+        while (lane < lanes) {
+            total = total + streams.get(start + lane * width + col)
+            lane = lane + 1
+        }
+        hidden.push(total / (lanes as Float))
+        col = col + 1
+    }
+    return hidden
+}
+
+share(all)
+target_head_shard_logits(head<their<TargetHead> const>, streams<their<Vec<Float> const>>, row<Int>,
+                         fcast<Int>, fbfproj<Int>, freduce<Int>)<Vec<Float>> -> {
+    logits<Vec<Float>> = Vec()
+    hidden<Vec<Float>> = target_head_mean(streams, row, 4096, 4)
+    if (hidden.len() != 4096 || head.weight == 0 || head.norm.len() != 4096) { return logits }
+    state<Vec<Float>> = rms_rows(borrow(hidden), 1, 4096, head.norm)
+    col<Int> = 0
+    while (col < head.count) {
+        width<Int> = head.count - col
+        // One row fits the existing BF16 matmul scratch up to 16,384 outputs.
+        if (width > 16384) { width = 16384 }
+        part<Vec<Float>> = mm_bf16(state, 1, 4096, head.weight + col * 8192, width, fcast, fbfproj, freduce)
+        if (part.len() != width) { return Vec<Float>() }
+        i<Int> = 0
+        while (i < width) {
+            logits.push(part.get(i))
+            i = i + 1
+        }
+        col = col + width
+    }
+    return logits
+}
+
+share(all)
+target_head_argmax(logits<their<Vec<Float> const>>)<Int> -> {
+    best<Int> = -1
+    i<Int> = 0
+    while (i < logits.len()) {
+        score<Float> = logits.get(i)
+        if (score != score || score - score != 0.0) { return -1 }
+        if (best < 0 || score > logits.get(best)) { best = i }
+        i = i + 1
+    }
+    return best
+}
+
+// Wire format [token_id, score] per rank. All ranks apply the same tie-break
+// and return the same token, including when the maximum is on rank 1.
+share(all)
+target_head_pick(candidates<their<Vec<Float> const>>)<Int> -> {
+    if (candidates.len() % 2 != 0) { return -1 }
+    best<Int> = -1
+    best_score<Float> = 0.0
+    i<Int> = 0
+    while (i < candidates.len()) {
+        raw_id<Float> = candidates.get(i)
+        score<Float> = candidates.get(i + 1)
+        if (raw_id != raw_id || raw_id < 0.0 || raw_id >= 154880.0 || score - score != 0.0) { return -1 }
+        id<Int> = raw_id as Int
+        if ((id as Float) != raw_id) { return -1 }
+        if (best < 0 || score > best_score || (score == best_score && id < best)) {
+            best = id
+            best_score = score
+        }
+        i = i + 2
+    }
+    return best
+}
+
+share(all)
+target_head_greedy(head<their<TargetHead> const>, streams<their<Vec<Float> const>>, row<Int>,
+                   fcast<Int>, fbfproj<Int>, freduce<Int>, comm<Int>)<Int> -> {
+    logits<Vec<Float>> = target_head_shard_logits(head, streams, row, fcast, fbfproj, freduce)
+    local<Int> = target_head_argmax(borrow(logits))
+    if (head.world == 1) {
+        if (local < 0) { return -1 }
+        return head.first + local
+    }
+    if (comm == 0 || head.exchange == 0) { return -1 }
+    pair<Vec<Float>> = Vec()
+    if (local < 0) {
+        pair.push(-1.0)
+        pair.push(0.0)
+    } else {
+        pair.push((head.first + local) as Float)
+        pair.push(logits.get(local))
+    }
+    x<Int> = head.exchange
+    if (bulk_htod(x, borrow(pair)) != 0) { return -1 }
+    rc<Int> = 0
+    freedom { rc = ncclAllGather(x, x + 16, 2, 8, comm, 0) as Int }
+    if (rc != 0) { return -1 }
+    gathered<Vec<Float>> = bulk_dtoh(x + 16, 2 * head.world)
+    if (gathered.len() != 2 * head.world) { return -1 }
+    return target_head_pick(borrow(gathered))
 }

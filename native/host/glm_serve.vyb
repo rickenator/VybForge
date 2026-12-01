@@ -859,6 +859,30 @@ main()<Int> -> {
                     }
 
 
+                    greedy<Bool> = ("&" + q + "&").index_of("&generate=greedy&") >= 0
+                    prefill_rows<Int> = 20
+                    if (greedy) {
+                        if (nlay != sv_NLAY || skipM != "1" || ids.len() > 256 || nsteps > 256) {
+                            http_send_all(conn.fd, http_response(400, "{\"error\":\"unsupported greedy request geometry\"}"))
+                            http_close(conn.fd)
+                            return 8
+                        }
+                        i = 0
+                        while (i < ids.len()) {
+                            if (ids.get(i) < 0 || ids.get(i) >= 154880) {
+                                http_send_all(conn.fd, http_response(400, "{\"error\":\"token id outside GLM vocabulary\"}"))
+                                http_close(conn.fd)
+                                return 8
+                            }
+                            i = i + 1
+                        }
+                        prefill_rows = ids.len()
+                        sv_R = prefill_rows
+                        sv_CAPT = prefill_rows + nsteps
+                        set_engine_R(prefill_rows)
+                        set_engine_CAPT(sv_CAPT)
+                    }
+
                     # carried state, flat per layer slot:
                     #   KDA (34 slots): recurrence [64,128,128] + conv rings [3,8192] per tensor q/k/v
                     #   DSA (11 slots): ckv [sv_CAPT,512], indexer k [sv_CAPT,128], gsc [sv_CAPT,128]
@@ -1107,6 +1131,7 @@ main()<Int> -> {
             if (!pokc) { println("TP_PUSH_FAIL connect " + hpp + ":" + hpport.to_string()); return 93 }
             preq<String> = "GET /v1/generate?" + q + " HTTP/1.1\r\nHost: " + hpp + "\r\nConnection: close\r\n\r\n"
             psen<Int> = socket_send(pfd, preq) else 0
+            if (greedy && psen != preq.len()) { println("TP_PUSH_FAIL short send"); return 93 }
             println("TP_PUSH rank1 " + hpp + ":" + hpport.to_string() + " sent=" + psen.to_string() + " q=" + q)
             c<Int> = socket_accept(fd) else 0
             if (c == 0) { println("TP_FAIL accept"); return 94 }
@@ -1140,6 +1165,21 @@ main()<Int> -> {
         tpc.set(4, adbuf)
         println("TP_ADBUF bytes=" + (sv_R * sv_HC * sv_H * 8).to_string() + " floats=" + (sv_R * sv_HC * sv_H).to_string())
         println("TP_COMM ready rank=" + tpRank.to_string() + " comm=" + commh.to_string() + " dbuf=" + tdbuf.to_string() + " bytes=" + (sv_R * sv_H * 8).to_string())
+    }
+    target<TargetHead> = TargetHead { weight = 0, exchange = 0, norm = Vec(), first = 0, count = 0, world = 0 }
+    client_stream<Bool> = false
+    decode_steps<Int> = nsteps
+    if (greedy) {
+        if (decodeR == 1 && bfOn == 1) { target = target_head_load(dir, total, tpRank, tpWorld, fbf) }
+        ready<Vec<Float>> = Vec()
+        if (target.weight != 0) { ready.push(1.0) } else { ready.push(0.0) }
+        if (tpWorld > 1 && tp_share_rows(borrow(ready), tpc.get(0), tpc.get(2), 1, 1) != 0) {
+            println("GREEDY_FAIL exchanging target head readiness"); return 8
+        }
+        if (ready.get(0) != (tpWorld as Float)) {
+            println("GREEDY_FAIL target head requires resident BF16 weights and decode width one"); return 8
+        }
+        decode_steps = nsteps - 1
     }
     # ---- VRAM residency of the owned expert trellises (round 234) ----
     # One device slab per rank, filled ONCE per process, then the expert path reads packed weights from it
@@ -1339,7 +1379,7 @@ main()<Int> -> {
                     # checksum over the whole 288-way logit vector. This is what decides whether a
                     # ~2e-05 hidden-state drift can flip a token.
                     lgOn<String> = env_get("P6_LOGITS") else "0"
-                    if (lgOn == "1") {
+                    if (lgOn == "1" && !greedy) {
                         wlg<Vec<String>> = Vec()
                         wlg.push(lpre45 + "shared_head.norm.weight")
                         wlg.push("lm_head.weight")
@@ -1376,6 +1416,22 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 cuMemFree_v2(d_ln)
                             }
                         } else { println("LOGITS_FAIL resolve") }
+                    }
+
+                    if (greedy) {
+                        first_token<Int> = target_head_greedy(borrow(target), borrow(streams), sv_R - 1, fcast32, fbpp, fgr, tpc.get(0))
+                        if (first_token < 0) { println("GREEDY_FAIL target head during prefill"); return 8 }
+                        first_eos<Bool> = first_token == 154820 || first_token == 154827 || first_token == 154829
+                        if (first_eos) { decode_steps = 0 }
+                        if (tpRank == 0) {
+                            header<String> = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n"
+                            client_stream = http_send_all(conn.fd, header) == header.len()
+                            if (client_stream && !first_eos) {
+                                event<String> = "{\"token_id\":" + first_token.to_string() + "}\n"
+                                client_stream = http_send_all(conn.fd, event) == event.len()
+                            }
+                        }
+                        if (!first_eos) { ids.push(first_token) }
                     }
 
                     # ================================================================ phase 1b: MTP head
@@ -1532,7 +1588,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             " dsav=" + sv_dcQa.len().to_string())
 
                     t = 0
-                    while (t < nsteps) {
+                    while (t < decode_steps) {
                         stT<Int> = now_ms()
                         stTm<Int> = time_mono_millis()
                         # STEP 94: the per-token PROLOGUE is 13 s/step of the steady 29 s step and has never
@@ -1561,11 +1617,11 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         #   WITH the slab (scripts/ab_idx_read45.sh tests exactly that).
                         # Numerically identical either way (31/31 chain rows bit-identical).
                         if (idxOn == 1) { idxtext = gx_read_index(dir) }
-                        tid = ids.get(20 + t * sv_R)
+                        tid = ids.get(prefill_rows + t * sv_R)
                         # STEP 117: with sv_R > 1 this step decodes sv_R consecutive tokens, so the embedding
                         # block must hold sv_R rows -- one read per token id, concatenated in row order.
-                        if (20 + t * sv_R + sv_R > ids.len()) {
-                            println("DECODE_R tokens short: have=" + ids.len().to_string() + " need=" + (20 + t * sv_R + sv_R).to_string())
+                        if (prefill_rows + t * sv_R + sv_R > ids.len()) {
+                            println("DECODE_R tokens short: have=" + ids.len().to_string() + " need=" + (prefill_rows + t * sv_R + sv_R).to_string())
                             return 8
                         }
                         i = 0
@@ -1591,7 +1647,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 } else {
                                     rj<Int> = 0
                                     while (rj < sv_R) {
-                                        tj<Int> = ids.get(20 + t * sv_R + rj)
+                                        tj<Int> = ids.get(prefill_rows + t * sv_R + rj)
                                         match (read_at(f, emb_off + tj * sv_H * 2, sv_H * 2)) {
                                             s -> { raw_emb = raw_emb + s }
                                             ? -> { return 9 }
@@ -2163,7 +2219,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 if (vkva != 0) { ckraw = mm_bf16(h_a, sv_R, sv_H, vkva, sv_KV_LORA, fcast32, fbpp, fgr) }
                                 if (ckraw.len() == 0) { ckraw = mm_host(h_a, sv_R, sv_H, d_kva, sv_KV_LORA, fgemm) }
                                 ckv_new<Vec<Float>> = rms_rows(borrow(ckraw), sv_R, sv_KV_LORA, kvaln_w)
-                                nckv = 20 + t * sv_R                # rows already in this layer's cache
+                                nckv = prefill_rows + t * sv_R                # rows already in this layer's cache
                                 i = 0
                                 while (i < sv_R * sv_KV_LORA) {
                                     ckvAll.set(dslot * sv_CAPT * sv_KV_LORA + nckv * sv_KV_LORA + i, ckv_new.get(i))
@@ -3213,6 +3269,17 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             n = n + 1
                         }
 
+                        if (greedy) {
+                            next_token<Int> = target_head_greedy(borrow(target), borrow(streams), 0, fcast32, fbpp, fgr, tpc.get(0))
+                            if (next_token < 0) { println("GREEDY_FAIL target head during decode"); return 8 }
+                            if (next_token == 154820 || next_token == 154827 || next_token == 154829) { break }
+                            ids.push(next_token)
+                            if (client_stream) {
+                                event<String> = "{\"token_id\":" + next_token.to_string() + "}\n"
+                                client_stream = http_send_all(conn.fd, event) == event.len()
+                            }
+                        }
+
                         # ============================================================ MTP head (layer 45)
                         if (nlay == 45 && skipM != "1") {  # MTP head (phase 2): gate with the stage it depends on
                             # refresh the index/map strings: the 45-layer walk churned Strings (the
@@ -3356,7 +3423,9 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         f -> { write_str(f, lines); close(f) }
                         ? -> { println("CHAIN_FAIL write"); return 26 }
                     }
-                    println("CHAIN_OK 45 layers x 2 teacher-forced decode steps, all caches carried")
+                    if (greedy) {
+                        println("GREEDY_OK tokens=" + (ids.len() - prefill_rows).to_string())
+                    } else { println("CHAIN_OK 45 layers x 2 teacher-forced decode steps, all caches carried") }
                     # How much of the rank's attention set actually went resident: a budget that stops
                     # mid-layer leaves each rank mixing the bf16 and f64 paths, which must be visible
                     # in the log before it is blamed or cleared.
@@ -3374,8 +3443,14 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         pfd = 0
                         println("TP_PUSH rank1 done bytes=" + pdres.len().to_string())
                     }
-                                resp = http_response(200, "{\"draft_token\": " + cbesti.to_string() + "}")
-                                http_send_all(conn.fd, resp)
+                                if (!greedy) {
+                                    resp = http_response(200, "{\"draft_token\": " + cbesti.to_string() + "}")
+                                    http_send_all(conn.fd, resp)
+                                } else if (tpRank != 0) {
+                                    http_send_all(conn.fd, http_response(200, "{\"rank_complete\":true}"))
+                                } else if (client_stream) {
+                                    http_send_all(conn.fd, "{\"done\":true}\n")
+                                }
                                 http_close(conn.fd)
                                 # the graceful close lets the client read the body; a
                                 # return here would hard-exit main mid-connection (the

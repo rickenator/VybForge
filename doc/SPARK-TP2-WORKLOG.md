@@ -143,3 +143,28 @@ Retain the gate artifacts and report any arithmetic change.
   left in place. The next native serving work is the full target-model
   logits path and an autoregressive request that supports the frozen inputs
   and emits the committed tokens as they become available.
+
+### Native autoregressive serving and vocabulary head
+
+- Checked the pinned checkpoint headers on Lefty. The untied LM head is
+  BF16 [154880,4096] and the trunk norm is BF16 [4096]. The TensorFold
+  reference reduces the four residual streams by their mean and applies
+  the trunk RMSNorm before projection. The old Vyb teacher-forced
+  diagnostic remains separately available with its historical output.
+- Added native greedy generation to `/v1/generate?generate=greedy&ids=...&nsteps=160`.
+  The route uses the input length for prefill, sizes DSA storage for the
+  request, and feeds the selected token into the next decode step. Each
+  rank loads its BF16 vocabulary shard in bounded chunks. Rank candidates
+  are exchanged over NCCL and both ranks choose the same token, choosing
+  the smallest ID on ties. Only rank 0 streams token ID events, followed
+  by a completion event. The route currently requires 45 layers, one
+  decode row, BF16 attention, and MTP disabled. Both frozen prompts fit
+  its current upper limit of 256 prompt and 256 output tokens.
+- Built the serving entry point on Godzilla with the Vyb runtime fix.
+  `native/host/test_glm_target_head.vyb` passed on Godzilla in JIT mode,
+  including negative logits, a winner on rank 1, tie-breaking, and a
+  failed-rank marker. This checks host logic only. The CUDA head and
+  NCCL selection still need the live 45-layer gate on the Sparks.
+- The pair still has TensorFold resident. Do not replace its binaries or
+  launch a VybForge model while the pair is unavailable. The next
+  independent work is the Vyb streaming benchmark client and verifier.
