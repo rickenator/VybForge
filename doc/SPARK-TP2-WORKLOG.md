@@ -399,3 +399,33 @@ VYBFORGE_GATE_REFERENCE="$PWD/artifacts/tp2/gate-ref-01" \
   rank logs even if startup terminates, so the last phase and slab layer
   can be compared against the prefill and decode snapshots from a
   successful run.
+
+### Resident DSA cache and GPU index mask
+
+- The opt-in `P6_GPU_DSA_MLA=1` path now transfers the three prefill DSA
+  caches once and appends each new latent, index key, and gate row on the
+  device. The Vyb index kernel pools keys, scores them against the current
+  query, and writes the attention mask consumed by absorbed MLA. The
+  supported context is at most 512 rows. The 2,048-row selection budget
+  admits every four-row pool in that range, so the kernel retains
+  score eligibility and the unconditional causal tail without sorting.
+- At a capacity of 242 rows this eliminates rebuilding and uploading up
+  to 968 KiB of latent history per DSA layer and decode step. A new latent
+  row is 4 KiB. The indexer still uploads the new key and gate rows, query,
+  weights, and APE. The serving path also skips the diagnostic host-cache
+  snapshots when dumps and digests are disabled.
+- Godzilla built the server, PTX, and the focused Vyb GPU test. The new
+  index-mask cases cover alternating eligible and rejected pools, a full
+  512-row context, and partial or all-tail contexts of 11, 3, and 1 rows.
+  Both Sparks assembled the PTX for SM 12.1. The index kernel used 40
+  registers, 8 KiB of shared memory, and zero spills on each.
+- The GPUs remain occupied. The device test and full-model comparison
+  remain pending. Once the pair is available, run the DSA test below,
+  then compare `P6_GPU_DSA_MLA=1 GATE_FULL=1` against the established
+  teacher-forced reference before timing the frozen workloads.
+
+```sh
+make -f native/Makefile VYB="$VYB" "$PWD/native/build/dsa_mla.ptx"
+"$VYB" --module-path native/tensor --module-path native/kernels \
+  --module-path "$VYB_CUDA_BINDINGS" native/host/test_dsa_mla_gpu.vyb
+```

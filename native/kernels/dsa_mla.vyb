@@ -142,3 +142,82 @@ dsa_mla_value(p<Int>) -> {
         i = i + dim_x()
     }
 }
+
+// Build the DSA mask for a context of at most 512 rows. The top-k budget
+// admits every four-row pool in this range, so only score eligibility
+// matters. Incomplete tail rows are visible independently of pool scores.
+// APE, index keys and gates have 128 channels; queries have 32 heads.
+dsa_mla_index_mask(p<Int>) -> {
+    keys<Int> = ld_i64(p)
+    gates<Int> = ld_i64(p + 8)
+    ape<Int> = ld_i64(p + 16)
+    query<Int> = ld_i64(p + 24)
+    weights<Int> = ld_i64(p + 32)
+    mask<Int> = ld_i64(p + 40)
+    rows<Int> = ld_i64(p + 48)
+    scale<Float> = ld_f64(p + 56)
+    start<Int> = blk_x() * 4
+    tid<Int> = tid_x()
+    if (start + 4 > rows) {
+        if (start + tid < rows) { st_f64(mask + (start + tid) * 8, 1.0) }
+        return
+    }
+    if (tid < 128) {
+        mx<Float> = -1e30
+        part<Int> = 0
+        while (part < 4) {
+            x<Float> = ld_f64(gates + ((start + part) * 128 + tid) * 8) + ld_f64(ape + (part * 128 + tid) * 8)
+            if (x > mx) { mx = x }
+            part = part + 1
+        }
+        denom<Float> = 0.0
+        part = 0
+        while (part < 4) {
+            x2<Float> = ld_f64(gates + ((start + part) * 128 + tid) * 8) + ld_f64(ape + (part * 128 + tid) * 8)
+            prob<Float> = vexp(x2 - mx)
+            st_shared_f64(128 + part * 128 + tid, prob)
+            denom = denom + prob
+            part = part + 1
+        }
+        pooled<Float> = 0.0
+        part = 0
+        while (part < 4) {
+            w<Float> = ld_shared_f64(128 + part * 128 + tid) / denom
+            pooled = pooled + w * ld_f64(keys + ((start + part) * 128 + tid) * 8)
+            part = part + 1
+        }
+        st_shared_f64(tid, pooled)
+    }
+    kernel_barrier()
+    lane<Int> = tid % 32
+    head<Int> = tid / 32
+    while (head < 32) {
+        dot<Float> = 0.0
+        c<Int> = lane
+        while (c < 128) {
+            dot = dot + ld_f64(query + (head * 128 + c) * 8) * ld_shared_f64(c)
+            c = c + 32
+        }
+        dot = dot + shfl_down_f64(dot, 16)
+        dot = dot + shfl_down_f64(dot, 8)
+        dot = dot + shfl_down_f64(dot, 4)
+        dot = dot + shfl_down_f64(dot, 2)
+        dot = dot + shfl_down_f64(dot, 1)
+        if (lane == 0) {
+            score<Float> = dot * scale
+            if (score < 0.0) { score = 0.0 }
+            st_shared_f64(640 + head, ld_f64(weights + head * 8) * score)
+        }
+        head = head + 8
+    }
+    kernel_barrier()
+    if (tid == 0) {
+        sum<Float> = 0.0
+        j<Int> = 0
+        while (j < 32) { sum = sum + ld_shared_f64(640 + j); j = j + 1 }
+        include<Float> = 0.0
+        if (sum > -1e30) { include = 1.0 }
+        j = 0
+        while (j < 4) { st_f64(mask + (start + j) * 8, include); j = j + 1 }
+    }
+}

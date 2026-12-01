@@ -5707,61 +5707,88 @@ delta_rule_step(q<Vec<Float>>, k<Vec<Float>>, v<Vec<Float>>, g<Vec<Float>>,
     return out
 }
 
-// Scratch for one absorbed MLA decode row. The per-layer UK/UV weights
-// are already resident in the server's existing DSA cache.
+// Prefill transfers the three per-layer caches once. Decode uploads only
+// the new cache rows and the current attention and index queries.
 share(all)
 struct DsaMlaDevice {
-    scratch<Int>, capacity<Int>, absorb_fn<Int>, mix_fn<Int>, value_fn<Int>
+    scratch<Int>, caches<Int>, capacity<Int>, slots<Int>,
+    mask_fn<Int>, absorb_fn<Int>, mix_fn<Int>, value_fn<Int>
 }
 
 share(all)
-dsa_mla_device_init(capacity<Int>)<DsaMlaDevice> -> {
-    empty<DsaMlaDevice> = DsaMlaDevice { scratch = 0, capacity = 0, absorb_fn = 0, mix_fn = 0, value_fn = 0 }
-    if (capacity < 1 || capacity > 512) { return empty }
+dsa_mla_device_init(capacity<Int>, ckv<their<Vec<Float> const>>,
+                    keys<their<Vec<Float> const>>, gates<their<Vec<Float> const>>)<DsaMlaDevice> -> {
+    empty<DsaMlaDevice> = DsaMlaDevice { scratch = 0, caches = 0, capacity = 0, slots = 0,
+        mask_fn = 0, absorb_fn = 0, mix_fn = 0, value_fn = 0 }
+    if (capacity < 1 || capacity > 512 || capacity > TOPK) { return empty }
+    latent_span<Int> = capacity * KV_LORA
+    slots<Int> = ckv.len() / latent_span
+    index_count<Int> = slots * capacity * IDIM
+    if (slots < 1 || ckv.len() != slots * latent_span || keys.len() != index_count || gates.len() != index_count) {
+        return empty
+    }
     mod_addr<Int> = module_load_path("native/build/dsa_mla.ptx")
     if (mod_addr == 0) { return empty }
+    mask_fn<Int> = module_func(mod_addr, "dsa_mla_index_mask")
     absorb_fn<Int> = module_func(mod_addr, "dsa_mla_absorb")
     mix_fn<Int> = module_func(mod_addr, "dsa_mla_mix")
     value_fn<Int> = module_func(mod_addr, "dsa_mla_value")
-    if (absorb_fn == 0 || mix_fn == 0 || value_fn == 0) { return empty }
-    values<Int> = HEADS * (NOPE + VDIM + 2 * KV_LORA) + capacity * (KV_LORA + 1)
-    scratch<Int> = dev_alloc(384 + values * 8)
+    if (mask_fn == 0 || absorb_fn == 0 || mix_fn == 0 || value_fn == 0) { return empty }
+    values<Int> = HEADS * (NOPE + VDIM + 2 * KV_LORA) + capacity + (KPOOL + IHEADS) * IDIM + IHEADS
+    scratch<Int> = dev_alloc(512 + values * 8)
     if (scratch == 0) { return empty }
-    return DsaMlaDevice { scratch = scratch, capacity = capacity,
-        absorb_fn = absorb_fn, mix_fn = mix_fn, value_fn = value_fn }
+    caches<Int> = dev_alloc((ckv.len() + 2 * index_count) * 8)
+    if (caches == 0) { free_dev(scratch); return empty }
+    keys_ptr<Int> = caches + ckv.len() * 8
+    if (bulk_htod(caches, ckv) != 0 || bulk_htod(keys_ptr, keys) != 0 || bulk_htod(keys_ptr + index_count * 8, gates) != 0) {
+        free_dev(caches)
+        free_dev(scratch)
+        return empty
+    }
+    return DsaMlaDevice { scratch = scratch, caches = caches, capacity = capacity, slots = slots,
+        mask_fn = mask_fn, absorb_fn = absorb_fn, mix_fn = mix_fn, value_fn = value_fn }
 }
 
 share(all)
-dsa_mla_device_step(device<their<DsaMlaDevice> const>, query<their<Vec<Float> const>>,
-    ckv<their<Vec<Float> const>>, selected<their<Vec<Int> const>>, uk<Int>, uv<Int>, scale<Float>)<Vec<Float>> -> {
-    rows<Int> = selected.len()
-    if (device.scratch == 0 || rows < 1 || rows > device.capacity ||
-        ckv.len() != rows * KV_LORA || query.len() != HEADS * NOPE || uk == 0 || uv == 0) {
+dsa_mla_device_step(device<their<DsaMlaDevice> const>, slot<Int>, rows<Int>,
+    query<their<Vec<Float> const>>, latent_row<their<Vec<Float> const>>, key_row<their<Vec<Float> const>>,
+    gate_row<their<Vec<Float> const>>, index_query<their<Vec<Float> const>>,
+    pool_ape<their<Vec<Float> const>>, weights<their<Vec<Float> const>>,
+    uk<Int>, uv<Int>, index_scale<Float>, scale<Float>)<Vec<Float>> -> {
+    if (device.scratch == 0 || slot < 0 || slot >= device.slots || rows < 1 || rows > device.capacity ||
+        latent_row.len() != KV_LORA || query.len() != HEADS * NOPE || key_row.len() != IDIM || gate_row.len() != IDIM ||
+        index_query.len() != IHEADS * IDIM || pool_ape.len() != KPOOL * IDIM || weights.len() != IHEADS || uk == 0 || uv == 0) {
         return Vec<Float>()
     }
-    mask<Vec<Float>> = Vec()
-    i<Int> = 0
-    while (i < rows) {
-        if (selected.get(i) < 0) { mask.push(0.0) } else { mask.push(1.0) }
-        i = i + 1
-    }
+    cap<Int> = device.capacity
+    ck<Int> = device.caches + slot * cap * KV_LORA * 8
+    ik<Int> = device.caches + (device.slots * cap * KV_LORA + slot * cap * IDIM) * 8
+    gsc<Int> = ik + device.slots * cap * IDIM * 8
+    pos<Int> = rows - 1
     p<Int> = device.scratch
-    q<Int> = p + 384
-    ck<Int> = q + HEADS * NOPE * 8
-    m<Int> = ck + device.capacity * KV_LORA * 8
-    q_abs<Int> = m + device.capacity * 8
+    q<Int> = p + 512
+    m<Int> = q + HEADS * NOPE * 8
+    q_abs<Int> = m + cap * 8
     mix<Int> = q_abs + HEADS * KV_LORA * 8
     out<Int> = mix + HEADS * KV_LORA * 8
-    if (bulk_htod(q, query) != 0 || bulk_htod(ck, ckv) != 0 || bulk_htod(m, borrow(mask)) != 0) {
+    ape<Int> = out + HEADS * VDIM * 8
+    iq<Int> = ape + KPOOL * IDIM * 8
+    iw<Int> = iq + IHEADS * IDIM * 8
+    if (bulk_htod(q, query) != 0 || bulk_htod(ck + pos * KV_LORA * 8, latent_row) != 0 ||
+        bulk_htod(ik + pos * IDIM * 8, key_row) != 0 || bulk_htod(gsc + pos * IDIM * 8, gate_row) != 0 ||
+        bulk_htod(ape, pool_ape) != 0 || bulk_htod(iq, index_query) != 0 || bulk_htod(iw, weights) != 0) {
         return Vec<Float>()
     }
     if (wr_pblock9(p, q, uk, q_abs, HEADS, NOPE, KV_LORA, 0, 0, 0) != 0 ||
         wr_pblock9(p + 128, q_abs, ck, m, mix, rows, KV_LORA, 0, 0, 0) != 0 ||
         wr_pfdev(p + 128, 48, scale) != 0 ||
-        wr_pblock9(p + 256, mix, uv, out, HEADS, VDIM, KV_LORA, 0, 0, 0) != 0) {
+        wr_pblock9(p + 256, mix, uv, out, HEADS, VDIM, KV_LORA, 0, 0, 0) != 0 ||
+        wr_pblock9(p + 384, ik, gsc, ape, iq, iw, m, rows, 0, 0) != 0 ||
+        wr_pfdev(p + 384, 56, index_scale) != 0) {
         return Vec<Float>()
     }
-    if (launch_kernel(device.absorb_fn, (HEADS * KV_LORA + 7) / 8, p) != 0 ||
+    if (launch_kernel(device.mask_fn, (rows + KPOOL - 1) / KPOOL, p + 384) != 0 ||
+        launch_kernel(device.absorb_fn, (HEADS * KV_LORA + 7) / 8, p) != 0 ||
         launch_kernel(device.mix_fn, HEADS, p + 128) != 0 ||
         launch_kernel(device.value_fn, HEADS, p + 256) != 0) { return Vec<Float>() }
     return bulk_dtoh(out, HEADS * VDIM)

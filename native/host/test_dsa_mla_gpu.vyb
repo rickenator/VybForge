@@ -3,6 +3,66 @@ import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod
                 bulk_dtoh, upload_bytes_ptr, launch1, htod}
 import vmath::{vexp}
 
+check_index_mask(mod_addr<Int>)<Int> -> {
+    mask_fn<Int> = module_func(mod_addr, "dsa_mla_index_mask")
+    if (mask_fn == 0) { return 11 }
+    keys<Vec<Float>> = Vec()
+    gates<Vec<Float>> = Vec()
+    ape<Vec<Float>> = Vec()
+    qidx<Vec<Float>> = Vec()
+    weights<Vec<Float>> = Vec()
+    for (row in 0..511) {
+        key<Float> = -1.0
+        gate<Float> = 0.0
+        if (row % 4 == 0) { key = 4.0 }
+        if (row % 8 == 0) { gate = 16.0 }
+        for (c in 0..127) { keys.push(key); gates.push(gate) }
+    }
+    for (i in 0..511) {
+        bias<Float> = 0.0
+        if (i / 128 == 1) { bias = 8.0 }
+        ape.push(bias)
+    }
+    for (head in 0..31) {
+        operand<Float> = 0.0
+        w<Float> = 0.0
+        if (head == 0) { operand = 1.0; w = -1e32 }
+        for (c in 0..127) { qidx.push(operand) }
+        weights.push(w)
+    }
+    dk<Int> = dev_alloc(keys.len() * 8)
+    dg<Int> = dev_alloc(gates.len() * 8)
+    da<Int> = dev_alloc(ape.len() * 8)
+    dq<Int> = dev_alloc(qidx.len() * 8)
+    dw<Int> = dev_alloc(weights.len() * 8)
+    dm<Int> = dev_alloc(512 * 8)
+    p<Int> = dev_alloc(64)
+    if (dk == 0 || dg == 0 || da == 0 || dq == 0 || dw == 0 || dm == 0 || p == 0) { return 12 }
+    if (bulk_htod(dk, borrow(keys)) != 0 || bulk_htod(dg, borrow(gates)) != 0 || bulk_htod(da, borrow(ape)) != 0 ||
+        bulk_htod(dq, borrow(qidx)) != 0 || bulk_htod(dw, borrow(weights)) != 0) { return 13 }
+    counts<[Int;4]> = [512, 11, 3, 1]
+    for (case_index in 0..3) {
+        rows<Int> = counts[case_index]
+        args<[Int;7]> = [dk, dg, da, dq, dw, dm, rows]
+        host_args<Int> = 0
+        freedom { host_args = addr(args) }
+        if (upload_bytes_ptr(p, host_args, 56) != 0 || htod(p + 56, 0.5) != 0 ||
+            launch1(mask_fn, (rows + 3) / 4, 256, p) != 0) { return 14 }
+        actual<Vec<Float>> = bulk_dtoh(dm, rows)
+        if (actual.len() != rows) { return 15 }
+        for (row in 0..rows - 1) {
+            want<Float> = 0.0
+            if (row / 4 % 2 == 1 || row >= rows - rows % 4) { want = 1.0 }
+            if (actual.get(row) != want) {
+                println("DSA_INDEX_MASK_FAIL rows=" + rows.to_string() + " row=" + row.to_string())
+                return 16
+            }
+        }
+    }
+    println("DSA_INDEX_MASK_OK eligible pools and causal tails match")
+    return 0
+}
+
 main()<Int> -> {
     if (tensor_init() != 0) { println("DSA_MLA_GPU_FAIL no CUDA device"); return 1 }
     mod_addr<Int> = module_load_path("native/build/dsa_mla.ptx")
@@ -128,5 +188,5 @@ main()<Int> -> {
     if (empty_mask.len() != heads * vdim) { return 10 }
     for (i in 0..empty_mask.len() - 1) { if (empty_mask.get(i) != 0.0) { return 10 } }
     println("DSA_MLA_GPU_OK masked output matches expanded K/V and empty mask yields zero")
-    return 0
+    return check_index_mask(mod_addr)
 }

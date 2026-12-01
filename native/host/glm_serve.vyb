@@ -1549,11 +1549,15 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     p1ckv<Vec<Float>> = Vec()
                     p1ik<Vec<Float>> = Vec()
                     p1gsc<Vec<Float>> = Vec()
-                    i = 0
-                    while (i < sv_CAPT * sv_KV_LORA) { p1ckv.push(ckvAll.get(i)); p1ik.push(ikAll.get(i)); p1gsc.push(gscAll.get(i)); i = i + 1 }
-                    lines = lines + dumps("p1ckvF", p1ckv) + "\n"
-                    lines = lines + dumps("p1ikF", p1ik) + "\n"
-                    lines = lines + dumps("p1gscF", p1gsc) + "\n"
+                    if (dump_on == 1 || digOn == 1) {
+                        i = 0
+                        while (i < sv_CAPT * sv_KV_LORA) {
+                            p1ckv.push(ckvAll.get(i)); p1ik.push(ikAll.get(i)); p1gsc.push(gscAll.get(i)); i = i + 1
+                        }
+                        lines = lines + dumps("p1ckvF", p1ckv) + "\n"
+                        lines = lines + dumps("p1ikF", p1ik) + "\n"
+                        lines = lines + dumps("p1gscF", p1gsc) + "\n"
+                    }
                     sv_R = decodeR
                     if (decodeR > 1) { println("DECODE_R rows=" + decodeR.to_string()) }
                     # the ENGINE's module-global R must follow: the engine's site
@@ -1578,10 +1582,10 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             " state_bytes=" + (stAll.len() * 8).to_string())
                         stAll = Vec<Float>()
                     }
-                    dsa_device<DsaMlaDevice> = DsaMlaDevice { scratch = 0, capacity = 0, absorb_fn = 0, mix_fn = 0, value_fn = 0 }
+                    dsa_device<DsaMlaDevice> = DsaMlaDevice { scratch = 0, caches = 0, capacity = 0, slots = 0, mask_fn = 0, absorb_fn = 0, mix_fn = 0, value_fn = 0 }
                     use_gpu_dsa_mla<Bool> = (env_get("P6_GPU_DSA_MLA") else "0") == "1"
                     if (use_gpu_dsa_mla) {
-                        if (decodeR == 1) { dsa_device = dsa_mla_device_init(sv_CAPT) }
+                        if (decodeR == 1) { dsa_device = dsa_mla_device_init(sv_CAPT, borrow(ckvAll), borrow(ikAll), borrow(gscAll)) }
                         ready_dsa<Vec<Float>> = Vec()
                         if (dsa_device.scratch != 0) { ready_dsa.push(1.0) } else { ready_dsa.push(0.0) }
                         if (tpWorld > 1 && tp_share_rows(borrow(ready_dsa), tpc.get(0), tpc.get(2), 1, 1) != 0) {
@@ -1690,13 +1694,11 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             println("DECODE_R tokens short: have=" + ids.len().to_string() + " need=" + (prefill_rows + t * sv_R + sv_R).to_string())
                             return 8
                         }
-                        i = 0
-                        while (i < sv_CAPT * sv_KV_LORA) { p1ckv.set(i, ckvAll.get(i)); p1ik.set(i, ikAll.get(i)); p1gsc.set(i, gscAll.get(i)); i = i + 1 }
-                        # STEP 94: these three were UNCONDITIONAL, so they ran in every timing leg even with
-                        # VYBFORGE_DIGEST=0 and SERVE mode on: 12.9 s of EVERY decode step (pB above), 44% of
-                        # the steady step, for three chain-artifact rows. Gated like every other dumps site:
-                        # the gate keeps them (digOn=1 or dump_on=1), a serving/timing run does not pay.
                         if (dump_on == 1 || digOn == 1) {
+                            i = 0
+                            while (i < sv_CAPT * sv_KV_LORA) {
+                                p1ckv.set(i, ckvAll.get(i)); p1ik.set(i, ikAll.get(i)); p1gsc.set(i, gscAll.get(i)); i = i + 1
+                            }
                             lines = lines + dumps("p2ckvF" + t.to_string(), p1ckv) + "\n"
                             lines = lines + dumps("p2ikF" + t.to_string(), p1ik) + "\n"
                             lines = lines + dumps("p2gscF" + t.to_string(), p1gsc) + "\n"
@@ -2337,123 +2339,127 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 secM = now_ms()
                                 # ---- indexer: pool + topk over the cache with causal visibility
                                 nckv = nckv + sv_R                  # the cache now holds nckv rows
-                                # copy this slot's cache rows into locals sized [nckv, ...]
+                                # Copy host history only for the reference or tensor dumps.
                                 ckv_t<Vec<Float>> = Vec()
                                 ik_t<Vec<Float>> = Vec()
                                 gsc_t<Vec<Float>> = Vec()
-                                i = 0
-                                while (i < nckv * sv_KV_LORA) {
-                                    ckv_t.push(ckvAll.get(dslot * sv_CAPT * sv_KV_LORA + i))
-                                    i = i + 1
-                                }
-                                i = 0
-                                while (i < nckv * sv_IDIM) {
-                                    ik_t.push(ikAll.get(dslot * sv_CAPT * sv_IDIM + i))
-                                    gsc_t.push(gscAll.get(dslot * sv_CAPT * sv_IDIM + i))
-                                    i = i + 1
-                                }
-                                if (dump_on == 1) {
-                                lines = lines + dumps("d" + t.to_string() + "l" + n.to_string() + "ckv", ckv_t) + "\n"
-                                lines = lines + dumps("d" + t.to_string() + "l" + n.to_string() + "ik", ik_t) + "\n"
-                                lines = lines + dumps("d" + t.to_string() + "l" + n.to_string() + "gsc", gsc_t) + "\n"
-                                }
-                                npools = nckv / sv_KPOOL
-                                poolk<Vec<Float>> = Vec()
-                                d2 = 0
-                                while (d2 < npools * sv_IDIM) { poolk.push(0.0); d2 = d2 + 1 }
-                                p = 0
-                                while (p < npools) {
-                                    c = 0
-                                    while (c < sv_IDIM) {
-                                        mx = 0.0 - 1e30
-                                        a = 0
-                                        while (a < sv_KPOOL) {
-                                            lgf<Float> = gsc_t.get((p * sv_KPOOL + a) * sv_IDIM + c) + ape.get(a * sv_IDIM + c)
-                                            if (lgf > mx) { mx = lgf }
-                                            a = a + 1
-                                        }
-                                        sm = 0.0
-                                        a = 0
-                                        while (a < sv_KPOOL) {
-                                            sm = sm + vexp(gsc_t.get((p * sv_KPOOL + a) * sv_IDIM + c) + ape.get(a * sv_IDIM + c) - mx)
-                                            a = a + 1
-                                        }
-                                        acc = 0.0
-                                        a = 0
-                                        while (a < sv_KPOOL) {
-                                            pr = vexp(gsc_t.get((p * sv_KPOOL + a) * sv_IDIM + c) + ape.get(a * sv_IDIM + c) - mx) / sm
-                                            acc = acc + pr * ik_t.get((p * sv_KPOOL + a) * sv_IDIM + c)
-                                            a = a + 1
-                                        }
-                                        poolk.set(p * sv_IDIM + c, acc)
-                                        c = c + 1
-                                    }
-                                    p = p + 1
-                                }
-                                isc<Vec<Float>> = Vec()
-                                d2 = 0
-                                while (d2 < npools) { isc.push(0.0); d2 = d2 + 1 }
-                                p = 0
-                                while (p < npools) {
-                                    acc = 0.0
-                                    hh = 0
-                                    while (hh < sv_IHEADS) {
-                                        dot = 0.0
-                                        c = 0
-                                        while (c < sv_IDIM) {
-                                            dot = dot + qidx.get(hh * sv_IDIM + c) * poolk.get(p * sv_IDIM + c)
-                                            c = c + 1
-                                        }
-                                        rl = dot * scale_iq
-                                        if (rl < 0.0) { rl = 0.0 }
-                                        acc = acc + wproj.get(hh) * rl
-                                        hh = hh + 1
-                                    }
-                                    isc.set(p, acc)
-                                    p = p + 1
-                                }
                                 sel<Vec<Int>> = Vec()
-                                d2 = 0
-                                while (d2 < nckv) { sel.push(-1); d2 = d2 + 1 }
-                                select_k = sv_TOPK / sv_KPOOL
-                                if (select_k > npools) { select_k = npools }
-                                taken<Vec<Int>> = Vec()
-                                k = 0
-                                while (k < select_k) {
-                                    bestp = -1
-                                    bestv = 0.0 - 1e30
+                                if (!use_gpu_dsa_mla || dump_on == 1) {
+                                    i = 0
+                                    while (i < nckv * sv_KV_LORA) {
+                                        ckv_t.push(ckvAll.get(dslot * sv_CAPT * sv_KV_LORA + i))
+                                        i = i + 1
+                                    }
+                                    i = 0
+                                    while (i < nckv * sv_IDIM) {
+                                        ik_t.push(ikAll.get(dslot * sv_CAPT * sv_IDIM + i))
+                                        gsc_t.push(gscAll.get(dslot * sv_CAPT * sv_IDIM + i))
+                                        i = i + 1
+                                    }
+                                    if (dump_on == 1) {
+                                        lines = lines + dumps("d" + t.to_string() + "l" + n.to_string() + "ckv", ckv_t) + "\n"
+                                        lines = lines + dumps("d" + t.to_string() + "l" + n.to_string() + "ik", ik_t) + "\n"
+                                        lines = lines + dumps("d" + t.to_string() + "l" + n.to_string() + "gsc", gsc_t) + "\n"
+                                    }
+                                }
+                                if (!use_gpu_dsa_mla) {
+                                    npools = nckv / sv_KPOOL
+                                    poolk<Vec<Float>> = Vec()
+                                    d2 = 0
+                                    while (d2 < npools * sv_IDIM) { poolk.push(0.0); d2 = d2 + 1 }
                                     p = 0
                                     while (p < npools) {
-                                        last = p * sv_KPOOL + sv_KPOOL - 1
-                                        used = 0
-                                        j = 0
-                                        while (j < taken.len()) {
-                                            if (taken.get(j) == p) { used = 1 }
-                                            j = j + 1
-                                        }
-                                        if (last <= nckv - 1 && used == 0) {
-                                            sc = isc.get(p)
-                                            if (sc > bestv) { bestv = sc; bestp = p }
+                                        c = 0
+                                        while (c < sv_IDIM) {
+                                            mx = 0.0 - 1e30
+                                            a = 0
+                                            while (a < sv_KPOOL) {
+                                                lgf<Float> = gsc_t.get((p * sv_KPOOL + a) * sv_IDIM + c) + ape.get(a * sv_IDIM + c)
+                                                if (lgf > mx) { mx = lgf }
+                                                a = a + 1
+                                            }
+                                            sm = 0.0
+                                            a = 0
+                                            while (a < sv_KPOOL) {
+                                                sm = sm + vexp(gsc_t.get((p * sv_KPOOL + a) * sv_IDIM + c) + ape.get(a * sv_IDIM + c) - mx)
+                                                a = a + 1
+                                            }
+                                            acc = 0.0
+                                            a = 0
+                                            while (a < sv_KPOOL) {
+                                                pr = vexp(gsc_t.get((p * sv_KPOOL + a) * sv_IDIM + c) + ape.get(a * sv_IDIM + c) - mx) / sm
+                                                acc = acc + pr * ik_t.get((p * sv_KPOOL + a) * sv_IDIM + c)
+                                                a = a + 1
+                                            }
+                                            poolk.set(p * sv_IDIM + c, acc)
+                                            c = c + 1
                                         }
                                         p = p + 1
                                     }
-                                    if (bestp < 0) { k = select_k } else {
-                                        taken.push(bestp)
-                                        a = 0
-                                        while (a < sv_KPOOL) {
-                                            sel.set(bestp * sv_KPOOL + a, bestp * sv_KPOOL + a)
-                                            a = a + 1
+                                    isc<Vec<Float>> = Vec()
+                                    d2 = 0
+                                    while (d2 < npools) { isc.push(0.0); d2 = d2 + 1 }
+                                    p = 0
+                                    while (p < npools) {
+                                        acc = 0.0
+                                        hh = 0
+                                        while (hh < sv_IHEADS) {
+                                            dot = 0.0
+                                            c = 0
+                                            while (c < sv_IDIM) {
+                                                dot = dot + qidx.get(hh * sv_IDIM + c) * poolk.get(p * sv_IDIM + c)
+                                                c = c + 1
+                                            }
+                                            rl = dot * scale_iq
+                                            if (rl < 0.0) { rl = 0.0 }
+                                            acc = acc + wproj.get(hh) * rl
+                                            hh = hh + 1
                                         }
-                                        k = k + 1
+                                        isc.set(p, acc)
+                                        p = p + 1
                                     }
-                                }
-                                vcount = nckv
-                                tcount = vcount % sv_KPOOL
-                                tstart = vcount - tcount
-                                a = 0
-                                while (a < tcount) {
-                                    sel.set(tstart + a, tstart + a)
-                                    a = a + 1
+                                    d2 = 0
+                                    while (d2 < nckv) { sel.push(-1); d2 = d2 + 1 }
+                                    select_k = sv_TOPK / sv_KPOOL
+                                    if (select_k > npools) { select_k = npools }
+                                    taken<Vec<Int>> = Vec()
+                                    k = 0
+                                    while (k < select_k) {
+                                        bestp = -1
+                                        bestv = 0.0 - 1e30
+                                        p = 0
+                                        while (p < npools) {
+                                            last = p * sv_KPOOL + sv_KPOOL - 1
+                                            used = 0
+                                            j = 0
+                                            while (j < taken.len()) {
+                                                if (taken.get(j) == p) { used = 1 }
+                                                j = j + 1
+                                            }
+                                            if (last <= nckv - 1 && used == 0) {
+                                                sc = isc.get(p)
+                                                if (sc > bestv) { bestv = sc; bestp = p }
+                                            }
+                                            p = p + 1
+                                        }
+                                        if (bestp < 0) { k = select_k } else {
+                                            taken.push(bestp)
+                                            a = 0
+                                            while (a < sv_KPOOL) {
+                                                sel.set(bestp * sv_KPOOL + a, bestp * sv_KPOOL + a)
+                                                a = a + 1
+                                            }
+                                            k = k + 1
+                                        }
+                                    }
+                                    vcount = nckv
+                                    tcount = vcount % sv_KPOOL
+                                    tstart = vcount - tcount
+                                    a = 0
+                                    while (a < tcount) {
+                                        sel.set(tstart + a, tstart + a)
+                                        a = a + 1
+                                    }
                                 }
 
                                 println("SEC p2dsa ph=mla ms=" + (now_ms() - secM).to_string())
@@ -2461,8 +2467,9 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 # ---- masked MLA over the selected cache rows
                                 ao<Vec<Float>> = Vec()
                                 if (use_gpu_dsa_mla) {
-                                    ao = dsa_mla_device_step(borrow(dsa_device), borrow(qfull), borrow(ckv_t), borrow(sel),
-                                                             d_ukm, d_uvm, sc_scale)
+                                    ao = dsa_mla_device_step(borrow(dsa_device), dslot, nckv, borrow(qfull), borrow(ckv_new),
+                                        borrow(k_new), borrow(gsc_new), borrow(qidx), borrow(ape), borrow(wproj),
+                                        d_ukm, d_uvm, scale_iq, sc_scale)
                                     if (ao.len() != sv_HEADS * sv_VDIM) {
                                         println("GPU_DSA_MLA_FAIL decode layer " + n.to_string()); return 8
                                     }
