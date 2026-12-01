@@ -985,6 +985,21 @@ share(all) FBD_XHAT_E<Int> = 0
 share(all) FBD_YHAT_E<Int> = 0
 share(all) FBD_MVDET_E<Int> = 0
 share(all) FBD_MVR_E<Int> = 0
+# FUSED-DECODE WORK BUFFERS, CACHED. The setup block allocated ten device buffers per layer per step
+# (10 x cuMemAlloc_v2, ~21 MB of them, plus the matching frees) even though the sizes never change between
+# layers -- R is fixed for a run. They are allocated once and reused; fdec_free zeroes these globals so any
+# error path that releases them leaves the cache invalid rather than dangling, and the next call reallocates.
+share(all) FDEC_R<Int> = -1
+share(all) FD_Q<Int> = 0
+share(all) FD_LUT<Int> = 0
+share(all) FD_SU<Int> = 0
+share(all) FD_SV<Int> = 0
+share(all) FD_SUB64<Int> = 0
+share(all) FD_XF<Int> = 0
+share(all) FD_XH<Int> = 0
+share(all) FD_YR<Int> = 0
+share(all) FD_YP<Int> = 0
+share(all) FD_PP<Int> = 0
 share(all) KMB_N<Int> = 0
 share(all) KMB_MS<Int> = 0
 share(all) KMB_RED_MS<Int> = 0
@@ -4865,6 +4880,9 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
 share(all)
 fdec_free(dQd<Int>, dLUTd<Int>, dsud<Int>, dsvd<Int>, dsub64d<Int>, dxfd<Int>, dxhd<Int>,
           dyrd<Int>, dypd<Int>, pPd<Int>)<Int> -> {
+    # These are the CACHED work buffers (FD_*): freeing them is a release of the cache, so the globals are
+    # zeroed with them. A caller that keeps going after this reaches the alloc branch again rather than a
+    # dangling pointer.
     if (dQd != 0) { free_dev(dQd) }
     if (dLUTd != 0) { free_dev(dLUTd) }
     if (dsud != 0) { free_dev(dsud) }
@@ -4875,6 +4893,17 @@ fdec_free(dQd<Int>, dLUTd<Int>, dsud<Int>, dsvd<Int>, dsub64d<Int>, dxfd<Int>, d
     if (dyrd != 0) { free_dev(dyrd) }
     if (dypd != 0) { free_dev(dypd) }
     if (pPd != 0) { free_dev(pPd) }
+    FDEC_R = -1
+    FD_Q = 0
+    FD_LUT = 0
+    FD_SU = 0
+    FD_SV = 0
+    FD_SUB64 = 0
+    FD_XF = 0
+    FD_XH = 0
+    FD_YR = 0
+    FD_YP = 0
+    FD_PP = 0
     return 0
 }
 
@@ -6042,19 +6071,34 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         eybd = FBD_YHAT_E
         embDd = FBD_MVDET_E
         embRd = FBD_MVR_E
-        dQd = dev_alloc(20971520)
-        dLUTd = dev_alloc(262144)
-        # sized from the GATE projection in tail_site (su 8192 / sv 4096) but the up/down projections
-        # carry their own tensors of unknown size -- the first port overwrote them and produced deltas
-        # of 7900x the data range. Allocate generously and REFUSE the call if a tensor does not fit.
-        dsud = dev_alloc(262144)
-        dsvd = dev_alloc(262144)
-        dsub64d = dev_alloc(R * H * 8)
-        dxfd = dev_alloc(R * H * 4)
-        dxhd = dev_alloc(R * H * 4)
-        dyrd = dev_alloc(R * H * 4)
-        dypd = dev_alloc(R * H * 8)
-        pPd = dev_alloc(mvn_partial_bytes(R))
+        # CACHED WORK BUFFERS (see the FD_* globals): ten cuMemAlloc + frees per layer per step bought nothing
+        # because the sizes only depend on R, which is fixed for a run.
+        if (FDEC_R != R || FD_Q == 0) {
+            FD_Q = dev_alloc(20971520)
+            FD_LUT = dev_alloc(262144)
+            # sized from the GATE projection in tail_site (su 8192 / sv 4096) but the up/down projections
+            # carry their own tensors of unknown size -- the first port overwrote them and produced deltas
+            # of 7900x the data range. Allocate generously and REFUSE the call if a tensor does not fit.
+            FD_SU = dev_alloc(262144)
+            FD_SV = dev_alloc(262144)
+            FD_SUB64 = dev_alloc(R * H * 8)
+            FD_XF = dev_alloc(R * H * 4)
+            FD_XH = dev_alloc(R * H * 4)
+            FD_YR = dev_alloc(R * H * 4)
+            FD_YP = dev_alloc(R * H * 8)
+            FD_PP = dev_alloc(mvn_partial_bytes(R))
+            FDEC_R = R
+        }
+        dQd = FD_Q
+        dLUTd = FD_LUT
+        dsud = FD_SU
+        dsvd = FD_SV
+        dsub64d = FD_SUB64
+        dxfd = FD_XF
+        dxhd = FD_XH
+        dyrd = FD_YR
+        dypd = FD_YP
+        pPd = FD_PP
         if (fxbd == 0 || fybd == 0 || fmbDd == 0 || fmbRd == 0 || fmbAd == 0 || fltd == 0 ||
             exbd == 0 || eybd == 0 || embDd == 0 || embRd == 0 ||
             dQd == 0 || dLUTd == 0 || dsud == 0 || dsvd == 0 || dsub64d == 0 || dxfd == 0 ||
@@ -6811,7 +6855,10 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             " shared=" + (mS2 - mE2).to_string() + " combine+hc=" + (mH2 - mS2).to_string() +
             " total=" + (mH2 - ms0).to_string())
     println("SEC moestage share=" + (time_mono_millis() - msS).to_string())
-    if (fdecOn == 1) { fdec_free(dQd, dLUTd, dsud, dsvd, dsub64d, dxfd, dxhd, dyrd, dypd, pPd) }
+    # The work buffers are CACHED (FD_*): the normal end of a layer does not release them, otherwise the cache
+    # would be rebuilt on the next layer and this change would be a no-op. Only the failure paths above call
+    # fdec_free, which also invalidates the cache.
+    if (fdecOn == 1 && FDEC_R != R) { fdec_free(dQd, dLUTd, dsud, dsvd, dsub64d, dxfd, dxhd, dyrd, dypd, pPd) }
     return streams2
 }
 
