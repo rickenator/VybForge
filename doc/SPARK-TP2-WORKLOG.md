@@ -893,3 +893,26 @@ export TP_VYB_SHA256="${pin%% *}"
   scan in isolation. No Spark throughput measurement was taken.
 - Compare speculative serving with `P6_LAYER_PROFILE=0` and `1`
   after the numerical gate. Record rank memory peaks in both runs.
+
+### Complete the clean Spark decode assets
+
+- A clean worktree had no `bf16.ptx` or `exl3dq.ptx`, and the pair
+  launcher did not stage the checked-in `native/exl3/map.bin`. A
+  server startup could therefore depend on stale assets already on
+  the Sparks. Build the complete server set, including the fused
+  EXL3 modules and their shared-memory sizes, with:
+
+  ```sh
+  make -j2 -f native/Makefile VYB="$VYB" VYBDIR="$VYB_DIR" glm53-ptx
+  ```
+
+- The launcher checks the local map and mandatory startup PTX,
+  then uses checksummed rsync for the map to both ranks. A shell
+  fixture rejected a missing map, missing PTX, and a failed map
+  transfer. It verified the bytes sent to both rank destinations.
+- From an empty output directory, Godzilla's pinned compiler built
+  all 13 server modules. Each Spark assembled all 13 with
+  `/usr/local/cuda/bin/ptxas -arch=sm_121` in private temporary
+  directories. TensorFold still occupied the GPUs during the check.
+  No inference ran. Next, use these clean assets and a pinned native
+  compiler for the eager reference and optimized candidate gates.

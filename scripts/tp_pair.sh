@@ -120,6 +120,16 @@ trap 'exit 143' TERM
 
 stage() {
   local host d
+  if [ ! -s "$ROOT/native/exl3/map.bin" ]; then
+    echo "STAGE missing native/exl3/map.bin" >&2
+    return 1
+  fi
+  for d in gemm bf16 exl3 exl3dq layer; do
+    if [ ! -s "$ROOT/native/build/$d.ptx" ]; then
+      echo "STAGE missing native/build/$d.ptx (build glm53-ptx)" >&2
+      return 1
+    fi
+  done
   if [ "${P6_GPU_SHARED:-0}" = 1 ] && [ ! -s "$ROOT/native/build/glm_shared_ffn.ptx" ]; then
     echo "STAGE missing native/build/glm_shared_ffn.ptx" >&2
     return 1
@@ -127,7 +137,11 @@ stage() {
   say "staging runner, engine and PTX"
   for host in "$TS_L" "$TS_R"; do
     # native/out stores the checkpoint index cache.
-    ssh -o ConnectTimeout=8 "$host" 'mkdir -p /srv/models/vybforge/native/out' || return 1
+    ssh -o ConnectTimeout=8 "$host" 'mkdir -p /srv/models/vybforge/native/out /srv/models/vybforge/native/exl3' || return 1
+    rsync -ac "$ROOT/native/exl3/map.bin" "$host:/srv/models/vybforge/native/exl3/map.bin" || {
+      echo "STAGE $host EXL3 map failed" >&2
+      return 1
+    }
     for d in native/host native/glm53 native/tensor native/json native/torchload native/kernels scripts; do
       rsync -a "$ROOT/$d/" "$host:/srv/models/vybforge/$d/" || {
         echo "STAGE $host $d failed" >&2
