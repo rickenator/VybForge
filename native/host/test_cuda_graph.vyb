@@ -1,0 +1,51 @@
+// Two dependent CUDA graph nodes against scalar results, with new device
+// data and parameter values at the original addresses on the second replay.
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, htod, htod_i, bulk_dtoh}
+import cuda_graph::{cuda_graph_begin, cuda_graph_kernel, cuda_graph_end, cuda_graph_replay, cuda_graph_release}
+
+pack_product(params<Int>, input<Int>, factor<Int>, output<Int>)<Bool> -> {
+    return htod_i(params, input) == 0 && htod_i(params + 8, factor) == 0 &&
+        htod_i(params + 16, output) == 0 && htod_i(params + 24, 1) == 0 &&
+        htod_i(params + 32, 1) == 0 && htod_i(params + 40, 1) == 0 &&
+        htod(params + 48, 1.0) == 0 && htod(params + 56, 0.0) == 0
+}
+
+main()<Int> -> {
+    if (tensor_init() != 0) { return 1 }
+    cuda_module<Int> = module_load_path("native/build/gemm.ptx")
+    if (cuda_module == 0) { return 2 }
+    mul<Int> = module_func(cuda_module, "gemm")
+    arena<Int> = dev_alloc(192)
+    if (mul == 0 || arena == 0) { return 2 }
+    first<Int> = arena
+    second<Int> = arena + 64
+    x<Int> = arena + 128
+    y<Int> = x + 8
+    z<Int> = y + 8
+    one<Int> = z + 8
+    two<Int> = one + 8
+    three<Int> = two + 8
+    if (htod(x, 7.0) != 0 || htod(y, 0.0) != 0 || htod(z, 0.0) != 0 ||
+        htod(one, 2.0) != 0 || htod(two, 3.0) != 0 || htod(three, 5.0) != 0) { return 3 }
+    if (!pack_product(first, x, one, y) || !pack_product(second, y, two, z)) { return 3 }
+    stream<Int> = cuda_graph_begin()
+    if (stream == 0) { return 4 }
+    submitted<Int> = cuda_graph_kernel(stream, mul, 1, 256, first)
+    if (submitted == 0) { submitted = cuda_graph_kernel(stream, mul, 1, 256, second) }
+    executable<Int> = cuda_graph_end(stream, submitted)
+    if (executable == 0) { cuda_graph_release(0, stream); return 5 }
+    rc<Int> = cuda_graph_replay(executable, stream)
+    first_result<Vec<Float>> = bulk_dtoh(z, 1)
+    if (rc != 0 || first_result.len() != 1 || first_result.get(0) != 42.0) {
+        cuda_graph_release(executable, stream); return 6
+    }
+    if (htod(x, 4.0) != 0 || htod_i(second + 8, three) != 0) {
+        cuda_graph_release(executable, stream); return 7
+    }
+    rc = cuda_graph_replay(executable, stream)
+    second_result<Vec<Float>> = bulk_dtoh(z, 1)
+    cuda_graph_release(executable, stream)
+    if (rc != 0 || second_result.len() != 1 || second_result.get(0) != 40.0) { return 8 }
+    println("CUDA_GRAPH_OK dependent nodes observed updated parameter data")
+    return 0
+}

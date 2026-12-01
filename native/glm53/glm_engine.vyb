@@ -39,6 +39,7 @@ extern "C" {
     ncclAllGather(sbuf<Int>, rbuf<Int>, count<Int>, dt<Int>, comm<Int>, stream<Int>)<CInt>
 }
 import vmath::{vexp, vsqrt}
+import cuda_graph::{cuda_graph_begin, cuda_graph_kernel, cuda_graph_end, cuda_graph_replay, cuda_graph_release}
 import time::{time_mono_millis}
 
 # The driver-API calls that bindings/cuda/cuda_binding.vyb already declares are IMPORTED
@@ -6151,6 +6152,12 @@ share(all) DFFN_Y<Int> = 0
 share(all) DFFN_ACT<Int> = 0
 share(all) DFFN_SUM<Int> = 0
 share(all) DFFN_INPUT<Int> = 0
+DFFN_GRAPH_STREAM<Int> = 0
+DFFN_GRAPH_EXEC<Int> = 0
+DFFN_HAT<Int> = 0
+DFFN_MAP<Int> = 0
+DFFN_INV<Int> = 0
+DFFN_SLAB_BYTES<Int> = 0
 
 dffn_blocks(pb<Int>, input<Int>, output<Int>, xp<Int>, yr<Int>, partial<Int>,
             h<Int>, map<Int>, inv<Int>, lut<Int>, tab<Int>, ids<Int>, nin<Int>, cw<Int>)<Int> -> {
@@ -6170,52 +6177,81 @@ dffn_blocks(pb<Int>, input<Int>, output<Int>, xp<Int>, yr<Int>, partial<Int>,
     return rc
 }
 
-dffn_projection(pb<Int>, nin<Int>, cw<Int>)<Int> -> {
-    if (launch_kernel(DFFN_X, 8 * (nin / 128), pb) != 0) { return 1 }
-    if (launch_kernel(DFFN_MAT, nin * (cw / 128), pb + 256) != 0) { return 1 }
-    if (launch_kernel(DFFN_RED, 8 * (cw / 256), pb + 512) != 0) { return 1 }
-    return launch_kernel(DFFN_Y, 8 * (cw / 128), pb + 768)
+dffn_dispatch(stream<Int>, function_addr<Int>, blocks<Int>, pb<Int>)<Int> -> {
+    if (stream == 0) { return launch_kernel(function_addr, blocks, pb) }
+    return cuda_graph_kernel(stream, function_addr, blocks, 256, pb)
 }
 
-dffn_relayer(ekey<Int>, slab<their<Vec<Int>>>, h<Int>, map<Int>, inv<Int>)<Int> -> {
-    a<Int> = DFFN_ARENA
-    tabs<Int> = a + 4096
-    ids<Int> = a + 25000
-    src<Int> = a + 32768
-    xf<Int> = src + 32768
-    xp<Int> = xf + 131072
-    yr<Int> = xp + 131072
-    gate<Int> = yr + 131072
-    up<Int> = gate + 131072
-    act<Int> = up + 131072
-    rows<Int> = act + 65536
-    out<Int> = a + 1048576
-    lut<Int> = out + 32768
-    partial<Int> = lut + 262144
-    rc<Int> = 0
+dffn_projection(stream<Int>, pb<Int>, nin<Int>, cw<Int>)<Int> -> {
+    if (dffn_dispatch(stream, DFFN_X, 8 * (nin / 128), pb) != 0) { return 1 }
+    if (dffn_dispatch(stream, DFFN_MAT, nin * (cw / 128), pb + 256) != 0) { return 1 }
+    if (dffn_dispatch(stream, DFFN_RED, 8 * (cw / 256), pb + 512) != 0) { return 1 }
+    return dffn_dispatch(stream, DFFN_Y, 8 * (cw / 128), pb + 768)
+}
+
+dffn_submit(stream<Int>, a<Int>)<Int> -> {
+    if (dffn_dispatch(stream, DFFN_INPUT, 128, a + 3584) != 0) { return 1 }
+    if (dffn_projection(stream, a, 4096, 2048) != 0 || dffn_projection(stream, a + 1024, 4096, 2048) != 0) { return 1 }
+    if (dffn_dispatch(stream, DFFN_ACT, 64, a + 3072) != 0 || dffn_projection(stream, a + 2048, 2048, 4096) != 0) { return 1 }
+    return dffn_dispatch(stream, DFFN_SUM, 16, a + 3328)
+}
+
+dffn_table_upload(dst<Int>, pointers<their<Vec<Int> const>>)<Int> -> {
+    src<Int> = 0
+    freedom { src = at(from<loc<Int>>(addr(pointers))) }
+    if (src == 0 || pointers.len() != 9 * 288) { return 1 }
+    return upload_bytes_ptr(dst, src, pointers.len() * 8)
+}
+
+dffn_relayer(tabs<Int>, ekey<Int>, slab<their<Vec<Int>>>)<Int> -> {
+    pointers<Vec<Int>> = Vec()
     slot<Int> = 0
     while (slot < 9) {
         expert<Int> = 0
         while (expert < 288) {
             base<Int> = 4 + (ekey / 9 + expert) * 18
-            rc = rc + wr_pdev(tabs + slot * 2304, expert * 8, slab.get(base + slot * 2))
+            pointers.push(slab.get(base + slot * 2))
             expert = expert + 1
         }
         slot = slot + 1
     }
-    rc = rc + dffn_blocks(a, xf, gate, xp, yr, partial, h, map, inv, lut, tabs, ids, 4096, 2048)
-    rc = rc + dffn_blocks(a + 1024, xf, up, xp, yr, partial, h, map, inv, lut, tabs + 6912, ids, 4096, 2048)
-    rc = rc + dffn_blocks(a + 2048, act, rows, xp, yr, partial, h, map, inv, lut, tabs + 13824, ids, 2048, 4096)
-    if (rc != 0) { return 0 }
-    return 1
+    return dffn_table_upload(tabs, borrow(pointers))
+}
+
+dffn_replay(a<Int>)<Int> -> {
+    if (DFFN_GRAPH_EXEC == 0) {
+        stream<Int> = cuda_graph_begin()
+        if (stream == 0) { println("DFFN_GRAPH_FAIL begin capture"); return 1 }
+        submitted<Int> = dffn_submit(stream, a)
+        executable<Int> = cuda_graph_end(stream, submitted)
+        if (executable == 0) {
+            cuda_graph_release(0, stream)
+            println("DFFN_GRAPH_FAIL capture or instantiate")
+            return 1
+        }
+        DFFN_GRAPH_STREAM = stream
+        DFFN_GRAPH_EXEC = executable
+        println("DFFN_GRAPH_READY nodes=15")
+    }
+    rc<Int> = cuda_graph_replay(DFFN_GRAPH_EXEC, DFFN_GRAPH_STREAM)
+    if (rc != 0) { println("DFFN_GRAPH_FAIL replay rc=" + rc.to_string()) }
+    return rc
+}
+
+share(all)
+dffn_graph_close() -> {
+    cuda_graph_release(DFFN_GRAPH_EXEC, DFFN_GRAPH_STREAM)
+    DFFN_GRAPH_EXEC = 0
+    DFFN_GRAPH_STREAM = 0
 }
 
 dffn_setup(ekey<Int>, slab<their<Vec<Int>>>, h<Int>, map<Int>, inv<Int>)<Int> -> {
     if (DFFN_ARENA != 0) {
-        if (DFFN_SLAB != slab.get(0)) { return 0 }
-        if (DFFN_KEY == ekey) { return 1 }
-        if (dffn_relayer(ekey, slab, h, map, inv) == 0) { return 0 }
+        if (DFFN_SLAB != slab.get(0) || DFFN_HAT != h || DFFN_MAP != map || DFFN_INV != inv) { return 0 }
+        if (DFFN_KEY == ekey && DFFN_SLAB_BYTES == slab.get(1)) { return 1 }
+        if (dffn_relayer(DFFN_ARENA + 4096, ekey, slab) != 0) { return 0 }
         DFFN_KEY = ekey
+        DFFN_SLAB_BYTES = slab.get(1)
         return 1
     }
     names<Vec<String>> = Vec()
@@ -6247,17 +6283,7 @@ dffn_setup(ekey<Int>, slab<their<Vec<Int>>>, h<Int>, map<Int>, inv<Int>)<Int> ->
     out<Int> = a + 1048576
     lut<Int> = out + 32768
     partial<Int> = lut + 262144
-    rc<Int> = 0
-    slot<Int> = 0
-    while (slot < 9) {
-        expert<Int> = 0
-        while (expert < 288) {
-            base<Int> = 4 + (ekey / 9 + expert) * 18
-            rc = rc + wr_pdev(tabs + slot * 2304, expert * 8, slab.get(base + slot * 2))
-            expert = expert + 1
-        }
-        slot = slot + 1
-    }
+    rc<Int> = dffn_relayer(tabs, ekey, slab)
     rc = rc + dffn_blocks(a, xf, gate, xp, yr, partial, h, map, inv, lut, tabs, ids, 4096, 2048)
     rc = rc + dffn_blocks(a + 1024, xf, up, xp, yr, partial, h, map, inv, lut, tabs + 6912, ids, 4096, 2048)
     rc = rc + dffn_blocks(a + 2048, act, rows, xp, yr, partial, h, map, inv, lut, tabs + 13824, ids, 2048, 4096)
@@ -6278,6 +6304,10 @@ dffn_setup(ekey<Int>, slab<their<Vec<Int>>>, h<Int>, map<Int>, inv<Int>)<Int> ->
     DFFN_INPUT = handles.get(6)
     DFFN_KEY = ekey
     DFFN_SLAB = slab.get(0)
+    DFFN_SLAB_BYTES = slab.get(1)
+    DFFN_HAT = h
+    DFFN_MAP = map
+    DFFN_INV = inv
     DFFN_ARENA = a
     return 1
 }
@@ -6324,10 +6354,12 @@ dffn_run(ekey<Int>, slab<their<Vec<Int>>>, input<their<Vec<Float> const>>,
         if (rc != 0) { return -1 }
     }
     if (bulk_htod(a + 25032, view(localWeights)) != 0 || bulk_htod(a + 32768, input) != 0) { return -1 }
-    if (launch_kernel(DFFN_INPUT, 128, a + 3584) != 0) { return -1 }
-    if (dffn_projection(a, 4096, 2048) != 0 || dffn_projection(a + 1024, 4096, 2048) != 0) { return -1 }
-    if (launch_kernel(DFFN_ACT, 64, a + 3072) != 0 || dffn_projection(a + 2048, 2048, 4096) != 0) { return -1 }
-    if (launch_kernel(DFFN_SUM, 16, a + 3328) != 0) { return -1 }
+    graph_enabled<String> = env_get("P6_DFFN_GRAPH") else "0"
+    if (graph_enabled == "1") {
+        if (dffn_replay(a) != 0) { return -1 }
+    } else {
+        if (dffn_submit(0, a) != 0) { return -1 }
+    }
     println("DFFN_EXEC layer=" + layer.to_string() + " local=" + n.to_string())
     return a + 1048576
 }

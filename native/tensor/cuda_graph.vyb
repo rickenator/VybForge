@@ -1,0 +1,74 @@
+// CUDA graphs for kernels with one device parameter-block pointer.
+// Use a blocking stream so synchronous transfers on the legacy stream
+// order argument and table writes before a graph launch.
+import cuda_binding::{cuLaunchKernel}
+
+extern "C" {
+    cuStreamCreate(stream<loc<Int>>, flags<CUInt>)<CInt>
+    cuStreamDestroy_v2(stream<Int>)<CInt>
+    cuStreamSynchronize(stream<Int>)<CInt>
+    cuStreamBeginCapture_v2(stream<Int>, mode<CInt>)<CInt>
+    cuStreamEndCapture(stream<Int>, graph<loc<Int>>)<CInt>
+    cuGraphInstantiateWithFlags(executable<loc<Int>>, graph<Int>, flags<Int>)<CInt>
+    cuGraphLaunch(executable<Int>, stream<Int>)<CInt>
+    cuGraphDestroy(graph<Int>)<CInt>
+    cuGraphExecDestroy(executable<Int>)<CInt>
+}
+
+share(all)
+cuda_graph_begin()<Int> -> {
+    freedom {
+        stream<Int> = 0
+        if (cuStreamCreate(loc(stream), 0) != 0) { return 0 }
+        if (cuStreamBeginCapture_v2(stream, 1) != 0) {
+            cuStreamDestroy_v2(stream)
+            return 0
+        }
+        return stream
+    }
+    return 0
+}
+
+share(all)
+cuda_graph_kernel(stream<Int>, fn_handle<Int>, blocks<Int>, threads<Int>, param<Int>)<Int> -> {
+    freedom {
+        value<Int> = param
+        argv<[Int;1]> = [addr(value)]
+        return cuLaunchKernel(from<loc<CVoid>>(fn_handle), blocks, 1, 1, threads, 1, 1, 0,
+            from<loc<CVoid>>(stream), from<loc<CVoid>>(addr(argv)), from<loc<CVoid>>(0)) as Int
+    }
+    return -1
+}
+
+share(all)
+cuda_graph_end(stream<Int>, submitted<Int>)<Int> -> {
+    freedom {
+        graph<Int> = 0
+        end_rc<CInt> = cuStreamEndCapture(stream, loc(graph))
+        executable<Int> = 0
+        if (end_rc == 0 && graph != 0 && submitted == 0) {
+            if (cuGraphInstantiateWithFlags(loc(executable), graph, 0) != 0) { executable = 0 }
+        }
+        if (graph != 0) { cuGraphDestroy(graph) }
+        return executable
+    }
+    return 0
+}
+
+share(all)
+cuda_graph_replay(executable<Int>, stream<Int>)<Int> -> {
+    freedom {
+        launch_rc<CInt> = cuGraphLaunch(executable, stream)
+        if (launch_rc != 0) { return launch_rc as Int }
+        return cuStreamSynchronize(stream) as Int
+    }
+    return -1
+}
+
+share(all)
+cuda_graph_release(executable<Int>, stream<Int>) -> {
+    freedom {
+        if (executable != 0) { cuGraphExecDestroy(executable) }
+        if (stream != 0) { cuStreamDestroy_v2(stream) }
+    }
+}

@@ -158,7 +158,7 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   local VR="VYBFORGE_VRAM_GB=${VRAM_GB:-${VYBFORGE_VRAM_GB:-0}}"
   # M0 experiment passthrough: 1 = drop the five blocking syncs inside one fused projection
   # (default stream is already ordered). Measured A/B; arithmetic unchanged.
-  local NS="P6_GPU_DSA_MLA=${P6_GPU_DSA_MLA:-0} P6_GPU_KDA=${P6_GPU_KDA:-0} P6_GPU_TARGET_HEAD=${P6_GPU_TARGET_HEAD:-0} P6_DEVFFN_LAYER=${P6_DEVFFN_LAYER:-} P6_FPROJ_NOSYNC=${P6_FPROJ_NOSYNC:-1} P6_MOE_BATCH=${P6_MOE_BATCH:-0} P6_EVT=${P6_EVT:-0} P6_FFNSYNC=${P6_FFNSYNC:-0}"
+  local NS="P6_GPU_DSA_MLA=${P6_GPU_DSA_MLA:-0} P6_GPU_KDA=${P6_GPU_KDA:-0} P6_GPU_TARGET_HEAD=${P6_GPU_TARGET_HEAD:-0} P6_DEVFFN_LAYER=${P6_DEVFFN_LAYER:-} P6_DFFN_GRAPH=${P6_DFFN_GRAPH:-0} P6_FPROJ_NOSYNC=${P6_FPROJ_NOSYNC:-1} P6_MOE_BATCH=${P6_MOE_BATCH:-0} P6_EVT=${P6_EVT:-0} P6_FFNSYNC=${P6_FFNSYNC:-0}"
   local BF="P6_BF16_ATTN=${P6_BF16_ATTN:-0} P6_BFCACHE_GB=${P6_BFCACHE_GB:-0}"
   # Ref-vs-A-vs-B mode for the four small KDA GEMM inputs (VYBFORGE_BF16_CHECK=1). Verification only:
   # it pays the f64 deq calls the flat cache removes, so its timings are NOT serving timings.
@@ -319,6 +319,10 @@ do_pair() {
   if [ "$client_rc" != 0 ]; then bad=1; fi
   for RK in 0 1; do
     if ! grep -q "$finish" "$OUT/rank${RK}.log" 2>/dev/null; then bad=1; fi
+    if [ "${P6_DFFN_GRAPH:-0}" = 1 ] && ! grep -q '^DFFN_GRAPH_READY nodes=15$' "$OUT/rank$RK.log"; then
+      echo "   rank$RK: FFN graph was requested but never captured" >&2
+      bad=1
+    fi
     if [ "$MEM_TRACE" = 1 ]; then
       grep '^GLM_MEMORY ' "$OUT/rank$RK.log" >"$OUT/rank$RK.memory" || bad=1
       if ! grep -Eq "^GLM_MEMORY rank=$RK phase=after_decode rss_kib=[1-9][0-9]* rss_peak_kib=[1-9][0-9]* cuda_used_bytes=[0-9]+ cuda_total_bytes=[1-9][0-9]* cuda_query_rc=0$" "$OUT/rank$RK.memory"; then

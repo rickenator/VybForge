@@ -459,3 +459,39 @@ make -f native/Makefile VYB="$VYB" "$PWD/native/build/kda_decode.ptx"
 "$VYB" --module-path native/tensor --module-path native/kernels \
   --module-path "$VYB_CUDA_BINDINGS" native/host/test_kda_decode_gpu.vyb
 ```
+
+### Resident FFN graph replay
+
+- The device FFN had 2,592 synchronous pointer uploads and rewrote fixed
+  parameter blocks on each layer change. The new path uploads the
+  20,736-byte slot-major pointer table once when either the layer or
+  committed slab size changes. It keeps the parameter blocks and their
+  addresses stable for the same slab and projection handles.
+- `P6_DFFN_GRAPH=1` captures the 15 fixed-shape routed FFN kernels on an
+  explicit CUDA stream and replays the graph after updating routes,
+  weights, and input. The executable is reused across layers and freed
+  at request completion. Replay currently synchronizes its stream before
+  the caller consumes the result. NCCL and other layers stay outside the
+  capture. The pair launcher requires capture evidence on both ranks
+  whenever this flag is enabled.
+- A native Vyb CPU fixture verified one upload of all 2,592 pointers in
+  the original order. A mock driver verified the Vyb-to-CUDA kernel
+  parameter ABI, capture and replay call order, and failed-submission
+  cleanup. Godzilla compiled the native server and the GPU fixture for
+  two dependent GEMMs with updated parameter values on the second
+  replay. A mock launcher rejected a missing graph on either rank.
+- Lefty and Righty continue to serve TensorFold. The focused CUDA
+  fixture, full 45-layer eager/graph numerical comparison, and graph
+  timing remain pending.
+
+```sh
+make -f native/Makefile VYB="$VYB" "$PWD/native/build/gemm.ptx"
+"$VYB" --module-path native/tensor --module-path "$VYB_CUDA_BINDINGS" \
+  native/host/test_cuda_graph.vyb
+GATE_FULL=1 P6_DEVFFN_LAYER=all P6_DFFN_GRAPH=1 GX_DIR=/srv/models/glm53-checkpoint \
+  P6_BF16_ATTN=1 P6_BFCACHE_GB=16 SKIP_MTP=1 VRAM_GB=82 \
+  bash scripts/tp_pair.sh pair 45 2 gate-ffn-graph-01
+```
+
+Compare the last run against an otherwise identical capture with
+`P6_DFFN_GRAPH=0` using the native numerical gate.
