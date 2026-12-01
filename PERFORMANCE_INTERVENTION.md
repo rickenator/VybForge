@@ -190,6 +190,15 @@ floor of the exchange itself rather than a peer-arrival stall.
 Not yet done: the same measurement in serving mode (digest off). The saving there is bounded by the shared
 block, which was 954 ms/step in the serving decomposition, so expect up to ~1 s rather than 1.5 s.
 
+First serving-mode leg after the change (`abmb_A_1_210609`, digest off, 16 GB): **step 1 = 8,309 ms with the
+allreduce at 623 ms (14.8 ms/layer, max 72)**, against a pre-change serving distribution of 8,755 / 8,935 /
+9,344 / 9,793 / 12,402 / 12,604 with the allreduce at 118-4,693 ms. One leg is not a distribution, but the
+tail behaviour is what changed: pre-change the worst layer waited 228 ms and a whole step could carry 1,965 ms
+of collective; here the worst layer is 72 ms. Also worth recording: the batched arm in the same run still
+came in at 12,715 ms — the batched path reduces at `glm_engine:4804`, a different site that this change does
+not touch, which is consistent with batching being parked rather than promoted.
+
+
 
 Two levers, now cleanly separated and both quantified — the first one is now implemented:
 
