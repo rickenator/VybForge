@@ -1,6 +1,7 @@
 // Compare two consecutive GPU KDA updates with an independent scalar loop.
 import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod,
-                bulk_dtoh, upload_bytes_ptr, launch1}
+                bulk_dtoh, upload_bytes_ptr, launch1, htod}
+import vmath::{vexp, vsqrt}
 
 reference_step(q<their<Vec<Float> const>>, k<their<Vec<Float> const>>, v<their<Vec<Float> const>>,
                decay<their<Vec<Float> const>>, beta<their<Vec<Float> const>>,
@@ -44,6 +45,99 @@ same_values(want<their<Vec<Float> const>>, got<their<Vec<Float> const>>)<Bool> -
         i = i + 1
     }
     return true
+}
+
+reference_prepare(input<their<Vec<Float> const>>, history<their<Vec<Float>>>, weights<their<Vec<Float> const>>,
+                  heads<Int>, width<Int>, taps<Int>, scale<Float>)<Vec<Float>> -> {
+    lanes<Int> = heads * width
+    ring_size<Int> = (taps - 1) * lanes
+    conv_size<Int> = taps * lanes
+    prepared<Vec<Float>> = Vec()
+    for (group in 0..2) {
+        for (channel in 0..lanes - 1) {
+            sum<Float> = 0.0
+            for (tap in 0..taps - 2) {
+                sum = sum + history.get(group * ring_size + tap * lanes + channel) *
+                    weights.get(group * conv_size + channel * taps + tap)
+            }
+            value<Float> = input.get(group * lanes + channel)
+            sum = sum + value * weights.get(group * conv_size + channel * taps + taps - 1)
+            prepared.push(sum * (1.0 / (1.0 + vexp(0.0 - sum))))
+        }
+        for (tap in 0..taps - 2) {
+            for (channel in 0..lanes - 1) {
+                current<Float> = input.get(group * lanes + channel)
+                if (tap < taps - 2) { current = history.get(group * ring_size + (tap + 1) * lanes + channel) }
+                history.set(group * ring_size + tap * lanes + channel, current)
+            }
+        }
+    }
+    for (group in 0..1) {
+        for (head in 0..heads - 1) {
+            first<Int> = group * lanes + head * width
+            sum2<Float> = 0.0
+            for (i in 0..width - 1) {
+                x<Float> = prepared.get(first + i)
+                sum2 = sum2 + x * x
+            }
+            norm<Float> = vsqrt(sum2 + 1e-6, 40)
+            for (i in 0..width - 1) {
+                value<Float> = prepared.get(first + i) / norm
+                if (group == 0) { value = value * scale }
+                prepared.set(first + i, value)
+            }
+        }
+    }
+    for (i in 0..lanes - 1) {
+        log_a<Float> = weights.get(3 * conv_size + lanes + i / width)
+        g<Float> = (input.get(3 * lanes + i) + weights.get(3 * conv_size + i)) * vexp(log_a)
+        prepared.push(vexp((1.0 / (1.0 + vexp(0.0 - g))) * -5.0))
+    }
+    for (i in 0..lanes - 1) { prepared.push(0.0) }
+    for (h in 0..heads - 1) { prepared.push(1.0 / (1.0 + vexp(0.0 - input.get(5 * lanes + h)))) }
+    return prepared
+}
+
+check_prepare(kda_module<Int>)<Int> -> {
+    prep<Int> = module_func(kda_module, "kda_prepare_step")
+    if (prep == 0) { return 11 }
+    heads<Int> = 2
+    width<Int> = 5
+    taps<Int> = 4
+    lanes<Int> = heads * width
+    input_len<Int> = 5 * lanes + heads
+    ring_size<Int> = (taps - 1) * lanes
+    scale<Float> = 1.0 / vsqrt(width as Float, 40)
+    history<Vec<Float>> = Vec()
+    weights<Vec<Float>> = Vec()
+    for (i in 0..3 * ring_size - 1) { history.push(((i % 19 - 9) as Float) / 8.0) }
+    for (i in 0..(3 * taps + 1) * lanes + heads - 1) { weights.push(((i % 11 - 5) as Float) / 16.0) }
+    data<Int> = dev_alloc(input_len * 8)
+    ring<Int> = dev_alloc(history.len() * 8)
+    wdev<Int> = dev_alloc(weights.len() * 8)
+    params<Int> = dev_alloc(88)
+    if (data == 0 || ring == 0 || wdev == 0 || params == 0) { return 12 }
+    args<[Int;8]> = [data, ring, ring + ring_size * 8, ring + 2 * ring_size * 8, wdev, heads, width, taps]
+    address<Int> = 0
+    freedom { address = addr(args) }
+    if (upload_bytes_ptr(params, address, 64) != 0 || htod(params + 64, scale) != 0 ||
+        htod(params + 72, 1e-6) != 0 || htod(params + 80, -5.0) != 0 ||
+        bulk_htod(ring, borrow(history)) != 0 || bulk_htod(wdev, borrow(weights)) != 0) { return 13 }
+    for (step in 0..1) {
+        input<Vec<Float>> = Vec()
+        for (i in 0..input_len - 1) {
+            value<Float> = ((i % 13 - 6 + step) as Float) / 4.0
+            if (i >= 4 * lanes && i < 5 * lanes) { value = 0.0 }
+            input.push(value)
+        }
+        expected<Vec<Float>> = reference_prepare(borrow(input), borrow(history), borrow(weights), heads, width, taps, scale)
+        if (bulk_htod(data, borrow(input)) != 0 || launch1(prep, heads, 256, params) != 0) { return 14 }
+        actual<Vec<Float>> = bulk_dtoh(data, input_len)
+        actual_ring<Vec<Float>> = bulk_dtoh(ring, history.len())
+        if (!same_values(borrow(expected), borrow(actual)) || !same_values(borrow(history), borrow(actual_ring))) { return 15 }
+    }
+    println("KDA_PREPARE_GPU_OK inputs and convolution histories match across two steps")
+    return 0
 }
 
 main()<Int> -> {
@@ -104,5 +198,5 @@ main()<Int> -> {
         step = step + 1
     }
     println("KDA_GPU_OK output and state match across two steps")
-    return 0
+    return check_prepare(kda_module)
 }

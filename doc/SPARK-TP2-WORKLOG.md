@@ -429,3 +429,33 @@ make -f native/Makefile VYB="$VYB" "$PWD/native/build/dsa_mla.ptx"
 "$VYB" --module-path native/tensor --module-path native/kernels \
   --module-path "$VYB_CUDA_BINDINGS" native/host/test_dsa_mla_gpu.vyb
 ```
+
+### Device KDA convolution and recurrence preparation
+
+- The existing `P6_GPU_KDA=1` path now carries the three convolution
+  histories on the device with the recurrence state. Prefill initializes
+  them once. Each layer uploads its immutable convolution and decay
+  preparation weights on its first decode step. Later steps upload only
+  the current projected inputs and dispatch preparation and recurrence
+  through the same stream.
+- The preparation kernel advances causal convolution histories, applies
+  SiLU and Q/K normalization, and prepares vector decay and beta.
+  Q/K norm sums retain the reference channel order. The host reference
+  path is still available. Projections and the output gate remain on
+  the existing serving path.
+- Godzilla compiled the server, PTX, and the expanded native Vyb GPU
+  regression. It compares two successive prepared inputs and updated
+  convolution histories with a scalar Vyb reference, in addition to
+  the existing recurrence test. Both Sparks assembled the PTX for
+  SM 12.1. Preparation used 64 registers, 4 KiB of shared memory, and
+  zero spills on each.
+- TensorFold is still resident on both Sparks. Next, run the GPU
+  regression below and compare a full `P6_GPU_KDA=1 GATE_FULL=1` capture
+  against the reference before timing. GPU arithmetic and throughput
+  are still unverified.
+
+```sh
+make -f native/Makefile VYB="$VYB" "$PWD/native/build/kda_decode.ptx"
+"$VYB" --module-path native/tensor --module-path native/kernels \
+  --module-path "$VYB_CUDA_BINDINGS" native/host/test_kda_decode_gpu.vyb
+```

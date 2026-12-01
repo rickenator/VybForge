@@ -57,6 +57,7 @@ $(TOOLSTAMP): FORCE
 
 $(ROOT)/native/build/lm_head.ptx: KERNEL_FLAGS = --kernel-shared 4096
 $(ROOT)/native/build/dsa_mla.ptx: KERNEL_FLAGS = --kernel-shared 8192
+$(ROOT)/native/build/kda_decode.ptx: KERNEL_FLAGS = --kernel-shared 4096
 
 $(KPTX): $(KSRC) $(TOOLSTAMP)
 	@mkdir -p $(ROOT)/native/build $(ROOT)/native/out

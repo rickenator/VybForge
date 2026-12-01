@@ -1,5 +1,6 @@
 // GLM KDA uses vector decay, with state laid out [head, key, value].
 // Consecutive threads own consecutive value columns in one head.
+import vmath::{vexp, vsqrt}
 kda_recur_step(p<Int>) -> {
     state<Int> = ld_i64(p)
     q<Int> = ld_i64(p + 8)
@@ -37,5 +38,78 @@ kda_recur_step(p<Int>) -> {
             a = a + 1
         }
         st_f64(out + (row + b) * 8, value)
+    }
+}
+
+// Apply the causal depthwise convolution and advance one channel's history.
+kda_conv_next(input<Int>, history<Int>, weights<Int>, channels<Int>, channel<Int>, taps<Int>)<Float> -> {
+    current<Float> = ld_f64(input + channel * 8)
+    sum<Float> = 0.0
+    tap<Int> = 0
+    while (tap < taps - 1) {
+        cell<Int> = history + (tap * channels + channel) * 8
+        old<Float> = ld_f64(cell)
+        next<Float> = current
+        if (tap + 1 < taps - 1) { next = ld_f64(cell + channels * 8) }
+        st_f64(cell, next)
+        sum = sum + old * ld_f64(weights + (channel * taps + tap) * 8)
+        tap = tap + 1
+    }
+    sum = sum + current * ld_f64(weights + (channel * taps + taps - 1) * 8)
+    return sum * (1.0 / (1.0 + vexp(0.0 - sum)))
+}
+
+// One CTA per head. Q/K squares are reduced in the reference channel order.
+kda_prepare_step(p<Int>) -> {
+    q<Int> = ld_i64(p)
+    ringq<Int> = ld_i64(p + 8)
+    ringk<Int> = ld_i64(p + 16)
+    ringv<Int> = ld_i64(p + 24)
+    weights<Int> = ld_i64(p + 32)
+    heads<Int> = ld_i64(p + 40)
+    width<Int> = ld_i64(p + 48)
+    taps<Int> = ld_i64(p + 56)
+    scale<Float> = ld_f64(p + 64)
+    eps<Float> = ld_f64(p + 72)
+    gate_limit<Float> = ld_f64(p + 80)
+    channels<Int> = heads * width
+    lane_bytes<Int> = channels * 8
+    head<Int> = blk_x()
+    tid<Int> = tid_x()
+    index<Int> = head * width + tid
+    beta<Int> = q + 5 * lane_bytes + head * 8
+    if (tid < width) {
+        qval<Float> = kda_conv_next(q, ringq, weights, channels, index, taps)
+        kval<Float> = kda_conv_next(q + lane_bytes, ringk, weights + taps * lane_bytes, channels, index, taps)
+        vval<Float> = kda_conv_next(q + 2 * lane_bytes, ringv, weights + 2 * taps * lane_bytes, channels, index, taps)
+        st_shared_f64(tid, qval)
+        st_shared_f64(width + tid, kval)
+        st_f64(q + (2 * channels + index) * 8, vval)
+        dt<Int> = weights + 3 * taps * lane_bytes
+        alog<Int> = dt + lane_bytes
+        decay<Int> = q + (3 * channels + index) * 8
+        g<Float> = (ld_f64(decay) + ld_f64(dt + index * 8)) * vexp(ld_f64(alog + head * 8))
+        st_f64(decay, vexp((1.0 / (1.0 + vexp(0.0 - g))) * gate_limit))
+    }
+    kernel_barrier()
+    if (tid == 0) {
+        qs<Float> = 0.0
+        ks<Float> = 0.0
+        c<Int> = 0
+        while (c < width) {
+            qval2<Float> = ld_shared_f64(c)
+            kval2<Float> = ld_shared_f64(width + c)
+            qs = qs + qval2 * qval2
+            ks = ks + kval2 * kval2
+            c = c + 1
+        }
+        st_shared_f64(2 * width, vsqrt(qs + eps, 40))
+        st_shared_f64(2 * width + 1, vsqrt(ks + eps, 40))
+        st_f64(beta, 1.0 / (1.0 + vexp(0.0 - ld_f64(beta))))
+    }
+    kernel_barrier()
+    if (tid < width) {
+        st_f64(q + index * 8, (ld_shared_f64(tid) / ld_shared_f64(2 * width)) * scale)
+        st_f64(q + (channels + index) * 8, ld_shared_f64(width + tid) / ld_shared_f64(2 * width + 1))
     }
 }

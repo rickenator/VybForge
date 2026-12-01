@@ -1566,10 +1566,10 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     # index R=20 loops over the R=1 serve intermediates (the
                     # out-of-bounds slow path: zeros + the 20x slowdown).
                     set_engine_R(decodeR)
-                    kda_device<KdaDecodeDevice> = KdaDecodeDevice { state = 0, buffers = 0, slots = 0, kernel_fn = 0 }
+                    kda_device<KdaDecodeDevice> = KdaDecodeDevice { state = 0, buffers = 0, history = 0, weights = 0, slots = 0, prepare_fn = 0, kernel_fn = 0 }
                     use_gpu_kda<Bool> = (env_get("P6_GPU_KDA") else "0") == "1"
                     if (use_gpu_kda) {
-                        if (decodeR == 1) { kda_device = kda_decode_device_init(borrow(stAll)) }
+                        if (decodeR == 1) { kda_device = kda_decode_device_init(borrow(stAll), borrow(ringQ), borrow(ringK), borrow(ringV)) }
                         ready_kda<Vec<Float>> = Vec()
                         if (kda_device.state != 0) { ready_kda.push(1.0) } else { ready_kda.push(0.0) }
                         if (tpWorld > 1 && tp_share_rows(borrow(ready_kda), tpc.get(0), tpc.get(2), 1, 1) != 0) {
@@ -1581,6 +1581,9 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         println("GPU_KDA_READY slots=" + kda_device.slots.to_string() +
                             " state_bytes=" + (stAll.len() * 8).to_string())
                         stAll = Vec<Float>()
+                        ringQ = Vec<Float>()
+                        ringK = Vec<Float>()
+                        ringV = Vec<Float>()
                     }
                     dsa_device<DsaMlaDevice> = DsaMlaDevice { scratch = 0, caches = 0, capacity = 0, slots = 0, mask_fn = 0, absorb_fn = 0, mix_fn = 0, value_fn = 0 }
                     use_gpu_dsa_mla<Bool> = (env_get("P6_GPU_DSA_MLA") else "0") == "1"
@@ -2905,19 +2908,25 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 convk<Vec<Float>> = Vec()
                                 convv<Vec<Float>> = Vec()
                                 onorm<Vec<Float>> = Vec()
+                                if (!use_gpu_kda || t == 0) {
+                                    conv_count<Int> = sv_HEADS * sv_KD * sv_CONV_K
+                                    if (sliceOn == 1) {
+                                        convq = sv_hcCq.slice(kslot * conv_count, conv_count)
+                                        convk = sv_hcCk.slice(kslot * conv_count, conv_count)
+                                        convv = sv_hcCv.slice(kslot * conv_count, conv_count)
+                                    } else {
+                                        i = 0
+                                        while (i < conv_count) {
+                                            convq.push(sv_hcCq.get(kslot * conv_count + i))
+                                            convk.push(sv_hcCk.get(kslot * conv_count + i))
+                                            convv.push(sv_hcCv.get(kslot * conv_count + i))
+                                            i = i + 1
+                                        }
+                                    }
+                                }
                                 if (sliceOn == 1) {
-                                    convq = sv_hcCq.slice(kslot * (sv_HEADS * sv_KD * sv_CONV_K), sv_HEADS * sv_KD * sv_CONV_K)
-                                    convk = sv_hcCk.slice(kslot * (sv_HEADS * sv_KD * sv_CONV_K), sv_HEADS * sv_KD * sv_CONV_K)
-                                    convv = sv_hcCv.slice(kslot * (sv_HEADS * sv_KD * sv_CONV_K), sv_HEADS * sv_KD * sv_CONV_K)
                                     onorm = sv_hcOn.slice(kslot * sv_KD, sv_KD)
                                 } else {
-                                    i = 0
-                                    while (i < sv_HEADS * sv_KD * sv_CONV_K) {
-                                        convq.push(sv_hcCq.get(kslot * (sv_HEADS * sv_KD * sv_CONV_K) + i))
-                                        convk.push(sv_hcCk.get(kslot * (sv_HEADS * sv_KD * sv_CONV_K) + i))
-                                        convv.push(sv_hcCv.get(kslot * (sv_HEADS * sv_KD * sv_CONV_K) + i))
-                                        i = i + 1
-                                    }
                                     i = 0
                                     while (i < sv_KD) { onorm.push(sv_hcOn.get(kslot * sv_KD + i)); i = i + 1 }
                                 }
@@ -2932,14 +2941,20 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 secT = now_ms()
                                 dt<Vec<Float>> = Vec()
                                 alog<Vec<Float>> = Vec()
-                                if (sliceOn == 1) {
-                                    dt = sv_hcDt.slice(kslot * (sv_HEADS * sv_KD), sv_HEADS * sv_KD)
-                                    alog = sv_hcAl.slice(kslot * sv_HEADS, sv_HEADS)
-                                } else {
-                                    i = 0
-                                    while (i < sv_HEADS * sv_KD) { dt.push(sv_hcDt.get(kslot * (sv_HEADS * sv_KD) + i)); i = i + 1 }
-                                    i = 0
-                                    while (i < sv_HEADS) { alog.push(sv_hcAl.get(kslot * sv_HEADS + i)); i = i + 1 }
+                                if (!use_gpu_kda || t == 0) {
+                                    if (sliceOn == 1) {
+                                        dt = sv_hcDt.slice(kslot * (sv_HEADS * sv_KD), sv_HEADS * sv_KD)
+                                        alog = sv_hcAl.slice(kslot * sv_HEADS, sv_HEADS)
+                                    } else {
+                                        i = 0
+                                        while (i < sv_HEADS * sv_KD) { dt.push(sv_hcDt.get(kslot * (sv_HEADS * sv_KD) + i)); i = i + 1 }
+                                        i = 0
+                                        while (i < sv_HEADS) { alog.push(sv_hcAl.get(kslot * sv_HEADS + i)); i = i + 1 }
+                                    }
+                                    if (use_gpu_kda && !kda_decode_device_weights(borrow(kda_device), kslot,
+                                        borrow(convq), borrow(convk), borrow(convv), borrow(dt), borrow(alog))) {
+                                        println("GPU_KDA_FAIL stage weights layer " + n.to_string()); return 8
+                                    }
                                 }
                                 # attribution probe: p2kda (layer start -> here) minus preS+stageS+dtal is
                                 # the d_fnA deq + base/scale slices. These two are the only unexplained
@@ -3024,51 +3039,53 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 if (vp.len() == 0) { vp = mm_host(h_a, sv_R, sv_H, d_v, sv_HEADS * sv_KD, fgemm) }
                                 secP2 = now_ms()
 
-                                # conv step against this layer's carried ring. The three copy-ins are bulk
-                                # slices, not element-wise pushes: STEP 138 measured 8 ms/layer in this same
-                                # loop for pure host copying when the equivalent vectors were converted, and
-                                # these were the remaining element-wise ones (nring = 3 x heads x kd).
-                                nring<Int> = (sv_CONV_K - 1) * sv_HEADS * sv_KD
-                                ringq<Vec<Float>> = ringQ.slice(kslot * nring, nring)
-                                ringk<Vec<Float>> = ringK.slice(kslot * nring, nring)
-                                ringv<Vec<Float>> = ringV.slice(kslot * nring, nring)
                                 secC0<Int> = now_ms()
-                                qres2<Vec<Float>> = conv1_step(qp, ringq, convq)
-                                kres2<Vec<Float>> = conv1_step(kp, ringk, convk)
-                                vres2<Vec<Float>> = conv1_step(vp, ringv, convv)
-                                secC1<Int> = now_ms()
-                                qc<Vec<Float>> = qres2.slice(0, sv_HEADS * sv_KD)
-                                i = sv_HEADS * sv_KD
-                                while (i < qres2.len()) { ringq.set(i - sv_HEADS * sv_KD, qres2.get(i)); i = i + 1 }
-                                kc<Vec<Float>> = kres2.slice(0, sv_HEADS * sv_KD)
-                                i = sv_HEADS * sv_KD
-                                while (i < kres2.len()) { ringk.set(i - sv_HEADS * sv_KD, kres2.get(i)); i = i + 1 }
-                                vc<Vec<Float>> = vres2.slice(0, sv_HEADS * sv_KD)
-                                i = sv_HEADS * sv_KD
-                                while (i < vres2.len()) { ringv.set(i - sv_HEADS * sv_KD, vres2.get(i)); i = i + 1 }
-                                i = 0
-                                while (i < (sv_CONV_K - 1) * sv_HEADS * sv_KD) {
-                                    ringQ.set(kslot * (sv_CONV_K - 1) * sv_HEADS * sv_KD + i, ringq.get(i))
-                                    ringK.set(kslot * (sv_CONV_K - 1) * sv_HEADS * sv_KD + i, ringk.get(i))
-                                    ringV.set(kslot * (sv_CONV_K - 1) * sv_HEADS * sv_KD + i, ringv.get(i))
-                                    i = i + 1
-                                }
-                                secC2<Int> = now_ms()
+                                secC1<Int> = secC0
+                                secC2<Int> = secC0
+                                vc<Vec<Float>> = Vec()
+                                qn<Vec<Float>> = Vec()
+                                kn2<Vec<Float>> = Vec()
+                                if (!use_gpu_kda) {
+                                    # conv step against this layer's carried ring. The three copy-ins are bulk
+                                    # slices, not element-wise pushes: STEP 138 measured 8 ms/layer in this same
+                                    # loop for pure host copying when the equivalent vectors were converted, and
+                                    # these were the remaining element-wise ones (nring = 3 x heads x kd).
+                                    nring<Int> = (sv_CONV_K - 1) * sv_HEADS * sv_KD
+                                    ringq<Vec<Float>> = ringQ.slice(kslot * nring, nring)
+                                    ringk<Vec<Float>> = ringK.slice(kslot * nring, nring)
+                                    ringv<Vec<Float>> = ringV.slice(kslot * nring, nring)
+                                    secC0 = now_ms()
+                                    qres2<Vec<Float>> = conv1_step(qp, ringq, convq)
+                                    kres2<Vec<Float>> = conv1_step(kp, ringk, convk)
+                                    vres2<Vec<Float>> = conv1_step(vp, ringv, convv)
+                                    secC1 = now_ms()
+                                    qc<Vec<Float>> = qres2.slice(0, sv_HEADS * sv_KD)
+                                    i = sv_HEADS * sv_KD
+                                    while (i < qres2.len()) { ringq.set(i - sv_HEADS * sv_KD, qres2.get(i)); i = i + 1 }
+                                    kc<Vec<Float>> = kres2.slice(0, sv_HEADS * sv_KD)
+                                    i = sv_HEADS * sv_KD
+                                    while (i < kres2.len()) { ringk.set(i - sv_HEADS * sv_KD, kres2.get(i)); i = i + 1 }
+                                    vc = vres2.slice(0, sv_HEADS * sv_KD)
+                                    i = sv_HEADS * sv_KD
+                                    while (i < vres2.len()) { ringv.set(i - sv_HEADS * sv_KD, vres2.get(i)); i = i + 1 }
+                                    i = 0
+                                    while (i < (sv_CONV_K - 1) * sv_HEADS * sv_KD) {
+                                        ringQ.set(kslot * (sv_CONV_K - 1) * sv_HEADS * sv_KD + i, ringq.get(i))
+                                        ringK.set(kslot * (sv_CONV_K - 1) * sv_HEADS * sv_KD + i, ringk.get(i))
+                                        ringV.set(kslot * (sv_CONV_K - 1) * sv_HEADS * sv_KD + i, ringv.get(i))
+                                        i = i + 1
+                                    }
+                                    secC2 = now_ms()
 
-                                qn<Vec<Float>> = l2_rows(qc, sv_R * sv_HEADS, sv_KD)
-                                kn2<Vec<Float>> = l2_rows(kc, sv_R * sv_HEADS, sv_KD)
-                                i = 0
-                                while (i < qn.len()) {
-                                    qn.set(i, qn.get(i) * (1.0 / vsqrt(sv_KD as Float, 40)))
-                                    i = i + 1
+                                    qn = l2_rows(qc, sv_R * sv_HEADS, sv_KD)
+                                    kn2 = l2_rows(kc, sv_R * sv_HEADS, sv_KD)
+                                    i = 0
+                                    while (i < qn.len()) {
+                                        qn.set(i, qn.get(i) * (1.0 / vsqrt(sv_KD as Float, 40)))
+                                        i = i + 1
+                                    }
                                 }
-
                                 bet<Vec<Float>> = mm_host(h_a, sv_R, sv_H, d_b, sv_HEADS, fgemm)
-                                i = 0
-                                while (i < bet.len()) {
-                                    bet.set(i, sigmoid(bet.get(i)))
-                                    i = i + 1
-                                }
                                 fa<Vec<Float>> = Vec()
                                 if (vfa != 0) { fa = mm_bf16(h_a, sv_R, sv_H, vfa, 128, fcast32, fbpp, fgr) }
                                 if (fa.len() == 0) { fa = mm_host(h_a, sv_R, sv_H, d_fa, 128, fgemm) }
@@ -3117,7 +3134,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                             " gb=" + mxzr.to_string_precise())
                                 }
 
-                                gdec<Vec<Float>> = log_decay(borrow(fraw), dt, alog)
+                                gdec<Vec<Float>> = Vec()
 
                                 # recurrence: the state is stepped IN PLACE in stAll at this slot (STEP 153). No copy in,
                                 # no copy back, and no state riding along in the result -- those three copies were 335 MB
@@ -3125,11 +3142,15 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 secA1 = now_ms()
                                 att0<Vec<Float>> = Vec()
                                 if (use_gpu_kda) {
-                                    att0 = kda_decode_device_step(borrow(kda_device), kslot, borrow(qn), borrow(kn2), borrow(vc), borrow(gdec), borrow(bet))
+                                    att0 = kda_decode_device_step(borrow(kda_device), kslot, borrow(qp), borrow(kp), borrow(vp),
+                                        borrow(fraw), borrow(bet))
                                     if (att0.len() != sv_HEADS * sv_KD) {
                                         println("GPU_KDA_FAIL decode layer " + n.to_string()); return 8
                                     }
                                 } else {
+                                    gdec = log_decay(borrow(fraw), dt, alog)
+                                    i = 0
+                                    while (i < bet.len()) { bet.set(i, sigmoid(bet.get(i))); i = i + 1 }
                                     att0 = delta_rule_step(borrow(qn), kn2, vc, gdec, bet, borrow(stAll),
                                                            kslot * sv_HEADS * sv_KD * sv_KD)
                                 }

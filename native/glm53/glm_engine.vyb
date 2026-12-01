@@ -5794,62 +5794,94 @@ dsa_mla_device_step(device<their<DsaMlaDevice> const>, slot<Int>, rows<Int>,
     return bulk_dtoh(out, HEADS * VDIM)
 }
 
-// Decode-only GPU recurrence. The prefill owns the initial CPU state; upload
-// it once, then address the device's state slot directly for each layer.
+// The prefill initializes the state and convolution histories. Both stay
+// resident for decode; immutable convolution and decay weights are staged
+// in the same layer order as the first decode step.
 share(all)
 struct KdaDecodeDevice {
-    state<Int>, buffers<Int>, slots<Int>, kernel_fn<Int>
+    state<Int>, buffers<Int>, history<Int>, weights<Int>, slots<Int>,
+    prepare_fn<Int>, kernel_fn<Int>
 }
 
 share(all)
-kda_decode_device_init(initial<their<Vec<Float> const>>)<KdaDecodeDevice> -> {
-    empty<KdaDecodeDevice> = KdaDecodeDevice { state = 0, buffers = 0, slots = 0, kernel_fn = 0 }
+kda_decode_device_init(initial<their<Vec<Float> const>>, ringq<their<Vec<Float> const>>,
+                       ringk<their<Vec<Float> const>>, ringv<their<Vec<Float> const>>)<KdaDecodeDevice> -> {
+    empty<KdaDecodeDevice> = KdaDecodeDevice { state = 0, buffers = 0, history = 0, weights = 0, slots = 0,
+        prepare_fn = 0, kernel_fn = 0 }
     lane<Int> = HEADS * KD
     cells<Int> = lane * KD
     slots<Int> = initial.len() / cells
-    if (slots <= 0 || initial.len() != slots * cells) { return empty }
-    fn_addr<Int> = load_fn("native/build/kda_decode.ptx", "kda_recur_step")
-    if (fn_addr == 0) { return empty }
+    ring_items<Int> = slots * (CONV_K - 1) * lane
+    slot_weights<Int> = (3 * CONV_K + 1) * lane + HEADS
+    if (slots <= 0 || initial.len() != slots * cells ||
+        ringq.len() != ring_items || ringk.len() != ring_items || ringv.len() != ring_items) { return empty }
+    mod_addr<Int> = module_load_path("native/build/kda_decode.ptx")
+    if (mod_addr == 0) { return empty }
+    prepare_fn<Int> = module_func(mod_addr, "kda_prepare_step")
+    kernel_fn<Int> = module_func(mod_addr, "kda_recur_step")
+    if (prepare_fn == 0 || kernel_fn == 0) { return empty }
     state<Int> = dev_alloc(initial.len() * 8)
     if (state == 0) { return empty }
-    scratch<Int> = dev_alloc(slots * 128 + (lane * 5 + HEADS) * 8)
+    scratch<Int> = dev_alloc(slots * 256 + (lane * 5 + HEADS) * 8)
     if (scratch == 0) { free_dev(state); return empty }
-    if (bulk_htod(state, initial) != 0) { free_dev(state); free_dev(scratch); return empty }
+    history<Int> = dev_alloc((3 * ring_items + slots * slot_weights) * 8)
+    if (history == 0) { free_dev(state); free_dev(scratch); return empty }
+    weights<Int> = history + 3 * ring_items * 8
+    if (bulk_htod(state, initial) != 0 || bulk_htod(history, ringq) != 0 ||
+        bulk_htod(history + ring_items * 8, ringk) != 0 || bulk_htod(history + 2 * ring_items * 8, ringv) != 0) {
+        free_dev(history); free_dev(state); free_dev(scratch); return empty
+    }
     s<Int> = 0
-    q_ptr<Int> = scratch + slots * 128
+    q_ptr<Int> = scratch + slots * 256
     span<Int> = lane * 8
+    scale<Float> = 1.0 / vsqrt(KD as Float, 40)
     while (s < slots) {
-        rc<Int> = wr_pblock9(scratch + s * 128, state + s * cells * 8,
+        recur<Int> = scratch + s * 256
+        prep<Int> = recur + 128
+        rq<Int> = history + s * (CONV_K - 1) * span
+        rc<Int> = wr_pblock9(recur, state + s * cells * 8,
             q_ptr, q_ptr + span, q_ptr + 2 * span, q_ptr + 3 * span,
             q_ptr + 5 * span, q_ptr + 4 * span, HEADS, KD)
-        if (rc != 0) { free_dev(state); free_dev(scratch); return empty }
+        if (rc != 0 || wr_pblock9(prep, q_ptr, rq, rq + ring_items * 8, rq + 2 * ring_items * 8,
+            weights + s * slot_weights * 8, HEADS, KD, CONV_K, 0) != 0 ||
+            wr_pfdev(prep, 64, scale) != 0 || wr_pfdev(prep, 72, L2_EPS) != 0 ||
+            wr_pfdev(prep, 80, GATE_LB) != 0) {
+            free_dev(history); free_dev(state); free_dev(scratch); return empty
+        }
         s = s + 1
     }
-    return KdaDecodeDevice { state = state, buffers = scratch, slots = slots, kernel_fn = fn_addr }
+    return KdaDecodeDevice { state = state, buffers = scratch, history = history, weights = weights, slots = slots,
+        prepare_fn = prepare_fn, kernel_fn = kernel_fn }
+}
+
+share(all)
+kda_decode_device_weights(device<their<KdaDecodeDevice> const>, slot<Int>,
+    convq<their<Vec<Float> const>>, convk<their<Vec<Float> const>>, convv<their<Vec<Float> const>>,
+    dt<their<Vec<Float> const>>, alog<their<Vec<Float> const>>)<Bool> -> {
+    lane<Int> = HEADS * KD
+    taps<Int> = CONV_K * lane
+    if (slot < 0 || slot >= device.slots || convq.len() != taps || convk.len() != taps ||
+        convv.len() != taps || dt.len() != lane || alog.len() != HEADS) { return false }
+    base<Int> = device.weights + slot * (3 * taps + lane + HEADS) * 8
+    return bulk_htod(base, convq) == 0 && bulk_htod(base + taps * 8, convk) == 0 &&
+        bulk_htod(base + 2 * taps * 8, convv) == 0 && bulk_htod(base + 3 * taps * 8, dt) == 0 &&
+        bulk_htod(base + (3 * taps + lane) * 8, alog) == 0
 }
 
 share(all)
 kda_decode_device_step(device<their<KdaDecodeDevice> const>, slot<Int>,
     q<their<Vec<Float> const>>, k<their<Vec<Float> const>>, v<their<Vec<Float> const>>,
-    log_decay_row<their<Vec<Float> const>>, beta<their<Vec<Float> const>>)<Vec<Float>> -> {
+    decay_input<their<Vec<Float> const>>, beta_input<their<Vec<Float> const>>)<Vec<Float>> -> {
     lane<Int> = HEADS * KD
     if (device.state == 0 || slot < 0 || slot >= device.slots || q.len() != lane ||
-        k.len() != lane || v.len() != lane || log_decay_row.len() != lane || beta.len() != HEADS) {
-        return Vec<Float>()
-    }
-    // Preserve the host recurrence's exact exponential implementation.
-    decay<Vec<Float>> = Vec()
-    i<Int> = 0
-    while (i < lane) {
-        decay.push(vexp(log_decay_row.get(i)))
-        i = i + 1
-    }
-    start<Int> = device.buffers + device.slots * 128
+        k.len() != lane || v.len() != lane || decay_input.len() != lane || beta_input.len() != HEADS) { return Vec<Float>() }
+    start<Int> = device.buffers + device.slots * 256
     span<Int> = lane * 8
-    if (bulk_htod(start, q) != 0 || bulk_htod(start + span, k) != 0 ||
-        bulk_htod(start + 2 * span, v) != 0 || bulk_htod(start + 3 * span, borrow(decay)) != 0 ||
-        bulk_htod(start + 5 * span, beta) != 0) { return Vec<Float>() }
-    if (launch_kernel(device.kernel_fn, HEADS, device.buffers + slot * 128) != 0) { return Vec<Float>() }
+    if (bulk_htod(start, q) != 0 || bulk_htod(start + span, k) != 0 || bulk_htod(start + 2 * span, v) != 0 ||
+        bulk_htod(start + 3 * span, decay_input) != 0 || bulk_htod(start + 5 * span, beta_input) != 0) { return Vec<Float>() }
+    recur<Int> = device.buffers + slot * 256
+    if (launch_kernel(device.prepare_fn, HEADS, recur + 128) != 0 ||
+        launch_kernel(device.kernel_fn, HEADS, recur) != 0) { return Vec<Float>() }
     return bulk_dtoh(start + 4 * span, lane)
 }
 
