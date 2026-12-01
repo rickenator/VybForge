@@ -132,7 +132,8 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   # has already exited (seen: ssh sat for 11 min while the rank ran fine and listened). The rank
   # is verified by its listener, not by this call's exit status.
   local H=$1 R=$2 W=$3 P=$4 LOG=$5
-  local PUSH="" EC=""
+  local PUSH="" EC="" CAPTURE=""
+  if [ "${GATE_FULL:-0}" = 1 ]; then CAPTURE="VYBFORGE_GATE_OUT=/tmp/$RUN_OWNER.rank$R.numeric"; fi
   if [ "$R" = "0" ] && [ "$W" != "1" ]; then PUSH="VYBFORGE_TP_HTTP_PEER=$TS_R_ROCE VYBFORGE_TP_HTTP_PORT=$HTTP1"; fi
   # Expert residency (round 232): P6_ECACHE_GB keeps the routed-expert packed bytes in HOST RAM, keyed
   # per (layer, expert, slot). It defaults OFF in the engine, which is why every step in rounds 226-231
@@ -181,7 +182,7 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   runner='set -e; printf "%s\n" "$$" > "$1"; exec ./scripts/tp_rank.sh'
   printf -v quoted_runner '%q' "$runner"
   OWNED_HOSTS[$R]=$H
-  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge || exit 1; RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/$RUN_OWNER.rank$R.chain VYBFORGE_PAIR_OWNER=$RUN_OWNER $PUSH $EC $CT $VR $NS $BF $BC $DO $OD $GD nohup setsid bash -c $quoted_runner bash /tmp/$RUN_OWNER.rank$R.pid > '$LOG' 2>&1 < /dev/null &" || return 1
+  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge || exit 1; RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/$RUN_OWNER.rank$R.chain VYBFORGE_PAIR_OWNER=$RUN_OWNER $PUSH $EC $CT $VR $NS $BF $BC $DO $OD $GD $CAPTURE nohup setsid bash -c $quoted_runner bash /tmp/$RUN_OWNER.rank$R.pid > '$LOG' 2>&1 < /dev/null &" || return 1
   echo "   rank $R ($H) launched, log $LOG"
 }
 
@@ -254,17 +255,27 @@ do_pair() {
     fi
     printf -v quoted_client '%q' "$client"
     ssh -o ConnectTimeout=5 "$TS_L" "test -x $quoted_client" || { echo "Lefty is missing the benchmark client" >&2; return 1; }
+    # Benchmark the streaming path without teacher-forced verification work.
+    SERVE_DUMP=0
+    DIGEST=0
+    IDX_REFRESH=0
+    finish="^GREEDY_OK"
+  fi
+  if [ "${GATE_FULL:-0}" = 1 ]; then
+    if [[ -n "$workload" || "$NLAY" != 45 || "$NSTEPS" != 2 ]]; then
+      echo "GATE_FULL requires 45 layers, two teacher-forced steps, and BENCH_WORKLOAD unset" >&2
+      return 1
+    fi
+    SERVE_DUMP=0
+    IDX_REFRESH=0
+  fi
+  if [[ -n "$workload" || "${GATE_FULL:-0}" = 1 ]]; then
     for H in "$TS_L" "$TS_R"; do
       if ! ssh -o ConnectTimeout=5 "$H" 'pgrep -x tensorfold >/dev/null; test "$?" -eq 1'; then
         echo "ABORT: cannot confirm Spark is free of TensorFold on $H" >&2
         return 1
       fi
     done
-    # Benchmark the streaming path without teacher-forced verification work.
-    SERVE_DUMP=0
-    DIGEST=0
-    IDX_REFRESH=0
-    finish="^GREEDY_OK"
   fi
   check_rank_idle "$TS_L" && check_rank_idle "$TS_R" || return 1
   mkdir -p "$OUT"
@@ -307,11 +318,19 @@ do_pair() {
   if [ "$client_rc" != 0 ]; then bad=1; fi
   for RK in 0 1; do
     if ! grep -q "$finish" "$OUT/rank${RK}.log" 2>/dev/null; then bad=1; fi
+    if [ "${GATE_FULL:-0}" = 1 ]; then
+      H="$TS_L"
+      if [ "$RK" = 1 ]; then H="$TS_R"; fi
+      if ! grep -q "^GLM_GATE_CAPTURE_OK rank=$RK$" "$OUT/rank$RK.log" ||
+         ! scp -q "$H:/tmp/$RUN_OWNER.rank$RK.numeric" "$OUT/rank$RK.numeric"; then
+        bad=1
+      fi
+    fi
   done
   say "collected under $OUT"
   if [ "$bad" = "1" ]; then
     echo "   RUN FAILED: readiness, client, or rank verification failed (expected $finish)"
-    grep -hE "CHAIN_FAIL|GREEDY_FAIL|GPU_KDA_FAIL|GPU_DSA_MLA_FAIL|EXL3FAIL|MMSYNC|FDEC_FAIL|Segmentation" "$OUT"/rank*.log 2>/dev/null | tail -3 | sed 's/^/      /'
+    grep -hE "GLM_GATE_FAIL|CHAIN_FAIL|GREEDY_FAIL|GPU_KDA_FAIL|GPU_DSA_MLA_FAIL|EXL3FAIL|MMSYNC|FDEC_FAIL|Segmentation" "$OUT"/rank*.log 2>/dev/null | tail -3 | sed 's/^/      /'
     return 1
   fi
 }
@@ -327,6 +346,11 @@ do_gate() {
     [ -f "$OUT/$f.txt" ] && echo "   $f: $(grep -c '^phase1 layer' "$OUT/$f.txt") layers, md5 $(md5sum "$OUT/$f.txt" | cut -d' ' -f1)"
   done
 }
+
+if [[ "${GATE_FULL:-0}" = 1 && "$MODE" != pair ]]; then
+  echo "GATE_FULL requires pair mode" >&2
+  exit 2
+fi
 
 case "$MODE" in
   single) do_single ;;

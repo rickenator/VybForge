@@ -1,0 +1,108 @@
+// Native numeric gate for the fixed 45-layer teacher-forced Spark fixture.
+import env::{env_get}
+import io::{File, open_read, read_at, close}
+import glm_numerical_trace::{glm_gate_header, glm_gate_read, glm_gate_relative_squared}
+
+gate_buffer(n<Int>)<Vec<Float>> -> {
+    vals<Vec<Float>> = Vec()
+    i<Int> = 0
+    while (i < n) { vals.push(0.0); i = i + 1 }
+    return vals
+}
+
+gate_frame(a<File>, b<File>, offset<Int>, label<String>,
+           reference<their<Vec<Float>>>, got<their<Vec<Float>>>)<Float> -> {
+    if (!glm_gate_read(a, offset, reference) || !glm_gate_read(b, offset, got)) {
+        println("GLM_GATE_FAIL " + label + " missing or truncated tensor")
+        return -1.0
+    }
+    err2<Float> = glm_gate_relative_squared(reference, got)
+    if (err2 < 0.0 || err2 > 1e-6) {
+        println("GLM_GATE_FAIL " + label + " relative_l2_squared=" + err2.to_string_precise())
+        return -1.0
+    }
+    return err2
+}
+
+gate_rank(a<File>, b<File>, rank<Int>)<Int> -> {
+    header<String> = glm_gate_header(rank)
+    ah<String> = read_at(a, 0, header.len()) else ""
+    bh<String> = read_at(b, 0, header.len()) else ""
+    if (ah != header || bh != header) {
+        println("GLM_GATE_FAIL wrong fixture or rank " + rank.to_string())
+        return 1
+    }
+    pref_ref<Vec<Float>> = gate_buffer(20 * 4 * 4096)
+    pref_got<Vec<Float>> = gate_buffer(20 * 4 * 4096)
+    dec_ref<Vec<Float>> = gate_buffer(4 * 4096)
+    dec_got<Vec<Float>> = gate_buffer(4 * 4096)
+    log_ref<Vec<Float>> = gate_buffer(77440)
+    log_got<Vec<Float>> = gate_buffer(77440)
+    offset<Int> = header.len()
+    max_err2<Float> = 0.0
+    phase<Int> = 0
+    while (phase < 3) {
+        layer<Int> = 0
+        while (layer < 45) {
+            label<String> = "rank=" + rank.to_string() + " phase=" + phase.to_string() + " layer=" + layer.to_string()
+            err2<Float> = 0.0
+            if (phase == 0) {
+                err2 = gate_frame(a, b, offset, label, borrow(pref_ref), borrow(pref_got))
+                offset = offset + pref_ref.len() * 8
+            } else {
+                err2 = gate_frame(a, b, offset, label, borrow(dec_ref), borrow(dec_got))
+                offset = offset + dec_ref.len() * 8
+            }
+            if (err2 < 0.0) { return 1 }
+            if (err2 > max_err2) { max_err2 = err2 }
+            layer = layer + 1
+        }
+        label2<String> = "rank=" + rank.to_string() + " phase=" + phase.to_string() + " logits"
+        log_err2<Float> = gate_frame(a, b, offset, label2, borrow(log_ref), borrow(log_got))
+        if (log_err2 < 0.0) { return 1 }
+        if (log_err2 > max_err2) { max_err2 = log_err2 }
+        offset = offset + log_ref.len() * 8
+        phase = phase + 1
+    }
+    ea<String> = read_at(a, offset, 1) else "read error"
+    eb<String> = read_at(b, offset, 1) else "read error"
+    if (ea.len() != 0 || eb.len() != 0) {
+        println("GLM_GATE_FAIL rank=" + rank.to_string() + " unexpected trailing data")
+        return 1
+    }
+    println("GLM_GATE_OK rank=" + rank.to_string() + " tensors=138 max_relative_l2_squared=" + max_err2.to_string_precise())
+    return 0
+}
+
+gate_paths(ref_dir<String>, got_dir<String>, rank<Int>)<Int> -> {
+    name<String> = "/rank" + rank.to_string() + ".numeric"
+    match (open_read(ref_dir + name)) {
+        a -> {
+            match (open_read(got_dir + name)) {
+                b -> {
+                    rc<Int> = gate_rank(a, b, rank)
+                    close(b)
+                    close(a)
+                    return rc
+                }
+                ? -> { close(a) }
+            }
+        }
+        ? -> { }
+    }
+    println("GLM_GATE_FAIL missing capture for rank " + rank.to_string())
+    return 1
+}
+
+main()<Int> -> {
+    reference<String> = env_get("VYBFORGE_GATE_REFERENCE") else ""
+    got<String> = env_get("VYBFORGE_GATE_CANDIDATE") else ""
+    if (reference == "" || got == "" || reference == got) {
+        println("Set distinct VYBFORGE_GATE_REFERENCE and VYBFORGE_GATE_CANDIDATE directories")
+        return 2
+    }
+    r0<Int> = gate_paths(reference, got, 0)
+    r1<Int> = gate_paths(reference, got, 1)
+    if (r0 != 0 || r1 != 0) { return 1 }
+    return 0
+}

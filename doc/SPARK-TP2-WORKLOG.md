@@ -310,3 +310,44 @@ P6_GPU_DSA_MLA=1 BENCH_WORKLOAD=code BENCH_CLIENT=/path/on/lefty/glm_bench \
   GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
   SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 160 unique-code-mla-trial-1
 ```
+
+### Lossless 45-layer numerical gate
+
+- The existing text digests are useful for smoke tests, but quantize or
+  saturate values. The old `P6_LOGITS` diagnostic also uses the
+  expert-axis width. The new Vyb verifier compares the actual f64
+  residual streams after each of 45 layers and the true rank-local
+  77,440-token vocabulary logits after prefill and each decode step.
+- The fixture is `tp2-prefill20-decode2`, with IDs
+  `785,1234,4321,111,222,333,444,555,666,777,888,999,1010,1111,1212,1313,1414,1515,1616,1717,1818,1919`.
+  The first 20 IDs are prefill and the final two are teacher-forced.
+  Require both ranks, all 138 tensors per rank, finite f64 values, and
+  per-tensor L2 error divided by `max(L2(reference), 1e-12)` of at most
+  `0.001`. The verifier reports squared ratios. Capturing incurs I/O and
+  is only for the numerical gate.
+- The gate exposed a compiler bug. LLVM ordered inequality made Vyb
+  `Float !=` return false with NaN operands, and the gate accepted an
+  injected NaN. Use Vyb commit `49c77d34` or later from
+  `rickenator/Vyb:codex/multiline-borrow`. The focused Float and Float32
+  regression failed on `e11115d8` and passed after the fix in JIT and AOT.
+- Godzilla compiled the Vyb server and verifier. A Vyb write/read round
+  trip preserved three f64 values and the fixture check rejected a
+  changed ID. Full-size synthetic traces passed for exact values and
+  error within tolerance. They failed as expected for out-of-tolerance
+  values, NaN, either infinity, extra data, truncation, and wrong rank.
+  Both Sparks continue to serve TensorFold. The model comparison and
+  timing remain pending.
+- Next experiment when the pair is idle: capture the existing TP=2
+  reference path, then repeat with each optimized decode path enabled
+  independently. Retain both raw rank logs and captures.
+
+```sh
+# VYB, VYB_STDLIB and rank launchers must reference the fixed compiler build.
+"$VYB" --module-path native/glm53 native/host/glm_numerical_gate.vyb --build /tmp/vybforge-glm-gate
+GATE_FULL=1 GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+  SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 gate-ref-01
+GATE_FULL=1 GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+  SKIP_MTP=1 VRAM_GB=82 P6_GPU_TARGET_HEAD=1 bash scripts/tp_pair.sh pair 45 2 gate-gpu-head-01
+VYBFORGE_GATE_REFERENCE="$PWD/artifacts/tp2/gate-ref-01" \
+  VYBFORGE_GATE_CANDIDATE="$PWD/artifacts/tp2/gate-gpu-head-01" /tmp/vybforge-glm-gate
+```

@@ -39,6 +39,7 @@ import time::{time_mono_millis, time_epoch_secs}
 import json_parse
 import deq_cache::{cache_save, cache_load, deq_cache_dir}
 import glm_engine
+import glm_numerical_trace::{glm_gate_inputs, glm_gate_begin, glm_gate_write}
 import glm_engine::{mb16_setup, mm_bf16, res_upload, ev_report, ev_enable, tp_share_rows, sh_split_set, rt_dg_set}
 import cuda_binding::{cuMemFree_v2, cuMemAlloc_v2, cuMemcpyHtoD_v2, cuMemcpyDtoH_v2, cuCtxSynchronize, cuModuleLoadData, cuModuleGetFunction}
 
@@ -860,6 +861,12 @@ main()<Int> -> {
 
 
                     greedy<Bool> = ("&" + q + "&").index_of("&generate=greedy&") >= 0
+                    gate_path<String> = env_get("VYBFORGE_GATE_OUT") else ""
+                    gate_capture<Bool> = gate_path.len() != 0
+                    if (gate_capture && (greedy || nlay != sv_NLAY || nsteps != 2 || skipM != "1" ||
+                                         !glm_gate_inputs(borrow(ids)))) {
+                        println("GLM_GATE_CAPTURE_FAIL wrong request geometry or fixture IDs"); return 8
+                    }
                     prefill_rows<Int> = 20
                     if (greedy) {
                         if (nlay != sv_NLAY || skipM != "1" || ids.len() > 256 || nsteps > 256) {
@@ -1167,20 +1174,22 @@ main()<Int> -> {
         println("TP_COMM ready rank=" + tpRank.to_string() + " comm=" + commh.to_string() + " dbuf=" + tdbuf.to_string() + " bytes=" + (sv_R * sv_H * 8).to_string())
     }
     target<TargetHead> = TargetHead { weight = 0, exchange = 0, norm = Vec(), first = 0, count = 0, world = 0,
-        gpu = 0, project = 0, pick = 0 }
+        gpu = 0, project = 0, pick = 0, logits_out = 0 }
     client_stream<Bool> = false
     decode_steps<Int> = nsteps
-    if (greedy) {
-        if (decodeR == 1 && bfOn == 1) { target = target_head_load(dir, total, tpRank, tpWorld, fbf) }
+    if (greedy || gate_capture) {
+        if (decodeR == 1 && bfOn == 1) { target = target_head_load(dir, total, tpRank, tpWorld, fbf, gate_capture) }
         ready<Vec<Float>> = Vec()
-        if (target.weight != 0) { ready.push(1.0) } else { ready.push(0.0) }
+        can_start<Bool> = target.weight != 0
+        if (can_start && gate_capture) { can_start = tpWorld == 2 && glm_gate_begin(gate_path, tpRank) }
+        if (can_start) { ready.push(1.0) } else { ready.push(0.0) }
         if (tpWorld > 1 && tp_share_rows(borrow(ready), tpc.get(0), tpc.get(2), 1, 1) != 0) {
             println("GREEDY_FAIL exchanging target head readiness"); return 8
         }
         if (ready.get(0) != (tpWorld as Float)) {
             println("GREEDY_FAIL target head requires resident BF16 weights and decode width one"); return 8
         }
-        decode_steps = nsteps - 1
+        if (greedy) { decode_steps = nsteps - 1 }
     }
     # ---- VRAM residency of the owned expert trellises (round 234) ----
     # One device slab per rank, filled ONCE per process, then the expert path reads packed weights from it
@@ -1362,6 +1371,9 @@ main()<Int> -> {
                         println("SEC P1ffn " + (now_ms() - secP).to_string())
                         secP = now_ms()
                         streams = streams2
+                        if (gate_capture && !glm_gate_write(gate_path, borrow(streams), 20 * sv_HC * sv_H)) {
+                            println("GLM_GATE_CAPTURE_FAIL prefill layer " + n.to_string()); return 8
+                        }
                         i = trim_heap()
                         ckvs<Vec<Float>> = Vec()
                         i = 0
@@ -1380,7 +1392,7 @@ main()<Int> -> {
                     # checksum over the whole 288-way logit vector. This is what decides whether a
                     # ~2e-05 hidden-state drift can flip a token.
                     lgOn<String> = env_get("P6_LOGITS") else "0"
-                    if (lgOn == "1" && !greedy) {
+                    if (lgOn == "1" && !greedy && !gate_capture) {
                         wlg<Vec<String>> = Vec()
                         wlg.push(lpre45 + "shared_head.norm.weight")
                         wlg.push("lm_head.weight")
@@ -1419,6 +1431,12 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         } else { println("LOGITS_FAIL resolve") }
                     }
 
+                    if (gate_capture) {
+                        captured<Vec<Float>> = target_head_gate_logits(borrow(target), borrow(streams), sv_R - 1, fcast32, fbpp, fgr)
+                        if (!glm_gate_write(gate_path, borrow(captured), 77440)) {
+                            println("GLM_GATE_CAPTURE_FAIL prefill logits"); return 8
+                        }
+                    }
                     if (greedy) {
                         first_token<Int> = target_head_greedy(borrow(target), borrow(streams), sv_R - 1, fcast32, fbpp, fgr, tpc.get(0))
                         if (first_token < 0) { println("GREEDY_FAIL target head during prefill"); return 8 }
@@ -3308,6 +3326,9 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             dd = dump_to("d" + t.to_string() + "l" + n.to_string() + "mlp", mlp)                            }
 
                             streams = streams2
+                            if (gate_capture && !glm_gate_write(gate_path, borrow(streams), sv_HC * sv_H)) {
+                                println("GLM_GATE_CAPTURE_FAIL decode layer " + n.to_string()); return 8
+                            }
                             println("SEC ioF2 " + (now_ms() - secT).to_string())
                             secT = now_ms()
                             i = trim_heap()
@@ -3316,6 +3337,12 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             n = n + 1
                         }
 
+                        if (gate_capture) {
+                            captured<Vec<Float>> = target_head_gate_logits(borrow(target), borrow(streams), 0, fcast32, fbpp, fgr)
+                            if (!glm_gate_write(gate_path, borrow(captured), 77440)) {
+                                println("GLM_GATE_CAPTURE_FAIL decode logits"); return 8
+                            }
+                        }
                         if (greedy) {
                             next_token<Int> = target_head_greedy(borrow(target), borrow(streams), 0, fcast32, fbpp, fgr, tpc.get(0))
                             if (next_token < 0) { println("GREEDY_FAIL target head during decode"); return 8 }
@@ -3470,6 +3497,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         f -> { write_str(f, lines); close(f) }
                         ? -> { println("CHAIN_FAIL write"); return 26 }
                     }
+                    if (gate_capture) { println("GLM_GATE_CAPTURE_OK rank=" + tpRank.to_string()) }
                     if (greedy) {
                         println("GREEDY_OK tokens=" + (ids.len() - prefill_rows).to_string())
                     } else { println("CHAIN_OK 45 layers x 2 teacher-forced decode steps, all caches carried") }

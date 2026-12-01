@@ -1,0 +1,114 @@
+// Lossless tensor evidence for the fixed 45-layer TP=2 numerical fixture.
+// After the header, records are little-endian f64 in traversal order:
+// 45 prefill stream tensors, the local head logits, then two decode
+// rounds of 45 stream tensors and local head logits each.
+import io::{File, open_write, open_append, write_str, close}
+
+extern "C" {
+    write(fd<CInt>, data<loc<CVoid>>, len<Int>)<Int>
+    pread(fd<CInt>, data<loc<CVoid>>, len<Int>, pos<Int>)<Int>
+}
+
+share(all)
+glm_gate_header(rank<Int>)<String> -> {
+    return "VYB-GLM53-F64-V1 rank=" + rank.to_string() + " fixture=tp2-prefill20-decode2\n"
+}
+
+share(all)
+glm_gate_inputs(ids<their<Vec<Int> const>>)<Bool> -> {
+    if (ids.len() < 22) { return false }
+    expected_ids<[Int;22]> = [785, 1234, 4321, 111, 222, 333, 444, 555, 666, 777, 888, 999,
+        1010, 1111, 1212, 1313, 1414, 1515, 1616, 1717, 1818, 1919]
+    i<Int> = 0
+    while (i < 22) {
+        if (ids.get(i) != expected_ids[i]) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+share(all)
+glm_gate_begin(path<String>, rank<Int>)<Bool> -> {
+    if (rank < 0 || rank > 1) { return false }
+    header<String> = glm_gate_header(rank)
+    match (open_write(path)) {
+        f -> {
+            n<Int> = write_str(f, header) else -1
+            close(f)
+            return n == header.len()
+        }
+        ? -> { return false }
+    }
+    return false
+}
+
+share(all)
+glm_gate_write(path<String>, vals<their<Vec<Float> const>>, expected<Int>)<Bool> -> {
+    if (expected <= 0 || vals.len() != expected) { return false }
+    match (open_append(path)) {
+        f -> {
+            src<Int> = 0
+            freedom { src = at(from<loc<Int>>(addr(vals))) }
+            done<Int> = 0
+            wanted<Int> = expected * 8
+            while (src != 0 && done < wanted) {
+                n<Int> = -1
+                freedom { n = write(f.fd as CInt, from<loc<CVoid>>(src + done), wanted - done) }
+                if (n <= 0) { break }
+                done = done + n
+            }
+            close(f)
+            return done == wanted
+        }
+        ? -> { return false }
+    }
+    return false
+}
+
+share(all)
+glm_gate_read(f<File>, offset<Int>, vals<their<Vec<Float>>>)<Bool> -> {
+    destination<Int> = 0
+    freedom { destination = at(from<loc<Int>>(addr(vals))) }
+    done<Int> = 0
+    want<Int> = vals.len() * 8
+    while (destination != 0 && done < want) {
+        n<Int> = -1
+        freedom { n = pread(f.fd as CInt, from<loc<CVoid>>(destination + done), want - done, offset + done) }
+        if (n <= 0) { return false }
+        done = done + n
+    }
+    return done == want
+}
+
+// Work in units of max(|reference|, 1e-12) to avoid squaring large or tiny
+// unscaled f64 values. Return negative for invalid/non-finite evidence.
+share(all)
+glm_gate_relative_squared(reference<their<Vec<Float> const>>, got<their<Vec<Float> const>>)<Float> -> {
+    if (reference.len() == 0 || reference.len() != got.len()) { return -1.0 }
+    scale<Float> = 1e-12
+    i<Int> = 0
+    while (i < reference.len()) {
+        a<Float> = reference.get(i)
+        b<Float> = got.get(i)
+        if (a - a != 0.0 || b - b != 0.0) { return -1.0 }
+        if (a < 0.0) { a = 0.0 - a }
+        if (a > scale) { scale = a }
+        i = i + 1
+    }
+    rsum<Float> = 0.0
+    dsum<Float> = 0.0
+    i = 0
+    while (i < reference.len()) {
+        r<Float> = reference.get(i) / scale
+        d<Float> = (got.get(i) - reference.get(i)) / scale
+        rsum = rsum + r * r
+        dsum = dsum + d * d
+        i = i + 1
+    }
+    floor_ratio<Float> = 1e-12 / scale
+    floor_sq<Float> = floor_ratio * floor_ratio
+    if (rsum < floor_sq) { rsum = floor_sq }
+    ratio<Float> = dsum / rsum
+    if (ratio - ratio != 0.0) { return -1.0 }
+    return ratio
+}
