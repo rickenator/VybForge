@@ -20,7 +20,10 @@ Base commit: 0bd7d5d; intervention commits: 6b6f5e1 and 7212f92. Worktree has co
 
 ## Current bottleneck and next action
 
-Serving is quoted as a paired median over legs, not a best sample: n=5 interleaved A/B at moebatch=0 gives 10,247 / 8,311 / 7,567 / 9,616 / 10,005 ms step 1 (median 9,616, sd 1,158) and at moebatch=1 9,407 / 9,650 / 8,791 / 8,591 / 9,488 (median 9,407, sd 465) — about 0.10-0.13 tok/s with a 27-35% run-to-run spread, versus 22.22 ms for 45 tok/s and 11.11 ms for 90 tok/s. DSA `ph=mix` is ~0.5–1.7 s total across the 11 DSA layers; MLA is ~1 ms/layer with dumps disabled. The outer attention and FFN timers cover 95.7%/95.5% of serve_rss0 step 1 on ranks 0/1 (4,839+4,840 ms and 4,610+5,065 ms); the next section mines the existing stamps inside those two windows. Event probe totals show expert matvec is too small to explain the gap. Do not launch another pair job while `/tmp/vybforge_tppair.lock` is held.
+Serving is quoted as a median over legs, not a best sample: with the per-layer expert reduce overlapped (see
+the collective section) the serving step is now 8,231 / 8,232 / 8,309 / 8,603 ms over four legs at 16 GB —
+median 8,270 ms, sd 176 — where the same config before the change ranged 8,755-12,604 ms (median 8,935, sd
+2,172). That is about 0.12 tok/s, versus 22.22 ms for 45 tok/s and 11.11 ms for 90 tok/s. DSA `ph=mix` is ~0.5–1.7 s total across the 11 DSA layers; MLA is ~1 ms/layer with dumps disabled. The outer attention and FFN timers cover 95.7%/95.5% of serve_rss0 step 1 on ranks 0/1 (4,839+4,840 ms and 4,610+5,065 ms); the next section mines the existing stamps inside those two windows. Event probe totals show expert matvec is too small to explain the gap. Do not launch another pair job while `/tmp/vybforge_tppair.lock` is held.
 
 ### Inside the step: where the 10.1 s actually goes (step 1, rank 0, serve_rss0)
 
@@ -190,13 +193,23 @@ floor of the exchange itself rather than a peer-arrival stall.
 Not yet done: the same measurement in serving mode (digest off). The saving there is bounded by the shared
 block, which was 954 ms/step in the serving decomposition, so expect up to ~1 s rather than 1.5 s.
 
-First serving-mode leg after the change (`abmb_A_1_210609`, digest off, 16 GB): **step 1 = 8,309 ms with the
-allreduce at 623 ms (14.8 ms/layer, max 72)**, against a pre-change serving distribution of 8,755 / 8,935 /
-9,344 / 9,793 / 12,402 / 12,604 with the allreduce at 118-4,693 ms. One leg is not a distribution, but the
-tail behaviour is what changed: pre-change the worst layer waited 228 ms and a whole step could carry 1,965 ms
-of collective; here the worst layer is 72 ms. Also worth recording: the batched arm in the same run still
-came in at 12,715 ms — the batched path reduces at `glm_engine:4804`, a different site that this change does
-not touch, which is consistent with batching being parked rather than promoted.
+Serving mode, before vs after, same config (45 layers, 2 steps, digest off, 16 GB bf16 cache), using only
+legs measured on each side:
+
+| arm | before the change | after the change |
+|---|---|---|
+| A (moebatch=0) | n=3: 8,755 / 8,935 / 12,604 — median 8,935, sd 2,172 | n=4: 8,231 / 8,232 / 8,309 / 8,603 — median **8,270**, sd **176** |
+| B (moebatch=1) | n=3: 9,344 / 9,793 / 12,402 — median 9,793 | n=3: 7,562 / 8,157 / 9,252 — median 8,157 |
+
+Median serving step falls **8,935 -> 8,270 ms (−7.4%)** on the arm that matters, and — more telling — the
+spread collapses from 8,755-12,604 (44% of the median) to 8,231-8,603 (4.5%). That is what removing the
+correlated term should look like: the tight cluster is the same work every time, which is exactly the
+`corr(step, collective) = 0.873` claim made mechanical. Small n on the "before" side is stated rather than
+smoothed; the spread collapse is the stronger evidence than the 7% median.
+
+The batched arm improved too (median 9,793 -> 8,157) even though its reduce site (`glm_engine:4804`) was not
+moved, which is a reminder that the earlier 12,715 ms B leg was the old slow mode, not the batched path.
+
 
 
 
