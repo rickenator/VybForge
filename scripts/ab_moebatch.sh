@@ -43,26 +43,25 @@ TS_R=righty.tail62b3b3.ts.net
 # Clocks and temperature are the discriminator (throttle vs a second tenant vs allocator behaviour), and they
 # cannot be recovered after the run, so sample them while it runs.
 sampler() {  # $1 host  $2 outfile
-  # dmon at 1 s, not a 2 s nvidia-smi poll: a leg spends ~50-60 s in staging/fill and ~1 s per compute step,
-  # so a 2 s poll reports idle clocks and <10 W for the whole leg and cannot see the step at all. -s pucm =
-  # power, utilisation, clocks, memory; the header is repeated once at start (first line is '#'), so summary
-  # code must skip it.
-  ssh -o ConnectTimeout=8 -o IdentitiesOnly=yes "$1" \
-    'nvidia-smi dmon -s pucm -d 1 -c 900 -o T' > "$2" 2>/dev/null
+  # scripts/node_probe.sh prints one G (GPU) and one H (host) line per second on the node itself, so a
+  # single file answers both questions. It is staged to /tmp once before the loop: the repo copy is also
+  # rsynced to /srv/models/vybforge/scripts by tp_pair, but that happens inside the leg, after this starts.
+  ssh -o ConnectTimeout=8 -o IdentitiesOnly=yes "$1" 'bash /tmp/node_probe.sh' > "$2" 2>/dev/null
 }
-gpu_summary() {  # $1 dmon file (with -o T)
-  # dmon -s pucm -o T column layout, measured on this fleet: 1=HH:MM:SS 2=gpu 3=pwr(W) 4=gtemp(C)
-  # 5=mtemp 6=sm(%) 7=mem(%) 8..11=enc/dec/jpg/ofa 12=mclk 13=pclk 14=fb(MB). mclk reports '-' on GB10, so
-  # the SM clock is column 13. Header lines start with '#' and are skipped.
+gpu_summary() {  # $1 probe file
   [ -s "$1" ] || { echo "no samples"; return; }
-  awk '$1!~/^#/ && $2~/^[0-9]+$/ {clk=$13; if(clk!="" && clk!="-"){if(mn==""||clk<mn)mn=clk; if(mx==""||clk>mx)mx=clk}
-                    if($3!=""){if(pw==""||$3>pw)pw=$3}
-                    if($4!=""){if(tm==""||$4>tm)tm=$4}
-                    if($6!=""){if(um==""||$6>um)um=$6}
-                    if($14!="-" && $14!=""){if(fb==""||$14>fb)fb=$14}
-                    n++}
-              END{printf "pclk_min=%s pclk_max=%s power_max=%sW temp_max=%sC sm_util_max=%s%% fb_max=%sMB samples=%d", mn, mx, pw, tm, um, fb, n}' "$1"
+  awk '
+    $1=="G" { c=$6+0; if (c>0) { if (mn==""||c<mn) mn=c; if (mx==""||c>mx) mx=c }
+              if ($3+0>pw) pw=$3+0; if ($4+0>tm) tm=$4+0 }
+    $1=="H" { if (cf=="") { cf=$3+0; t0=$2 } cl=$3+0; t1=$2;
+              if (mi==""||$4+0<mi) mi=$4+0; if (maj=="") maj=$6+0 }
+    END { printf "gpu pclk=%s..%sMHz pwr_max=%sW temp_max=%sC | host cpu_ticks %s->%s (%s..%s) cached_min=%sKB", mn, mx, pw, tm, cf, cl, t0, t1, mi }
+  ' "$1"
 }
+
+for h in "$TS_L" "$TS_R"; do
+  scp -q "$ROOT/scripts/node_probe.sh" "$h:/tmp/node_probe.sh" || echo "   probe stage FAILED on $h"
+done
 
 for i in $(seq 1 "$REPS"); do
   for arm in A B; do
