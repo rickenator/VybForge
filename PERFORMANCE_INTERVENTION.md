@@ -111,47 +111,49 @@ process count, on the same timeline as the GPU lines. The discriminator is the C
 time: same ticks with longer wall means the process was descheduled or waiting; ~30% more ticks for the same
 work means slower instruction throughput (CPU clock, SMT/neighbour contention, or a slower memory path).
 
-### The step is gated by checkpoint reads from the SSD, not by compute (2026-11-30, 4 legs)
+### CORRECTION: the decode step does no device I/O — the SSD claim was an artefact
 
-Clean per-leg node telemetry (detached probe, exact stop, one leg per file) across four legs of the same
-workload — same 45 layers, same two decode steps, identical `rd_bytes` in the engine log:
+I got the previous section wrong and this is the measurement that shows it. Adding a gated epoch stamp on
+the step boundary (`WALLSTEP`, `VYBFORGE_WALL=1`) lets the probe's 1 s disk series be cut at the actual step
+boundaries instead of averaged over the engine window:
 
-| leg | step 1 | node read rate during the run | CPU ticks/s | GPU clock | checkpoint read per leg |
+| leg | step 0 (prefill/fill) | step 1 (decode) | device reads in step 1 | engine GXREAD delta in step 1 |
+|---|---|---|---|---|
+| abmb_A_1_201746 | 56,727 ms, 133.81 GB read over 301 s | 12,604 ms | **0.00 GB over 12 s** | 2.4 MB (135 reads) |
+| abmb_B_1_202330 | 54,045 ms, 133.74 GB read over 301 s | 9,344 ms | **0.02 GB over 9 s** | 2.4 MB (135 reads) |
+
+So: **all 134 GB is the checkpoint streaming in step 0** (~445 MB/s, ~5 minutes per run), and the decode step
+reads essentially nothing — neither physically nor through the engine's own counter. The previous section's
+monotone "read rate vs step time" correlation was measured over a window dominated by step 0, so it
+correlated fill speed with step time, not step I/O with step time. Retracted; the numbers in that table are
+real but they describe the fill, not the step. Residency works for the decode: the 4.2 GB/token expert
+traffic is served from VRAM/cache, which is why the step shows no reads at all.
+
+What the same windows do show, measured inside step 1 only:
+
+| leg | step 1 | lefty CPU | lefty SM% | righty CPU | righty SM% |
 |---|---|---|---|---|---|
-| abmb_A_2_191703 | 8,372 ms | 486 MB/s | 73.2 | ~2,410 MHz | 133.8 GB |
-| abmb_B_2_192234 | 8,485 ms | 466 MB/s | 76.4 | ~2,410 MHz | 133.8 GB |
-| abmb_B_1_191121 | 9,834 ms | 448 MB/s | 78.6 | ~2,410 MHz | 133.8 GB |
-| abmb_A_1_190541 | 10,807 ms | 404 MB/s | 78.7 | ~2,410 MHz | 133.8 GB |
+| A_1_201746 | 12,604 ms | 15.97 core-s (1.33 cores) | 45.1% | 11.29 core-s (0.94 cores) | 5.5% |
+| B_1_202330 | 9,344 ms | 9.30 core-s (1.03 cores) | 23.1% | 8.34 core-s (0.93 cores) | 15.5% |
 
-Three things fall out of that table:
+Righty's CPU scales exactly with the step (1.35x on both), i.e. constant ~0.93 cores of host work. Lefty does
+not: the slow leg burns 1.72x the CPU while only 1.35x slower, and its SM utilisation doubles. More CPU for
+the same work at the same wall-clock ratio is the signature of **spinning** (a poll/retry loop whose CPU time
+inflates while making no progress), not of slower instructions — which is consistent with the earlier
+observation that the two ranks inflate different windows (rank0's attention vs rank1's FFN) around a
+collective.
 
-1. **The ordering is exactly monotone**: step time goes 8.4 -> 8.5 -> 9.8 -> 10.8 s as the read rate goes
-   486 -> 466 -> 448 -> 404 MB/s. GPU clock, temperature and CPU ticks/s are flat across all four, so the
-   slow mode is not the GPU, not host CPU and not the peer — it is how fast the checkpoint device delivers
-   bytes during that leg. That is the 27-35% spread: SSD read variance.
-2. **Each leg reads the entire checkpoint.** 133.8 GB per leg, identical to 0.1% across legs, on a node whose
-   page cache peaks at 34 GB and then collapses to ~2 GB mid-run. So the weights are streamed from the block
-   device every leg (the USB-enclosed SSD this fleet already documents a 480 Mb/s fallback trap for); ~7.4 GB
-   per layer-step cannot stay cached in a 121 GB unified pool that also holds an 82 GB slab.
-3. **Per-step traffic lands where the model says it should.** read rate x step time = 4.07 / 3.95 / 4.41 /
-   4.37 GB per step, against the 4.23 GB/token routed-expert figure derived independently from the
-   checkpoint's own `config.json`. So the step time is, to first order, `4.2 GB / read rate`: at 486 MB/s
-   that is 8.4 s, and at DRAM speed (235 GB/s) it would be 18 ms. **The ~500x gap to the 11.1 ms target is
-   the storage path, not the kernels** — which is why the expert kernels measure under 2% (P6_EVT) and why
-   the "host staging" terms in the previous section are large: they are the dequantise + HtoD of bytes that
-   just arrived from the SSD.
+So the current, evidence-backed position: the decode step is entirely host-driven at ~1 core with no device
+I/O; the run-to-run spread comes from extra CPU/GPU time inside the step, most plausibly a spin-wait that
+gets longer when the peer or a kernel is late. Next: instrument the wait itself rather than the wrappers —
+count iterations of whatever polls in the collective/device-sync path, per step, and compare a 9 s and a 12 s
+leg.
 
-This identifies the constraint; it does not yet name the defect. Residency is supposed to hold ~82 GB per node
-in VRAM (`VRAM_GB=82`) and the resolver reports `rsmiss=0`, so the open question is why the owned expert
-bytes still come off the block device. Candidates, in order of suspicion: the slab covers less of the owned
-set than its banner implies; the staging path copies through page cache and evicts itself (Cached collapsing
-from 34 GB to 2 GB during a run is consistent with that); or the per-step reads are for tensors no residency
-class covers. The next measurement should be `GXREAD` bytes attributable to a single step against `/proc/
-diskstats` in the same window, so "reads per step" is counted rather than inferred from rate x time.
+Separately, step 0 IS storage-bound: 134 GB at ~445 MB/s, consistently ~5 minutes per leg. That is why every
+measurement on this rig costs minutes of wall clock, and it is worth its own attack (resume/keep the slab
+between runs) purely to make iteration cheaper — but it does not gate decode throughput, and treating it as
+the decode bottleneck is the mistake corrected above.
 
-Caveat kept explicit: the probe window is the engine-active interval (GPU clock > 2 GHz), which is longer
-than one step, so the per-step traffic above is inferred from rate x step time, not counted directly. The
-monotone ordering and the 133.8 GB per leg are measured, not inferred.
 
 
 
