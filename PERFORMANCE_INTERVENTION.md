@@ -260,8 +260,25 @@ worthless.
 
 
 What that A leg also bounds is the overlap: at `ar` 4,482 the wait still showed through, because the overlap
-hides it only up to the length of the shared-expert block (~0.9-1.5 s). Hiding more needs the reduce to
-stay in flight across a layer boundary (a second stream + event), not more reordering inside the layer.
+hides it only up to the length of the shared-expert block (~0.9-1.5 s). Hiding more needs the reduce in flight
+across a layer boundary — and that is blocked by the engine's stream model, not by effort:
+
+- every kernel goes through `tensor.launch1`, which calls `cuLaunchKernel(..., stream = 0, ...)`, and `sync()`
+  is `cuCtxSynchronize()` (device-wide);
+- `ncclAllReduce` is also called with stream 0.
+
+Stream handle 0 is the **legacy NULL stream**, which CUDA defines as synchronising with every other stream.
+A second stream would therefore serialise against the layer body anyway — a stream-plus-event rewrite would buy
+nothing without first moving every launch off stream 0 (a `native/tensor` change affecting the whole engine,
+with its own gate). Nothing in the Vyb build sets per-thread default-stream mode, and passing
+`CU_STREAM_PER_THREAD` instead of 0 would have to be done at every call site.
+
+So the honest remaining lever on the correlated term is not more overlap: it is **peer symmetry**. The wait
+exists because one rank arrives late, and both ranks run identical work, so the lateness comes from the host
+path's own variance — the second slow mode (`moestage pre` inflating, peak `sm%` 29%). Kill the host skew and
+the collective wait shrinks with it. That reframes the next work: make the host path deterministic rather than
+hide the wait it creates.
+
 
 ### The overlap works: 1.5 s of collective wait removed, hash unchanged
 
