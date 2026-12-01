@@ -96,35 +96,36 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 stage() {
-  say "staging runner + engine check"
-  ssh -o ConnectTimeout=8 "$TS_L"  'mkdir -p /srv/models/vybforge/scripts /srv/models/vybforge/native/out'
-  # native/out MATTERS: it holds gx_tabs.cache (the 83-shard index tabs). Without the directory the engine
-  # cannot save the cache, silently re-walks the index on EVERY process, and that one omission measured as a
-  # 5.5x slower node -- prefill ffn 166 s vs 28 s, decode step 86 s vs 29 s (round 233).
-  ssh -o ConnectTimeout=8 "$TS_R" 'mkdir -p /srv/models/vybforge/scripts /srv/models/vybforge/native/out'
-  # Seed the tab cache from the peer if it is absent: the cache stamp embeds the checkpoint dir, and both
-  # nodes now read /srv/models/glm53-checkpoint, so the cache is portable between them.
-  if ! ssh -o ConnectTimeout=8 "$TS_R" 'test -s /srv/models/vybforge/native/out/gx_tabs.cache'; then
-    ssh -o ConnectTimeout=10 "$TS_L" 'test -s /srv/models/vybforge/native/out/gx_tabs.cache' &&       scp -q "$TS_L":/srv/models/vybforge/native/out/gx_tabs.cache "$TS_R":/srv/models/vybforge/native/out/gx_tabs.cache &&       echo "   seeded righty tab cache from lefty"
+  local host d
+  if [ "${P6_GPU_SHARED:-0}" = 1 ] && [ ! -s "$ROOT/native/build/glm_shared_ffn.ptx" ]; then
+    echo "STAGE missing native/build/glm_shared_ffn.ptx" >&2
+    return 1
   fi
-  scp -q "$ROOT/scripts/tp_rank.sh" "$TS_L":/srv/models/vybforge/scripts/tp_rank.sh || echo "   STAGE tp_rank lefty FAILED"
-  scp -q "$ROOT/scripts/tp_rank.sh" "$TS_R":/srv/models/vybforge/scripts/tp_rank.sh || echo "   STAGE tp_rank righty FAILED"
-  ssh -o ConnectTimeout=8 "$TS_L"  'chmod +x /srv/models/vybforge/scripts/tp_rank.sh'
-  ssh -o ConnectTimeout=8 "$TS_R" 'chmod +x /srv/models/vybforge/scripts/tp_rank.sh'
-  say "staging EVERY module the engine imports to BOTH ranks (a stale native/tensor is the trap: lefty once had a tensor.vyb without hpin_report and the rank died at import with 'Imported symbol not exported')"
-  for d in native/host native/glm53 native/tensor native/json native/torchload native/kernels scripts; do
-    rsync -a "$ROOT/$d/" "$TS_L:/srv/models/vybforge/$d/" || echo "   STAGE lefty $d FAILED"
-    rsync -a "$ROOT/$d/" "$TS_R:/srv/models/vybforge/$d/" || echo "   STAGE righty $d FAILED"
+  say "staging runner, engine and PTX"
+  for host in "$TS_L" "$TS_R"; do
+    # native/out stores the checkpoint index cache.
+    ssh -o ConnectTimeout=8 "$host" 'mkdir -p /srv/models/vybforge/native/out' || return 1
+    for d in native/host native/glm53 native/tensor native/json native/torchload native/kernels scripts; do
+      rsync -a "$ROOT/$d/" "$host:/srv/models/vybforge/$d/" || {
+        echo "STAGE $host $d failed" >&2
+        return 1
+      }
+    done
+    # Exclude the local cubins and object files. The runner loads PTX by name.
+    rsync -a --include='*.ptx' --exclude='*' "$ROOT/native/build/" "$host:/srv/models/vybforge/native/build/" || {
+      echo "STAGE $host PTX failed" >&2
+      return 1
+    }
+    ssh -o ConnectTimeout=8 "$host" 'md5sum /srv/models/vybforge/native/host/glm_serve.vyb' || return 1
   done
-  # native/build holds the PTX the engine loads by name. It is 3 GB of cubins/objects, so stage ONLY the .ptx
-  # files: a stale exl3mv.ptx silently costs you whatever entry point was added since it was last rebuilt
-  # (2026-11-29: the batched `_e` kernels were in the source for hours and in no node's PTX).
-  rsync -a --include='*.ptx' --exclude='*' "$ROOT/native/build/" "$TS_L:/srv/models/vybforge/native/build/" || echo "   STAGE lefty build FAILED"
-  rsync -a --include='*.ptx' --exclude='*' "$ROOT/native/build/" "$TS_R:/srv/models/vybforge/native/build/" || echo "   STAGE righty build FAILED"
-  for H in "$TS_L" "$TS_R"; do
-    ssh -o ConnectTimeout=8 "$H" 'md5sum /srv/models/vybforge/native/host/glm_serve.vyb' | sed "s|^|   $H |"
-  done
-  ssh -o ConnectTimeout=8 "$TS_R" 'ls -d /srv/models/glm53-checkpoint >/dev/null 2>&1 && echo "   righty model present" || echo "   RIGHTY MODEL MISSING"'
+  # Both ranks use the same checkpoint directory embedded in the cache stamp.
+  if ! ssh -o ConnectTimeout=8 "$TS_R" 'test -s /srv/models/vybforge/native/out/gx_tabs.cache'; then
+    if ssh -o ConnectTimeout=8 "$TS_L" 'test -s /srv/models/vybforge/native/out/gx_tabs.cache' &&
+      scp -q "$TS_L":/srv/models/vybforge/native/out/gx_tabs.cache "$TS_R":/srv/models/vybforge/native/out/gx_tabs.cache; then
+      echo "   seeded righty tab cache from lefty"
+    fi
+  fi
+  return 0
 }
 
 start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
@@ -206,7 +207,7 @@ wait_listen() {  # $1=host $2=log $3=label
 do_single() {
   check_rank_idle "$TS_L" && check_rank_idle "$TS_R" || return 1
   mkdir -p "$OUT"
-  stage
+  stage || return 1
   say "mode single: world=1 on lefty (baseline; the network is never touched)"
   start_rank "$TS_L" 0 1 "$HTTP0" /tmp/tp2_single.log || return 1
   wait_listen "$TS_L" /tmp/tp2_single.log rank0 || return 1
@@ -302,7 +303,7 @@ do_pair() {
   fi
   check_rank_idle "$TS_L" && check_rank_idle "$TS_R" || return 1
   mkdir -p "$OUT"
-  stage
+  stage || return 1
   # The split is per-expert: with OWNER_FILE set it is the census table (NOT contiguous ranges), without it the
   # parity split (e % world). Say which, or the banner claims a range split that is not what runs.
   SPLIT="parity (e % world)"

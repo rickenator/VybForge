@@ -823,3 +823,14 @@ GATE_FULL=1 P6_GPU_SHARED=1 P6_TP_ASYNC=1 GX_DIR=/srv/models/glm53-checkpoint \
 Run the same full gate with `P6_GPU_SHARED=0` for the reference capture
 and compare both ranks with the native numerical verifier. Repeat at
 `DECODE_R=2` before testing speculative serving.
+
+### Failed staging could launch stale code
+
+- The launcher now aborts before rank startup if a required remote
+  directory, source copy, or PTX copy fails. It also rejects a missing
+  local shared FFN PTX when the GPU shared path is enabled. Checkpoint
+  index-cache seeding remains optional.
+- `bash -n scripts/tp_pair.sh` passed. A shell fixture ran the actual
+  `stage` function with mocked SSH and rsync. It accepted clean staging
+  and rejected a missing local PTX, Righty's module copy failure, and
+  Righty's PTX copy failure. No remote GPU job was started by the fixture.
