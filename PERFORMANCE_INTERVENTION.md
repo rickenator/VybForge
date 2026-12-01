@@ -248,13 +248,19 @@ copy-backs. Stamping the two halves first — `SEC qkvB` now prints `conv=` and 
 | ring copy-backs + ringQ/K/V writes | **0.3 ms** |
 
 So the copies are 2.2 ms/layer of 37.6, and the ring rewrite would have risked the most sensitive recurrence in
-the engine (the KDA delta rule) to recover ~100 ms/step. Cancelled on measurement, not on taste. The remaining
-~35 ms/layer is the KDA gate/beta matvecs (`bet` via `mm_host`, `fa`/`fraw`/`ga`/`zraw`) plus `l2_rows`, which is
-real arithmetic and data movement rather than copying.
+the engine (the KDA delta rule) to recover ~100 ms/step. Cancelled on measurement, not on taste. A second leg
+confirms the split is stable: copy 0.3 and 0.4 ms/layer, conv 1.9 and 4.5 ms/layer — i.e. ~15-18 ms/step for
+the copy-backs in total. The remaining ~35 ms/layer is the KDA gate/beta matvecs (`bet` via `mm_host`,
+`fa`/`fraw`/`ga`/`zraw`) plus `l2_rows`, which is real arithmetic and data movement rather than copying.
 
-The same leg is also the clearest record yet of what the overlap can and cannot do: it ran at 11,691 ms with
-**`ar` 4,482 ms** — a collective-mode leg. The overlap hides the wait only up to the length of the shared-expert
-block (~0.9-1.5 s), so a peer that is several seconds late still shows through. Hiding more needs the reduce to
+That same pair also settles the arm question for the slow mode: A ran 11,691 ms with `ar` 4,482 while B, in the
+same pair on the same config, ran 7,609 ms with `ar` 740. A leg's speed is a property of the leg, not of the
+batching knob — which is why every A/B here is paired and why a single unpaired comparison would have been
+worthless.
+
+
+What that A leg also bounds is the overlap: at `ar` 4,482 the wait still showed through, because the overlap
+hides it only up to the length of the shared-expert block (~0.9-1.5 s). Hiding more needs the reduce to
 stay in flight across a layer boundary (a second stream + event), not more reordering inside the layer.
 
 ### The overlap works: 1.5 s of collective wait removed, hash unchanged
