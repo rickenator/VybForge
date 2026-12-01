@@ -1,0 +1,80 @@
+# Native Vyb GLM-5.3 Flash on the Spark pair
+
+## Release verifier
+
+Target at least 45 emitted tokens/s on each of code and math, with 50 as a stretch target.
+Run the full 45-layer EXL3 model in Vyb on Lefty and Righty at TP=2.
+Use CUDA and NCCL through Vyb FFI. TensorFold is the external comparison.
+
+Both Sparks have `/srv/models/glm53-checkpoint`, with 83 safetensors shards.
+The checkpoint metadata matched on both ranks on 2026-12-01.
+
+| File | SHA-256 |
+| --- | --- |
+| config.json | `c752509dbad366815c9e4b3fe8687fd3582aa6f54458967bb6c77dfe05c839e4` |
+| model.safetensors.index.json | `62db15566324e8849eb9bcfb9872e7f1ae788680264a8cb438626ea2b9b80a04` |
+| tokenizer.json | `19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d` |
+| tokenizer_config.json | `98b1271574f41abf89427ae2dda030d94dc9478f0edc5a8bd240db213c6fd5fc` |
+| chat_template.jinja | `41cff9af7b3a86c96751b107a8444f245fbda0bd5320b636a5bb1f7f4ba1a5c3` |
+| generation_config.json | `230c30609ecbbb9e6583bedde8e7bdda0c6eb8fe5fad0eaeb3d1b293d751cb4f` |
+
+Use the checkpoint chat template with a single user message and an assistant
+generation prompt. Use the exact prompt text below and record the resulting
+input IDs and lengths with the pinned tokenizer before performance tuning.
+No context truncation or padding. Run greedy, single-stream decode and cap it
+at 160 generated tokens. Run three independent serving trials per prompt.
+Require at least 128 emitted tokens in each measured window. Discard the
+first 16 emitted tokens from the throughput window, include draft,
+verification, synchronization, and emission time, and measure TTFT from
+request start. Report throughput, p50/p95 emission latency, and both ranks'
+memory peaks for each run. A short response, crash, missing rank,
+or unexplained memory growth is a failed trial.
+
+### Code prompt
+
+> Write a Python implementation of a persistent interval tree supporting insertion, deletion, and overlap queries. Include the full implementation, explanatory comments, and tests for overlapping endpoints, duplicate values, and immutable snapshots. Explain time and space complexity after the code.
+
+### Math prompt
+
+> Derive the generating function for the number of lattice paths from (0,0) to (n,n) that stay on or below the diagonal and have exactly k peaks. Give a combinatorial proof, extract the coefficient, verify the cases n=3 and n=4, and explain how summing over k recovers the Catalan numbers.
+
+## Correctness
+
+Replay the existing 45-layer, two-step TP=2 teacher-forced gate. The
+arithmetic-preserving reference digest is
+`9b68b010ba055641bc5af083c1086196` on both ranks. Require finite outputs
+and the reference digest for arithmetic-preserving changes. For changes to
+arithmetic, compare full per-layer outputs and final logits against the
+frozen eager reference on the same inputs before timing. Require normalized
+L2 error at most 0.001 at every checked boundary, with
+`norm(candidate - reference) / max(norm(reference), 1e-12)`, and exact
+greedy token-stream parity between the speculative and non-speculative
+candidate over the full benchmark prompts. Reject nonfinite values.
+Retain the gate artifacts and report any arithmetic change.
+
+## Work log
+
+### 2026-12-01
+
+- Starting branch `codex/spark-tp2-device-ffn` at `9bd62ca`. Godzilla's
+  main has six existing edits. Use the isolated Godzilla worktree at
+  `/tmp/vybforge-spark-publish.0KcoOZ2g/worktree`.
+- Existing evidence is under `artifacts/tp2/devffn_all_gate1` and
+  `artifacts/tp2/devffn_all_perf1` in Godzilla's original checkout.
+  The gate ran the device FFN 84 times on each rank and matched the
+  reference digest. The serving attempt lost both ranks before timing.
+  Righty's last recorded device memory use was 129,775,144,960 bytes.
+  The logs do not establish what killed the ranks.
+- Read-only checks showed both Sparks running TensorFold and about 11–12 GiB
+  available per node. Godzilla's pair lock was free. No new rank was started.
+  The existing pair launcher can kill any matching glm_serve process,
+  so use an ownership-scoped launcher before running an unattended trial.
+- The documented pair launcher targets a 20-token prefill with teacher-forced
+  IDs and small KV buffers. Its result is a correctness or diagnostic
+  measurement. The Vyb verifier must count tokens emitted to the client
+  by actual autoregressive generation.
+- Next experiment when the pair is available: run a controlled gate and
+  warm baseline from the fixture-matched checkpoint, and log peak memory
+  for slab fill, prefill, and decode independently on both ranks.
+  Before then, prepare the owned-rank launcher and the autoregressive
+  benchmark verifier from the isolated branch.
