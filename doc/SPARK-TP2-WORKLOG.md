@@ -1056,3 +1056,36 @@ export BENCH_CLIENT="$TP_VYB_DIR/glm_bench"
 - Run the GPU regression, then the pinned 45-layer full gate at
   `DECODE_R=1` and `DECODE_R=2` before serving. Compare otherwise
   identical runs with `P6_DFFN_GRAPH_ASYNC=0` and `1`.
+
+### Keep FFN expert pointer tables resident across decode passes
+
+- With `P6_DFFN_TABLE_CACHE=1`, a rank keeps up to 45 packed
+  expert pointer tables in one 933,120-byte device allocation.
+  Each table is packed and uploaded on first use. A warm layer
+  selects its table with a 20,736-byte device copy enqueued on the
+  legacy stream. It keeps the active address captured by the FFN
+  graph and avoids rebuilding and uploading 2,592 pointers.
+- A slab base or committed-extent change invalidates the cached
+  layers. An upload or copy failure propagates through the
+  existing FFN setup check. The pair launcher requires actual
+  cache reuse on both ranks when enabled.
+- A CPU-only Vyb mock executed the production helper bodies and
+  verified slot layout, two-layer reuse, stable graph address,
+  slab base and extent invalidation, copy and upload failures, and
+  the uncached path. Both Spark CUDA drivers export the async
+  copy entry point. Godzilla compiled the optimized x86-64 server,
+  and Lefty compiled the checksum-matched source to an optimized
+  AArch64 object using the pinned `d78b0f69` Vyb package.
+- TensorFold still occupies both GPUs. Run a pinned full gate
+  with the cache off and on, then compare prefill and decode
+  timing across the two modes. No live throughput has been measured.
+
+```sh
+for cache in 0 1; do
+  GATE_FULL=1 P6_DFFN_TABLE_CACHE="$cache" P6_DEVFFN_LAYER=all \
+    P6_GPU_ROUTE=1 P6_GPU_ROUTE_FFN=1 P6_TP_ASYNC=1 \
+    P6_DFFN_GRAPH=1 P6_DFFN_GRAPH_ASYNC=1 \
+    GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+    SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 "gate-ffn-tables-$cache"
+done
+```

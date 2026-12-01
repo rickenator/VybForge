@@ -56,6 +56,7 @@ extern "C" {
     # VRAM residency (round 235): copy the resident packed trellis into the caller's dQ working buffer on
     # the DEVICE, so the matvec always owns its operand exactly as the streaming path guarantees.
     cuMemcpyDtoD_v2(dstDevice<Int>, srcDevice<Int>, ByteCount<Int>)<CInt>
+    cuMemcpyDtoDAsync_v2(dstDevice<Int>, srcDevice<Int>, ByteCount<Int>, stream<Int>)<CInt>
     vyb_str_stats()<CInt>
     cuda_launch4i(f<loc<CVoid>>, gridX<CUInt>, gridY<CUInt>, gridZ<CUInt>,
                   blockX<CUInt>, blockY<CUInt>, blockZ<CUInt>,
@@ -6219,6 +6220,12 @@ DFFN_RESIDENT_LAYERS<Int> = 0
 DFFN_PACK<Int> = 0
 DFFN_PACK_LOGGED<Int> = 0
 DFFN_SLAB_BYTES<Int> = 0
+DFFN_LAYER_TABLE_BYTES<Int> = 9 * 288 * 8
+DFFN_TABLE_CACHE<Int> = 0
+DFFN_TABLE_CACHE_BASE<Int> = 0
+DFFN_TABLE_CACHE_EXTENT<Int> = 0
+DFFN_TABLE_CACHE_LAYERS<Int> = 0
+DFFN_TABLE_CACHE_LOGGED<Int> = 0
 
 dffn_blocks(pb<Int>, input<Int>, output<Int>, xp<Int>, yr<Int>, partial<Int>,
             h<Int>, map<Int>, inv<Int>, lut<Int>, tab<Int>, ids<Int>, nin<Int>, cw<Int>)<Int> -> {
@@ -6264,7 +6271,7 @@ dffn_table_upload(dst<Int>, pointers<their<Vec<Int> const>>)<Int> -> {
     return upload_bytes_ptr(dst, src, pointers.len() * 8)
 }
 
-dffn_relayer(tabs<Int>, ekey<Int>, slab<their<Vec<Int>>>)<Int> -> {
+dffn_upload_layer_table(tabs<Int>, ekey<Int>, slab<their<Vec<Int>>>)<Int> -> {
     pointers<Vec<Int>> = Vec()
     slot<Int> = 0
     while (slot < 9) {
@@ -6277,6 +6284,41 @@ dffn_relayer(tabs<Int>, ekey<Int>, slab<their<Vec<Int>>>)<Int> -> {
         slot = slot + 1
     }
     return dffn_table_upload(tabs, borrow(pointers))
+}
+
+dffn_relayer(tabs<Int>, ekey<Int>, slab<their<Vec<Int>>>)<Int> -> {
+    if ((env_get("P6_DFFN_TABLE_CACHE") else "0") != "1") {
+        return dffn_upload_layer_table(tabs, ekey, slab)
+    }
+    layer<Int> = ekey / (9 * 288)
+    if (ekey < 0 || ekey % (9 * 288) != 0 || layer >= NLAY) { return 1 }
+    if (DFFN_TABLE_CACHE == 0) {
+        DFFN_TABLE_CACHE = dev_alloc(NLAY * DFFN_LAYER_TABLE_BYTES)
+        if (DFFN_TABLE_CACHE == 0) { return 1 }
+    }
+    slab_base<Int> = slab.get(0)
+    slab_extent<Int> = slab.get(1)
+    if (DFFN_TABLE_CACHE_BASE != slab_base || DFFN_TABLE_CACHE_EXTENT != slab_extent) {
+        DFFN_TABLE_CACHE_LAYERS = 0
+        DFFN_TABLE_CACHE_BASE = slab_base
+        DFFN_TABLE_CACHE_EXTENT = slab_extent
+    }
+    bit<Int> = 1 << layer
+    cached<Int> = DFFN_TABLE_CACHE + layer * DFFN_LAYER_TABLE_BYTES
+    hit<Bool> = (DFFN_TABLE_CACHE_LAYERS & bit) != 0
+    if (!hit) {
+        if (dffn_upload_layer_table(cached, ekey, slab) != 0) { return 1 }
+        DFFN_TABLE_CACHE_LAYERS = DFFN_TABLE_CACHE_LAYERS | bit
+    }
+    // Keep the address captured by the graph stable. The legacy stream
+    // orders this copy before route packing and FFN dispatch.
+    rc<Int> = -1
+    freedom { rc = cuMemcpyDtoDAsync_v2(tabs, cached, DFFN_LAYER_TABLE_BYTES, 0) as Int }
+    if (rc == 0 && hit && DFFN_TABLE_CACHE_LOGGED == 0) {
+        DFFN_TABLE_CACHE_LOGGED = 1
+        println("DFFN_TABLE_CACHE_OK")
+    }
+    return rc
 }
 
 dffn_replay(a<Int>)<Int> -> {
