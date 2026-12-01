@@ -4899,6 +4899,8 @@ MOEB_DBG<Int> = 0
 MOEB_GATE<Int> = 0
 MOEB_OK<Int> = 0
 MOEB_E0<Int> = 0
+# one-shot guard for the router-selection probe (see moe_tail_step's RT_SEL print)
+RT_SEL<Int> = 0
 
 moe_batched(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>, fcast32<Int>, hdg32<Int>,
             mapdev<Int>, invbase<Int>, dLUT<Int>, pb<Int>, dsub64<Int>,
@@ -4952,7 +4954,18 @@ moe_batched(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>, fcast32<Int>
         E = E + 1
         }
     }
-    if (E <= 0) { return 0 }
+    if (E <= 0) {
+        if (MOEB_E0 < 8) {
+            MOEB_E0 = MOEB_E0 + 1
+            l0<Int> = 0
+            msgE<Vec<Int>> = Vec()
+            while (l0 < ROUTE_TOPK) { msgE.push(rsel.get(l0)) ; l0 = l0 + 1 }
+            println("MOEB_E0 ekey=" + ekey.to_string() + " lo=" + expLo.to_string() + " hi=" + expHi.to_string() +
+                    " stp=" + stp.to_string() + " first=" + msgE.get(0).to_string() + "," + msgE.get(1).to_string() +
+                    "," + msgE.get(2).to_string() + "," + msgE.get(3).to_string())
+        }
+        return 0
+    }
     # UNIFORMITY GUARD. The batched kernels assume every expert in the group has IDENTICAL operand lengths;
     # they derive their grid from one shape and index every expert with it. A group whose slab entries
     # disagree (or whose length is 0 while its pointer is set) therefore reads past the end of a buffer --
@@ -5050,6 +5063,11 @@ moe_batched(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>, fcast32<Int>
         r9 = cuMemAlloc_v2(loc(vdT), E * 8) as Int
     }
     if (qgT == 0 || sgT == 0 || vgT == 0 || quT == 0 || suT == 0 || vuT == 0 || qdT == 0 || sdT == 0 || vdT == 0) {
+        if (MOEB_DBG < 60) {
+            MOEB_DBG = MOEB_DBG + 1
+            println("MOEB_SKIP taballoc ekey=" + ekey.to_string() + " E=" + E.to_string() + " rc=" +
+                    r1.to_string() + "/" + r2.to_string() + "/" + r3.to_string())
+        }
         if (qgT != 0) { freedom { cuMemFree_v2(qgT) } }
         return 0
     }
@@ -5096,6 +5114,63 @@ moe_batched(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>, fcast32<Int>
         act.push(silu(g1) * u1)
         j = j + 1
     }
+    # Where does the NaN enter? `yv` (the down-projection result) was measured all-NaN at layer 7 with
+    # P6_MOE_BATCH=1, and the accumulator then poisons the residual stream. Act/uv/gv are the three inputs on
+    # the way there: if `act` already carries NaN it came from the gate/up calls or the swiglu; if `act` is
+    # clean the fault is inside this down call (stage 3 decode, stage 4 reduce, stage 5 yhat / its sv table).
+    # Counted inline, not via a helper: a Vec passed across a call boundary deep-copies in this runtime.
+    gvn<Int> = 0
+    uvn<Int> = 0
+    actn<Int> = 0
+    zq<Int> = 0
+    while (zq < act.len()) {
+        av<Float> = act.get(zq)
+        ab<Int> = 1
+        if (av < 0.0) { ab = 0 }
+        if (av >= 0.0) { ab = 0 }
+        if (ab == 1) { actn = actn + 1 }
+        zq = zq + 1
+    }
+    zq = 0
+    while (zq < gv.len()) {
+        gvq<Float> = gv.get(zq)
+        gvb<Int> = 1
+        if (gvq < 0.0) { gvb = 0 }
+        if (gvq >= 0.0) { gvb = 0 }
+        if (gvb == 1) { gvn = gvn + 1 }
+        zq = zq + 1
+    }
+    zq = 0
+    while (zq < uv.len()) {
+        uvq<Float> = uv.get(zq)
+        uvb<Int> = 1
+        if (uvq < 0.0) { uvb = 0 }
+        if (uvq >= 0.0) { uvb = 0 }
+        if (uvb == 1) { uvn = uvn + 1 }
+        zq = zq + 1
+    }
+    if ((gvn + uvn + actn) > 0 && MOEB_DBG < 60) {
+        MOEB_DBG = MOEB_DBG + 1
+        # sub is the stacked activation block handed to the gate/up calls; if it is clean, the NaN is made by
+        # the kernels or by the per-expert operand tables (qTab/suTab/svTab), not by the input activations.
+        subn<Int> = 0
+        zs<Int> = 0
+        while (zs < sub.len()) {
+            sv2<Float> = sub.get(zs)
+            sb2<Int> = 1
+            if (sv2 < 0.0) { sb2 = 0 }
+            if (sv2 >= 0.0) { sb2 = 0 }
+            if (sb2 == 1) { subn = subn + 1 }
+            zs = zs + 1
+        }
+        println("MOEB_PROBE1 ekey=" + ekey.to_string() + " E=" + E.to_string() + " H=" + H.to_string() +
+                " EINTER=" + EINTER.to_string() + " nt=" + nt.to_string() +
+                " gvn=" + gvn.to_string() + "/" + gv.len().to_string() +
+                " uvn=" + uvn.to_string() + "/" + uv.len().to_string() +
+                " actn=" + actn.to_string() + "/" + act.len().to_string() +
+                " subn=" + subn.to_string() + "/" + sub.len().to_string() +
+                " qg=" + qg.get(0).to_string() + " sg=" + sg.get(0).to_string() + " vg=" + vg.get(0).to_string())
+    }
     yv<Vec<Float>> = fused_proj_all(fxb, fyb, fmbDet, fmbRed, flt, fcast32, hdg32, mapdev, invbase, dLUT,
                                     qdT, sdT, vdT, E, nt, EINTER, H, borrow(act), pb, dsub64)
     freedom {
@@ -5124,6 +5199,25 @@ moe_batched(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>, fcast32<Int>
             j = j + 1
         }
         bi = bi + 1
+    }
+    # A NaN in what we hand back is what poisons the residual stream: with P6_MOE_BATCH=1 the pair's
+    # collapsed2 goes all-NaN from layer 8 (4096/4096), while P6_MOE_BATCH=0 on the same 45-layer config
+    # stays clean. Checking the accumulator here attributes the fault to this call rather than to the layer
+    # that first shows it.
+    accnan<Int> = 0
+    ai<Int> = 0
+    while (ai < accr.len()) {
+        av<Float> = accr.get(ai)
+        abad<Int> = 1
+        if (av < 0.0) { abad = 0 }
+        if (av >= 0.0) { abad = 0 }
+        if (abad == 1) { accnan = accnan + 1 }
+        ai = ai + 1
+    }
+    if (accnan > 0 && MOEB_DBG < 60) {
+        MOEB_DBG = MOEB_DBG + 1
+        println("MOEB_ACCNAN ekey=" + ekey.to_string() + " E=" + E.to_string() + " n=" + accnan.to_string() +
+                "/" + accr.len().to_string() + " yv0=" + yv.get(0).to_string())
     }
     return 1
 }
@@ -5160,6 +5254,10 @@ EAI_CYP<Int> = 0
 EAI_CP<Int> = 0
 # one-shot guard for the FPALL_REFUSE diagnostics (capped so a per-layer refusal cannot flood the log)
 EAI_DBG<Int> = 0
+# P6_FPALL_CHK=1 re-enables the five per-launch syncs that name a faulting kernel inside fused_proj_all.
+# They are OFF by default: each sync costs a full drain, and five of them per projection took the decode
+# step from ~9 s to 55 s (syncs 194 -> 996) in the run that localised the `_e` kernel bug.
+FPALL_CHK<Int> = 0
 
 eai_grow(cur<Int>, need<Int>)<Int> -> {
     if (cur >= need) { return cur }
@@ -5272,31 +5370,26 @@ fused_proj_all(fxb<Int>, fyb<Int>, fmbDet<Int>, fmbRed<Int>, flt<Int>,
     if (rh == 2) { println("EAI_FAIL htod null src"); return nonev }
     wr_pblock24(pb, EAI_DXF, EAI_DXH, E * B * nin, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     launch_kernel(fcast32, (E * B * nin + 255) / 256, pb)
-    sA<Int> = sync() as Int
-    if (sA != 0) { fpall_fault(1, sA, E, B, nin, cw) ; return nonev }
+    if (FPALL_CHK == 1) { sA<Int> = sync() as Int ; if (sA != 0) { fpall_fault(1, sA, E, B, nin, cw) ; return nonev } }
     # 2. xhat per expert: xp = su[e] . (H_right x)
     wr_pblock24(pb, EAI_XP, EAI_DXH, hdg32, cw, suTab, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, dLUT, 0, 0, B, nin, 0)
     launch_kernel(fxb, E * (nin / 128), pb)
-    sB<Int> = sync() as Int
-    if (sB != 0) { fpall_fault(2, sB, E, B, nin, cw) ; return nonev }
+    if (FPALL_CHK == 1) { sB<Int> = sync() as Int ; if (sB != 0) { fpall_fault(2, sB, E, B, nin, cw) ; return nonev } }
     # 3. decode + dot, all experts, deterministic partials
     wr_pblock24(pb, EAI_DYR, EAI_XP, 0, cw, NS, qTab, mapdev, invbase, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, dLUT, 0, 0, B, nin, EAI_P)
     wr_pdev(pb, 192, E)
     wr_pdev(pb, 200, (nin / 64) * (cw / 128) * 8)
     launch_kernel(fmbDet, E * (nin / 64) * (cw / 128) * 8, pb)
-    sC<Int> = sync() as Int
-    if (sC != 0) { fpall_fault(3, sC, E, B, nin, cw) ; return nonev }
+    if (FPALL_CHK == 1) { sC<Int> = sync() as Int ; if (sC != 0) { fpall_fault(3, sC, E, B, nin, cw) ; return nonev } }
     # 4. fixed-order reduce over NS slots per expert
     wr_pblock24(pb, EAI_DYR, EAI_P, 0, cw, NS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, B, 0, 0)
     wr_pdev(pb, 192, E)
     launch_kernel(fmbRed, (E * B * cw + 255) / 256, pb)
-    sD<Int> = sync() as Int
-    if (sD != 0) { fpall_fault(4, sD, E, B, nin, cw) ; return nonev }
+    if (FPALL_CHK == 1) { sD<Int> = sync() as Int ; if (sD != 0) { fpall_fault(4, sD, E, B, nin, cw) ; return nonev } }
     # 5. yhat per expert: y = sv[e] . (H_left yraw)
     wr_pblock24(pb, EAI_DYR, EAI_DYP, hdg32, cw, 0, 0, 0, 0, svTab, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, B, 0, 0)
     launch_kernel(fyb, E * (cw / 128), pb)
-    sE<Int> = sync() as Int
-    if (sE != 0) { fpall_fault(5, sE, E, B, nin, cw) ; return nonev }
+    if (FPALL_CHK == 1) { sE<Int> = sync() as Int ; if (sE != 0) { fpall_fault(5, sE, E, B, nin, cw) ; return nonev } }
     return bulk_dtoh(EAI_DYP, E * B * cw)
 }
 
@@ -6132,6 +6225,47 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         }
         r = r + 1
     }
+    # RT_SEL: a routed selection must never contain -1. A -1 lane means the top-k found no candidate, which
+    # happens when `scores`/`logits` came back empty (every `cv > bestv` fails and `best` keeps its -1
+    # initialiser). Measured on the pair: layers 8-44 report a selection of all -1 on BOTH ranks, and
+    # `SEC moekern experts=0` on the same layers -- those layers compute no routed expert at all while still
+    # passing the rank-to-rank chain check. Print the three lengths once per layer so the truncation point is
+    # named rather than inferred.
+    if (RT_SEL < 14) {
+        RT_SEL = RT_SEL + 1
+        # where does the NaN enter? h2 is the router's input (post-LN of the collapsed streams) and post_ln is
+        # the per-layer norm weight that produced it. If h2 carries NaN the fault is upstream of the router;
+        # if h2 is clean and only logits are NaN, the fault is the gate-weight projection (deq_cached/mm_host).
+        # NOTE: `vv != vv` does NOT detect NaN in this runtime (measured: h2nan=0/4096 while h2.get(0) prints
+        # nan). A NaN fails BOTH comparisons below, so that pair is the reliable test here.
+        h2nan<Int> = 0
+        zz<Int> = 0
+        while (zz < h2.len()) {
+            vv<Float> = h2.get(zz)
+            bad<Int> = 1
+            if (vv < 0.0) { bad = 0 }
+            if (vv >= 0.0) { bad = 0 }
+            if (bad == 1) { h2nan = h2nan + 1 }
+            zz = zz + 1
+        }
+        c2nan<Int> = 0
+        zz = 0
+        while (zz < collapsed2.len()) {
+            ww<Float> = collapsed2.get(zz)
+            bad2<Int> = 1
+            if (ww < 0.0) { bad2 = 0 }
+            if (ww >= 0.0) { bad2 = 0 }
+            if (bad2 == 1) { c2nan = c2nan + 1 }
+            zz = zz + 1
+        }
+        println("RT_SEL lkey=" + lkey.to_string() + " sel=" + rsel.len().to_string() + " sco=" + scores.len().to_string() +
+                " log=" + logits.len().to_string() + " blen=" + bias.len().to_string() +
+                " l0=" + rsel.get(0).to_string() + " l7=" + rsel.get(ROUTE_TOPK - 1).to_string() + " w0=" + rwt.get(0).to_string() +
+                " v=" + logits.get(0).to_string() + "/" + scores.get(0).to_string() + "/" + bias.get(0).to_string() +
+                " h2nan=" + h2nan.to_string() + "/" + h2.len().to_string() + " h20=" + h2.get(0).to_string() +
+                " pl0=" + post_ln.get(0).to_string() +
+                " c2nan=" + c2nan.to_string() + "/" + collapsed2.len().to_string() + " c20=" + collapsed2.get(0).to_string())
+    }
 
     # ---- routed experts: one dequant per (expert, projection), FFN on that expert's tokens
     accr<Vec<Float>> = Vec()
@@ -6190,6 +6324,9 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     # DEFAULT 0 until the path is chain-gated: an unvalidated numeric path must never be the default (the
     # project rule). Flip to 1 only after 6-layer and 45x2 gates pass with it ON.
     mbe<String> = env_get("P6_MOE_BATCH") else "0"
+    # P6_FPALL_CHK=1 turns the per-launch syncs in fused_proj_all back on (fault localisation only).
+    fpcS<String> = env_get("P6_FPALL_CHK") else "0"
+    if (fpcS == "1") { FPALL_CHK = 1 }
     if (mbe == "1" && MOEB_GATE < 1) {
         MOEB_GATE = MOEB_GATE + 1
         println("MOEB_GATE fdec=" + fdecOn.to_string() + " stp=" + stp.to_string() + " vram=" + vram.len().to_string() +
@@ -6547,6 +6684,35 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         d_sd = deq_bf16(fbf, gx_read(gs, 2), H * EINTER, EINTER)
         if (d_sg == 0 || d_su == 0 || d_sd == 0) { return nonev }
     }
+    # ---- EXPERT-PARALLEL REDUCE, LAUNCHED EARLY ----
+    # htod + ncclAllReduce are issued here and collected after the shared-expert GEMMs below. Nothing in that
+    # block depends on accr, so the collective's wait can overlap it instead of following it. Placed AFTER the
+    # shared-expert failure checks on purpose: those paths `return nonev`, and leaving a collective in flight
+    # on an exit path would turn a clean rank failure into a peer hang.
+    # Motive, measured: SEC_TPRED ar is 2.8 ms/layer in the best leg and 112 ms/layer in the worst, mean
+    # 2,082 ms/step (~20% of a step) for a 32 KB f64 payload -- latency, not bandwidth -- and
+    # corr(step, collective) = 0.873 against corr(step, work) = 0.139.
+    # PASS/FAIL is SEC_TPRED ar on the same config: if it does not fall, the reduce is serialising with the
+    # GEMMs on stream 0 and the answer is a second stream + event, not more reordering. The chain hash must
+    # stay 9b68b010 at 16 GB either way.
+    tw<Int> = 1
+    if (tpc.len() >= 2) { tw = tpc.get(1) }
+    tc<Int> = 0
+    tdb<Int> = 0
+    trOn<Int> = 0
+    tR0<Int> = time_mono_millis()
+    tR1<Int> = tR0
+    if (tw > 1 && tpc.len() >= 2) {
+        tc = tpc.get(0)
+        tdb = tpc.get(2)
+        if (tc != 0 && tdb != 0 && accr.len() > 0) {
+            if (bulk_htod(tdb, view(accr)) == 0) {
+                freedom { ncclAllReduce(tdb, tdb, accr.len(), 8, 0, tc, 0) }
+                trOn = 1
+                tR1 = time_mono_millis()
+            } else { println("TPRED htod failed") }
+        }
+    }
     sgate<Vec<Float>> = vecf()
     if (vshg != 0) { sgate = mm_bf16(h2, R, H, vshg, EINTER, fcast32, fbpp, fgr) }
     if (sgate.len() == 0) { sgate = mm_host(h2, R, H, d_sg, EINTER, fgemm) }
@@ -6593,29 +6759,18 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     # re-summing accr with itself each pass until it saturated to inf (the tell was the decode-chain
     # dump reading abs=9223372036854775807 at the first MoE layer and 0 after that, while the dense
     # layers and every prefill digest stayed correct).
-    tw<Int> = 1
-    if (tpc.len() >= 2) { tw = tpc.get(1) }
-    if (tw > 1 && tpc.len() >= 2) {
-        tc<Int> = tpc.get(0)
-        tdb<Int> = tpc.get(2)
-        if (tc != 0 && tdb != 0 && accr.len() > 0) {
-            # Timers, because "the reduce is a barrier" was an assumption: the per-layer cost of this block
-            # has three parts (H2D of the partial sum, the collective + sync, D2H of the result) plus an
-            # unknown server-side wait. Print them instead of attributing the wait from the outside.
-            tR0<Int> = time_mono_millis()
-            if (bulk_htod(tdb, view(accr)) == 0) {
-                tR1<Int> = time_mono_millis()
-                freedom { ncclAllReduce(tdb, tdb, accr.len(), 8, 0, tc, 0) }
-                sync()
-                tR2<Int> = time_mono_millis()
-                accr = bulk_dtoh(tdb, accr.len())
-                tR3<Int> = time_mono_millis()
-                println("SEC_TPRED htod=" + (tR1 - tR0).to_string() + " ar=" + (tR2 - tR1).to_string() +
-                        " dtoh=" + (tR3 - tR2).to_string() + " tot=" + (tR3 - tR0).to_string() +
-                        " n=" + accr.len().to_string())
-            } else { println("TPRED htod failed") }
-        }
+    # COLLECT THE EARLY REDUCE. The launch (htod + ncclAllReduce) happened right after the expert loop; this
+    # is only the wait and the read-back, moved past the shared-expert block on purpose.
+    if (trOn == 1) {
+        sync()
+        tR2<Int> = time_mono_millis()
+        accr = bulk_dtoh(tdb, accr.len())
+        tR3<Int> = time_mono_millis()
+        println("SEC_TPRED htod=" + (tR1 - tR0).to_string() + " ar=" + (tR2 - tR1).to_string() +
+                " dtoh=" + (tR3 - tR2).to_string() + " tot=" + (tR3 - tR0).to_string() +
+                " n=" + accr.len().to_string())
     }
+
     i = 0
     while (i < R * H) {
         mlp.push(accr.get(i) + shared.get(i))
