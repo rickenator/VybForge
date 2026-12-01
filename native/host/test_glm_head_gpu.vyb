@@ -1,7 +1,7 @@
 // A live CUDA gate for the projection, padded tail, and target-head reduction.
 // Run after building native/build/lm_head.ptx.
 import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod,
-                bulk_htod_str, bulk_dtoh, upload_bytes_ptr, launch1}
+                bulk_htod_str, bulk_dtoh, upload_bytes_ptr, launch1, htod_i}
 
 main()<Int> -> {
     if (tensor_init() != 0) { println("GLM_HEAD_FAIL no CUDA device"); return 1 }
@@ -43,19 +43,19 @@ main()<Int> -> {
     }
 
     w<Int> = dev_alloc(packed.len())
-    x<Int> = dev_alloc(width * 8)
-    out<Int> = dev_alloc(rows * 8)
-    partial<Int> = dev_alloc(blocks * 16)
-    winner<Int> = dev_alloc(16)
+    x<Int> = dev_alloc(4 * width * 8)
+    out<Int> = dev_alloc(4 * rows * 8)
+    partial<Int> = dev_alloc(4 * blocks * 16)
+    winner<Int> = dev_alloc(4 * 16)
     p<Int> = dev_alloc(256)
     if (w == 0 || x == 0 || out == 0 || partial == 0 || winner == 0 || p == 0) { return 3 }
     if (bulk_htod(x, borrow(input)) != 0 || bulk_htod_str(w, borrow(packed)) != 0) { return 4 }
-    dot_args<[Int;7]> = [x, w, partial, width, rows, first, out]
+    dot_args<[Int;8]> = [x, w, partial, width, rows, first, out, 1]
     pick_args<[Int;3]> = [partial, winner, blocks]
     ap<Int> = 0
     bp<Int> = 0
     freedom { ap = addr(dot_args); bp = addr(pick_args) }
-    if (upload_bytes_ptr(p, ap, 56) != 0 || upload_bytes_ptr(p + 128, bp, 24) != 0) { return 4 }
+    if (upload_bytes_ptr(p, ap, 64) != 0 || upload_bytes_ptr(p + 128, bp, 24) != 0) { return 4 }
     if (launch1(dot, blocks, 256, p) != 0 || launch1(pick, 1, 256, p + 128) != 0) { return 5 }
 
     got<Vec<Float>> = bulk_dtoh(out, rows)
@@ -68,11 +68,36 @@ main()<Int> -> {
     }
     if (result.get(0) != (first + 2) as Float || result.get(1) != expected.get(2)) { return 8 }
 
+    scales<[Float;4]> = [1.0, -1.0, 0.0, 2.0]
+    batch_input<Vec<Float>> = Vec()
+    for (b in 0..3) {
+        for (c in 0..width - 1) { batch_input.push(input.get(c) * scales[b]) }
+    }
+    if (bulk_htod(x, borrow(batch_input)) != 0) { return 11 }
+    for (n in 2..4) {
+        if (htod_i(p + 56, n) != 0 || launch1(dot, blocks, 256, p) != 0 ||
+            launch1(pick, n, 256, p + 128) != 0) { return 11 }
+        batch_logits<Vec<Float>> = bulk_dtoh(out, n * rows)
+        candidates<Vec<Float>> = bulk_dtoh(winner, n * 2)
+        if (batch_logits.len() != n * rows || candidates.len() != n * 2) { return 12 }
+        for (b in 0..n - 1) {
+            best<Int> = 0
+            for (r in 0..rows - 1) {
+                want<Float> = expected.get(r) * scales[b]
+                if (batch_logits.get(b * rows + r) != want) { return 13 }
+                if (want > expected.get(best) * scales[b]) { best = r }
+            }
+            if (candidates.get(b * 2) != (first + best) as Float ||
+                candidates.get(b * 2 + 1) != expected.get(best) * scales[b]) { return 14 }
+        }
+    }
+
     nan_word<String> = String::from_byte(192) + String::from_byte(127)
     if (bulk_htod_str(w + (rows - 1) * width * 2, borrow(nan_word)) != 0) { return 9 }
-    if (launch1(dot, blocks, 256, p) != 0 || launch1(pick, 1, 256, p + 128) != 0) { return 9 }
-    invalid<Vec<Float>> = bulk_dtoh(winner, 2)
-    if (invalid.len() != 2 || invalid.get(0) != -1.0) { return 10 }
-    println("GLM_HEAD_GPU_OK full logits, cross-block ties, ragged rows, nonfinite rejection")
+    if (launch1(dot, blocks, 256, p) != 0 || launch1(pick, 4, 256, p + 128) != 0) { return 9 }
+    invalid<Vec<Float>> = bulk_dtoh(winner, 8)
+    if (invalid.len() != 8) { return 10 }
+    for (b in 0..3) { if (invalid.get(b * 2) != -1.0) { return 10 } }
+    println("GLM_HEAD_GPU_OK batch logits, cross-block ties, ragged rows, nonfinite rejection")
     return 0
 }

@@ -8099,18 +8099,18 @@ target_head_load(dir<String>, shards<Int>, rank<Int>, world<Int>, fbf<Int>, capt
     logits_out<Int> = 0
     use_gpu<Bool> = (env_get("P6_GPU_TARGET_HEAD") else "0") == "1"
     if (world > 1 || use_gpu) {
-        // Two outgoing f64 values followed by two received values per rank.
-        exchange = dev_alloc((2 + 2 * world) * 8)
+        // Four outgoing pairs followed by enough room for every rank.
+        exchange = dev_alloc((8 + 8 * world) * 8)
         if (exchange == 0) { free_dev(weight); return empty }
     }
     if (use_gpu) {
         project = load_fn("native/build/lm_head.ptx", "glm_head_project")
         pick = load_fn("native/build/lm_head.ptx", "glm_head_pick")
         blocks<Int> = (count + 7) / 8
-        // Two aligned parameter blocks, one normalized row, then per-CTA candidates.
-        scratch_bytes<Int> = 256 + 32768 + blocks * 16
+        // One projection block per batch size, a reduction block, and four rows of scratch.
+        scratch_bytes<Int> = 640 + 4 * (32768 + blocks * 16)
         log_bytes<Int> = 0
-        if (capture) { log_bytes = count * 8 }
+        if (capture) { log_bytes = 4 * count * 8 }
         gpu = dev_alloc(scratch_bytes + log_bytes)
         if (project == 0 || pick == 0 || gpu == 0) {
             if (gpu != 0) { free_dev(gpu) }
@@ -8118,10 +8118,15 @@ target_head_load(dir<String>, shards<Int>, rank<Int>, world<Int>, fbf<Int>, capt
             free_dev(weight)
             return empty
         }
-        pairs<Int> = gpu + 256 + 32768
+        pairs<Int> = gpu + 640 + 4 * 32768
         if (capture) { logits_out = gpu + scratch_bytes }
-        if (wr_pblock9(gpu, gpu + 256, weight, pairs, 4096, count, first, logits_out, 0, 0) != 0 ||
-            wr_pblock9(gpu + 128, pairs, exchange, blocks, 0, 0, 0, 0, 0, 0) != 0) {
+        rc<Int> = wr_pblock9(gpu + 512, pairs, exchange, blocks, 0, 0, 0, 0, 0, 0)
+        rows<Int> = 1
+        while (rows <= 4 && rc == 0) {
+            rc = wr_pblock9(gpu + (rows - 1) * 128, gpu + 640, weight, pairs, 4096, count, first, logits_out, rows, 0)
+            rows = rows + 1
+        }
+        if (rc != 0) {
             free_dev(gpu)
             free_dev(exchange)
             free_dev(weight)
@@ -8212,20 +8217,78 @@ target_head_pick(candidates<their<Vec<Float> const>>)<Int> -> {
     return best
 }
 
-target_head_gpu_candidate(head<their<TargetHead> const>, streams<their<Vec<Float> const>>, row<Int>)<Int> -> {
-    hidden<Vec<Float>> = target_head_mean(streams, row, 4096, 4)
-    if (hidden.len() != 4096 || head.norm.len() != 4096) { return 1 }
-    state<Vec<Float>> = rms_rows(borrow(hidden), 1, 4096, head.norm)
-    if (bulk_htod(head.gpu + 256, borrow(state)) != 0) { return 1 }
-    if (launch_kernel(head.project, (head.count + 7) / 8, head.gpu) != 0) { return 1 }
-    return launch_kernel(head.pick, 1, head.gpu + 128)
+target_head_gpu_candidates(head<their<TargetHead> const>, streams<their<Vec<Float> const>>, row<Int>, rows<Int>)<Int> -> {
+    if (head.gpu == 0 || head.norm.len() != 4096) { return 1 }
+    state<Vec<Float>> = Vec()
+    r<Int> = 0
+    while (r < rows) {
+        hidden<Vec<Float>> = target_head_mean(streams, row + r, 4096, 4)
+        if (hidden.len() != 4096) { return 1 }
+        normalized<Vec<Float>> = rms_rows(borrow(hidden), 1, 4096, head.norm)
+        if (r == 0) {
+            state = normalized
+        } else {
+            c<Int> = 0
+            while (c < 4096) { state.push(normalized.get(c)); c = c + 1 }
+        }
+        r = r + 1
+    }
+    if (bulk_htod(head.gpu + 640, borrow(state)) != 0) { return 1 }
+    if (launch_kernel(head.project, (head.count + 7) / 8, head.gpu + (rows - 1) * 128) != 0) { return 1 }
+    return launch_kernel(head.pick, rows, head.gpu + 512)
+}
+
+share(all)
+target_head_pick_batch(all_pairs<their<Vec<Float> const>>, world<Int>, rows<Int>)<Vec<Int>> -> {
+    tokens<Vec<Int>> = Vec()
+    if (rows < 1 || rows > 4 || world < 1 || all_pairs.len() != world * rows * 2) { return tokens }
+    r<Int> = 0
+    while (r < rows) {
+        pairs<Vec<Float>> = Vec()
+        rank<Int> = 0
+        while (rank < world) {
+            start<Int> = (rank * rows + r) * 2
+            pairs.push(all_pairs.get(start))
+            pairs.push(all_pairs.get(start + 1))
+            rank = rank + 1
+        }
+        id<Int> = target_head_pick(borrow(pairs))
+        if (id < 0) { return Vec<Int>() }
+        tokens.push(id)
+        r = r + 1
+    }
+    return tokens
+}
+
+share(all)
+target_head_batch_greedy(head<their<TargetHead> const>, streams<their<Vec<Float> const>>, row<Int>, rows<Int>, comm<Int>)<Vec<Int>> -> {
+    if (rows < 1 || rows > 4 || head.gpu == 0 || head.exchange == 0 || (head.world > 1 && comm == 0)) {
+        return Vec<Int>()
+    }
+    x<Int> = head.exchange
+    if (target_head_gpu_candidates(head, streams, row, rows) != 0) {
+        failed<Vec<Float>> = Vec()
+        i<Int> = 0
+        while (i < rows) { failed.push(-1.0); failed.push(0.0); i = i + 1 }
+        if (bulk_htod(x, borrow(failed)) != 0) { return Vec<Int>() }
+    }
+    if (head.world == 1) {
+        local<Vec<Float>> = bulk_dtoh(x, rows * 2)
+        return target_head_pick_batch(borrow(local), 1, rows)
+    }
+    recv<Int> = x + rows * 16
+    rc<Int> = 0
+    freedom { rc = ncclAllGather(x, recv, rows * 2, 8, comm, 0) as Int }
+    if (rc != 0) { return Vec<Int>() }
+    gathered<Vec<Float>> = bulk_dtoh(recv, rows * 2 * head.world)
+    return target_head_pick_batch(borrow(gathered), head.world, rows)
 }
 
 share(all)
 target_head_gate_logits(head<their<TargetHead> const>, streams<their<Vec<Float> const>>, row<Int>,
                        fcast<Int>, fbfproj<Int>, freduce<Int>)<Vec<Float>> -> {
     if (head.gpu == 0) { return target_head_shard_logits(head, streams, row, fcast, fbfproj, freduce) }
-    if (head.logits_out == 0 || target_head_gpu_candidate(head, streams, row) != 0) { return Vec<Float>() }
+    if (head.logits_out == 0 || target_head_gpu_candidates(head, streams, row, 1) != 0) { return Vec<Float>() }
     return bulk_dtoh(head.logits_out, head.count)
 }
 
@@ -8234,33 +8297,25 @@ target_head_greedy(head<their<TargetHead> const>, streams<their<Vec<Float> const
                    fcast<Int>, fbfproj<Int>, freduce<Int>, comm<Int>)<Int> -> {
     x<Int> = head.exchange
     if (head.gpu != 0) {
-        if (target_head_gpu_candidate(head, streams, row) != 0) {
-            failed<Vec<Float>> = Vec()
-            failed.push(-1.0)
-            failed.push(0.0)
-            if (bulk_htod(x, borrow(failed)) != 0) { return -1 }
-        }
-        if (head.world == 1) {
-            choice<Vec<Float>> = bulk_dtoh(x, 2)
-            return target_head_pick(borrow(choice))
-        }
-    } else {
-        logits<Vec<Float>> = target_head_shard_logits(head, streams, row, fcast, fbfproj, freduce)
-        local<Int> = target_head_argmax(borrow(logits))
-        if (head.world == 1) {
-            if (local < 0) { return -1 }
-            return head.first + local
-        }
-        pair<Vec<Float>> = Vec()
-        if (local < 0) {
-            pair.push(-1.0)
-            pair.push(0.0)
-        } else {
-            pair.push((head.first + local) as Float)
-            pair.push(logits.get(local))
-        }
-        if (bulk_htod(x, borrow(pair)) != 0) { return -1 }
+        output<Vec<Int>> = target_head_batch_greedy(head, streams, row, 1, comm)
+        if (output.len() != 1) { return -1 }
+        return output.get(0)
     }
+    logits<Vec<Float>> = target_head_shard_logits(head, streams, row, fcast, fbfproj, freduce)
+    local<Int> = target_head_argmax(borrow(logits))
+    if (head.world == 1) {
+        if (local < 0) { return -1 }
+        return head.first + local
+    }
+    pair<Vec<Float>> = Vec()
+    if (local < 0) {
+        pair.push(-1.0)
+        pair.push(0.0)
+    } else {
+        pair.push((head.first + local) as Float)
+        pair.push(logits.get(local))
+    }
+    if (bulk_htod(x, borrow(pair)) != 0) { return -1 }
     if (comm == 0 || x == 0) { return -1 }
     rc<Int> = 0
     freedom { rc = ncclAllGather(x, x + 16, 2, 8, comm, 0) as Int }

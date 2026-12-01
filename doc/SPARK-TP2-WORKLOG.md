@@ -529,3 +529,35 @@ SKIP_MTP=0 MEM_TRACE=1 GX_DIR=/srv/models/glm53-checkpoint \
   P6_BF16_ATTN=1 P6_BFCACHE_GB=16 VRAM_GB=82 \
   bash scripts/tp_pair.sh pair 45 2 mtp-layout-01
 ```
+
+### Batch target vocabulary projection
+
+- The native GPU head now supports one through four hidden rows using
+  a shared BF16 weight load in each warp. Each row retains the existing
+  accumulation order and the score/token-ID tie-break. The CUDA
+  parameter blocks for each batch width are initialized once.
+- The target head packs the normalized rows into one upload and merges
+  the rank-major result of one NCCL all-gather for the batch. The greedy
+  GPU serving path uses the same implementation at width one. With
+  `P6_GPU_TARGET_HEAD=1 GATE_FULL=1`, both ranks compare a four-row
+  projection with four single-row projections over prefill outputs.
+- The native CPU rank-selection test passed, including cross-rank ties
+  and invalid candidates. A CPU fixture verified the normalized input
+  layout and parameter-block choice for each supported width.
+  Godzilla compiled the server and the GPU regression, which checks
+  batch widths one through four, exact synthetic logits, and
+  non-finite rejection. Both Sparks assembled the projection for SM
+  12.1 with 46 registers and zero spills.
+- Both Sparks remain occupied by TensorFold. The CUDA test and full
+  model parity are still pending. The batched head is available to
+  the speculative loop, whose draft-state commit and batched target
+  layer execution still need integration and validation.
+
+```sh
+make -f native/Makefile VYB="$VYB" "$PWD/native/build/lm_head.ptx"
+"$VYB" --module-path native/tensor --module-path "$VYB_CUDA_BINDINGS" \
+  native/host/test_glm_head_gpu.vyb
+GATE_FULL=1 P6_GPU_TARGET_HEAD=1 GX_DIR=/srv/models/glm53-checkpoint \
+  P6_BF16_ATTN=1 P6_BFCACHE_GB=16 SKIP_MTP=1 VRAM_GB=82 \
+  bash scripts/tp_pair.sh pair 45 2 gate-batch-head-01
+```
