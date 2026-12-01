@@ -6624,6 +6624,7 @@ SHARED_DEVICE_ARENA<Int> = 0
 SHARED_DEVICE_SWIGLU<Int> = 0
 SHARED_DEVICE_COMBINE<Int> = 0
 SHARED_DEVICE_LOGGED<Int> = 0
+SHARED_REUSE_LOGGED<Int> = 0
 
 shared_device_prepare()<Bool> -> {
     if (!bf16_device_fits(R, H, EINTER) || !bf16_device_fits(R, EINTER, H) || R > 4) { return false }
@@ -6638,8 +6639,8 @@ shared_device_prepare()<Bool> -> {
     return SHARED_DEVICE_ARENA != 0
 }
 
-shared_device_launch(hidden<their<Vec<Float> const>>, gate_weight<Int>, up_weight<Int>, down_weight<Int>,
-                     fcast<Int>, project<Int>, reduce_fn<Int>)<Int> -> {
+shared_device_launch(hidden<their<Vec<Float> const>>, reuse_router_cast<Bool>, gate_weight<Int>,
+                     up_weight<Int>, down_weight<Int>, fcast<Int>, project<Int>, reduce_fn<Int>)<Int> -> {
     scratch<Int> = SHARED_DEVICE_ARENA
     input<Int> = scratch + 256
     gate<Int> = input + 4 * H * 8
@@ -6649,8 +6650,12 @@ shared_device_launch(hidden<their<Vec<Float> const>>, gate_weight<Int>, up_weigh
     count<Int> = R * EINTER
     // Each CUDA operation depends on the previous one succeeding.
     if (hidden.len() != R * H) { return 0 }
-    if (bulk_htod(input, hidden) != 0) { return 0 }
-    if (!bf16_cast_device(input, R * H, fcast)) { return 0 }
+    // Direct routed FFN uses its own workspace. The router's cast
+    // remains in gbA until the shared gate and up projections read it.
+    if (!reuse_router_cast) {
+        if (bulk_htod(input, hidden) != 0) { return 0 }
+        if (!bf16_cast_device(input, R * H, fcast)) { return 0 }
+    }
     if (!bf16_project_cast(R, H, gate_weight, EINTER, project, reduce_fn, gate)) { return 0 }
     if (!bf16_project_cast(R, H, up_weight, EINTER, project, reduce_fn, up)) { return 0 }
     if (wr_pblock9(scratch, gate, up, gated, count, 0, 0, 0, 0, 0) != 0) { return 0 }
@@ -6945,6 +6950,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     rsel<Vec<Int>> = Vec()
     rwt<Vec<Float>> = Vec()
     devAccr<Int> = 0
+    reuse_router_cast<Bool> = false
     target<String> = env_get("P6_DEVFFN_LAYER") else ""
     if (use_gpu_route) {
         route_pairs<Int> = moe_route_gpu(lkey, g, view(h2), vgw, d_gw, fgemm, fcast32, fbpp, fgr)
@@ -6958,6 +6964,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             dffn_setup(ekey, vram, hdg32, mapdev, invbase) == 1) {
             devAccr = dffn_run_device_routes(route_pairs, ROUTE_ARENA + 128, R)
             if (devAccr < 0) { println("GPU_ROUTE_FAIL device dispatch"); return nonev }
+            reuse_router_cast = devAccr != 0 && (env_get("P6_GPU_MOE_REUSE") else "0") == "1"
         }
         if (devAccr == 0) {
             routed<Vec<Float>> = bulk_dtoh(route_pairs, R * ROUTE_TOPK * 2)
@@ -7560,8 +7567,13 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     shared<Vec<Float>> = Vec()
     smine<Int> = 1
     if (device_shared) {
-        shared_ptr = shared_device_launch(view(h2), vshg, vshu, vshd, fcast32, fbpp, fgr)
+        shared_ptr = shared_device_launch(view(h2), reuse_router_cast, vshg, vshu, vshd, fcast32, fbpp, fgr)
         if (shared_ptr == 0) { println("GPU_SHARED_FAIL dispatch"); return nonev }
+        bit<Int> = 1 << R
+        if (reuse_router_cast && (SHARED_REUSE_LOGGED & bit) == 0) {
+            SHARED_REUSE_LOGGED = SHARED_REUSE_LOGGED | bit
+            println("GPU_MOE_REUSE_OK rows=" + R.to_string())
+        }
         if (SHARED_DEVICE_LOGGED == 0) {
             SHARED_DEVICE_LOGGED = 1
             println("GPU_SHARED_OK")

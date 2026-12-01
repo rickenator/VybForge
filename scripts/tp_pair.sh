@@ -199,7 +199,7 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   local VR="VYBFORGE_VRAM_GB=${VRAM_GB:-${VYBFORGE_VRAM_GB:-0}}"
   # M0 experiment passthrough: 1 = drop the five blocking syncs inside one fused projection
   # (default stream is already ordered). Measured A/B; arithmetic unchanged.
-  local NS="P6_HOST_EMBED=${P6_HOST_EMBED:-0} P6_LAYER_PROFILE=${P6_LAYER_PROFILE:-0} P6_GPU_SHARED=${P6_GPU_SHARED:-0} P6_GPU_ROUTE_FFN=${P6_GPU_ROUTE_FFN:-0} P6_GPU_ROUTE=${P6_GPU_ROUTE:-0} P6_TP_ASYNC=${P6_TP_ASYNC:-0} P6_GPU_DSA_MLA=${P6_GPU_DSA_MLA:-0} P6_GPU_KDA=${P6_GPU_KDA:-0} P6_GPU_TARGET_HEAD=${P6_GPU_TARGET_HEAD:-0} P6_DEVFFN_LAYER=${P6_DEVFFN_LAYER:-} P6_DFFN_GRAPH=${P6_DFFN_GRAPH:-0} P6_DFFN_GRAPH_ASYNC=${P6_DFFN_GRAPH_ASYNC:-0} P6_DFFN_TABLE_CACHE=${P6_DFFN_TABLE_CACHE:-0} P6_FPROJ_NOSYNC=${P6_FPROJ_NOSYNC:-1} P6_MOE_BATCH=${P6_MOE_BATCH:-0} P6_EVT=${P6_EVT:-0} P6_FFNSYNC=${P6_FFNSYNC:-0}"
+  local NS="P6_HOST_EMBED=${P6_HOST_EMBED:-0} P6_LAYER_PROFILE=${P6_LAYER_PROFILE:-0} P6_GPU_SHARED=${P6_GPU_SHARED:-0} P6_GPU_MOE_REUSE=${P6_GPU_MOE_REUSE:-0} P6_GPU_ROUTE_FFN=${P6_GPU_ROUTE_FFN:-0} P6_GPU_ROUTE=${P6_GPU_ROUTE:-0} P6_TP_ASYNC=${P6_TP_ASYNC:-0} P6_GPU_DSA_MLA=${P6_GPU_DSA_MLA:-0} P6_GPU_KDA=${P6_GPU_KDA:-0} P6_GPU_TARGET_HEAD=${P6_GPU_TARGET_HEAD:-0} P6_DEVFFN_LAYER=${P6_DEVFFN_LAYER:-} P6_DFFN_GRAPH=${P6_DFFN_GRAPH:-0} P6_DFFN_GRAPH_ASYNC=${P6_DFFN_GRAPH_ASYNC:-0} P6_DFFN_TABLE_CACHE=${P6_DFFN_TABLE_CACHE:-0} P6_FPROJ_NOSYNC=${P6_FPROJ_NOSYNC:-1} P6_MOE_BATCH=${P6_MOE_BATCH:-0} P6_EVT=${P6_EVT:-0} P6_FFNSYNC=${P6_FFNSYNC:-0}"
   local BF="P6_BF16_ATTN=${P6_BF16_ATTN:-0} P6_BFCACHE_GB=${P6_BFCACHE_GB:-0}"
   # Ref-vs-A-vs-B mode for the four small KDA GEMM inputs (VYBFORGE_BF16_CHECK=1). Verification only:
   # it pays the f64 deq calls the flat cache removes, so its timings are NOT serving timings.
@@ -295,6 +295,11 @@ do_pair() {
   local workload="${BENCH_WORKLOAD:-}" client="${BENCH_CLIENT:-/srv/models/vybforge/glm_bench}"
   local finish="^CHAIN_OK" client_rc=0 quoted_client mode="${BENCH_MODE:-greedy}"
   local MEM_TRACE="${MEM_TRACE:-0}"
+  if [ "${P6_GPU_MOE_REUSE:-0}" = 1 ] &&
+    [[ "${P6_GPU_ROUTE:-0}" != 1 || "${P6_GPU_ROUTE_FFN:-0}" != 1 || "${P6_GPU_SHARED:-0}" != 1 ]]; then
+    echo "P6_GPU_MOE_REUSE requires GPU routing, the resident routed FFN, and the GPU shared expert" >&2
+    return 1
+  fi
   if [[ "${P6_DFFN_GRAPH_ASYNC:-0}" = 1 && "${P6_DFFN_GRAPH:-0}" != 1 ]]; then
     echo "P6_DFFN_GRAPH_ASYNC requires P6_DFFN_GRAPH=1" >&2
     return 1
@@ -388,9 +393,13 @@ do_pair() {
       echo "   rank$RK: missing GPU shared-expert execution" >&2
       bad=1
     fi
-    if [ "${P6_GPU_ROUTE_FFN:-0}" = 1 ]; then
+    if [[ "${P6_GPU_ROUTE_FFN:-0}" = 1 || "${P6_GPU_MOE_REUSE:-0}" = 1 ]]; then
       local row_pattern="${DECODE_R:-1}"
       if [[ -n "$workload" && "$mode" = speculative ]]; then row_pattern='[12]'; fi
+      if [ "${P6_GPU_MOE_REUSE:-0}" = 1 ] && ! grep -Eq "^GPU_MOE_REUSE_OK rows=$row_pattern$" "$OUT/rank$RK.log"; then
+        echo "   rank$RK: missing router activation reuse for the requested decode shape" >&2
+        bad=1
+      fi
       if ! grep -Eq "^DFFN_DEVICE_ROUTES_OK rows=$row_pattern$" "$OUT/rank$RK.log"; then
         echo "   rank$RK: missing device route-to-FFN handoff for the requested decode shape" >&2
         bad=1

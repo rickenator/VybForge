@@ -1089,3 +1089,36 @@ for cache in 0 1; do
     SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 "gate-ffn-tables-$cache"
 done
 ```
+
+### Reuse the packed router's activation in the shared expert
+
+- With `P6_GPU_MOE_REUSE=1`, packed routing leaves the normalized
+  activation in the BF16 projection workspace. The resident routed
+  FFN uses a separate arena. Shared gate and up projections can
+  consume the same f32 activation without a second host-to-device
+  copy or cast. The shared down projection still casts its SwiGLU
+  input. Host-routed expert dispatch and incomplete residency keep
+  the normal activation preparation path.
+- Godzilla compiled the full optimized server. The production
+  shared-expert dispatch passed a CPU-only Vyb fixture on Godzilla
+  and Righty with the pinned compiler. The mock checked both output
+  addresses and projection order, verified one fewer copy and cast
+  with reuse, and verified that a failed fallback upload stops
+  before projection. The pair launcher requires reuse evidence
+  for the requested decode width from both ranks.
+- TensorFold remained active on both GPUs. Compare against the
+  same full reference with reuse disabled before measuring math
+  or code serving. Run for both values of `DECODE_R`.
+
+```sh
+for rows in 1 2; do
+  for reuse in 0 1; do
+    GATE_FULL=1 DECODE_R="$rows" P6_GPU_MOE_REUSE="$reuse" \
+      P6_GPU_KDA=1 P6_GPU_DSA_MLA=1 P6_GPU_TARGET_HEAD=1 \
+      P6_GPU_ROUTE=1 P6_GPU_ROUTE_FFN=1 P6_GPU_SHARED=1 \
+      P6_DEVFFN_LAYER=all P6_TP_ASYNC=1 \
+      GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+      SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 "gate-moe-reuse-$rows-$reuse"
+  done
+done
+```
