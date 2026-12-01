@@ -195,6 +195,19 @@ Two things this also clarified, both visible in the same legs:
   explains the variance when `ar` is large, and something in the host staging path explains it when `pre` is
   large. The overlap fixed the first; the second is untouched.
 
+Gate on the same tree: `fbdgate1` and `fbdgate2` (DIGEST=1, bfgb=16, nosync=1, idx=0) both hash
+**9b68b010 on both ranks**, so the module-handle caching is arithmetically invisible as intended — that is two
+independent verifications on the final code, not one.
+
+Gate-mode step time, though, is 22,795 / 29,635 ms across those two runs (and 31,000 / 31,110 / 32,929 across
+the earlier ones), with syncs 194 everywhere, syncMs 226 / 226 / 223 / 2,048, and every gemm and byte counter
+within noise. So the 22.8 s leg was variance, not an effect of this change: the module caching's step-time
+effect is **not distinguishable from noise in gate mode**, and the only claim it earns there is the p1 window
+(−390 ms, measured directly). Gate-mode spread of 22.8-32.9 s across five runs is itself worth knowing — the
+digest body is a large, unstamped term that swings by more than the host changes being measured.
+
+
+
 ### The overlap works: 1.5 s of collective wait removed, hash unchanged
 
 `tpred_overlap1` is the same config as `gate16serv` (digest=1, bfgb=16, nosync=1, idx=0, moebatch=0) with the
