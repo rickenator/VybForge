@@ -268,6 +268,14 @@ do_pair() {
       echo "GATE_FULL requires 45 layers, two teacher-forced steps, and BENCH_WORKLOAD unset" >&2
       return 1
     fi
+    if [[ "${DECODE_R:-1}" != 1 && "${DECODE_R:-1}" != 2 ]]; then
+      echo "GATE_FULL requires DECODE_R=1 or DECODE_R=2" >&2
+      return 1
+    fi
+    if [ "${DECODE_R:-1}" = 2 ] && [[ "${P6_GPU_KDA:-0}" != 1 || "${P6_GPU_DSA_MLA:-0}" != 1 ]]; then
+      echo "The two-row numerical gate requires P6_GPU_KDA=1 and P6_GPU_DSA_MLA=1" >&2
+      return 1
+    fi
     SERVE_DUMP=0
     IDX_REFRESH=0
   fi
@@ -333,6 +341,10 @@ do_pair() {
     if [ "${GATE_FULL:-0}" = 1 ]; then
       H="$TS_L"
       if [ "$RK" = 1 ]; then H="$TS_R"; fi
+      if [ "${DECODE_R:-1}" = 2 ] && ! grep -q "^GLM_TARGET_BATCH_CHAIN_OK rank=$RK rows=2$" "$OUT/rank$RK.log"; then
+        echo "   rank$RK: missing two-row target capture" >&2
+        bad=1
+      fi
       if ! grep -q "^GLM_GATE_CAPTURE_OK rank=$RK$" "$OUT/rank$RK.log" ||
          ! scp -q "$H:/tmp/$RUN_OWNER.rank$RK.numeric" "$OUT/rank$RK.numeric"; then
         bad=1

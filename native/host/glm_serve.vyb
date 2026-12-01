@@ -980,7 +980,7 @@ main()<Int> -> {
                         drv<String> = env_get("VYBFORGE_DECODE_R") else "1"
                         dR<Int> = 1
                         if (drv.len() > 0) { dR = drv.to_int() }
-                        if (dR < 1) { dR = 1 }
+                        if (dR < 1 || dR > 4) { dR = 1 }
                         mbrc<Int> = mb16_setup(dR * 16384, 8 * dR * 16384)
                         if (fbpp == 0 || mbrc != 0) {
                             println("BF16_ATTN disabled: fp=" + fbpp.to_string() + " setup=" + mbrc.to_string())
@@ -1061,8 +1061,21 @@ main()<Int> -> {
     dcrS<String> = env_get("VYBFORGE_DECODE_R") else "1"
     decodeR<Int> = 1
     if (dcrS.len() > 0) { decodeR = dcrS.to_int() }
-    if (decodeR < 1) { decodeR = 1 }
-    if (decodeR > 8) { decodeR = 8 }
+    use_gpu_kda<Bool> = (env_get("P6_GPU_KDA") else "0") == "1"
+    use_gpu_dsa_mla<Bool> = (env_get("P6_GPU_DSA_MLA") else "0") == "1"
+    batch_gate<Bool> = gate_capture && decodeR == 2
+    if (decodeR < 1 || decodeR > 4 || (greedy && decodeR != 1) ||
+        (gate_capture && decodeR != 1 && !batch_gate)) {
+        println("CHAIN_FAIL unsupported decode width"); return 8
+    }
+    if (decodeR > 1) {
+        if (!use_gpu_kda || !use_gpu_dsa_mla || skipM != "1") {
+            println("CHAIN_FAIL batched target requires GPU KDA and DSA with the draft layer disabled"); return 8
+        }
+        if (!batch_gate && (nsteps > (sv_CAPT - prefill_rows) / decodeR || nsteps > (ids.len() - prefill_rows) / decodeR)) {
+            println("CHAIN_FAIL batch exceeds token or cache capacity"); return 8
+        }
+    }
     # STEP 134: RSS bracketing inside a layer, to locate the ~3 MB/layer growth (uniform across KDA and DSA, so it is
     # the shared path). Prints RSS at the layer start, after the weight staging, and after the attention site.
     # STEP 139: the bulk-copy A/B arm. 1 = per-layer vectors come from Vec::slice (one malloc+memcpy each),
@@ -1187,8 +1200,9 @@ main()<Int> -> {
         gpu = 0, project = 0, pick = 0, logits_out = 0 }
     client_stream<Bool> = false
     decode_steps<Int> = nsteps
+    if (batch_gate) { decode_steps = 1 }
     if (greedy || gate_capture) {
-        if (decodeR == 1 && bfOn == 1) { target = target_head_load(dir, total, tpRank, tpWorld, fbf, gate_capture) }
+        if (bfOn == 1) { target = target_head_load(dir, total, tpRank, tpWorld, fbf, gate_capture) }
         ready<Vec<Float>> = Vec()
         can_start<Bool> = target.weight != 0
         if (can_start && gate_capture) { can_start = tpWorld == 2 && glm_gate_begin(gate_path, tpRank) }
@@ -1197,7 +1211,7 @@ main()<Int> -> {
             println("GREEDY_FAIL exchanging target head readiness"); return 8
         }
         if (ready.get(0) != (tpWorld as Float)) {
-            println("GREEDY_FAIL target head requires resident BF16 weights and decode width one"); return 8
+            println("GREEDY_FAIL target head requires resident BF16 weights"); return 8
         }
         if (greedy) { decode_steps = nsteps - 1 }
     }
@@ -1579,16 +1593,15 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     # out-of-bounds slow path: zeros + the 20x slowdown).
                     set_engine_R(decodeR)
                     kda_device<KdaDecodeDevice> = KdaDecodeDevice { state = 0, buffers = 0, history = 0, weights = 0, slots = 0, prepare_fn = 0, kernel_fn = 0 }
-                    use_gpu_kda<Bool> = (env_get("P6_GPU_KDA") else "0") == "1"
                     if (use_gpu_kda) {
-                        if (decodeR == 1) { kda_device = kda_decode_device_init(borrow(stAll), borrow(ringQ), borrow(ringK), borrow(ringV)) }
+                        kda_device = kda_decode_device_init(borrow(stAll), borrow(ringQ), borrow(ringK), borrow(ringV))
                         ready_kda<Vec<Float>> = Vec()
                         if (kda_device.state != 0) { ready_kda.push(1.0) } else { ready_kda.push(0.0) }
                         if (tpWorld > 1 && tp_share_rows(borrow(ready_kda), tpc.get(0), tpc.get(2), 1, 1) != 0) {
                             println("GPU_KDA_FAIL readiness exchange"); return 8
                         }
                         if (ready_kda.get(0) != (tpWorld as Float)) {
-                            println("GPU_KDA_FAIL requires one decode row and a resident recurrence state"); return 8
+                            println("GPU_KDA_FAIL requires a resident recurrence state"); return 8
                         }
                         println("GPU_KDA_READY slots=" + kda_device.slots.to_string() +
                             " state_bytes=" + (stAll.len() * 8).to_string())
@@ -1598,16 +1611,15 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         ringV = Vec<Float>()
                     }
                     dsa_device<DsaMlaDevice> = DsaMlaDevice { scratch = 0, caches = 0, capacity = 0, slots = 0, mask_fn = 0, absorb_fn = 0, mix_fn = 0, value_fn = 0 }
-                    use_gpu_dsa_mla<Bool> = (env_get("P6_GPU_DSA_MLA") else "0") == "1"
                     if (use_gpu_dsa_mla) {
-                        if (decodeR == 1) { dsa_device = dsa_mla_device_init(sv_CAPT, borrow(ckvAll), borrow(ikAll), borrow(gscAll)) }
+                        dsa_device = dsa_mla_device_init(sv_CAPT, borrow(ckvAll), borrow(ikAll), borrow(gscAll))
                         ready_dsa<Vec<Float>> = Vec()
                         if (dsa_device.scratch != 0) { ready_dsa.push(1.0) } else { ready_dsa.push(0.0) }
                         if (tpWorld > 1 && tp_share_rows(borrow(ready_dsa), tpc.get(0), tpc.get(2), 1, 1) != 0) {
                             println("GPU_DSA_MLA_FAIL readiness exchange"); return 8
                         }
                         if (ready_dsa.get(0) != (tpWorld as Float)) {
-                            println("GPU_DSA_MLA_FAIL requires one decode row and at most 512 context rows"); return 8
+                            println("GPU_DSA_MLA_FAIL requires at most 512 context rows"); return 8
                         }
                         println("GPU_DSA_MLA_READY capacity=" + dsa_device.capacity.to_string())
                     }
@@ -1672,6 +1684,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             " dt=" + sv_hcDt.len().to_string() + " dsa=" + sv_dcOK.len().to_string() +
                             " dsav=" + sv_dcQa.len().to_string())
 
+                    deferred_trace<Vec<Float>> = Vec()
                     t = 0
                     while (t < decode_steps) {
                         stT<Int> = now_ms()
@@ -1741,6 +1754,9 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 close(f)
                             }
                             ? -> { return 9 }
+                        }
+                        if (raw_emb.len() != sv_R * sv_H * 2) {
+                            println("CHAIN_FAIL short decode embeddings"); return 9
                         }
                         d_x = deq_bf16(fbf, raw_emb, sv_R * sv_H, 0)
                         if (d_x == 0) { println("CHAIN_FAIL emb deq step"); return 10 }
@@ -2482,10 +2498,34 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 # ---- masked MLA over the selected cache rows
                                 ao<Vec<Float>> = Vec()
                                 if (use_gpu_dsa_mla) {
-                                    ao = dsa_mla_device_step(borrow(dsa_device), dslot, nckv, borrow(qfull), borrow(ckv_new),
-                                        borrow(k_new), borrow(gsc_new), borrow(qidx), borrow(ape), borrow(wproj),
-                                        d_ukm, d_uvm, scale_iq, sc_scale)
-                                    if (ao.len() != sv_HEADS * sv_VDIM) {
+                                    if (sv_R == 1) {
+                                        ao = dsa_mla_device_step(borrow(dsa_device), dslot, nckv, borrow(qfull), borrow(ckv_new),
+                                            borrow(k_new), borrow(gsc_new), borrow(qidx), borrow(ape), borrow(wproj),
+                                            d_ukm, d_uvm, scale_iq, sc_scale)
+                                    } else {
+                                        // Append and attend one row at a time. A later row can complete
+                                        // a pool that was still a causal tail for an earlier row.
+                                        batch_row<Int> = 0
+                                        while (batch_row < sv_R) {
+                                            query_row<Vec<Float>> = qfull.slice(batch_row * sv_HEADS * sv_NOPE, sv_HEADS * sv_NOPE)
+                                            latent_row<Vec<Float>> = ckv_new.slice(batch_row * sv_KV_LORA, sv_KV_LORA)
+                                            key_row<Vec<Float>> = k_new.slice(batch_row * sv_IDIM, sv_IDIM)
+                                            gate_row<Vec<Float>> = gsc_new.slice(batch_row * sv_IDIM, sv_IDIM)
+                                            index_row<Vec<Float>> = qidx.slice(batch_row * sv_IHEADS * sv_IDIM, sv_IHEADS * sv_IDIM)
+                                            w_row<Vec<Float>> = wproj.slice(batch_row * sv_IHEADS, sv_IHEADS)
+                                            causal_rows<Int> = nckv - sv_R + batch_row + 1
+                                            result<Vec<Float>> = dsa_mla_device_step(borrow(dsa_device), dslot, causal_rows,
+                                                borrow(query_row), borrow(latent_row), borrow(key_row), borrow(gate_row),
+                                                borrow(index_row), borrow(ape), borrow(w_row), d_ukm, d_uvm, scale_iq, sc_scale)
+                                            if (result.len() != sv_HEADS * sv_VDIM) {
+                                                println("GPU_DSA_MLA_FAIL batch row " + batch_row.to_string()); return 8
+                                            }
+                                            i = 0
+                                            while (i < result.len()) { ao.push(result.get(i)); i = i + 1 }
+                                            batch_row = batch_row + 1
+                                        }
+                                    }
+                                    if (ao.len() != sv_R * sv_HEADS * sv_VDIM) {
                                         println("GPU_DSA_MLA_FAIL decode layer " + n.to_string()); return 8
                                     }
                                 } else {
@@ -3154,9 +3194,30 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 secA1 = now_ms()
                                 att0<Vec<Float>> = Vec()
                                 if (use_gpu_kda) {
-                                    att0 = kda_decode_device_step(borrow(kda_device), kslot, borrow(qp), borrow(kp), borrow(vp),
-                                        borrow(fraw), borrow(bet))
-                                    if (att0.len() != sv_HEADS * sv_KD) {
+                                    if (sv_R == 1) {
+                                        att0 = kda_decode_device_step(borrow(kda_device), kslot, borrow(qp), borrow(kp), borrow(vp),
+                                            borrow(fraw), borrow(bet))
+                                    } else {
+                                        // State and convolution history advance in token order.
+                                        batch_row<Int> = 0
+                                        channels<Int> = sv_HEADS * sv_KD
+                                        while (batch_row < sv_R) {
+                                            q_row<Vec<Float>> = qp.slice(batch_row * channels, channels)
+                                            k_row<Vec<Float>> = kp.slice(batch_row * channels, channels)
+                                            v_row<Vec<Float>> = vp.slice(batch_row * channels, channels)
+                                            decay_row<Vec<Float>> = fraw.slice(batch_row * channels, channels)
+                                            beta_row<Vec<Float>> = bet.slice(batch_row * sv_HEADS, sv_HEADS)
+                                            result<Vec<Float>> = kda_decode_device_step(borrow(kda_device), kslot, borrow(q_row),
+                                                borrow(k_row), borrow(v_row), borrow(decay_row), borrow(beta_row))
+                                            if (result.len() != channels) {
+                                                println("GPU_KDA_FAIL batch row " + batch_row.to_string()); return 8
+                                            }
+                                            i = 0
+                                            while (i < result.len()) { att0.push(result.get(i)); i = i + 1 }
+                                            batch_row = batch_row + 1
+                                        }
+                                    }
+                                    if (att0.len() != sv_R * sv_HEADS * sv_KD) {
                                         println("GPU_KDA_FAIL decode layer " + n.to_string()); return 8
                                     }
                                 } else {
@@ -3383,7 +3444,18 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             dd = dump_to("d" + t.to_string() + "l" + n.to_string() + "mlp", mlp)                            }
 
                             streams = streams2
-                            if (gate_capture && !glm_gate_write(gate_path, borrow(streams), sv_HC * sv_H)) {
+                            if (batch_gate) {
+                                row_values<Int> = sv_HC * sv_H
+                                if (streams.len() != 2 * row_values) {
+                                    println("GLM_GATE_CAPTURE_FAIL batch layer shape " + n.to_string()); return 8
+                                }
+                                row_zero<Vec<Float>> = streams.slice(0, row_values)
+                                if (!glm_gate_write(gate_path, borrow(row_zero), row_values)) {
+                                    println("GLM_GATE_CAPTURE_FAIL batch layer " + n.to_string()); return 8
+                                }
+                                i = row_values
+                                while (i < streams.len()) { deferred_trace.push(streams.get(i)); i = i + 1 }
+                            } else if (gate_capture && !glm_gate_write(gate_path, borrow(streams), sv_HC * sv_H)) {
                                 println("GLM_GATE_CAPTURE_FAIL decode layer " + n.to_string()); return 8
                             }
                             println("SEC ioF2 " + (now_ms() - secT).to_string())
@@ -3398,6 +3470,23 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             captured<Vec<Float>> = target_head_gate_logits(borrow(target), borrow(streams), 0, fcast32, fbpp, fgr)
                             if (!glm_gate_write(gate_path, borrow(captured), 77440)) {
                                 println("GLM_GATE_CAPTURE_FAIL decode logits"); return 8
+                            }
+                            if (batch_gate) {
+                                row_values<Int> = sv_HC * sv_H
+                                if (deferred_trace.len() != nlay * row_values) { return 8 }
+                                layer<Int> = 0
+                                while (layer < nlay) {
+                                    row_one<Vec<Float>> = deferred_trace.slice(layer * row_values, row_values)
+                                    if (!glm_gate_write(gate_path, borrow(row_one), row_values)) {
+                                        println("GLM_GATE_CAPTURE_FAIL deferred layer " + layer.to_string()); return 8
+                                    }
+                                    layer = layer + 1
+                                }
+                                second_logits<Vec<Float>> = target_head_gate_logits(borrow(target), borrow(streams), 1, fcast32, fbpp, fgr)
+                                if (!glm_gate_write(gate_path, borrow(second_logits), 77440)) {
+                                    println("GLM_GATE_CAPTURE_FAIL deferred logits"); return 8
+                                }
+                                println("GLM_TARGET_BATCH_CHAIN_OK rank=" + tpRank.to_string() + " rows=2")
                             }
                         }
                         if (greedy) {

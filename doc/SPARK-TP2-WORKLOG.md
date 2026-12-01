@@ -561,3 +561,36 @@ GATE_FULL=1 P6_GPU_TARGET_HEAD=1 GX_DIR=/srv/models/glm53-checkpoint \
   P6_BF16_ATTN=1 P6_BFCACHE_GB=16 SKIP_MTP=1 VRAM_GB=82 \
   bash scripts/tp_pair.sh pair 45 2 gate-batch-head-01
 ```
+
+### Causal batched target decode
+
+- The older multi-row target path convolved only the first KDA row and
+  used a single DSA query to select the history. The Vyb server now
+  advances device KDA state and the device DSA cache one row at a time
+  within a target batch. Each DSA mask sees the history through its own
+  row. Projections and the surrounding target layer retain batch width.
+- Teacher-forced target batches support widths up to four and require
+  GPU KDA and DSA. The fixed numerical gate also accepts
+  `GATE_FULL=1 DECODE_R=2`. It performs one two-row target pass after the
+  existing 20-token prefill and emits the same binary trace format as
+  two sequential steps. Both ranks must log the two-row capture.
+- The server compiled on Godzilla. A CPU fixture used the Vyb batch
+  capture writer and the existing native verifier to compare all
+  138 tensors per rank with a synthetic sequential trace. Both ranks
+  matched exactly. Mock launcher tests covered valid, missing-rank, and
+  unsupported batch captures.
+- The live gate remains pending while the Sparks serve TensorFold.
+  Compare the following two commands with the native verifier. The
+  target batch still needs draft acceptance and cache-state commit
+  handling before speculative serving can use it.
+
+```sh
+GATE_FULL=1 DECODE_R=1 P6_GPU_KDA=1 P6_GPU_DSA_MLA=1 P6_GPU_TARGET_HEAD=1 \
+  GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 SKIP_MTP=1 \
+  VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 gate-target-seq-01
+GATE_FULL=1 DECODE_R=2 P6_GPU_KDA=1 P6_GPU_DSA_MLA=1 P6_GPU_TARGET_HEAD=1 \
+  GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 SKIP_MTP=1 \
+  VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 gate-target-batch-01
+VYBFORGE_GATE_REFERENCE="$PWD/artifacts/tp2/gate-target-seq-01" \
+  VYBFORGE_GATE_CANDIDATE="$PWD/artifacts/tp2/gate-target-batch-01" /tmp/vybforge-glm-gate
+```
