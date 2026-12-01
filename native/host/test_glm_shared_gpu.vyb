@@ -1,0 +1,58 @@
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod,
+                bulk_dtoh, upload_bytes_ptr, launch1, htod}
+import vmath::{vexp}
+
+main()<Int> -> {
+    if (tensor_init() != 0) { return 1 }
+    mod_addr<Int> = module_load_path("native/build/glm_shared_ffn.ptx")
+    if (mod_addr == 0) { return 2 }
+    act_fn<Int> = module_func(mod_addr, "glm_shared_swiglu")
+    combine_fn<Int> = module_func(mod_addr, "glm_shared_combine")
+    if (act_fn == 0 || combine_fn == 0) { return 2 }
+    n<Int> = 521
+    gate<Vec<Float>> = Vec()
+    up<Vec<Float>> = Vec()
+    routed<Vec<Float>> = Vec()
+    expected<Vec<Float>> = Vec()
+    i<Int> = 0
+    while (i < n) {
+        g<Float> = ((i % 41) - 20) as Float
+        u<Float> = ((i % 33) - 16) as Float
+        routed_value<Float> = (((i * 7) % 19) - 9) as Float / 8.0
+        gate.push(g)
+        up.push(u)
+        routed.push(routed_value)
+        if (g > 10.0) { g = 10.0 }
+        if (u > 10.0) { u = 10.0 }
+        if (u < -10.0) { u = -10.0 }
+        expected.push(routed_value + g * (1.0 / (1.0 + vexp(0.0 - g))) * u)
+        i = i + 1
+    }
+    dg<Int> = dev_alloc(n * 8)
+    du<Int> = dev_alloc(n * 8)
+    dr<Int> = dev_alloc(n * 8)
+    out<Int> = dev_alloc(n * 8)
+    p<Int> = dev_alloc(256)
+    if (dg == 0 || du == 0 || dr == 0 || out == 0 || p == 0) { return 3 }
+    act_args<[Int;4]> = [dg, du, out, n]
+    sum_args<[Int;3]> = [dr, out, n]
+    a<Int> = 0
+    b<Int> = 0
+    freedom { a = addr(act_args); b = addr(sum_args) }
+    if (upload_bytes_ptr(p, a, 32) != 0 || htod(p + 32, 10.0) != 0 ||
+        upload_bytes_ptr(p + 128, b, 24) != 0 ||
+        bulk_htod(dg, borrow(gate)) != 0 || bulk_htod(du, borrow(up)) != 0 ||
+        bulk_htod(dr, borrow(routed)) != 0) { return 4 }
+    blocks<Int> = (n + 255) / 256
+    if (launch1(act_fn, blocks, 256, p) != 0 || launch1(combine_fn, blocks, 256, p + 128) != 0) { return 5 }
+    actual<Vec<Float>> = bulk_dtoh(out, n)
+    if (actual.len() != n) { return 6 }
+    i = 0
+    while (i < n) {
+        delta<Float> = actual.get(i) - expected.get(i)
+        if (delta != delta || delta < -1e-11 || delta > 1e-11) { return 7 }
+        i = i + 1
+    }
+    println("GLM_SHARED_GPU_OK asymmetric clamp and routed combine match")
+    return 0
+}

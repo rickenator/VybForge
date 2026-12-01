@@ -790,3 +790,36 @@ GATE_FULL=1 DECODE_R=2 P6_GPU_ROUTE=1 P6_GPU_ROUTE_FFN=1 P6_DEVFFN_LAYER=all \
 Use an otherwise identical run with `P6_GPU_ROUTE_FFN=0` as the batch
 reference. Enable `P6_DFFN_GRAPH=1` in a separate candidate to isolate
 any graph effect.
+
+### Device shared expert
+
+- Opt in with `P6_GPU_SHARED=1` to run the resident BF16 shared
+  expert on the GPU. Gate and up projections reuse the same cast.
+  The Vyb SwiGLU kernel preserves the asymmetric clamp, and the
+  down projection joins the routed reduction before the engine
+  reads back the MLP batch. The host still applies the residual.
+- With `P6_TP_ASYNC=1`, shared computation uses the legacy CUDA
+  stream while the routed reduction runs on the nonblocking NCCL
+  stream. The combine waits for the reduction. The launcher checks
+  for shared-expert dispatch on each rank when enabled.
+- Godzilla built the server and the Vyb GPU regression as AOT
+  objects. Both Sparks assembled the kernels for SM 12.1. The
+  SwiGLU and combine used 24 and 12 registers, with zero spills.
+  The Vyb NaN inequality regression passed on compiler commit
+  `49c77d34`. Lefty and Righty were still running TensorFold
+  (PIDs 2691365 and 1915987), with 13,411,504 and 12,108,652 kB
+  of available memory. GPU execution and timing are pending.
+
+```sh
+make -f native/Makefile VYB="$VYB" VYBDIR="$VYB_DIR" \
+  "$PWD/native/build/glm_shared_ffn.ptx"
+"$VYB" --module-path native/tensor --module-path native/kernels \
+  --module-path "$VYB_CUDA_BINDINGS" native/host/test_glm_shared_gpu.vyb
+GATE_FULL=1 P6_GPU_SHARED=1 P6_TP_ASYNC=1 GX_DIR=/srv/models/glm53-checkpoint \
+  P6_BF16_ATTN=1 P6_BFCACHE_GB=16 SKIP_MTP=1 VRAM_GB=82 \
+  bash scripts/tp_pair.sh pair 45 2 gate-shared-device-01
+```
+
+Run the same full gate with `P6_GPU_SHARED=0` for the reference capture
+and compare both ranks with the native numerical verifier. Repeat at
+`DECODE_R=2` before testing speculative serving.

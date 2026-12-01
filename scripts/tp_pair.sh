@@ -161,7 +161,7 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   local VR="VYBFORGE_VRAM_GB=${VRAM_GB:-${VYBFORGE_VRAM_GB:-0}}"
   # M0 experiment passthrough: 1 = drop the five blocking syncs inside one fused projection
   # (default stream is already ordered). Measured A/B; arithmetic unchanged.
-  local NS="P6_GPU_ROUTE_FFN=${P6_GPU_ROUTE_FFN:-0} P6_GPU_ROUTE=${P6_GPU_ROUTE:-0} P6_TP_ASYNC=${P6_TP_ASYNC:-0} P6_GPU_DSA_MLA=${P6_GPU_DSA_MLA:-0} P6_GPU_KDA=${P6_GPU_KDA:-0} P6_GPU_TARGET_HEAD=${P6_GPU_TARGET_HEAD:-0} P6_DEVFFN_LAYER=${P6_DEVFFN_LAYER:-} P6_DFFN_GRAPH=${P6_DFFN_GRAPH:-0} P6_FPROJ_NOSYNC=${P6_FPROJ_NOSYNC:-1} P6_MOE_BATCH=${P6_MOE_BATCH:-0} P6_EVT=${P6_EVT:-0} P6_FFNSYNC=${P6_FFNSYNC:-0}"
+  local NS="P6_GPU_SHARED=${P6_GPU_SHARED:-0} P6_GPU_ROUTE_FFN=${P6_GPU_ROUTE_FFN:-0} P6_GPU_ROUTE=${P6_GPU_ROUTE:-0} P6_TP_ASYNC=${P6_TP_ASYNC:-0} P6_GPU_DSA_MLA=${P6_GPU_DSA_MLA:-0} P6_GPU_KDA=${P6_GPU_KDA:-0} P6_GPU_TARGET_HEAD=${P6_GPU_TARGET_HEAD:-0} P6_DEVFFN_LAYER=${P6_DEVFFN_LAYER:-} P6_DFFN_GRAPH=${P6_DFFN_GRAPH:-0} P6_FPROJ_NOSYNC=${P6_FPROJ_NOSYNC:-1} P6_MOE_BATCH=${P6_MOE_BATCH:-0} P6_EVT=${P6_EVT:-0} P6_FFNSYNC=${P6_FFNSYNC:-0}"
   local BF="P6_BF16_ATTN=${P6_BF16_ATTN:-0} P6_BFCACHE_GB=${P6_BFCACHE_GB:-0}"
   # Ref-vs-A-vs-B mode for the four small KDA GEMM inputs (VYBFORGE_BF16_CHECK=1). Verification only:
   # it pays the f64 deq calls the flat cache removes, so its timings are NOT serving timings.
@@ -340,6 +340,10 @@ do_pair() {
   if [ "$client_rc" != 0 ]; then bad=1; fi
   for RK in 0 1; do
     if ! grep -q "$finish" "$OUT/rank${RK}.log" 2>/dev/null; then bad=1; fi
+    if [ "${P6_GPU_SHARED:-0}" = 1 ] && ! grep -q '^GPU_SHARED_OK$' "$OUT/rank$RK.log"; then
+      echo "   rank$RK: missing GPU shared-expert execution" >&2
+      bad=1
+    fi
     if [ "${P6_GPU_ROUTE_FFN:-0}" = 1 ]; then
       local row_pattern="${DECODE_R:-1}"
       if [[ -n "$workload" && "$mode" = speculative ]]; then row_pattern='[12]'; fi
@@ -388,7 +392,7 @@ do_pair() {
   say "collected under $OUT"
   if [ "$bad" = "1" ]; then
     echo "   RUN FAILED: readiness, client, or rank verification failed (expected $finish)"
-    grep -hE "GLM_GATE_FAIL|CHAIN_FAIL|GREEDY_FAIL|GPU_KDA_FAIL|GPU_DSA_MLA_FAIL|GPU_ROUTE_FAIL|TPRED_FAIL|EXL3FAIL|MMSYNC|FDEC_FAIL|Segmentation" "$OUT"/rank*.log 2>/dev/null | tail -3 | sed 's/^/      /'
+    grep -hE "GLM_GATE_FAIL|CHAIN_FAIL|GREEDY_FAIL|GPU_KDA_FAIL|GPU_DSA_MLA_FAIL|GPU_ROUTE_FAIL|GPU_SHARED_FAIL|TPRED_FAIL|EXL3FAIL|MMSYNC|FDEC_FAIL|Segmentation" "$OUT"/rank*.log 2>/dev/null | tail -3 | sed 's/^/      /'
     return 1
   fi
 }

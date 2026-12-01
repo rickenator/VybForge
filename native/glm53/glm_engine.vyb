@@ -1268,31 +1268,32 @@ wr_pfdev(p<Int>, off<Int>, v<Float>)<Int> -> {
     return rcw
 }
 
-// mm_bf16_d — the DEVICE-IN/DEVICE-OUT twin of mm_bf16. Same maths, same launch geometry, same
-// scratch (gbA/gbS/gbPB), but the activation arrives as a device pointer (so no bulk_htod) and the
-// f64 result STAYS on the device at outDev (so no bulk_dtoh). Returns 1 on success, 0 on refusal --
-// a caller that needs the host value reads it out itself.
-//
-// This is the primitive Stage B needs: a chain of norm -> GEMM -> norm -> GEMM can then run without a
-// host round trip per projection. The caller must own outDev and must not hand back a pointer that a
-// later stage overwrites while its consumer is still pending.
-//
-// sync() before the params rewrite: the params buffer is read by the kernel AT LAUNCH, so rewriting it
-// for the next stage while the previous launch has not started yet delivers the wrong words to the
-// wrong kernel. One sync per call is ~10-20 us and is the documented rule in this tree.
+// The synchronous parameter copies and kernels are enqueued in order on
+// the legacy stream. The enqueue variants allow independent work on a
+// nonblocking NCCL stream to keep running.
+bf16_cast_device(input<Int>, count<Int>, fcast<Int>)<Bool> -> {
+    return wr_pblock9(gbPB, input, gbA, count, 0, 0, 0, 0, 0, 0) == 0 &&
+        launch_kernel(fcast, (count + 255) / 256, gbPB) == 0
+}
+
+bf16_project_cast(rows<Int>, width<Int>, weight<Int>, cols<Int>, project<Int>, reduce_fn<Int>, output<Int>)<Bool> -> {
+    if (wr_pblock9(gbPB, gbA, weight, gbS, rows, cols, width, 0, GBKSP, 1) != 0) { return false }
+    blocks<Int> = (((rows + 3) / 4) * cols + 255) / 256
+    if (launch_kernel(project, blocks * GBKSP, gbPB) != 0) { return false }
+    return wr_pblock9(gbPB, gbS, output, rows, cols, 0, 0, GBKSP, 0, 0) == 0 &&
+        launch_kernel(reduce_fn, (rows * cols + 255) / 256, gbPB) == 0
+}
+
+bf16_device_fits(rows<Int>, width<Int>, cols<Int>)<Bool> -> {
+    return gbA64 != 0 && gbPB != 0 && GBK > 0 && GBN > 0 &&
+        rows > 0 && width > 0 && cols > 0 && rows * width <= GBK && GBKSP * rows * cols <= GBN
+}
+
 share(all)
 mm_bf16_d(aDev<Int>, rows<Int>, K<Int>, dB<Int>, N<Int>, fcast32<Int>, fbpp<Int>, fr<Int>, outDev<Int>)<Int> -> {
-    if (gbA64 == 0 || gbPB == 0 || GBK == 0 || GBN == 0) { return 0 }
-    if (rows <= 0 || K <= 0 || N <= 0 || dB == 0 || aDev == 0 || outDev == 0) { return 0 }
-    if (rows * K > GBK || GBKSP * rows * N > GBN) { return 0 }
-    if (sync() != 0) { return 0 }
-    if (wr_pblock9(gbPB, aDev, gbA, rows * K, 0, 0, 0, 0, 0, 0) != 0 ||
-        launch_kernel(fcast32, (rows * K + 255) / 256, gbPB) != 0) { return 0 }
-    if (wr_pblock9(gbPB, gbA, dB, gbS, rows, N, K, 0, GBKSP, 1) != 0) { return 0 }
-    nblk<Int> = (((rows + 3) / 4) * N + 255) / 256
-    if (launch_kernel(fbpp, nblk * GBKSP, gbPB) != 0) { return 0 }
-    if (wr_pblock9(gbPB, gbS, outDev, rows, N, 0, 0, GBKSP, 0, 0) != 0 ||
-        launch_kernel(fr, (rows * N + 255) / 256, gbPB) != 0) { return 0 }
+    if (aDev == 0 || dB == 0 || outDev == 0 || !bf16_device_fits(rows, K, N)) { return 0 }
+    if (sync() != 0 || !bf16_cast_device(aDev, rows * K, fcast32) ||
+        !bf16_project_cast(rows, K, dB, N, fbpp, fr, outDev)) { return 0 }
     return 1
 }
 
@@ -6563,6 +6564,54 @@ moe_route_gpu(layer<Int>, geometry<GxLoc>, hidden<their<Vec<Float> const>>, pack
     return pairs
 }
 
+SHARED_DEVICE_ARENA<Int> = 0
+SHARED_DEVICE_SWIGLU<Int> = 0
+SHARED_DEVICE_COMBINE<Int> = 0
+SHARED_DEVICE_LOGGED<Int> = 0
+
+shared_device_prepare()<Bool> -> {
+    if (!bf16_device_fits(R, H, EINTER) || !bf16_device_fits(R, EINTER, H) || R > 4) { return false }
+    if (SHARED_DEVICE_ARENA == 0) {
+        module_addr<Int> = module_load_path("native/build/glm_shared_ffn.ptx")
+        if (module_addr == 0) { return false }
+        SHARED_DEVICE_SWIGLU = module_func(module_addr, "glm_shared_swiglu")
+        SHARED_DEVICE_COMBINE = module_func(module_addr, "glm_shared_combine")
+        if (SHARED_DEVICE_SWIGLU == 0 || SHARED_DEVICE_COMBINE == 0) { return false }
+        SHARED_DEVICE_ARENA = dev_alloc(256 + 4 * (2 * H + 3 * EINTER) * 8)
+    }
+    return SHARED_DEVICE_ARENA != 0
+}
+
+shared_device_launch(hidden<their<Vec<Float> const>>, gate_weight<Int>, up_weight<Int>, down_weight<Int>,
+                     fcast<Int>, project<Int>, reduce_fn<Int>)<Int> -> {
+    scratch<Int> = SHARED_DEVICE_ARENA
+    input<Int> = scratch + 256
+    gate<Int> = input + 4 * H * 8
+    up<Int> = gate + 4 * EINTER * 8
+    gated<Int> = up + 4 * EINTER * 8
+    output<Int> = gated + 4 * EINTER * 8
+    count<Int> = R * EINTER
+    if (hidden.len() != R * H || bulk_htod(input, hidden) != 0 ||
+        !bf16_cast_device(input, R * H, fcast) ||
+        !bf16_project_cast(R, H, gate_weight, EINTER, project, reduce_fn, gate) ||
+        !bf16_project_cast(R, H, up_weight, EINTER, project, reduce_fn, up) ||
+        wr_pblock9(scratch, gate, up, gated, count, 0, 0, 0, 0, 0) != 0 ||
+        wr_pfdev(scratch, 32, SWIGLU_LIMIT) != 0 ||
+        launch_kernel(SHARED_DEVICE_SWIGLU, (count + 255) / 256, scratch) != 0 ||
+        !bf16_cast_device(gated, count, fcast) ||
+        !bf16_project_cast(R, EINTER, down_weight, H, project, reduce_fn, output)) {
+        return 0
+    }
+    return output
+}
+
+shared_device_combine(routed<Int>, shared<Int>, count<Int>)<Vec<Float>> -> {
+    params<Int> = SHARED_DEVICE_ARENA + 128
+    if (wr_pblock9(params, routed, shared, count, 0, 0, 0, 0, 0, 0) != 0 ||
+        launch_kernel(SHARED_DEVICE_COMBINE, (count + 255) / 256, params) != 0) { return Vec<Float>() }
+    return bulk_dtoh(shared, count)
+}
+
 share(all)
 moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, total<Int>, mapbody<String>,
               gt<GxLoc>, fgemm<Int>, fbf<Int>, fdeq32<Int>, fdqs<Int>, fhad132<Int>, fhad232<Int>, fcvt32<Int>, hdg32<Int>,
@@ -7397,6 +7446,11 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         d_sd = deq_bf16(fbf, gx_read(gs, 2), H * EINTER, EINTER)
         if (d_sg == 0 || d_su == 0 || d_sd == 0) { return nonev }
     }
+    device_shared<Bool> = (env_get("P6_GPU_SHARED") else "0") == "1" && SH_SPLIT == 0 &&
+        shadowAccr == 0 && vshg != 0 && vshu != 0 && vshd != 0
+    if (device_shared && !shared_device_prepare()) {
+        println("GPU_SHARED_FAIL setup"); return nonev
+    }
     # ---- EXPERT-PARALLEL REDUCE, LAUNCHED EARLY ----
     # htod + ncclAllReduce are issued here and collected after the shared-expert GEMMs below. Nothing in that
     # block depends on accr, so the collective's wait can overlap it instead of following it. Placed AFTER the
@@ -7441,37 +7495,47 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         if (reduce_rc != 0) { println("TPRED_FAIL submit rc=" + reduce_rc.to_string()); return nonev }
         tR1 = time_mono_millis()
     }
-    if (devAccr != 0 && tw == 1) {
+    if (devAccr != 0 && tw == 1 && !device_shared) {
         if (sync() != 0) { return nonev }
         accr = bulk_dtoh(devAccr, R * H)
         if (accr.len() != R * H) { return nonev }
     }
-    sgate<Vec<Float>> = vecf()
-    if (vshg != 0) { sgate = mm_bf16(h2, R, H, vshg, EINTER, fcast32, fbpp, fgr) }
-    if (sgate.len() == 0) { sgate = mm_host(h2, R, H, d_sg, EINTER, fgemm) }
-    sup<Vec<Float>> = vecf()
-    if (vshu != 0) { sup = mm_bf16(h2, R, H, vshu, EINTER, fcast32, fbpp, fgr) }
-    if (sup.len() == 0) { sup = mm_host(h2, R, H, d_su, EINTER, fgemm) }
-    sact<Vec<Float>> = Vec()
-    i = 0
-    while (i < sgate.len()) {
-        g1 = sgate.get(i)
-        if (g1 > SWIGLU_LIMIT) { g1 = SWIGLU_LIMIT }
-        u1 = sup.get(i)
-        if (u1 > SWIGLU_LIMIT) { u1 = SWIGLU_LIMIT }
-        if (u1 < 0.0 - SWIGLU_LIMIT) { u1 = 0.0 - SWIGLU_LIMIT }
-        sact.push(silu(g1) * u1)
-        i = i + 1
-    }
-    shared<Vec<Float>> = vecf()
+    shared_ptr<Int> = 0
+    shared<Vec<Float>> = Vec()
     smine<Int> = 1
-    if (SH_SPLIT == 1 && tpc.len() >= 5) {
-        sw<Int> = tpc.get(1)
-        if (sw > 1) { if (lkey % sw != myr) { smine = 0 } }
-    }
-    if (smine == 1) {
-        if (vshd != 0) { shared = mm_bf16(sact, R, EINTER, vshd, H, fcast32, fbpp, fgr) }
-        if (shared.len() == 0) { shared = mm_host(sact, R, EINTER, d_sd, H, fgemm) }
+    if (device_shared) {
+        shared_ptr = shared_device_launch(view(h2), vshg, vshu, vshd, fcast32, fbpp, fgr)
+        if (shared_ptr == 0) { println("GPU_SHARED_FAIL dispatch"); return nonev }
+        if (SHARED_DEVICE_LOGGED == 0) {
+            SHARED_DEVICE_LOGGED = 1
+            println("GPU_SHARED_OK")
+        }
+    } else {
+        sgate<Vec<Float>> = vecf()
+        if (vshg != 0) { sgate = mm_bf16(h2, R, H, vshg, EINTER, fcast32, fbpp, fgr) }
+        if (sgate.len() == 0) { sgate = mm_host(h2, R, H, d_sg, EINTER, fgemm) }
+        sup<Vec<Float>> = vecf()
+        if (vshu != 0) { sup = mm_bf16(h2, R, H, vshu, EINTER, fcast32, fbpp, fgr) }
+        if (sup.len() == 0) { sup = mm_host(h2, R, H, d_su, EINTER, fgemm) }
+        sact<Vec<Float>> = Vec()
+        i = 0
+        while (i < sgate.len()) {
+            g1 = sgate.get(i)
+            if (g1 > SWIGLU_LIMIT) { g1 = SWIGLU_LIMIT }
+            u1 = sup.get(i)
+            if (u1 > SWIGLU_LIMIT) { u1 = SWIGLU_LIMIT }
+            if (u1 < 0.0 - SWIGLU_LIMIT) { u1 = 0.0 - SWIGLU_LIMIT }
+            sact.push(silu(g1) * u1)
+            i = i + 1
+        }
+        if (SH_SPLIT == 1 && tpc.len() >= 5) {
+            sw<Int> = tpc.get(1)
+            if (sw > 1) { if (lkey % sw != myr) { smine = 0 } }
+        }
+        if (smine == 1) {
+            if (vshd != 0) { shared = mm_bf16(sact, R, EINTER, vshd, H, fcast32, fbpp, fgr) }
+            if (shared.len() == 0) { shared = mm_host(sact, R, EINTER, d_sd, H, fgemm) }
+        }
     }
     if (SH_SPLIT == 1 && tpc.len() >= 5 && tpc.get(1) > 1) {
         if (reduce_stream != 0) {
@@ -7505,8 +7569,13 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         else if (!reduce_waited) { wait_rc = cuda_stream_sync(reduce_stream) }
         if (wait_rc != 0) { println("TPRED_FAIL wait rc=" + wait_rc.to_string()); return nonev }
         tR2<Int> = time_mono_millis()
-        accr = bulk_dtoh(tdb, R * H)
-        if (accr.len() != R * H) { println("TPRED_FAIL readback"); return nonev }
+        if (shared_ptr != 0) {
+            mlp = shared_device_combine(tdb, shared_ptr, R * H)
+            if (mlp.len() != R * H) { println("GPU_SHARED_FAIL combined readback"); return nonev }
+        } else {
+            accr = bulk_dtoh(tdb, R * H)
+            if (accr.len() != R * H) { println("TPRED_FAIL readback"); return nonev }
+        }
         tR3<Int> = time_mono_millis()
         stream_mode<String> = "legacy"
         if (reduce_stream != 0) { stream_mode = "explicit" }
@@ -7516,20 +7585,32 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         if (shadowAccr != 0) { freedom { ncclAllReduce(shadowAccr, shadowAccr, accr.len(), 8, 0, tc, 0) } ; sync() ; dffn_diff("sum_ar", -1, shadowAccr, view(accr)) ; accr = bulk_dtoh(shadowAccr, accr.len()) }
     }
 
+    if (tw == 1 && shared_ptr != 0) {
+        if (devAccr != 0) {
+            mlp = shared_device_combine(devAccr, shared_ptr, R * H)
+            if (mlp.len() != R * H) { println("GPU_SHARED_FAIL combined readback"); return nonev }
+        } else {
+            shared = bulk_dtoh(shared_ptr, R * H)
+        }
+    }
+
+    if (mlp.len() == 0) {
+        if (accr.len() != R * H || shared.len() != R * H) { return nonev }
+        i = 0
+        while (i < R * H) {
+            mlp.push(accr.get(i) + shared.get(i))
+            i = i + 1
+        }
+    }
     if (devAccr != 0) {
         row<Int> = 0
         while (row < R) {
-            first_value<Float> = accr.get(row * H)
+            first_value<Float> = mlp.get(row * H)
             if (first_value - first_value != 0.0) {
                 println("GPU_ROUTE_FAIL nonfinite device accumulation row=" + row.to_string()); return nonev
             }
             row = row + 1
         }
-    }
-    i = 0
-    while (i < R * H) {
-        mlp.push(accr.get(i) + shared.get(i))
-        i = i + 1
     }
 
     mS2<Int> = time_mono_millis()      # end of the shared expert + combine
