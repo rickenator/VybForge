@@ -92,13 +92,13 @@ ids, and this layer's whole top-8 was odd, so the rank legitimately has nothing 
 path declines and the per-expert path + collective handle it. Keep the print — it is a gauge for how often
 a rank owns an empty group, and it must not be read as a failure.
 
-## Eight 45-layer attempts since, none reproduced it (2026-11-30 12:47-14:10)
+## Thirteen 45-layer attempts since, none reproduced it (2026-11-30 12:47-16:40)
 
 `scripts/bnan_repeat.sh 4 45 2` ran four more 45-layer moebatch=1 legs with the probes armed
-(`bnan_r1_125900` .. `bnan_r4_131620`), then `scripts/ab_moebatch.sh 3 45 2` contributed three more
-(`abmb_B_1..3`). No `MOEB_ACCNAN`, no `MOEB_PROBE1` in any of them, `CHAIN_OK` every time. With `bnan_a`
-that is eight clean attempts at the config brt6 failed in. Step-1 times across those legs: 11,144 /
-8,996 / 9,151 / 9,141 and 8,420 / 12,562 / 8,466 ms.
+(`bnan_r1_125900` .. `bnan_r4_131620`), then two `scripts/ab_moebatch.sh` runs contributed eight more
+B legs (`abmb_B_1..3` at REPS=3, `abmb_B_1..5` at REPS=5). No `MOEB_ACCNAN`, no `MOEB_PROBE1` in any of
+them, `CHAIN_OK` every time. With `bnan_a` that is thirteen clean attempts at the config brt6 failed in.
+Step-1 times across those legs span 8,420 to 12,562 ms.
 
 Every B leg declines the same layer deterministically: `MOEB_E0 ekey=101088` (layer 39) plus a
 `MOEB_REFUSE ekey=101088`. That is not the NaN and not random — layer 39 always has an all-odd top-8 under
