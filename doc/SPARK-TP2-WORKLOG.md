@@ -84,3 +84,31 @@ Retain the gate artifacts and report any arithmetic change.
   A local mock-SSH check started an owned dummy rank and preserved an
   unrelated dummy PID. Both scripts passed `bash -n`. The modified launcher
   has not run on the Spark pair yet.
+
+- Godzilla built the Vyb serving entry point to an x86-64 object with the
+  existing Vyb compiler. No GPU workload ran. Command from the worktree root:
+
+  ```sh
+  vyb="$HOME/Projects/Vyb"
+  "$vyb/build/vyb" \
+    --module-path native/glm53 --module-path native/tensor \
+    --module-path native/json --module-path native/kernels \
+    --module-path native/torchload --module-path "$vyb/stdlib/network" \
+    --module-path "$vyb/bindings/cuda" native/host/glm_serve.vyb \
+    --compile /tmp/vybforge-spark-7de2bb5-glm_serve.o
+  ```
+
+  The compiler verified the generated LLVM module. Build log on Godzilla
+  at `/tmp/vybforge-spark-7de2bb5-compile.log`.
+- Serving scope check: the current endpoint consumes teacher-forced IDs
+  with a 40-row attention cache and sends one diagnostic draft token.
+  Its prefill diagnostic uses the 288-expert constant as the logit width.
+  The autoregressive path needs the full 154,880-token LM head, a
+  context-sized cache, and a committed token stream. Keep the existing
+  teacher-forced route available for numerical gating.
+- The published branch's tokenizer still hardcodes the configurator's
+  vocabulary. Bind the pinned GLM tokenizer and freeze the benchmark's
+  rendered token sequences before performance changes. Existing
+  `artifacts/glm53-tokenizer` on Godzilla has extracted vocabulary,
+  merges, and added tokens that can be checked against the pinned
+  tokenizer.
