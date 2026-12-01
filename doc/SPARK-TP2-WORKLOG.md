@@ -495,3 +495,37 @@ GATE_FULL=1 P6_DEVFFN_LAYER=all P6_DFFN_GRAPH=1 GX_DIR=/srv/models/glm53-checkpo
 
 Compare the last run against an otherwise identical capture with
 `P6_DFFN_GRAPH=0` using the native numerical gate.
+
+### Draft checkpoint layout and input residency
+
+- The mounted EXL3 headers show a BF16 pool bias of shape `[4,128]`,
+  a BF16 pool gate projection of shape `[128,4096]`, and a BF16
+  router of shape `[288,4096]`. The old stage treated the gate and
+  router as short F32 vectors and the layer requested 384 router
+  outputs. These are concrete buffer-size mismatches. The old
+  startup failure has not been reproduced with the corrected loader.
+- The native Vyb layout checks the actual shard dtype and byte length for
+  all 25 staged tensors before the first MTP device allocation. It
+  rejects short reads and releases staged weights if a later weight
+  fails. The draft step now uses 288 router outputs and the real pool
+  bias and gate. It reuses the resident input weights, including
+  `eh_proj.weight`, instead of reading and dequantizing the 64 MiB
+  BF16 projection on every draft row.
+- The CPU-only preflight passed on the mounted checkpoint and rejected
+  a header with a mistyped router. The index SHA-256 on the mount, Lefty,
+  and Righty was
+  `62db15566324e8849eb9bcfb9872e7f1ae788680264a8cb438626ea2b9b80a04`.
+  The Vyb server compiled on Godzilla.
+- Both Sparks still serve TensorFold. After the pair is free, run the
+  MTP stage and two teacher-forced draft steps with `SKIP_MTP=0` and
+  retain both raw logs. The draft path still needs live validation and
+  integration with batched target verification.
+
+```sh
+"$VYB" --module-path native/glm53 --module-path native/json \
+  --module-path native/torchload native/host/glm_mtp_preflight.vyb --build /tmp/vybforge-mtp-preflight
+VYBFORGE_GX_DIR=/mnt/apex/rick/vybforge/glm53-checkpoint /tmp/vybforge-mtp-preflight
+SKIP_MTP=0 MEM_TRACE=1 GX_DIR=/srv/models/glm53-checkpoint \
+  P6_BF16_ATTN=1 P6_BFCACHE_GB=16 VRAM_GB=82 \
+  bash scripts/tp_pair.sh pair 45 2 mtp-layout-01
+```

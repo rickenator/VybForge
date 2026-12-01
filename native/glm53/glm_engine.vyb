@@ -39,6 +39,7 @@ extern "C" {
     ncclAllGather(sbuf<Int>, rbuf<Int>, count<Int>, dt<Int>, comm<Int>, stream<Int>)<CInt>
 }
 import vmath::{vexp, vsqrt}
+import glm_mtp_layout::{MtpTensorLayout, glm_mtp_layout, glm_mtp_f32_slot, glm_mtp_layout_check}
 import cuda_graph::{cuda_graph_begin, cuda_graph_kernel, cuda_graph_end, cuda_graph_replay, cuda_graph_release}
 import time::{time_mono_millis}
 
@@ -7309,41 +7310,14 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
 # constant_bias=0.0 (architecture/glm5_next_mtp.py), overriding the rmsnorm.py default
 # of 1.0 the older handoff note quoted.
 share(all)
-mtp_build_row(tvec<Vec<Float>>, raw_e<String>, tab<String>, dir<String>, total<Int>,
-              fgemm<Int>, fbf<Int>)<Vec<Float>> -> {
+mtp_build_row(tvec<Vec<Float>>, raw_e<String>, dw<their<Vec<Int> const>>, fgemm<Int>, fbf<Int>)<Vec<Float>> -> {
+    if (tvec.len() != H || raw_e.len() != H * 2 || dw.len() != 25) { return vecf() }
     i<Int> = 0
-    nf<Int> = 0
-    wantM<Vec<String>> = Vec()
-    wantM.push("model.language_model.norm.weight")
-    wantM.push("model.language_model.layers.45.hnorm.weight")
-    wantM.push("model.language_model.layers.45.enorm.weight")
-    wantM.push("model.language_model.layers.45.eh_proj.weight")
-    gm<GxLoc> = gx_resolve_tab(tab, dir, total, wantM)
-    nf = 0
-    i = 0
-    while (i < 4) {
-        if (gm.found.get(i) == 1) { nf = nf + 1 }
-        i = i + 1
-    }
-    if (nf != 4) { println("CHAIN_FAIL mtp resolve input"); return vecf() }
-    g_gm_0 = gx_read(gm, 0)
-    d_tn<Int> = deq_bf16(fbf, g_gm_0, H, 0)
-    g_gm_1 = gx_read(gm, 1)
-    d_hn<Int> = deq_bf16(fbf, g_gm_1, H, 0)
-    g_gm_2 = gx_read(gm, 2)
-    d_en<Int> = deq_bf16(fbf, g_gm_2, H, 0)
-    g_gm_3 = gx_read(gm, 3)
-    d_eh<Int> = deq_bf16(fbf, g_gm_3, H * 2 * H, 2 * H)
-    if (d_tn == 0 || d_hn == 0 || d_en == 0 || d_eh == 0) {
-        println("CHAIN_FAIL mtp deq input")
-        return vecf()
-    }
-    tn_w<Vec<Float>> = bulk_dtoh(d_tn, H)
-    hn_w<Vec<Float>> = bulk_dtoh(d_hn, H)
-    en_w<Vec<Float>> = bulk_dtoh(d_en, H)
-    free_dev(d_tn)
-    free_dev(d_hn)
-    free_dev(d_en)
+    tn_w<Vec<Float>> = bulk_dtoh(dw.get(21), H)
+    hn_w<Vec<Float>> = bulk_dtoh(dw.get(22), H)
+    en_w<Vec<Float>> = bulk_dtoh(dw.get(23), H)
+    d_eh<Int> = dw.get(24)
+    if (tn_w.len() != H || hn_w.len() != H || en_w.len() != H || d_eh == 0) { return vecf() }
     d_ex<Int> = deq_bf16(fbf, raw_e, H, 0)
     if (d_ex == 0) { println("CHAIN_FAIL mtp emb deq"); return vecf() }
     ev<Vec<Float>> = bulk_dtoh(d_ex, H)
@@ -7357,8 +7331,49 @@ mtp_build_row(tvec<Vec<Float>>, raw_e<String>, tab<String>, dir<String>, total<I
     i = 0
     while (i < H) { cat.push(hp.get(i)); i = i + 1 }
     hin<Vec<Float>> = mm_host(cat, 1, 2 * H, d_eh, H, fgemm)
-    free_dev(d_eh)
     return hin
+}
+
+mtp_stage_release(staged<their<Vec<Int> const>>) -> {
+    i<Int> = 0
+    while (i < staged.len()) { free_dev(staged.get(i)); i = i + 1 }
+}
+
+share(all)
+mtp_stage_deqs(lpre<String>, dir<String>, total<Int>, fbf<Int>)<Vec<Int>> -> {
+    packing<MtpTensorLayout> = glm_mtp_layout(lpre)
+    src<GxLoc> = gx_resolve(dir, total, packing.names)
+    if (!glm_mtp_layout_check(borrow(packing), borrow(src))) { return Vec<Int>() }
+    staged<Vec<Int>> = Vec()
+    i<Int> = 0
+    while (i < packing.names.len()) {
+        raw<String> = gx_read(src, i)
+        device<Int> = 0
+        if (raw.len() == src.nbytes.get(i)) {
+            count<Int> = packing.elements.get(i)
+            if (glm_mtp_f32_slot(i)) {
+                values<Vec<Float>> = Vec()
+                j<Int> = 0
+                while (j < count) { values.push(f32_at(raw, j)); j = j + 1 }
+                device = dev_alloc(count * 8)
+                if (device != 0 && bulk_htod(device, borrow(values)) != 0) {
+                    free_dev(device)
+                    device = 0
+                }
+            } else {
+                device = deq_bf16(fbf, raw, count, packing.input_widths.get(i))
+            }
+        }
+        if (device == 0 || sync() != 0) {
+            println("MTP_STAGE_FAIL tensor=" + packing.names.get(i))
+            free_dev(device)
+            mtp_stage_release(borrow(staged))
+            return Vec<Int>()
+        }
+        staged.push(device)
+        i = i + 1
+    }
+    return staged
 }
 
 # Layer 45 as a PLAIN residual block (no hyper-connections), one token: input_layernorm
@@ -7366,150 +7381,9 @@ mtp_build_row(tvec<Vec<Float>>, raw_e<String>, tab<String>, dir<String>, total<I
 # -> post_attention_layernorm -> dots-router MoE (sigmoid + noaux_tc bias, top-8,
 # renorm * 2.5, lazy per-expert EXL3 resolve) -> residual. Returns the post-block hidden.
 share(all)
-# MTP_STAGE_N: bisect knob. Runs only the first N stage deqs (default 19 = all). Used to find which deq's
-# kernel leaves a STICKY CUDA error that surfaces at the next allocation (had_hoist's 128 KB alloc) as rc=700.
-mtp_stage_n()<Int> -> {
-    v<String> = env_get("MTP_STAGE_N") else "19"
-    if (v.len() == 0) { return 19 }
-    return v.to_int()
-}
-share(all)
-mtp_stage_deqs(lpre<String>, tab<String>, dir<String>, total<Int>, fbf<Int>)<Vec<Int>> -> {
-    novec<Vec<Int>> = Vec()
-    wantL45<Vec<String>> = Vec()
-    wantL45.push(lpre + "input_layernorm.weight")
-    wantL45.push(lpre + "post_attention_layernorm.weight")
-    wantL45.push(lpre + "self_attn.q_a_proj.weight")
-    wantL45.push(lpre + "self_attn.q_a_layernorm.weight")
-    wantL45.push(lpre + "self_attn.q_b_proj.weight")
-    wantL45.push(lpre + "self_attn.kv_a_proj_with_mqa.weight")
-    wantL45.push(lpre + "self_attn.kv_a_layernorm.weight")
-    wantL45.push(lpre + "self_attn.kv_b_proj.weight")
-    wantL45.push(lpre + "self_attn.o_proj.weight")
-    wantL45.push(lpre + "self_attn.indexer.wq_b.weight")
-    wantL45.push(lpre + "self_attn.indexer.wk.weight")
-    wantL45.push(lpre + "self_attn.indexer.k_norm.weight")
-    wantL45.push(lpre + "self_attn.indexer.k_norm.bias")
-    wantL45.push(lpre + "self_attn.indexer.weights_proj.weight")
-    wantL45.push(lpre + "self_attn.indexer.index_kpool_compress_ape")
-    wantL45.push(lpre + "self_attn.indexer.index_kpool_compress_gate")
-    wantL45.push(lpre + "mlp.gate.weight")
-    wantL45.push(lpre + "mlp.gate.e_score_correction_bias")
-    wantL45.push(lpre + "mlp.shared_experts.gate_proj.weight")
-    wantL45.push(lpre + "mlp.shared_experts.up_proj.weight")
-    wantL45.push(lpre + "mlp.shared_experts.down_proj.weight")
-    gm45<GxLoc> = gx_resolve_tab(tab, dir, total, wantL45)
-    nf<Int> = 0
-    i<Int> = 0
-    while (i < wantL45.len()) {
-        if (gm45.found.get(i) == 1) { nf = nf + 1 }
-        i = i + 1
-    }
-    if (nf != wantL45.len()) { println("CHAIN_FAIL mtp stage resolve"); return novec }
-    g<String> = ""
-    s0<Int> = 0
-    s1<Int> = 0
-    s2<Int> = 0
-    s3<Int> = 0
-    s4<Int> = 0
-    s5<Int> = 0
-    s6<Int> = 0
-    s7<Int> = 0
-    s8<Int> = 0
-    s9<Int> = 0
-    s10<Int> = 0
-    s11<Int> = 0
-    s12<Int> = 0
-    s13<Int> = 0
-    s14<Int> = 0
-    s15<Int> = 0
-    s16<Int> = 0
-    s17<Int> = 0
-    s18<Int> = 0
-    g = gx_read(gm45, 0)
-    s0 = deq_bf16(fbf, g, H, 0)
-    if (sync() != 0) { println("MTPERR i=0") }
-    g = gx_read(gm45, 1)
-    s1 = deq_bf16(fbf, g, H, 0)
-    if (sync() != 0) { println("MTPERR i=1") }
-    g = gx_read(gm45, 2)
-    s2 = deq_bf16(fbf, g, Q_LORA * H, H)
-    if (sync() != 0) { println("MTPERR i=2") }
-    g = gx_read(gm45, 3)
-    s3 = deq_bf16(fbf, g, Q_LORA, 0)
-    if (sync() != 0) { println("MTPERR i=3") }
-    g = gx_read(gm45, 4)
-    s4 = deq_bf16(fbf, g, HEADS * NOPE * Q_LORA, Q_LORA)
-    if (sync() != 0) { println("MTPERR i=4") }
-    g = gx_read(gm45, 5)
-    s5 = deq_bf16(fbf, g, KV_LORA * H, H)
-    if (sync() != 0) { println("MTPERR i=5") }
-    g = gx_read(gm45, 6)
-    s6 = deq_bf16(fbf, g, KV_LORA, 0)
-    if (sync() != 0) { println("MTPERR i=6") }
-    g = gx_read(gm45, 7)
-    s7 = deq_bf16(fbf, g, HEADS * (NOPE + VDIM) * KV_LORA, 0)
-    if (sync() != 0) { println("MTPERR i=7") }
-    g = gx_read(gm45, 8)
-    s8 = deq_bf16(fbf, g, HEADS * VDIM * H, HEADS * VDIM)
-    if (sync() != 0) { println("MTPERR i=8") }
-    g = gx_read(gm45, 9)
-    s9 = deq_bf16(fbf, g, Q_LORA * IHEADS * IDIM, Q_LORA)
-    if (sync() != 0) { println("MTPERR i=9") }
-    g = gx_read(gm45, 10)
-    s10 = deq_bf16(fbf, g, H * IDIM, H)
-    if (sync() != 0) { println("MTPERR i=10") }
-    g = gx_read(gm45, 11)
-    s11 = deq_bf16(fbf, g, IDIM, 0)
-    if (sync() != 0) { println("MTPERR i=11") }
-    g = gx_read(gm45, 12)
-    s12 = deq_bf16(fbf, g, IDIM, 0)
-    if (sync() != 0) { println("MTPERR i=12") }
-    g = gx_read(gm45, 13)
-    s13 = deq_bf16(fbf, g, H * IHEADS, H)
-    if (sync() != 0) { println("MTPERR i=13") }
-    # index_kpool_compress_ape / _gate are SMALL RAW f32 vectors (KPOOL*IDIM = 512 floats), not quantised
-    # matrices: the trunk parses them with f32_at straight out of the raw read (glm_engine:2938). The stage used
-    # to call deq_bf16 with H*IDIM / 384*H elements, so the deq kernel read megabytes past a 2 KB source -- an
-    # illegal address, measured as MTPERR i=15/16 and then a sticky rc=700 that killed had_hoist's allocation.
-    g = gx_read(gm45, 15)
-    ape_v<Vec<Float>> = Vec()
-    i = 0
-    while (i < KPOOL * IDIM) { ape_v.push(f32_at(g, i)); i = i + 1 }
-    s14 = dev_alloc(KPOOL * IDIM * 8)
-    if (s14 != 0) { bulk_htod(s14, view(ape_v)) }
-    g = gx_read(gm45, 16)
-    gate_v<Vec<Float>> = Vec()
-    i = 0
-    while (i < KPOOL * IDIM) { gate_v.push(f32_at(g, i)); i = i + 1 }
-    s15 = dev_alloc(KPOOL * IDIM * 8)
-    if (s15 != 0) { bulk_htod(s15, view(gate_v)) }
-    g = gx_read(gm45, 18)
-    s16 = deq_bf16(fbf, g, EINTER * H, H)
-    if (sync() != 0) { println("MTPERR i=18") }
-    g = gx_read(gm45, 19)
-    s17 = deq_bf16(fbf, g, EINTER * H, H)
-    if (sync() != 0) { println("MTPERR i=19") }
-    g = gx_read(gm45, 20)
-    s18 = deq_bf16(fbf, g, H * EINTER, EINTER)
-    if (sync() != 0) { println("MTPERR i=20") }
-    if (s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 || s4 == 0 || s5 == 0 || s6 == 0 ||
-        s7 == 0 || s8 == 0 || s9 == 0 || s10 == 0 || s11 == 0 || s12 == 0 || s13 == 0 ||
-        s14 == 0 || s15 == 0 || s16 == 0 || s17 == 0 || s18 == 0) {
-        println("CHAIN_FAIL mtp stage deq")
-        return novec
-    }
-    out<Vec<Int>> = Vec()
-    out.push(s0); out.push(s1); out.push(s2); out.push(s3); out.push(s4)
-    out.push(s5); out.push(s6); out.push(s7); out.push(s8); out.push(s9)
-    out.push(s10); out.push(s11); out.push(s12); out.push(s13); out.push(s14)
-    out.push(s15); out.push(s16); out.push(s17); out.push(s18)
-    return out
-}
-share(all)
 mtp_layer_step(hin<Vec<Float>>, row<Int>, lpre<String>, tab<String>, dir<String>, total<Int>,
                mapbody<String>, mckv<their<Vec<Float>>>,
-               mik<their<Vec<Float>>>, migsc<their<Vec<Float>>>, dw<Vec<Int>>, fgemm<Int>, fbf<Int>,
+               mik<their<Vec<Float>>>, migsc<their<Vec<Float>>>, dw<their<Vec<Int> const>>, fgemm<Int>, fbf<Int>,
                fdeq32<Int>, fdqs<Int>, fhad132<Int>, fhad232<Int>, fcvt32<Int>, hdg32<Int>,
                arA<Int>, arB<Int>, arC<Int>, arD<Int>, arG<Int>, arH<Int>, arI<Int>, mapdev<Int>, invbase<Int>,
                fcast32<Int>, fgp<Int>, fgr<Int>, pb32<Int>)<Vec<Float>> -> {
@@ -7560,36 +7434,8 @@ mtp_layer_step(hin<Vec<Float>>, row<Int>, lpre<String>, tab<String>, dir<String>
     sc_scale<Float> = 1.0 / vsqrt(NOPE as Float, 40)
     wscale<Float> = 1.0 / vsqrt(IHEADS as Float, 40)
 
-    wantL45<Vec<String>> = Vec()
-    wantL45.push(lpre + "input_layernorm.weight")
-    wantL45.push(lpre + "post_attention_layernorm.weight")
-    wantL45.push(lpre + "self_attn.q_a_proj.weight")
-    wantL45.push(lpre + "self_attn.q_a_layernorm.weight")
-    wantL45.push(lpre + "self_attn.q_b_proj.weight")
-    wantL45.push(lpre + "self_attn.kv_a_proj_with_mqa.weight")
-    wantL45.push(lpre + "self_attn.kv_a_layernorm.weight")
-    wantL45.push(lpre + "self_attn.kv_b_proj.weight")
-    wantL45.push(lpre + "self_attn.o_proj.weight")
-    wantL45.push(lpre + "self_attn.indexer.wq_b.weight")
-    wantL45.push(lpre + "self_attn.indexer.wk.weight")
-    wantL45.push(lpre + "self_attn.indexer.k_norm.weight")
-    wantL45.push(lpre + "self_attn.indexer.k_norm.bias")
-    wantL45.push(lpre + "self_attn.indexer.weights_proj.weight")
-    wantL45.push(lpre + "self_attn.indexer.index_kpool_compress_ape")
-    wantL45.push(lpre + "self_attn.indexer.index_kpool_compress_gate")
-    wantL45.push(lpre + "mlp.gate.weight")
-    wantL45.push(lpre + "mlp.gate.e_score_correction_bias")
-    wantL45.push(lpre + "mlp.shared_experts.gate_proj.weight")
-    wantL45.push(lpre + "mlp.shared_experts.up_proj.weight")
-    wantL45.push(lpre + "mlp.shared_experts.down_proj.weight")
-    gm45<GxLoc> = gx_resolve_tab(tab, dir, total, wantL45)
-    nf = 0
-    i = 0
-    while (i < wantL45.len()) {
-        if (gm45.found.get(i) == 1) { nf = nf + 1 }
-        i = i + 1
-    }
-    if (nf != wantL45.len()) { println("CHAIN_FAIL mtp resolve layer"); return nonev }
+    if (dw.len() != 25 || row < 0 || (row + 1) * KV_LORA > mckv.len() ||
+        (row + 1) * IDIM > mik.len() || (row + 1) * IDIM > migsc.len()) { return nonev }
 
     d_ln<Int> = dw.get(0)
     d_ln2<Int> = dw.get(1)
@@ -7605,8 +7451,8 @@ mtp_layer_step(hin<Vec<Float>>, row<Int>, lpre<String>, tab<String>, dir<String>
     d_knw<Int> = dw.get(11)
     d_knb<Int> = dw.get(12)
     d_wproj<Int> = dw.get(13)
-    d_gatei<Int> = dw.get(14)
-    d_gw<Int> = dw.get(15)
+    d_gatei<Int> = dw.get(15)
+    d_gw<Int> = dw.get(16)
     if (d_ln == 0 || d_ln2 == 0 || d_qa == 0 || d_qb == 0 || d_kva == 0 || d_kvb == 0 ||
         d_o == 0 || d_wqb == 0 || d_wk == 0 || d_wproj == 0 || d_gatei == 0 || d_gw == 0 ||
         d_qaln == 0 || d_kvaln == 0 || d_knw == 0 || d_knb == 0) {
@@ -7619,32 +7465,9 @@ mtp_layer_step(hin<Vec<Float>>, row<Int>, lpre<String>, tab<String>, dir<String>
     kvaln_w<Vec<Float>> = bulk_dtoh(d_kvaln, KV_LORA)
     knw<Vec<Float>> = bulk_dtoh(d_knw, IDIM)
     knb<Vec<Float>> = bulk_dtoh(d_knb, IDIM)
-    ape<Vec<Float>> = Vec()
-    g_gm45_14 = gx_read(gm45, 14)
-    raw_ape<String> = g_gm45_14
-    if (raw_ape.len() < KPOOL * IDIM * 4) {
-        println("MTPAPE short=" + raw_ape.len().to_string() + " want=" + (KPOOL * IDIM * 4).to_string() + " -> zeros")
-        i = 0
-        while (i < KPOOL * IDIM) { ape.push(0.0); i = i + 1 }
-    } else {
-        i = 0
-        while (i < KPOOL * IDIM) { ape.push(f32_at(raw_ape, i)); i = i + 1 }
-    }
-    g_gm45_17 = gx_read(gm45, 17)
-    raw_bias<String> = g_gm45_17
-    bias<Vec<Float>> = Vec()
-    # GUARD: f32_at past the end of the buffer is an unguarded read, and on this box an out-of-range read sets a
-    # STICKY CUDA error that surfaces at the NEXT cuMemAlloc as rc=700. That is what made the MTP stage look like
-    # an allocation failure three tensors later: the deqs were fine, the bias parse over-read, and had_hoist's
-    # alloc inherited the error. A short or absent router bias means "no correction", so zeros are the right value.
-    if (raw_bias.len() < NE * 4) {
-        println("MTPBIAS short=" + raw_bias.len().to_string() + " want=" + (NE * 4).to_string() + " -> zeros")
-        i = 0
-        while (i < NE) { bias.push(0.0); i = i + 1 }
-    } else {
-        i = 0
-        while (i < NE) { bias.push(f32_at(raw_bias, i)); i = i + 1 }
-    }
+    ape<Vec<Float>> = bulk_dtoh(dw.get(14), KPOOL * IDIM)
+    bias<Vec<Float>> = bulk_dtoh(dw.get(17), NE)
+    if (ape.len() != KPOOL * IDIM || bias.len() != NE) { return nonev }
 
     # absorbed per-head keys/values from kv_b (same as the trunk DSA step)
     kvb<Vec<Float>> = bulk_dtoh(d_kvb, HEADS * (NOPE + VDIM) * KV_LORA)
@@ -7910,7 +7733,8 @@ mtp_layer_step(hin<Vec<Float>>, row<Int>, lpre<String>, tab<String>, dir<String>
     h2<Vec<Float>> = rms_rows(borrow(x1), 1, H, post_ln)
 
     # ---- router: sigmoid + noaux_tc bias + top-8 + renorm * 2.5
-    logits45<Vec<Float>> = mm_host(h2, 1, H, d_gw, 384, fgemm)
+    logits45<Vec<Float>> = mm_host(h2, 1, H, d_gw, NE, fgemm)
+    if (logits45.len() != NE) { return nonev }
     scores45<Vec<Float>> = Vec()
     i = 0
     while (i < logits45.len()) {
@@ -8048,9 +7872,9 @@ mtp_layer_step(hin<Vec<Float>>, row<Int>, lpre<String>, tab<String>, dir<String>
     }
 
     # ---- shared expert
-    d_sg<Int> = dw.get(16)
-    d_su<Int> = dw.get(17)
-    d_sd<Int> = dw.get(18)
+    d_sg<Int> = dw.get(18)
+    d_su<Int> = dw.get(19)
+    d_sd<Int> = dw.get(20)
     if (d_sg == 0 || d_su == 0 || d_sd == 0) { return nonev }
     sgate<Vec<Float>> = mm_host(h2, 1, H, d_sg, EINTER, fgemm)
     sup<Vec<Float>> = mm_host(h2, 1, H, d_su, EINTER, fgemm)

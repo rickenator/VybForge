@@ -1,0 +1,74 @@
+// Staging order for the GLM-5.3 Flash EXL3 checkpoint's draft weights.
+import gx::{GxLoc}
+
+share(all)
+struct MtpTensorLayout {
+    names<Vec<String>>, elements<Vec<Int>>, input_widths<Vec<Int>>
+}
+
+share(all)
+glm_mtp_layout(prefix<String>)<MtpTensorLayout> -> {
+    names<Vec<String>> = Vec()
+    names.push(prefix + "input_layernorm.weight")
+    names.push(prefix + "post_attention_layernorm.weight")
+    names.push(prefix + "self_attn.q_a_proj.weight")
+    names.push(prefix + "self_attn.q_a_layernorm.weight")
+    names.push(prefix + "self_attn.q_b_proj.weight")
+    names.push(prefix + "self_attn.kv_a_proj_with_mqa.weight")
+    names.push(prefix + "self_attn.kv_a_layernorm.weight")
+    names.push(prefix + "self_attn.kv_b_proj.weight")
+    names.push(prefix + "self_attn.o_proj.weight")
+    names.push(prefix + "self_attn.indexer.wq_b.weight")
+    names.push(prefix + "self_attn.indexer.wk.weight")
+    names.push(prefix + "self_attn.indexer.k_norm.weight")
+    names.push(prefix + "self_attn.indexer.k_norm.bias")
+    names.push(prefix + "self_attn.indexer.weights_proj.weight")
+    names.push(prefix + "self_attn.indexer.index_kpool_compress_ape")
+    names.push(prefix + "self_attn.indexer.index_kpool_compress_gate")
+    names.push(prefix + "mlp.gate.weight")
+    names.push(prefix + "mlp.gate.e_score_correction_bias")
+    names.push(prefix + "mlp.shared_experts.gate_proj.weight")
+    names.push(prefix + "mlp.shared_experts.up_proj.weight")
+    names.push(prefix + "mlp.shared_experts.down_proj.weight")
+    names.push("model.language_model.norm.weight")
+    names.push(prefix + "hnorm.weight")
+    names.push(prefix + "enorm.weight")
+    names.push(prefix + "eh_proj.weight")
+
+    counts<[Int;25]> = [4096, 4096, 1536 * 4096, 1536, 16384 * 1536, 512 * 4096, 512,
+        32768 * 512, 4096 * 16384, 4096 * 1536, 128 * 4096, 128, 128, 32 * 4096,
+        4 * 128, 128 * 4096, 288 * 4096, 288, 2048 * 4096, 2048 * 4096, 4096 * 2048,
+        4096, 4096, 4096, 4096 * 8192]
+    widths<[Int;25]> = [0, 0, 4096, 0, 1536, 4096, 0, 0, 16384, 1536, 4096,
+        0, 0, 4096, 0, 4096, 4096, 0, 4096, 4096, 2048, 0, 0, 0, 8192]
+    elements<Vec<Int>> = Vec()
+    inputs<Vec<Int>> = Vec()
+    i<Int> = 0
+    while (i < names.len()) {
+        elements.push(counts[i])
+        inputs.push(widths[i])
+        i = i + 1
+    }
+    return MtpTensorLayout { names = names, elements = elements, input_widths = inputs }
+}
+
+share(all)
+glm_mtp_f32_slot(i<Int>)<Bool> -> { return i == 17 }
+
+share(all)
+glm_mtp_layout_check(packing<their<MtpTensorLayout> const>, tensors<their<GxLoc> const>)<Bool> -> {
+    i<Int> = 0
+    while (i < packing.names.len()) {
+        dtype<String> = "BF16"
+        bytes<Int> = packing.elements.get(i) * 2
+        if (glm_mtp_f32_slot(i)) { dtype = "F32"; bytes = packing.elements.get(i) * 4 }
+        if (tensors.found.get(i) != 1 || tensors.dts.get(i) != dtype || tensors.nbytes.get(i) != bytes) {
+            println("MTP_LAYOUT_FAIL tensor=" + packing.names.get(i) + " expected=" +
+                dtype + "/" + bytes.to_string() + " actual=" + tensors.dts.get(i) +
+                "/" + tensors.nbytes.get(i).to_string())
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
