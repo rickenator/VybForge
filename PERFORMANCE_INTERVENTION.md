@@ -280,6 +280,21 @@ the collective wait shrinks with it. That reframes the next work: make the host 
 hide the wait it creates.
 
 
+### Measured and kept-neutral: caching the fused-decode work buffers
+
+The setup block allocated ten device buffers (≈21 MB) and freed them on every layer of every step. They are now
+cached module-level (`FD_*`) because their sizes depend only on `R`:
+
+| | gate3 (before) | gate4 (after) |
+|---|---|---|
+| `SEC moestage pre` | 2,449 ms | 2,409 ms |
+| `SEC moestage p1` | 1,101 ms | 1,042 ms |
+| chain md5 | 9b68b010 | **9b68b010** |
+
+Neutral within noise. `cuMemAlloc_v2` of 21 MB is cheap — the driver serves it from its own pool — so the churn
+was never the cost it looked like. Kept because it is correct and gate-verified (it removes a per-layer alloc
+that could bite under memory pressure), but recorded as **no measured gain**, not as a win.
+
 ### The overlap works: 1.5 s of collective wait removed, hash unchanged
 
 `tpred_overlap1` is the same config as `gate16serv` (digest=1, bfgb=16, nosync=1, idx=0, moebatch=0) with the
