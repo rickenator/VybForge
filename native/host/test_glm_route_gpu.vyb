@@ -1,0 +1,75 @@
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod,
+                bulk_dtoh, upload_bytes_ptr, launch1, htod}
+import vmath::{vexp}
+
+score(logit<Float>)<Float> -> { return 1.0 / (1.0 + vexp(0.0 - logit)) }
+
+main()<Int> -> {
+    if (tensor_init() != 0) { return 1 }
+    cuda_module<Int> = module_load_path("native/build/glm_route_select.ptx")
+    if (cuda_module == 0) { return 2 }
+    select_fn<Int> = module_func(cuda_module, "glm_route_select")
+    if (select_fn == 0) { return 2 }
+    logits<Vec<Float>> = Vec()
+    bias<Vec<Float>> = Vec()
+    for (i in 0..287) {
+        bias.push(0.0)
+        if (i == 287) { bias.set(i, 0.125) }
+    }
+    for (r in 0..3) {
+        for (i in 0..287) {
+            logit<Float> = 0.0
+            if (r > 0) { logit = (((r + 1) * i) % 17 - 8) as Float / 8.0 }
+            logits.push(logit)
+        }
+    }
+    lg<Int> = dev_alloc(logits.len() * 8)
+    bi<Int> = dev_alloc(bias.len() * 8)
+    out<Int> = dev_alloc(64 * 8)
+    p<Int> = dev_alloc(32)
+    if (lg == 0 || bi == 0 || out == 0 || p == 0) { return 3 }
+    args<[Int;3]> = [lg, bi, out]
+    addr_args<Int> = 0
+    freedom { addr_args = addr(args) }
+    if (upload_bytes_ptr(p, addr_args, 24) != 0 || htod(p + 24, 2.5) != 0 ||
+        bulk_htod(lg, borrow(logits)) != 0 || bulk_htod(bi, borrow(bias)) != 0) { return 3 }
+    if (launch1(select_fn, 4, 256, p) != 0) { return 4 }
+    pairs<Vec<Float>> = bulk_dtoh(out, 64)
+    if (pairs.len() != 64) { return 4 }
+    for (r in 0..3) {
+        winners<Vec<Int>> = Vec()
+        weights<Vec<Float>> = Vec()
+        total<Float> = 0.0
+        for (k in 0..7) {
+            best<Int> = -1
+            best_score<Float> = -1e30
+            for (i in 0..287) {
+                taken<Bool> = false
+                j<Int> = 0
+                while (j < winners.len()) {
+                    if (winners.get(j) == i) { taken = true }
+                    j = j + 1
+                }
+                if (!taken) {
+                    adjusted<Float> = score(logits.get(r * 288 + i)) + bias.get(i)
+                    if (adjusted > best_score) { best_score = adjusted; best = i }
+                }
+            }
+            if (best < 0) { return 5 }
+            winners.push(best)
+            w<Float> = score(logits.get(r * 288 + best))
+            weights.push(w)
+            total = total + w
+        }
+        for (k in 0..7) {
+            idx<Int> = r * 16 + k * 2
+            diff<Float> = pairs.get(idx + 1) - weights.get(k) / (total + 1e-20) * 2.5
+            if (pairs.get(idx) != winners.get(k) as Float || diff != diff || diff < -1e-12 || diff > 1e-12) {
+                println("GLM_ROUTE_GPU_FAIL row=" + r.to_string() + " topk=" + k.to_string())
+                return 6
+            }
+        }
+    }
+    println("GLM_ROUTE_GPU_OK four rows, cross-warp ties, expert 287, and normalized weights")
+    return 0
+}

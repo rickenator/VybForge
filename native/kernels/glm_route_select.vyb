@@ -1,0 +1,77 @@
+// Decode router for GLM-5.3 Flash. One CTA per token; 256 threads score
+// 288 experts and select eight with the reference's lower-ID tie break.
+import vmath::{vexp}
+
+route_score(x<Float>)<Float> -> { return 1.0 / (1.0 + vexp(0.0 - x)) }
+
+route_better(score<Float>, id<Int>, best<Float>, best_id<Int>)<Bool> -> {
+    return score > best || (id >= 0 && best_id >= 0 && score == best && id < best_id)
+}
+
+glm_route_select(p<Int>) -> {
+    logits<Int> = ld_i64(p)
+    bias<Int> = ld_i64(p + 8)
+    output<Int> = ld_i64(p + 16)
+    scale<Float> = ld_f64(p + 24)
+    t<Int> = tid_x()
+    logrow<Int> = logits + blk_x() * 288 * 8
+    outrow<Int> = output + blk_x() * 16 * 8
+    expert<Int> = t
+    while (expert < 288) {
+        logit<Float> = ld_f64(logrow + expert * 8)
+        b<Float> = ld_f64(bias + expert * 8)
+        choice<Float> = -1e30
+        if (logit - logit == 0.0 && b - b == 0.0) { choice = route_score(logit) + b }
+        st_shared_f64(expert, choice)
+        expert = expert + 256
+    }
+    kernel_barrier()
+
+    pick<Int> = 0
+    while (pick < 8) {
+        best<Float> = -1e30
+        id<Int> = -1
+        expert = t
+        while (expert < 288) {
+            choice2<Float> = ld_shared_f64(expert)
+            if (route_better(choice2, expert, best, id)) { best = choice2; id = expert }
+            expert = expert + 256
+        }
+        st_shared_f64(288 + t, best)
+        st_shared_f64(544 + t, id as Float)
+        kernel_barrier()
+        stride<Int> = 128
+        while (stride > 0) {
+            if (t < stride) {
+                other<Float> = ld_shared_f64(288 + t + stride)
+                other_id<Int> = ld_shared_f64(544 + t + stride) as Int
+                if (route_better(other, other_id, best, id)) { best = other; id = other_id }
+                st_shared_f64(288 + t, best)
+                st_shared_f64(544 + t, id as Float)
+            }
+            kernel_barrier()
+            stride = stride / 2
+        }
+        if (t == 0) {
+            st_f64(outrow + pick * 16, id as Float)
+            score<Float> = 0.0
+            if (id >= 0) {
+                st_shared_f64(id, -1e30)
+                score = route_score(ld_f64(logrow + id * 8))
+            }
+            st_shared_f64(800 + pick, score)
+        }
+        kernel_barrier()
+        pick = pick + 1
+    }
+    if (t == 0) {
+        total<Float> = 0.0
+        i<Int> = 0
+        while (i < 8) { total = total + ld_shared_f64(800 + i); i = i + 1 }
+        i = 0
+        while (i < 8) {
+            st_f64(outrow + i * 16 + 8, ld_shared_f64(800 + i) / (total + 1e-20) * scale)
+            i = i + 1
+        }
+    }
+}

@@ -1285,30 +1285,14 @@ mm_bf16_d(aDev<Int>, rows<Int>, K<Int>, dB<Int>, N<Int>, fcast32<Int>, fbpp<Int>
     if (gbA64 == 0 || gbPB == 0 || GBK == 0 || GBN == 0) { return 0 }
     if (rows <= 0 || K <= 0 || N <= 0 || dB == 0 || aDev == 0 || outDev == 0) { return 0 }
     if (rows * K > GBK || GBKSP * rows * N > GBN) { return 0 }
-    sync()
-    # f64 activations (already on device) -> f32 (params: +0 src, +8 dst, +16 n)
-    wr_pdev(gbPB, 0, aDev)
-    wr_pdev(gbPB, 8, gbA)
-    wr_pdev(gbPB, 16, rows * K)
-    if (launch_kernel(fcast32, (rows * K + 255) / 256, gbPB) != 0) { return 0 }
-    # bfgemm_p: +0 A, +8 B, +16 SK, +24 M, +32 N, +40 K, +56 KSP, +64 TRANSP
-    wr_pdev(gbPB, 0, gbA)
-    wr_pdev(gbPB, 8, dB)
-    wr_pdev(gbPB, 16, gbS)
-    wr_pdev(gbPB, 24, rows)
-    wr_pdev(gbPB, 32, N)
-    wr_pdev(gbPB, 40, K)
-    wr_pdev(gbPB, 56, GBKSP)
-    wr_pdev(gbPB, 64, 1)
+    if (sync() != 0) { return 0 }
+    if (wr_pblock9(gbPB, aDev, gbA, rows * K, 0, 0, 0, 0, 0, 0) != 0 ||
+        launch_kernel(fcast32, (rows * K + 255) / 256, gbPB) != 0) { return 0 }
+    if (wr_pblock9(gbPB, gbA, dB, gbS, rows, N, K, 0, GBKSP, 1) != 0) { return 0 }
     nblk<Int> = (((rows + 3) / 4) * N + 255) / 256
     if (launch_kernel(fbpp, nblk * GBKSP, gbPB) != 0) { return 0 }
-    # gemm32_r: +0 SK, +8 SCR(f64), +16 M, +24 N, +48 KSP -- output straight to the caller's buffer
-    wr_pdev(gbPB, 0, gbS)
-    wr_pdev(gbPB, 8, outDev)
-    wr_pdev(gbPB, 16, rows)
-    wr_pdev(gbPB, 24, N)
-    wr_pdev(gbPB, 48, GBKSP)
-    if (launch_kernel(fr, (rows * N + 255) / 256, gbPB) != 0) { return 0 }
+    if (wr_pblock9(gbPB, gbS, outDev, rows, N, 0, 0, GBKSP, 0, 0) != 0 ||
+        launch_kernel(fr, (rows * N + 255) / 256, gbPB) != 0) { return 0 }
     return 1
 }
 
@@ -6452,6 +6436,52 @@ dffn_diff(label<String>, expert<Int>, ptrDev<Int>, expected<their<Vec<Float> con
     return n
 }
 
+ROUTE_ARENA<Int> = 0
+ROUTE_SELECT<Int> = 0
+ROUTE_BIASES<Int> = 0
+ROUTE_DEVICE_LOGGED<Int> = 0
+
+moe_route_gpu(layer<Int>, geometry<GxLoc>, hidden<their<Vec<Float> const>>, packed_gate<Int>, decoded_gate<Int>,
+              fgemm<Int>, fcast32<Int>, fbpp<Int>, fgr<Int>)<Vec<Float>> -> {
+    if (R < 1 || R > 4 || layer < 0 || layer >= NLAY || hidden.len() != R * H || NE != 288) {
+        return Vec<Float>()
+    }
+    if (ROUTE_ARENA == 0) {
+        ROUTE_SELECT = load_fn("native/build/glm_route_select.ptx", "glm_route_select")
+        if (ROUTE_SELECT == 0) { return Vec<Float>() }
+        ROUTE_ARENA = dev_alloc(128 + (4 * (H + NE + 2 * ROUTE_TOPK) + NLAY * NE) * 8)
+        if (ROUTE_ARENA == 0) { return Vec<Float>() }
+    }
+    device_hidden<Int> = ROUTE_ARENA + 128
+    device_logits<Int> = device_hidden + 4 * H * 8
+    pairs<Int> = device_logits + 4 * NE * 8
+    bias<Int> = pairs + (4 * 2 * ROUTE_TOPK + layer * NE) * 8
+    bit<Int> = 1 << layer
+    if ((ROUTE_BIASES & bit) == 0) {
+        raw<String> = gx_read(geometry, 1)
+        if (raw.len() != NE * 4) { return Vec<Float>() }
+        values<Vec<Float>> = Vec()
+        i<Int> = 0
+        while (i < NE) { values.push(f32_at(raw, i)); i = i + 1 }
+        if (bulk_htod(bias, borrow(values)) != 0) { return Vec<Float>() }
+        ROUTE_BIASES = ROUTE_BIASES | bit
+    }
+    if (packed_gate != 0) {
+        if (bulk_htod(device_hidden, hidden) != 0 ||
+            mm_bf16_d(device_hidden, R, H, packed_gate, NE, fcast32, fbpp, fgr, device_logits) != 1) {
+            return Vec<Float>()
+        }
+    } else {
+        if (decoded_gate == 0) { return Vec<Float>() }
+        host_logits<Vec<Float>> = mm_host(hidden, R, H, decoded_gate, NE, fgemm)
+        if (host_logits.len() != R * NE || bulk_htod(device_logits, borrow(host_logits)) != 0) { return Vec<Float>() }
+    }
+    if (wr_pblock9(ROUTE_ARENA, device_logits, bias, pairs, 0, 0, 0, 0, 0, 0) != 0 ||
+        wr_pfdev(ROUTE_ARENA, 24, ROUTED_SCALE) != 0 ||
+        launch_kernel(ROUTE_SELECT, R, ROUTE_ARENA) != 0) { return Vec<Float>() }
+    return bulk_dtoh(pairs, R * ROUTE_TOPK * 2)
+}
+
 share(all)
 moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, total<Int>, mapbody<String>,
               gt<GxLoc>, fgemm<Int>, fbf<Int>, fdeq32<Int>, fdqs<Int>, fhad132<Int>, fhad232<Int>, fcvt32<Int>, hdg32<Int>,
@@ -6696,90 +6726,111 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     # keep the packed bytes resident (key lkey*48+47) and consume them as bf16, so the f64 matrix
     # (9.4 MB per layer per token) is never formed. mm_bf16 refuses a shape past its capacity and
     # this falls back to the f64 path, so the knob can never over-commit.
+    use_gpu_route<Bool> = (env_get("P6_GPU_ROUTE") else "0") == "1"
     vgw<Int> = 0
-    if (bfOn == 1 && MMBF == 1) { vgw = bf16_map_dev(bfch, bfst, lkey * 48 + 47, g, 0) }
+    if (bfOn == 1 && (MMBF == 1 || use_gpu_route)) { vgw = bf16_map_dev(bfch, bfst, lkey * 48 + 47, g, 0) }
     d_gw<Int> = 0
     if (vgw == 0) {
         d_gw = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 47, g, 0, NE * H, H)
         if (d_gw == 0) { return nonev }
     }
-    logits<Vec<Float>> = vecf()
-    if (vgw != 0) { logits = mm_bf16(h2, R, H, vgw, NE, fcast32, fbpp, fgr) }
-    if (logits.len() == 0) { logits = mm_host(h2, R, H, d_gw, NE, fgemm) }
-    mR2<Int> = time_mono_millis()      # end of router (moe_tail_step)
-    freedom {
-        cuMemFree_v2(d_gw)
-    }
-    raw_bias = gx_read(g, 1)
-    bias<Vec<Float>> = Vec()
-    i = 0
-    while (i < NE) {
-        bias.push(f32_at(raw_bias, i))
-        i = i + 1
-    }
+    logits<Vec<Float>> = Vec()
     scores<Vec<Float>> = Vec()
-    i = 0
-    while (i < logits.len()) {
-        scores.push(sigmoid(logits.get(i)))
-        i = i + 1
-    }
-
-    # top-8 per token + renormed weights
-    rsel<Vec<Int>> = Vec()        # [R, 8]
-    rwt<Vec<Float>> = Vec()       # [R, 8]
-    i = 0
-    while (i < R * ROUTE_TOPK) {
-        rsel.push(-1)
-        rwt.push(0.0)
-        i = i + 1
-    }
-    r = 0
-    while (r < R) {
-        lane = 0
-        while (lane < ROUTE_TOPK) {
-            best = -1
-            bestv = 0.0 - 1e30
-            j = 0
-            while (j < NE) {
-                dup = 0
-                k = 0
-                while (k < lane) {
-                    if (rsel.get(r * ROUTE_TOPK + k) == j) { dup = 1 }
-                    k = k + 1
-                }
-                if (dup == 0) {
-                    cv = scores.get(r * NE + j) + bias.get(j)
-                    if (cv > bestv) {
-                        bestv = cv
-                        best = j
-                    }
-                }
-                j = j + 1
+    bias<Vec<Float>> = Vec()
+    rsel<Vec<Int>> = Vec()
+    rwt<Vec<Float>> = Vec()
+    if (use_gpu_route) {
+        routed<Vec<Float>> = moe_route_gpu(lkey, g, view(h2), vgw, d_gw, fgemm, fcast32, fbpp, fgr)
+        free_dev(d_gw)
+        if (routed.len() != R * ROUTE_TOPK * 2) { println("GPU_ROUTE_FAIL layer=" + lkey.to_string()); return nonev }
+        i = 0
+        while (i < routed.len()) {
+            candidate<Float> = routed.get(i)
+            wt<Float> = routed.get(i + 1)
+            if (candidate < 0.0 || candidate >= NE as Float || candidate - candidate != 0.0 ||
+                wt < 0.0 || wt - wt != 0.0) {
+                println("GPU_ROUTE_FAIL invalid candidate layer=" + lkey.to_string()); return nonev
             }
-            rsel.set(r * ROUTE_TOPK + lane, best)
-            lane = lane + 1
+            rsel.push(candidate as Int)
+            rwt.push(wt)
+            i = i + 2
         }
-        sm = 0.0
-        lane = 0
-        while (lane < ROUTE_TOPK) {
-            sm = sm + scores.get(r * NE + rsel.get(r * ROUTE_TOPK + lane))
-            lane = lane + 1
+        if (ROUTE_DEVICE_LOGGED == 0) {
+            ROUTE_DEVICE_LOGGED = 1
+            println("GPU_ROUTE_OK topk=8")
         }
-        lane = 0
-        while (lane < ROUTE_TOPK) {
-            rwt.set(r * ROUTE_TOPK + lane,
-                    scores.get(r * NE + rsel.get(r * ROUTE_TOPK + lane)) / (sm + 1e-20) * ROUTED_SCALE)
-            lane = lane + 1
+    } else {
+        if (vgw != 0) { logits = mm_bf16(h2, R, H, vgw, NE, fcast32, fbpp, fgr) }
+        if (logits.len() == 0) { logits = mm_host(h2, R, H, d_gw, NE, fgemm) }
+        raw_bias = gx_read(g, 1)
+        if (raw_bias.len() != NE * 4 || logits.len() != R * NE) { return nonev }
+        i = 0
+        while (i < NE) {
+            bias.push(f32_at(raw_bias, i))
+            i = i + 1
         }
-        r = r + 1
+        i = 0
+        while (i < logits.len()) {
+            scores.push(sigmoid(logits.get(i)))
+            i = i + 1
+        }
+
+        i = 0
+        while (i < R * ROUTE_TOPK) {
+            rsel.push(-1)
+            rwt.push(0.0)
+            i = i + 1
+        }
+        r = 0
+        while (r < R) {
+            lane = 0
+            while (lane < ROUTE_TOPK) {
+                best = -1
+                bestv = 0.0 - 1e30
+                j = 0
+                while (j < NE) {
+                    dup = 0
+                    k = 0
+                    while (k < lane) {
+                        if (rsel.get(r * ROUTE_TOPK + k) == j) { dup = 1 }
+                        k = k + 1
+                    }
+                    if (dup == 0) {
+                        cv = scores.get(r * NE + j) + bias.get(j)
+                        if (cv > bestv) {
+                            bestv = cv
+                            best = j
+                        }
+                    }
+                    j = j + 1
+                }
+                rsel.set(r * ROUTE_TOPK + lane, best)
+                lane = lane + 1
+            }
+            sm = 0.0
+            lane = 0
+            while (lane < ROUTE_TOPK) {
+                sm = sm + scores.get(r * NE + rsel.get(r * ROUTE_TOPK + lane))
+                lane = lane + 1
+            }
+            lane = 0
+            while (lane < ROUTE_TOPK) {
+                rwt.set(r * ROUTE_TOPK + lane,
+                        scores.get(r * NE + rsel.get(r * ROUTE_TOPK + lane)) / (sm + 1e-20) * ROUTED_SCALE)
+                lane = lane + 1
+            }
+            r = r + 1
+        }
+        free_dev(d_gw)
     }
+    mR2<Int> = time_mono_millis()
     # RT_SEL: a routed selection must never contain -1. A -1 lane means the top-k found no candidate, which
     # happens when `scores`/`logits` came back empty (every `cv > bestv` fails and `best` keeps its -1
     # initialiser). Measured on the pair: layers 8-44 report a selection of all -1 on BOTH ranks, and
     # `SEC moekern experts=0` on the same layers -- those layers compute no routed expert at all while still
     # passing the rank-to-rank chain check. Print the three lengths once per layer so the truncation point is
     # named rather than inferred.
-    if (RT_SEL < 14) {
+    if (!use_gpu_route && RT_SEL < 14) {
         RT_SEL = RT_SEL + 1
         # where does the NaN enter? h2 is the router's input (post-LN of the collapsed streams) and post_ln is
         # the per-layer norm weight that produced it. If h2 carries NaN the fault is upstream of the router;

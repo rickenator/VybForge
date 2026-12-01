@@ -700,3 +700,32 @@ GATE_FULL=1 P6_TP_ASYNC=1 P6_DEVFFN_LAYER=all GX_DIR=/srv/models/glm53-checkpoin
   P6_BF16_ATTN=1 P6_BFCACHE_GB=16 SKIP_MTP=1 VRAM_GB=82 \
   bash scripts/tp_pair.sh pair 45 2 gate-tp-async-01
 ```
+
+### Device MoE route selection
+
+- `P6_GPU_ROUTE=1` computes sigmoid scores, corrected top-eight
+  selection, and the normalized routing weights in a Vyb GPU kernel.
+  Ties prefer lower expert IDs. Each rank caches the correction bias
+  by layer. The FFN still receives the ordered route IDs and weights
+  through its existing host interface.
+- With BF16 gate weights resident, the projection writes logits on
+  device for the selector to consume. It reads back only 16 f64 values
+  per token row, or 128 bytes. The old full-logit readback was 2,304 bytes.
+  When the gate matrix has no BF16 residency, the existing f64
+  projection supplies the logits to the GPU selector. The device BF16
+  helper now checks its launches and packs each parameter update into
+  one CUDA copy.
+- Godzilla compiled the server, PTX, and four-row Vyb CUDA regression
+  covering bias, high expert IDs, ties across warps, and normalization.
+  Both Sparks assembled the router for SM 12.1 with 43 registers,
+  8 KiB shared memory, and zero spills. Both still serve TensorFold.
+  Live routing parity and speed remain unmeasured.
+
+```sh
+make -f native/Makefile VYB="$VYB" "$PWD/native/build/glm_route_select.ptx"
+"$VYB" --module-path native/tensor --module-path native/kernels \
+  --module-path "$VYB_CUDA_BINDINGS" native/host/test_glm_route_gpu.vyb
+GATE_FULL=1 P6_GPU_ROUTE=1 GX_DIR=/srv/models/glm53-checkpoint \
+  P6_BF16_ATTN=1 P6_BFCACHE_GB=16 SKIP_MTP=1 VRAM_GB=82 \
+  bash scripts/tp_pair.sh pair 45 2 gate-route-gpu-01
+```
