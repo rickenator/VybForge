@@ -1,8 +1,10 @@
 // Standalone CUDA host harness, intentionally in the owned kernel namespace.
-// No engine imports, checkpoint, or engine knobs. KB_BASE/KB_TEST select isolated PTX.
+// KB_BASE/KB_TEST select isolated PTX. KB_CHECKPOINT adds a checkpoint-weight replay check.
 // Reports effective packed bytes / elapsed time, NOT physical DRAM traffic.
 import io::{open_read, read_all, close}
 import env::{env_get}
+import gx::{GxLoc, gx_resolve, gx_read}
+import vmath::{vexp}
 import time::{time_mono_millis}
 import graph_exl3::{graph_exl3_capture, graph_exl3_launch, graph_exl3_sync, graph_exl3_release}
 extern "C" {
@@ -48,14 +50,323 @@ launch(f<Int>, grid<Int>, block<Int>, p<Int>) -> {
  freedom { check(cuda_launch4i(from<loc<CVoid>>(f), grid as CUInt, 1, 1, block as CUInt, 1, 1, p, 0, 0, 0) as Int, "launch") }
 }
 waitgpu() -> { freedom { check(cuCtxSynchronize() as Int, "sync") } }
+read_blob(path<String>)<String> -> {
+ match (open_read(path)) { f -> { match (read_all(f)) { s -> { close(f); return s } ? -> { close(f) } } } ? -> {} }
+ return ""
+}
 loadmod(path<String>)<Int> -> {
- text<String> = ""
- match (open_read(path)) { f -> { match (read_all(f)) { s -> { text = s } ? -> { return 0 } } close(f) } ? -> { return 0 } }
+ text<String> = read_blob(path)
+ if (text.len() == 0) { return 0 }
  freedom { m<loc<CVoid>> = from<loc<CVoid>>(0); check(cuModuleLoadData(loc(m), text) as Int, "load " + path); return addr(m) }
+}
+checkpoint_upload(dst<Int>, raw<String>, size<Int>)<Int> -> {
+ if (raw.len() != size) {
+  println("FAIL fixture length " + raw.len().to_string() + " expected " + size.to_string())
+  return 1
+ }
+ freedom { return cuMemcpyHtoD_v2(dst, raw, size) as Int }
+ return 1
 }
 getfn(m<Int>, name<String>)<Int> -> {
  freedom { f<loc<CVoid>> = from<loc<CVoid>>(0); check(cuModuleGetFunction(loc(f), from<loc<CVoid>>(m), name) as Int, name); return addr(f) }
 }
+
+# Prepare parameter blocks for one projection. Scratch is reused in stream order.
+struct FfnPlan {
+    xpb<Int>, mpb<Int>, rpb<Int>, ypb<Int>,
+    xtiles<Int>, mtiles<Int>, rtiles<Int>, ytiles<Int>
+}
+ffn_plan(input<Int>, output<Int>, xp<Int>, partial<Int>, yr<Int>, h<Int>,
+         td<Int>, inv<Int>, lut<Int>, q<Int>, su<Int>, sv<Int>, ids<Int>,
+         nin<Int>, cw<Int>)<FfnPlan> -> {
+ xpb<Int> = alloc(256)
+ mpb<Int> = alloc(256)
+ rpb<Int> = alloc(256)
+ ypb<Int> = alloc(256)
+ slots<Int> = nin / 8
+ grid<Int> = slots * cw / 128
+ put(xpb, 0, xp); put(xpb, 8, input); put(xpb, 16, h); put(xpb, 24, cw)
+ put(xpb, 32, su); put(xpb, 168, 1); put(xpb, 176, nin); put(xpb, 208, ids)
+ put(mpb, 0, yr); put(mpb, 8, xp); put(mpb, 24, cw); put(mpb, 32, slots)
+ put(mpb, 40, q); put(mpb, 48, td); put(mpb, 56, inv); put(mpb, 144, lut)
+ put(mpb, 168, 1); put(mpb, 176, nin); put(mpb, 184, partial)
+ put(mpb, 192, 1); put(mpb, 200, grid); put(mpb, 208, ids)
+ put(rpb, 0, yr); put(rpb, 8, partial); put(rpb, 24, cw); put(rpb, 32, slots)
+ put(rpb, 168, 1); put(rpb, 192, 1); put(rpb, 208, ids)
+ put(ypb, 0, yr); put(ypb, 8, output); put(ypb, 16, h); put(ypb, 24, cw)
+ put(ypb, 64, sv); put(ypb, 168, 1); put(ypb, 208, ids)
+ return FfnPlan {xpb = xpb, mpb = mpb, rpb = rpb, ypb = ypb,
+                 xtiles = nin / 128, mtiles = grid, rtiles = (cw + 255) / 256, ytiles = cw / 128}
+}
+ffn_launch(plan<FfnPlan>, fx<Int>, fm<Int>, fr<Int>, fy<Int>) -> {
+ launch(fx, plan.xtiles, 256, plan.xpb)
+ launch(fm, plan.mtiles, 256, plan.mpb)
+ launch(fr, plan.rtiles, 256, plan.rpb)
+ launch(fy, plan.ytiles, 256, plan.ypb)
+}
+ffn_host_activation(gate<Int>, up<Int>, out<Int>, n<Int>) -> {
+ freedom {
+  gh<loc<CVoid>> = malloc(n * 8)
+  uh<loc<CVoid>> = malloc(n * 8)
+  ah<loc<CVoid>> = malloc(n * 4)
+  check(cuMemcpyDtoH_v2(gh, gate, n * 8) as Int, "gate download")
+  check(cuMemcpyDtoH_v2(uh, up, n * 8) as Int, "up download")
+  i<Int> = 0
+  while (i < n) {
+   g<Float> = at(from<loc<Float>>(addr(gh) + i * 8))
+   u<Float> = at(from<loc<Float>>(addr(uh) + i * 8))
+   if (g > 10.0) { g = 10.0 }
+   if (u > 10.0) { u = 10.0 }
+   if (u < -10.0) { u = -10.0 }
+   sig<Float> = 1.0 / (1.0 + vexp(0.0 - g))
+   at(from<loc<Float32>>(addr(ah) + i * 4)) = ((g * sig) * u) as Float32
+   i = i + 1
+  }
+  check(cuMemcpyHtoD_v2(out, ah, n * 4) as Int, "activation upload")
+  free(gh); free(uh); free(ah)
+ }
+}
+ffn_compare(a<Int>, b<Int>, n<Int>)<Int> -> {
+ freedom {
+  aa<loc<CVoid>> = malloc(n)
+  bb<loc<CVoid>> = malloc(n)
+  check(cuMemcpyDtoH_v2(aa, a, n) as Int, "FFN reference")
+  check(cuMemcpyDtoH_v2(bb, b, n) as Int, "FFN device")
+  diff<Int> = memcmp(aa, bb, n) as Int
+  free(aa); free(bb)
+  return diff
+ }
+ return 1
+}
+
+ffn_put_f64(dst<Int>, value<Float>) -> {
+ freedom { check(cuMemcpyHtoD_v2(dst, loc(value), 8) as Int, "copy combine weight") }
+}
+ffn_host_combine(rows<Int>, weights<Int>, ids<Int>, dst<Int>, width<Int>, slots<Int>) -> {
+ freedom {
+  bytes<Int> = width * 8
+  hostRows<loc<CVoid>> = malloc(slots * bytes)
+  hostWeights<loc<CVoid>> = malloc(slots * 8)
+  hostIds<loc<CVoid>> = malloc(slots * 4)
+  hostOut<loc<CVoid>> = malloc(bytes)
+  check(cuMemcpyDtoH_v2(hostRows, rows, slots * bytes) as Int, "reference rows")
+  check(cuMemcpyDtoH_v2(hostWeights, weights, slots * 8) as Int, "reference weights")
+  check(cuMemcpyDtoH_v2(hostIds, ids, slots * 4) as Int, "reference route IDs")
+  i<Int> = 0
+  while (i < width) {
+   sum<Float> = 0.0
+   slot<Int> = 0
+   while (slot < slots) {
+    rid<UInt32> = at(from<loc<UInt32>>(addr(hostIds) + slot * 4))
+    if ((rid as Int) != 4294967295) {
+     wt<Float> = at(from<loc<Float>>(addr(hostWeights) + slot * 8))
+     val<Float> = at(from<loc<Float>>(addr(hostRows) + slot * bytes + i * 8))
+     sum = sum + wt * val
+    }
+    slot = slot + 1
+   }
+   at(from<loc<Float>>(addr(hostOut) + i * 8)) = sum
+   i = i + 1
+  }
+  check(cuMemcpyHtoD_v2(dst, hostOut, bytes) as Int, "reference combine output")
+  free(hostRows); free(hostWeights); free(hostIds); free(hostOut)
+ }
+}
+ffn_combine_check(rows<Int>, out<Int>, refout<Int>, mod<Int>)<Int> -> {
+ ids<Int> = alloc(16)
+ weights<Int> = alloc(24)
+ pb<Int> = alloc(48)
+ combine<Int> = getfn(mod, "exl3_combine_ordered")
+ # Slot 1 remains poisoned. It must never contribute despite its nonzero weight.
+ put(ids, 0, 0); put(ids, 4, 4294967295); put(ids, 8, 1)
+ ffn_put_f64(weights, 0.371291)
+ ffn_put_f64(weights + 8, 0.625)
+ ffn_put_f64(weights + 16, 0.823741)
+ put(pb, 0, rows); put(pb, 8, weights); put(pb, 16, ids)
+ put(pb, 24, out); put(pb, 32, 4096); put(pb, 40, 3)
+ ffn_host_combine(rows, weights, ids, refout, 4096, 3)
+ launch(combine, 16, 256, pb)
+ waitgpu()
+ if (ffn_compare(refout, out, 4096 * 8) != 0) {
+  println("FAIL ordered combine with inactive slot")
+  return 18
+ }
+ println("KB ordered FFN combine matches host for two active and one inactive slot")
+ sample<Int> = 0
+ while (sample < 8) {
+  arm<Int> = 0
+  if (sample % 4 == 1 || sample % 4 == 2) { arm = 1 }
+  startMs<Int> = time_mono_millis()
+  iter<Int> = 0
+  while (iter < 100) {
+   if (arm == 0) {
+    ffn_host_combine(rows, weights, ids, refout, 4096, 3)
+   } else {
+    launch(combine, 16, 256, pb)
+    waitgpu()
+   }
+   iter = iter + 1
+  }
+  elapsedMs<Int> = time_mono_millis() - startMs
+  println("KB ordered combine arm=" + arm.to_string() + " reps=100 total_ms=" + elapsedMs.to_string())
+  sample = sample + 1
+ }
+ # One coordinate uses values whose sum depends on the accumulation order.
+ put(ids, 0, 0); put(ids, 4, 1); put(ids, 8, 2)
+ freedom { check(cuMemsetD8_v2(rows + 4096 * 8, 0, 4096 * 8) as Int, "clear middle expert") }
+ ffn_put_f64(rows, 10000000000000000.0)
+ ffn_put_f64(rows + 4096 * 8, -10000000000000000.0)
+ ffn_put_f64(rows + 2 * 4096 * 8, 1.0)
+ ffn_put_f64(weights, 1.0); ffn_put_f64(weights + 8, 1.0); ffn_put_f64(weights + 16, 1.0)
+ launch(combine, 16, 256, pb)
+ waitgpu()
+ ffn_put_f64(refout, 1.0)
+ if (ffn_compare(refout, out, 8) != 0) { println("FAIL order-sensitive FFN sum"); return 18 }
+ println("KB ordered FFN combine passes order-sensitive cancellation")
+ put(ids, 0, 4294967295); put(ids, 4, 4294967295); put(ids, 8, 4294967295)
+ freedom { check(cuMemsetD8_v2(refout, 0, 4096 * 8) as Int, "zero combine reference") }
+ launch(combine, 16, 256, pb)
+ waitgpu()
+ if (ffn_compare(refout, out, 4096 * 8) != 0) {
+  println("FAIL ordered combine with no local experts")
+  return 19
+ }
+ println("KB ordered FFN combine matches zero with no local experts")
+ freedom { cuMemFree_v2(ids); cuMemFree_v2(weights); cuMemFree_v2(pb) }
+ return 0
+}
+ffn_checkpoint(dir<String>, mod<Int>, input<Int>, h<Int>, td<Int>, inv<Int>, lut<Int>, ids<Int>)<Int> -> {
+ names<Vec<String>> = Vec()
+ projs<Vec<String>> = Vec()
+ projs.push("gate_proj"); projs.push("up_proj"); projs.push("down_proj")
+ expert<Int> = 0
+ while (expert < 2) {
+  proj<Int> = 0
+  while (proj < 3) {
+   pre<String> = "model.language_model.layers.3.mlp.experts." + expert.to_string() + "." + projs.get(proj) + "."
+   names.push(pre + "trellis"); names.push(pre + "suh"); names.push(pre + "svh")
+   proj = proj + 1
+  }
+  expert = expert + 1
+ }
+ locs<GxLoc> = gx_resolve(dir, 83, names)
+ weights<Vec<Int>> = Vec()
+ tabs<Vec<Int>> = Vec()
+ proj<Int> = 0
+ while (proj < 3) {
+  nin<Int> = 4096
+  cw<Int> = 2048
+  if (proj == 2) { nin = 2048; cw = 4096 }
+  lens<Vec<Int>> = Vec()
+  lens.push(nin * cw / 2); lens.push(nin * 2); lens.push(cw * 2)
+  slot<Int> = 0
+  while (slot < 3) {
+   table<Int> = alloc(16)
+   expert = 0
+   while (expert < 2) {
+    weightAddr<Int> = alloc(lens.get(slot))
+    check(checkpoint_upload(weightAddr, gx_read(locs, expert * 9 + proj * 3 + slot), lens.get(slot)), "FFN weights")
+    put(table, expert * 8, weightAddr)
+    weights.push(weightAddr)
+    expert = expert + 1
+   }
+   tabs.push(table)
+   slot = slot + 1
+  }
+  proj = proj + 1
+ }
+ gate<Int> = alloc(2048 * 8)
+ up<Int> = alloc(2048 * 8)
+ act<Int> = alloc(2048 * 4)
+ refact<Int> = alloc(2048 * 4)
+ out<Int> = alloc(4096 * 8)
+ refout<Int> = alloc(4096 * 8)
+ rows<Int> = alloc(3 * 4096 * 8)
+ freedom { check(cuMemsetD8_v2(rows, 255, 3 * 4096 * 8) as Int, "poison expert slots") }
+ xp<Int> = alloc(4096 * 4)
+ yr<Int> = alloc(4096 * 4)
+ partial<Int> = alloc(512 * 2048 * 4)
+ gp<FfnPlan> = ffn_plan(input, gate, xp, partial, yr, h, td, inv, lut, tabs.get(0), tabs.get(1), tabs.get(2), ids, 4096, 2048)
+ upPlan<FfnPlan> = ffn_plan(input, up, xp, partial, yr, h, td, inv, lut, tabs.get(3), tabs.get(4), tabs.get(5), ids, 4096, 2048)
+ dp<FfnPlan> = ffn_plan(act, out, xp, partial, yr, h, td, inv, lut, tabs.get(6), tabs.get(7), tabs.get(8), ids, 2048, 4096)
+ apb<Int> = alloc(32)
+ put(apb, 0, gate); put(apb, 8, up); put(apb, 16, act); put(apb, 24, 2048)
+ fx<Int> = getfn(mod, "exl3xhat_dyn")
+ fm<Int> = getfn(mod, "mvnodB_det_dyn_stage")
+ fr<Int> = getfn(mod, "mvnodR_dyn")
+ fy<Int> = getfn(mod, "exl3yhat_dyn")
+ fa<Int> = getfn(mod, "exl3_swiglu32")
+ expert = 0
+ while (expert < 2) {
+  put(ids, 0, expert)
+  ffn_launch(gp, fx, fm, fr, fy)
+  ffn_launch(upPlan, fx, fm, fr, fy)
+  waitgpu()
+  ffn_host_activation(gate, up, refact, 2048)
+  put(dp.xpb, 8, refact); put(dp.ypb, 8, refout)
+  ffn_launch(dp, fx, fm, fr, fy)
+  waitgpu()
+  put(dp.xpb, 8, act); put(dp.ypb, 8, out)
+  launch(fa, 8, 256, apb)
+  ffn_launch(dp, fx, fm, fr, fy)
+  waitgpu()
+  acmp<Int> = ffn_compare(refact, act, 2048 * 4)
+  ycmp<Int> = ffn_compare(refout, out, 4096 * 8)
+  println("KB full FFN expert=" + expert.to_string() + " activation_cmp=" + acmp.to_string() + " output_cmp=" + ycmp.to_string())
+  if (acmp != 0 || ycmp != 0) { return 16 }
+  freedom { check(cuMemcpyDtoD_v2(rows + expert * 2 * 4096 * 8, out, 4096 * 8) as Int, "save expert output") }
+  expert = expert + 1
+ }
+ check(ffn_combine_check(rows, out, refout, mod), "ordered checkpoint FFN combine")
+ sample<Int> = 0
+ reps<Int> = 50
+ while (sample < 8) {
+  # ABBA alternation with the same routes, kernels and stable parameter blocks.
+  arm<Int> = 0
+  if (sample % 4 == 1 || sample % 4 == 2) { arm = 1 }
+  startMs<Int> = time_mono_millis()
+  iter<Int> = 0
+  while (iter < reps) {
+   ffn_launch(gp, fx, fm, fr, fy)
+   ffn_launch(upPlan, fx, fm, fr, fy)
+   if (arm == 0) {
+    waitgpu()
+    ffn_host_activation(gate, up, act, 2048)
+   } else {
+    launch(fa, 8, 256, apb)
+   }
+   ffn_launch(dp, fx, fm, fr, fy)
+   waitgpu()
+   iter = iter + 1
+  }
+  elapsedMs<Int> = time_mono_millis() - startMs
+  println("KB full FFN arm=" + arm.to_string() + " reps=" + reps.to_string() + " total_ms=" + elapsedMs.to_string())
+  sample = sample + 1
+ }
+ put(ids, 0, 4294967295)
+ ffn_launch(gp, fx, fm, fr, fy)
+ ffn_launch(upPlan, fx, fm, fr, fy)
+ launch(fa, 8, 256, apb)
+ ffn_launch(dp, fx, fm, fr, fy)
+ waitgpu()
+ freedom { check(cuMemsetD8_v2(refout, 0, 4096 * 8) as Int, "inactive FFN reference") }
+ if (ffn_compare(refout, out, 4096 * 8) != 0) { println("FAIL inactive full FFN"); return 17 }
+ println("KB full FFN inactive output matches zero")
+ freedom {
+  cuMemFree_v2(apb); cuMemFree_v2(rows)
+  cuMemFree_v2(gp.xpb); cuMemFree_v2(gp.mpb); cuMemFree_v2(gp.rpb); cuMemFree_v2(gp.ypb)
+  cuMemFree_v2(upPlan.xpb); cuMemFree_v2(upPlan.mpb); cuMemFree_v2(upPlan.rpb); cuMemFree_v2(upPlan.ypb)
+  cuMemFree_v2(dp.xpb); cuMemFree_v2(dp.mpb); cuMemFree_v2(dp.rpb); cuMemFree_v2(dp.ypb)
+  cuMemFree_v2(gate); cuMemFree_v2(up); cuMemFree_v2(act); cuMemFree_v2(refact)
+  cuMemFree_v2(out); cuMemFree_v2(refout); cuMemFree_v2(xp); cuMemFree_v2(yr); cuMemFree_v2(partial)
+  i<Int> = 0
+  while (i < weights.len()) { cuMemFree_v2(weights.get(i)); i = i + 1 }
+  i = 0
+  while (i < tabs.len()) { cuMemFree_v2(tabs.get(i)); i = i + 1 }
+ }
+ return 0
+}
+
 main()<Int> -> {
  freedom {
   check(cuInit(0) as Int, "init")
@@ -72,6 +383,7 @@ main()<Int> -> {
  mc<Int> = loadmod(cp)
  if (m == 0 || mt == 0 || mc == 0) { println("FAIL missing PTX"); return 1 }
  base<Int> = getfn(m, "mvnodB_det")
+ prod<Int> = getfn(mc, "mvnodB_det")
  init<Int> = getfn(mt, "kb_init")
  lutfn<Int> = getfn(m, "f16lut")
  red<Int> = getfn(m, "mvnodR")
@@ -215,12 +527,12 @@ main()<Int> -> {
   stageMs<Float> = (elapsed as Float) / (rounds as Float)
   stageGbps<Float> = (packed as Float) / (stageMs * 1000000.0)
   println("KB dynamic_stage grid=" + grid.to_string() + " block=256 ms=" + stageMs.to_string() + " packed_GBs=" + stageGbps.to_string())
-  # Replay an xhat -> dynamic matvec -> reduce -> yhat graph. Zero H/su/sv
-  # makes the expected graph output exactly zero while the dynamic matvec test
-  # above separately checks nonzero weights, IDs, partials, and reduction.
-  hzero<Int> = alloc(128 * 128 * 4)
-  suzero<Int> = alloc(nin * 2)
-  svzero<Int> = alloc(cw * 2)
+  # Compare two replays of one capture with the corresponding single-expert
+  # projections. Use distinct packed weights and identical scales.
+  h<Int> = alloc(128 * 128 * 4)
+  su<Int> = alloc(nin * 2)
+  qAlt<Int> = alloc(packed)
+  sv<Int> = alloc(cw * 2)
   sutab<Int> = alloc(16)
   svtab<Int> = alloc(16)
   dxh<Int> = alloc(nin * 4)
@@ -228,38 +540,184 @@ main()<Int> -> {
   px<Int> = alloc(256)
   prg<Int> = alloc(256)
   pyg<Int> = alloc(256)
-  put(sutab, 8, suzero); put(svtab, 8, svzero)
-  check(cuMemsetD8_v2(hzero, 0, 128 * 128 * 4) as Int, "graph H zero")
-  check(cuMemsetD8_v2(suzero, 0, nin * 2) as Int, "graph su zero")
-  check(cuMemsetD8_v2(svzero, 0, cw * 2) as Int, "graph sv zero")
-  put(px, 0, dxh); put(px, 8, x); put(px, 16, hzero); put(px, 24, cw)
+  checkpoint<String> = env_get("KB_CHECKPOINT") else ""
+  graphQ<Int> = q
+  graphTd<Int> = td
+  graphInv<Int> = inv
+  suAlt<Int> = su
+  svAlt<Int> = sv
+  if (checkpoint == "") {
+   check(cuMemsetD8_v2(h, 63, 128 * 128 * 4) as Int, "graph H")
+   check(cuMemsetD8_v2(su, 60, nin * 2) as Int, "graph su")
+   check(cuMemsetD8_v2(qAlt, 165, packed) as Int, "graph alternate weights")
+   check(cuMemsetD8_v2(sv, 60, cw * 2) as Int, "graph sv")
+  } else {
+   graphQ = alloc(packed)
+   graphTd = alloc(4112 + 1024)
+   graphInv = graphTd + 4112
+   suAlt = alloc(nin * 2)
+   svAlt = alloc(cw * 2)
+   namesReal<Vec<String>> = Vec()
+   expert<Int> = 0
+   while (expert < 2) {
+    prefix<String> = "model.language_model.layers.3.mlp.experts." + expert.to_string() + ".gate_proj."
+    namesReal.push(prefix + "trellis")
+    namesReal.push(prefix + "suh")
+    namesReal.push(prefix + "svh")
+    expert = expert + 1
+   }
+   locs<GxLoc> = gx_resolve(checkpoint, 83, namesReal)
+   check(checkpoint_upload(graphQ, gx_read(locs, 0), packed), "expert 0 q")
+   check(checkpoint_upload(su, gx_read(locs, 1), nin * 2), "expert 0 su")
+   check(checkpoint_upload(sv, gx_read(locs, 2), cw * 2), "expert 0 sv")
+   check(checkpoint_upload(qAlt, gx_read(locs, 3), packed), "expert 1 q")
+   check(checkpoint_upload(suAlt, gx_read(locs, 4), nin * 2), "expert 1 su")
+   check(checkpoint_upload(svAlt, gx_read(locs, 5), cw * 2), "expert 1 sv")
+   check(checkpoint_upload(graphTd, read_blob("native/exl3/map.bin"), 4112), "checkpoint tile map")
+   setupMod<Int> = loadmod("native/build/exl3.ptx")
+   setupPb<Int> = alloc(16)
+   put(setupPb, 0, h)
+   launch(getfn(setupMod, "exl3hgen32"), 64, 256, setupPb)
+   waitgpu()
+   put(setupPb, 0, graphTd); put(setupPb, 8, 4096)
+   launch(getfn(setupMod, "exl3inv"), 1, 256, setupPb)
+   waitgpu()
+   cuMemFree_v2(setupPb)
+   println("KB fixture=checkpoint layer=3 experts=0,1 projection=gate")
+  }
+  put(qtab, 0, graphQ); put(qtab, 8, qAlt)
+  put(sutab, 0, su); put(sutab, 8, suAlt)
+  put(svtab, 0, sv); put(svtab, 8, svAlt)
+  put(px, 0, dxh); put(px, 8, x); put(px, 16, h); put(px, 24, cw)
   put(px, 32, sutab); put(px, 168, B); put(px, 176, nin); put(px, 208, idtab)
   put(pd, 0, dout); put(pd, 8, dxh); put(pd, 24, cw); put(pd, 32, ns)
-  put(pd, 40, qtab); put(pd, 48, td); put(pd, 56, inv); put(pd, 144, lut)
+  put(pd, 40, qtab); put(pd, 48, graphTd); put(pd, 56, graphInv); put(pd, 144, lut)
   put(pd, 168, B); put(pd, 176, nin); put(pd, 184, dpartial)
   put(pd, 192, 1); put(pd, 200, grid); put(pd, 208, idtab)
   put(prg, 0, dout); put(prg, 8, dpartial); put(prg, 24, cw); put(prg, 32, ns)
-  put(prg, 168, B); put(prg, 192, 1)
-  put(pyg, 0, dout); put(pyg, 8, dgraphY); put(pyg, 16, hzero); put(pyg, 24, cw)
+  put(prg, 168, B); put(prg, 192, 1); put(prg, 208, idtab)
+  put(pyg, 0, dout); put(pyg, 8, dgraphY); put(pyg, 16, h); put(pyg, 24, cw)
   put(pyg, 64, svtab); put(pyg, 168, B); put(pyg, 208, idtab)
   fxg<Int> = getfn(mc, "exl3xhat_dyn")
   fmg<Int> = getfn(mc, "mvnodB_det_dyn_stage")
-  frg<Int> = getfn(mc, "mvnodR_e")
+  fmGather<Int> = getfn(mc, "mvnodB_det_dyn")
+  frg<Int> = getfn(mc, "mvnodR_dyn")
   fyg<Int> = getfn(mc, "exl3yhat_dyn")
   grc<Int> = graph_exl3_capture(fxg, nin / 128, px, fmg, grid, pd,
                                 frg, (B * cw + 255) / 256, prg,
                                 fyg, cw / 128, pyg)
   if (grc != 0) { println("FAIL graph capture rc=" + grc.to_string()); return 5 }
-  grc = graph_exl3_launch()
-  if (grc != 0) { println("FAIL graph launch rc=" + grc.to_string()); return 6 }
-  grc = graph_exl3_sync()
-  if (grc != 0) { println("FAIL graph sync rc=" + grc.to_string()); return 7 }
-  first<Float> = 1.0
-  freedom { check(cuMemcpyDtoH_v2(loc(first), dgraphY, 8) as Int, "graph result") }
-  if (first != 0.0) { println("FAIL graph result value=" + first.to_string()); return 8 }
-  grc = graph_exl3_release()
-  if (grc != 0) { println("FAIL graph release rc=" + grc.to_string()); return 9 }
-  cuMemFree_v2(hzero); cuMemFree_v2(suzero); cuMemFree_v2(svzero)
+  refGraph<loc<CVoid>> = malloc(cw * 8)
+  gotGraph<loc<CVoid>> = malloc(cw * 8)
+  previousGraph<loc<CVoid>> = malloc(cw * 8)
+  pxRef<Int> = alloc(40)
+  pyRef<Int> = alloc(40)
+  rpRef<Int> = alloc(40)
+  put(rpRef, 0, out); put(rpRef, 8, partial); put(rpRef, 16, B); put(rpRef, 24, cw); put(rpRef, 32, ns)
+  put(pxRef, 0, x); put(pxRef, 8, dxh); put(pxRef, 16, h); put(pxRef, 32, nin)
+  put(pyRef, 0, out); put(pyRef, 8, dgraphY); put(pyRef, 16, h); put(pyRef, 24, cw)
+  put(p, 8, dxh); put(p, 48, graphTd); put(p, 56, graphInv)
+  fxRef<Int> = getfn(m, "exl3xhat")
+  fyRef<Int> = getfn(m, "exl3yhat")
+  eid<Int> = 0
+  while (eid < 2) {
+   qRef<Int> = graphQ
+   suRef<Int> = su
+   svRef<Int> = sv
+   if (eid == 1) { qRef = qAlt; suRef = suAlt; svRef = svAlt }
+   put(p, 40, qRef)
+   put(pxRef, 24, suRef); put(pyRef, 32, svRef)
+   launch(fxRef, nin / 128, 256, pxRef)
+   launch(base, grid, 256, p)
+   launch(red, (cw + 255) / 256, 256, rpRef)
+   launch(fyRef, cw / 128, 256, pyRef)
+   waitgpu()
+   check(cuMemcpyDtoH_v2(refGraph, dgraphY, cw * 8) as Int, "reference projection")
+   check(cuMemsetD8_v2(dgraphY, 255, cw * 8) as Int, "poison graph output")
+   put(idtab, 0, eid)
+   launch(fxg, nin / 128, 256, px)
+   launch(fmg, grid, 256, pd)
+   launch(frg, (cw + 255) / 256, 256, prg)
+   launch(fyg, cw / 128, 256, pyg)
+   waitgpu()
+   check(cuMemcpyDtoH_v2(gotGraph, dgraphY, cw * 8) as Int, "direct dynamic projection")
+   directCmp<Int> = memcmp(refGraph, gotGraph, cw * 8) as Int
+   if (directCmp != 0) { println("FAIL direct projection eid=" + eid.to_string()); return 8 }
+   check(cuMemsetD8_v2(dgraphY, 255, cw * 8) as Int, "poison gather output")
+   launch(fxg, nin / 128, 256, px)
+   launch(fmGather, grid, 256, pd)
+   launch(frg, (cw + 255) / 256, 256, prg)
+   launch(fyg, cw / 128, 256, pyg)
+   waitgpu()
+   check(cuMemcpyDtoH_v2(gotGraph, dgraphY, cw * 8) as Int, "direct gather projection")
+   if ((memcmp(refGraph, gotGraph, cw * 8) as Int) != 0) { println("FAIL gather projection eid=" + eid.to_string()); return 8 }
+   check(cuMemsetD8_v2(dgraphY, 255, cw * 8) as Int, "poison graph output")
+   check(graph_exl3_launch(), "graph replay")
+   check(graph_exl3_sync(), "graph replay sync")
+   check(cuMemcpyDtoH_v2(gotGraph, dgraphY, cw * 8) as Int, "graph projection")
+   if ((memcmp(refGraph, gotGraph, cw * 8) as Int) != 0) {
+    println("FAIL graph projection eid=" + eid.to_string())
+    return 8
+   }
+   if (eid == 0) {
+    check(cuMemcpyDtoH_v2(previousGraph, dgraphY, cw * 8) as Int, "save first route")
+   } else {
+    if ((memcmp(previousGraph, gotGraph, cw * 8) as Int) == 0) { println("FAIL graph route unchanged"); return 8 }
+   }
+   eid = eid + 1
+  }
+  # Compare staged direct (0), staged graph (1), gather direct (2), and single-expert (3).
+  sample<Int> = 0
+  graphReps<Int> = 200
+  while (sample < 12) {
+   graphArm<Int> = sample % 4
+   startGraphMs<Int> = time_mono_millis()
+   r = 0
+   while (r < graphReps) {
+    if (graphArm == 3) {
+     launch(fxRef, nin / 128, 256, pxRef)
+     launch(prod, grid, 256, p)
+     launch(redCandidate, (cw + 255) / 256, 256, rpRef)
+     launch(fyRef, cw / 128, 256, pyRef)
+    } else if (graphArm != 1) {
+     matvec<Int> = fmg
+     if (graphArm == 2) { matvec = fmGather }
+     launch(fxg, nin / 128, 256, px)
+     launch(matvec, grid, 256, pd)
+     launch(frg, (cw + 255) / 256, 256, prg)
+     launch(fyg, cw / 128, 256, pyg)
+    } else {
+     check(graph_exl3_launch(), "timed graph replay")
+    }
+    r = r + 1
+   }
+   if (graphArm != 1) { waitgpu() } else { check(graph_exl3_sync(), "timed graph sync") }
+   graphWallMs<Int> = time_mono_millis() - startGraphMs
+   println("KB replay arm=" + graphArm.to_string() + " reps=" + graphReps.to_string() + " total_ms=" + graphWallMs.to_string())
+   sample = sample + 1
+  }
+  put(p, 8, x); put(p, 40, q); put(p, 48, td); put(p, 56, inv)
+  put(idtab, 0, 4294967295)
+  check(cuMemsetD8_v2(dgraphY, 255, cw * 8) as Int, "poison inactive output")
+  check(graph_exl3_launch(), "inactive graph replay")
+  check(graph_exl3_sync(), "inactive graph sync")
+  check(cuMemcpyDtoH_v2(gotGraph, dgraphY, cw * 8) as Int, "inactive graph output")
+  check(cuMemsetD8_v2(dgraphY, 0, cw * 8) as Int, "zero reference")
+  check(cuMemcpyDtoH_v2(refGraph, dgraphY, cw * 8) as Int, "inactive reference")
+  if ((memcmp(refGraph, gotGraph, cw * 8) as Int) != 0) {
+   println("FAIL graph inactive slot did not return zero")
+   return 8
+  }
+  check(graph_exl3_release(), "graph release")
+  println("KB graph bit-exact across two route IDs and one inactive slot")
+  free(refGraph); free(gotGraph); free(previousGraph)
+  cuMemFree_v2(pxRef); cuMemFree_v2(pyRef); cuMemFree_v2(rpRef)
+  if (checkpoint != "") {
+   check(ffn_checkpoint(checkpoint, mc, x, h, graphTd, graphInv, lut, idtab), "full checkpoint FFN")
+   cuMemFree_v2(graphQ); cuMemFree_v2(graphTd)
+   cuMemFree_v2(suAlt); cuMemFree_v2(svAlt)
+  }
+  cuMemFree_v2(h); cuMemFree_v2(su); cuMemFree_v2(qAlt); cuMemFree_v2(sv)
   cuMemFree_v2(sutab); cuMemFree_v2(svtab); cuMemFree_v2(dxh); cuMemFree_v2(dgraphY)
   cuMemFree_v2(px); cuMemFree_v2(prg); cuMemFree_v2(pyg)
   cuMemFree_v2(pd); cuMemFree_v2(qtab); cuMemFree_v2(idtab); cuMemFree_v2(dpartial); cuMemFree_v2(dout)
@@ -285,14 +743,8 @@ main()<Int> -> {
   put(rp2, 168, B); put(rp2, 192, E2)
   got2<loc<CVoid>> = malloc(E2 * partialbytes)
   gotout2<loc<CVoid>> = malloc(E2 * B * cw * 4)
-  feOld<Int> = getfn(mc, "mvnodB_det_e_gather_ref")
   feDynStage<Int> = getfn(mc, "mvnodB_det_dyn_stage")
   redE<Int> = getfn(mc, "mvnodR_e")
-  launch(feOld, E2 * grid, 256, p2)
-  waitgpu()
-  check(cuMemcpyDtoH_v2(got2, part2, E2 * partialbytes) as Int, "old expert partials")
-  if ((memcmp(reference, got2, partialbytes) as Int) != 0 ||
-      (memcmp(reference, from<loc<CVoid>>(addr(got2) + partialbytes), partialbytes) as Int) != 0) { println("FAIL old expert partials"); return 10 }
   launch(feStage, E2 * grid, 256, p2)
   waitgpu()
   check(cuMemcpyDtoH_v2(got2, part2, E2 * partialbytes) as Int, "staged expert partials E2")
@@ -308,20 +760,7 @@ main()<Int> -> {
   check(cuMemcpyDtoH_v2(gotout2, out2, E2 * B * cw * 4) as Int, "staged expert reduction E2")
   if ((memcmp(refout, gotout2, B * cw * 4) as Int) != 0 ||
       (memcmp(refout, from<loc<CVoid>>(addr(gotout2) + B * cw * 4), B * cw * 4) as Int) != 0) { println("FAIL staged expert reduction E2"); return 13 }
-  r = 0
-  while (r < 3) { launch(feOld, E2 * grid, 256, p2); r = r + 1 }
-  waitgpu()
   rounds = 30
-  check(cuEventRecord(ev0, from<loc<CVoid>>(0)) as Int, "old batched record")
-  r = 0
-  while (r < rounds) { launch(feOld, E2 * grid, 256, p2); r = r + 1 }
-  check(cuEventRecord(ev1, from<loc<CVoid>>(0)) as Int, "old batched record")
-  check(cuEventSynchronize(ev1) as Int, "old batched sync")
-  elapsed = 0.0 as Float32
-  check(cuEventElapsedTime(loc(elapsed), ev0, ev1) as Int, "old batched elapsed")
-  oldMs<Float> = (elapsed as Float) / (rounds as Float)
-  oldGbps<Float> = (packed as Float) * 2.0 / (oldMs * 1000000.0)
-  println("KB batched_old E=2 grid=" + (E2 * grid).to_string() + " block=256 ms=" + oldMs.to_string() + " packed_GBs=" + oldGbps.to_string())
   r = 0
   while (r < 3) { launch(feStage, E2 * grid, 256, p2); r = r + 1 }
   waitgpu()
@@ -334,7 +773,7 @@ main()<Int> -> {
   check(cuEventElapsedTime(loc(elapsed), ev0, ev1) as Int, "staged batched elapsed")
   stageMs = (elapsed as Float) / (rounds as Float)
   stageGbps = (packed as Float) * 2.0 / (stageMs * 1000000.0)
-  println("KB batched_stage E=2 grid=" + (E2 * grid).to_string() + " block=256 ms=" + stageMs.to_string() + " packed_GBs=" + stageGbps.to_string())
+  println("KB batched_current E=2 grid=" + (E2 * grid).to_string() + " block=256 ms=" + stageMs.to_string() + " packed_GBs=" + stageGbps.to_string())
   cuMemFree_v2(x2); cuMemFree_v2(out2); cuMemFree_v2(part2); cuMemFree_v2(qtab2); cuMemFree_v2(idtab2)
   cuMemFree_v2(p2); cuMemFree_v2(rp2)
   free(got2); free(gotout2)

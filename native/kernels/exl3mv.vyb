@@ -1,3 +1,5 @@
+import vmath::{vexp}
+
 // exl3mv — the FUSED decode+matvec (prototype) as its own module.
 //
 // The current path materialises W (2048x4096 f32 = 33.5 MB per projection) and
@@ -587,6 +589,7 @@ exl3xhat_dyn(p<Int>) -> {
     if (per < 1) { per = 1 }
     e<Int> = nb / per
     eid<Int> = ld_u32(IDTAB + e * 4) as Int
+    if (eid == 4294967295) { return }
     nb128<Int> = nb - e * per
     su<Int> = ld_i64(SUT + eid * 8)
     b2<Int> = 0
@@ -713,6 +716,7 @@ mvnodB_det_dyn(p<Int>) -> {
     gblk<Int> = blk_x()
     e<Int> = gblk / BPE
     eid<Int> = ld_u32(IDTAB + e * 4) as Int
+    if (eid == 4294967295) { return }
     lblk<Int> = gblk - e * BPE
     tid<Int> = lblk * dim_x() + tid_x()
     block<Int> = tid / 2048
@@ -816,6 +820,32 @@ mvnodR_e(p<Int>) -> {
     }
 }
 
+// Fixed-order reduction for dynamic routes; 0xffffffff marks an inactive slot.
+mvnodR_dyn(p<Int>) -> {
+    tid<Int> = blk_x() * dim_x() + tid_x()
+    T<Int> = ld_i64(p + 0)
+    P<Int> = ld_i64(p + 8)
+    B<Int> = ld_i64(p + 168)
+    cw<Int> = ld_i64(p + 24)
+    NS<Int> = ld_i64(p + 32)
+    E<Int> = ld_i64(p + 192)
+    total<Int> = E * B * cw
+    if (tid < total) {
+        e<Int> = tid / (B * cw)
+        idTab<Int> = ld_i64(p + 208)
+        if ((ld_u32(idTab + e * 4) as Int) == 4294967295) { return }
+        r<Int> = tid - e * (B * cw)
+        s<Float32> = 0.0
+        kk<Int> = 0
+        while (kk < NS) {
+            gslot<Int> = (e * NS + kk) * B + (r / cw)
+            s = s + ld_f32(P + (gslot * cw + (r % cw)) * 4)
+            kk = kk + 1
+        }
+        st_f32(T + tid * 4, s)
+    }
+}
+
 // yhat per expert: sv scaling after the Hadamard, as in exl3yhat
 exl3yhat_e(p<Int>) -> {
     YR<Int> = ld_i64(p + 0)
@@ -864,6 +894,17 @@ exl3yhat_dyn(p<Int>) -> {
     e<Int> = nb / per
     eid<Int> = ld_u32(IDTAB + e * 4) as Int
     nb128<Int> = nb - e * per
+    # Inactive route slots must overwrite the previous replay's output.
+    if (eid == 4294967295) {
+        if (a < 128) {
+            z<Int> = 0
+            while (z < B) {
+                st_f64(Y + ((e * B + z) * cw + nb128 * 128 + a) * 8, 0.0)
+                z = z + 1
+            }
+        }
+        return
+    }
     sv<Int> = ld_i64(SVT + eid * 8)
     b2<Int> = 0
     while (b2 < B) {
@@ -1482,6 +1523,7 @@ mvnodB_det_dyn_stage(p<Int>) -> {
     nb128<Int> = logical - rb64 * nbc128
     IDTAB<Int> = ld_i64(p + 208)
     eid<Int> = ld_u32(IDTAB + e * 4) as Int
+    if (eid == 4294967295) { return }
     QT<Int> = ld_i64(p + 40)
     q<Int> = ld_i64(QT + eid * 8)
     td<Int> = ld_i64(p + 48)
@@ -1765,5 +1807,65 @@ yhatB(p<Int>) -> {
             svy<Float32> = ld_f16(SV + (base + a) * 2) as Float32
             st_f64(Y + (tok * cw + base + a) * 8, acc * svy)
         }
+    }
+}
+
+# Routed FFN activation. Keep the serving clamp and f64 operation order,
+# then narrow once, exactly where the down projection expects f32.
+exl3_swiglu32(p<Int>) -> {
+    gate<Int> = ld_i64(p)
+    up<Int> = ld_i64(p + 8)
+    out<Int> = ld_i64(p + 16)
+    count<Int> = ld_i64(p + 24)
+    i<Int> = blk_x() * dim_x() + tid_x()
+    if (i < count) {
+        g<Float> = ld_f64(gate + i * 8)
+        u<Float> = ld_f64(up + i * 8)
+        if (g > 10.0) { g = 10.0 }
+        if (u > 10.0) { u = 10.0 }
+        if (u < -10.0) { u = -10.0 }
+        sig<Float> = 1.0 / (1.0 + vexp(0.0 - g))
+        st_f32(out + i * 4, (g * sig) * u)
+    }
+}
+
+# Sum a token's rank-local experts in the serving loop's ascending expert order.
+# The caller packs slots in that order and uses 0xffffffff for absent experts.
+# p: +0 expert f64 rows, +8 f64 weights, +16 u32 IDs, +24 f64 output,
+#    +32 output width, +40 slot count.
+exl3_combine_ordered(p<Int>) -> {
+    rows<Int> = ld_i64(p)
+    weights<Int> = ld_i64(p + 8)
+    ids<Int> = ld_i64(p + 16)
+    out<Int> = ld_i64(p + 24)
+    width<Int> = ld_i64(p + 32)
+    slots<Int> = ld_i64(p + 40)
+    i<Int> = blk_x() * dim_x() + tid_x()
+    if (i < width) {
+        sum<Float> = 0.0
+        slot<Int> = 0
+        while (slot < slots) {
+            id<Int> = ld_u32(ids + slot * 4) as Int
+            if (id != 4294967295) {
+                wt<Float> = ld_f64(weights + slot * 8)
+                val<Float> = ld_f64(rows + (slot * width + i) * 8)
+                term<Float> = wt * val
+                sum = sum + term
+            }
+            slot = slot + 1
+        }
+        st_f64(out + i * 8, sum)
+    }
+}
+
+# One decode activation shared by all routed expert slots.
+exl3_route_input(p<Int>) -> {
+    src<Int> = ld_i64(p)
+    dst<Int> = ld_i64(p + 8)
+    width<Int> = ld_i64(p + 16)
+    slots<Int> = ld_i64(p + 24)
+    i<Int> = blk_x() * dim_x() + tid_x()
+    if (i < width * slots) {
+        st_f32(dst + i * 4, ld_f64(src + (i % width) * 8))
     }
 }
