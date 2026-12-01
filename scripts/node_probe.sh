@@ -27,10 +27,16 @@ while :; do
   cached=$(awk '/^Cached:/{print $2}' /proc/meminfo 2>/dev/null)
   dirty=$(awk '/^Dirty:/{print $2}' /proc/meminfo 2>/dev/null)
   maj=$(awk '/^pgmajfault /{print $2}' /proc/vmstat 2>/dev/null)
+  # SYSTEM CPU, not just the engine's. The second slow mode inflates the whole FFN host path by 20-40% with
+  # peak GPU utilisation at 29% (96% on healthy legs), which is what a competing process on the node looks
+  # like. glm_serve utime+stime cannot see that; /proc/stat can, so record the aggregate busy and total
+  # ticks and let the analysis take the difference.
+  set -- $(awk '/^cpu /{busy=$2+$3+$4+$7+$8; tot=busy+$5+$6; print busy, tot}' /proc/stat 2>/dev/null)
+  sbusy=${1:-0}; stot=${2:-0}
   dev=$(findmnt -no SOURCE /srv/models 2>/dev/null | sed 's|/dev/||')
   rd=0
   if [ -n "${dev:-}" ]; then rd=$(awk -v d="$dev" '$3==d {print $6}' /proc/diskstats 2>/dev/null); fi
   echo "G $ts ${g:-none}"
-  echo "H $ts $cpu ${cached:-0} ${dirty:-0} ${maj:-0} ${rd:-0} $np"
+  echo "H $ts $cpu ${cached:-0} ${dirty:-0} ${maj:-0} ${rd:-0} $np ${sbusy:-0} ${stot:-0}"
   sleep 1
 done

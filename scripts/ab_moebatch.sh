@@ -65,9 +65,10 @@ gpu_summary() {  # $1 probe file
     $1=="G" { c=$6+0; if (c>0) { if (mn==""||c<mn) mn=c; if (mx==""||c>mx) mx=c }
               if ($3+0>pw) pw=$3+0; if ($4+0>tm) tm=$4+0; if ($5+0>um) um=$5+0 }
     $1=="H" { if (hv!="") { d=$3+0-hv; if (d>0) cpu+=d } hv=$3+0
+              if (hsv!="") { db=$8+0-hsv; dt=$9+0-hst; if (db>0) sb+=db; if (dt>0) st+=dt } hsv=$8+0; hst=$9+0
               ck=$4+0; if (ck>0) { if (mi==""||ck<mi) mi=ck }
               if (t0=="") { t0=$2 } t1=$2 }
-    END { printf "gpu pclk=%s..%sMHz util_max=%s%% pwr_max=%sW temp_max=%sC | host cpu=%.1fs (%s..%s) cached_min=%sKB", mn, mx, um, pw, tm, cpu/100, t0, t1, mi }
+    END { printf "gpu pclk=%s..%sMHz util_max=%s%% pwr_max=%sW temp_max=%sC | engine cpu=%.1fs | node cpu=%.1f%% (%s..%s) cached_min=%sKB", mn, mx, um, pw, tm, cpu/100, (st>0? 100*sb/st : 0), t0, t1, mi }
   ' "$1"
 }
 
