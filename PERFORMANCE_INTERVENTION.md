@@ -20,7 +20,7 @@ Base commit: 0bd7d5d; intervention commits: 6b6f5e1 and 7212f92. Worktree has co
 
 ## Current bottleneck and next action
 
-Serving is now quoted as a median over legs, not a best sample: `abmb_A` at moebatch=0 spans 9,167 / 9,189 / 12,235 ms step 1 (median 9,189) and the batched arm 8,420 / 8,466 / 12,562 (median 8,466) — about 0.106-0.118 tok/s, versus 22.22 ms for 45 tok/s and 11.11 ms for 90 tok/s. DSA `ph=mix` is ~0.5–1.7 s total across the 11 DSA layers; MLA is ~1 ms/layer with dumps disabled. The outer attention and FFN timers cover 95.7%/95.5% of serve_rss0 step 1 on ranks 0/1 (4,839+4,840 ms and 4,610+5,065 ms); the next section mines the existing stamps inside those two windows. Event probe totals show expert matvec is too small to explain the gap. Do not launch another pair job while `/tmp/vybforge_tppair.lock` is held.
+Serving is quoted as a paired median over legs, not a best sample: n=5 interleaved A/B at moebatch=0 gives 10,247 / 8,311 / 7,567 / 9,616 / 10,005 ms step 1 (median 9,616, sd 1,158) and at moebatch=1 9,407 / 9,650 / 8,791 / 8,591 / 9,488 (median 9,407, sd 465) — about 0.10-0.13 tok/s with a 27-35% run-to-run spread, versus 22.22 ms for 45 tok/s and 11.11 ms for 90 tok/s. DSA `ph=mix` is ~0.5–1.7 s total across the 11 DSA layers; MLA is ~1 ms/layer with dumps disabled. The outer attention and FFN timers cover 95.7%/95.5% of serve_rss0 step 1 on ranks 0/1 (4,839+4,840 ms and 4,610+5,065 ms); the next section mines the existing stamps inside those two windows. Event probe totals show expert matvec is too small to explain the gap. Do not launch another pair job while `/tmp/vybforge_tppair.lock` is held.
 
 ### Inside the step: where the 10.1 s actually goes (step 1, rank 0, serve_rss0)
 
@@ -83,6 +83,19 @@ handle resolution, small-tensor deq, cache copies — and (b) move the staged wo
 Cross-check on the slower leg: `serve_rss0` gave the same shape (prelude 1,021, moestage pre 1,926,
 proj 2,693 over 34 layers) at a 10.1 s step, so this is not a property of one run.
 
+### The slow mode is still unexplained — and the first sampler was too coarse
+
+Ten legs of GPU telemetry (every 2 s on both nodes) show no throttle signature: `temp_max` 45-48 C on both
+Spark, and `sm_clk_min` 208 MHz is the IDLE clock the sampler catches during staging, not a dip under load.
+But the sampler is also not evidence of the absence of throttling: `power_max` never exceeded 9.4 W in a leg
+where 82 GB is written to VRAM and 45 layers run, so a 2 s poll almost never lands inside the ~1 s of
+compute per leg. Treat the telemetry as "no thermal event visible", not "throttling excluded".
+
+So the 27-35% spread stands unexplained and it is the single biggest obstacle to measuring anything smaller
+than ~15% on this rig. The next attempt must sample fast enough to see the step: `nvidia-smi dmon -s pucm -d 1`
+(1 s, streaming) or per-step clock reads inside the engine itself, and it should record the wall time of each
+`SEC STEP` line against the sampler's timeline so the two can be aligned afterwards.
+
 ### Batched MoE: association-equivalent, ~25% off the FFN window, still not default
 
 `gate16mb1` (moebatch=1, digest=1, SERVE_DUMP=0, bfgb=16, nosync=1, idx=0) is the first hash-gated batched
@@ -98,13 +111,17 @@ run; `gate16serv` is its exact control (identical except moebatch=0).
   `SEC_MOE2` total 4,939 vs 6,782; inside it `moestage loop` 961 vs 1,405 while host `pre` barely moves
   (2,956 vs 3,023). The step totals do not follow (32.8 vs 32.9 s) because digest overhead dominates
   outside the layer windows.
-- Speed, serving mode: interleaved A/B at 16 GB (`scripts/ab_moebatch.sh 3 45 2`, arms alternating
-  A B A B A B, digest off, same leg count each arm): A (moebatch=0) 9,189 / 12,235 / 9,167 ms, median
-  9,189; B (moebatch=1) 8,420 / 12,562 / 8,466 ms, median **8,466 (-7.9%)**. Paired by repetition the
-  delta is -769, +327, -701 ms — two of three pairs ~8% faster, and the +327 pair is the same slow mode
-  in both arms (12,235 and 12,562), so the arm is not what moved. Every leg was `CHAIN_OK` on both ranks;
-  every B leg declined at the same layer (ekey=101088: one `MOEB_E0`, one `MOEB_REFUSE`) and none produced
-  `MOEB_ACCNAN` or `MOEB_PROBE1`.
+- Speed, serving mode: interleaved A/B at 16 GB. The n=3 run (`REPS=3`) gave A 9,189 / 12,235 / 9,167 and B
+  8,420 / 12,562 / 8,466 — median 9,189 → 8,466, −7.9%. **That did not replicate at n=5** (`REPS=5`,
+  `abmb_*_4/*_5`): A 10,247 / 8,311 / 7,567 / 9,616 / 10,005 (median 9,616, mean 9,149, sd 1,158) versus B
+  9,407 / 9,650 / 8,791 / 8,591 / 9,488 (median 9,407, mean 9,185, sd 465). Paired by repetition the deltas
+  are −840, +1,339, +1,224, −1,025, −517 ms: mean **+36 ms in B's favour (i.e. B marginally slower)**, 3 of 5
+  pairs faster, and the 95% CI on the paired mean is **−1,394 … +1,466 ms (±15%)**. So there is no measurable
+  batching speedup at this sample size — the n=3 result was noise, and the within-arm spread of 27-35%
+  (7,567 to 10,247 on the A arm alone) is the dominant feature of every measurement on this rig.
+- Every leg in both runs was `CHAIN_OK` on both ranks, and every B leg declined the same layer
+  (`MOEB_E0`/`MOEB_REFUSE` ekey=101088) with no `MOEB_ACCNAN` or `MOEB_PROBE1` — 13 clean 45-layer attempts
+  at moebatch=1 now, the fault still unreproduced rather than fixed.
 - The A arm also shows 9,167 and 9,189 ms at moebatch=0, which supersedes the earlier framing that 9.70 s
   (`serve_cache16a`) was "the best sample": the same config spans 9.17-12.24 s across legs, so quote
   medians with the leg list, never the minimum. The slow mode appears in both arms and is not the knob
@@ -115,9 +132,10 @@ run; `gate16serv` is its exact control (identical except moebatch=0).
   (layer 39's top-8 is all-odd under `stp=2`, so rank 0 owns none of it — `MOEB_E0` + `MOEB_REFUSE
   ekey=101088`). So the measured -8% is a lower bound on a complete implementation, and it is not yet a
   number to default on.
-- To promote it: one more interleaved A/B at `REPS=5` (n=5 per arm, ~55 min) to put a confidence interval
-  on the 8%, and the remaining legs of the NaN batch. Both use the runners that already exist; neither
-  needs new code.
+- Verdict after n=5: no measurable step-time benefit, so it does not get promoted on speed. The gate-mode
+  FFN window (-25%) is real and measured, but it does not survive into the step because the FFN is less than
+  half of it and the host-staging terms above are untouched by batching. The case for finishing the batched
+  path is now "it removes 1.4 s of expert-loop time that would otherwise grow", not "it is 8% faster".
 
 ### Cache budget and fidelity investigation (checkout bcd51c7)
 

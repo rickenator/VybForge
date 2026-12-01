@@ -43,17 +43,25 @@ TS_R=righty.tail62b3b3.ts.net
 # Clocks and temperature are the discriminator (throttle vs a second tenant vs allocator behaviour), and they
 # cannot be recovered after the run, so sample them while it runs.
 sampler() {  # $1 host  $2 outfile
+  # dmon at 1 s, not a 2 s nvidia-smi poll: a leg spends ~50-60 s in staging/fill and ~1 s per compute step,
+  # so a 2 s poll reports idle clocks and <10 W for the whole leg and cannot see the step at all. -s pucm =
+  # power, utilisation, clocks, memory; the header is repeated once at start (first line is '#'), so summary
+  # code must skip it.
   ssh -o ConnectTimeout=8 -o IdentitiesOnly=yes "$1" \
-    'while :; do nvidia-smi --query-gpu=clocks.sm,clocks.mem,temperature.gpu,power.draw,utilization.gpu,memory.used --format=csv,noheader; sleep 2; done' \
-    > "$2" 2>/dev/null
+    'nvidia-smi dmon -s pucm -d 1 -c 900' > "$2" 2>/dev/null
 }
-gpu_summary() {  # $1 csv file
+gpu_summary() {  # $1 dmon file
+  # dmon -s pucm column layout, measured on this fleet: 1=gpu 2=pwr(W) 3=gtemp(C) 4=mtemp 5=sm(%)
+  # 6=mem(%) 7..10=enc/dec/jpg/ofa 11=mclk 12=pclk 13=fb(MB). mclk reports '-' on GB10, so the SM clock is
+  # column 12. Header lines start with '#' and are skipped.
   [ -s "$1" ] || { echo "no samples"; return; }
-  awk -F', ' '{gsub(/[^0-9.]/,"",$1); gsub(/[^0-9.]/,"",$3); gsub(/[^0-9.]/,"",$5); gsub(/[^0-9.]/,"",$4);
-               if($1!=""){if(mn==""||$1<mn)mn=$1} if($3!=""){if(mt==""||$3>mt)mt=$3}
-               if($5!=""&&$5>0)busy++; n++;
-               if($4!=""){if(mw==""||$4>mw)mw=$4} }
-              END{printf "sm_clk_min=%s temp_max=%sC power_max=%sW busy_samples=%d/%d", mn, mt, mw, busy+0, n}' "$1"
+  awk '$1!~/^#/ && $1~/^[0-9]+$/ {clk=$12; if(clk!="" && clk!="-"){if(mn==""||clk<mn)mn=clk; if(mx==""||clk>mx)mx=clk}
+                    if($2!=""){if(pw==""||$2>pw)pw=$2}
+                    if($3!=""){if(tm==""||$3>tm)tm=$3}
+                    if($5!=""){if(um==""||$5>um)um=$5}
+                    if($13!="-" && $13!=""){if(fb==""||$13>fb)fb=$13}
+                    n++}
+              END{printf "pclk_min=%s pclk_max=%s power_max=%sW temp_max=%sC sm_util_max=%s%% fb_max=%sMB samples=%d", mn, mx, pw, tm, um, fb, n}' "$1"
 }
 
 for i in $(seq 1 "$REPS"); do
