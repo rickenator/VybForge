@@ -22,13 +22,11 @@
 # Usage:  scripts/tp_pair.sh single|pair|gate [NLAY] [NSTEPS] [STAMP]
 set -u
 
-# ONE JOB PER NODE, enforced: cleanup_ranks kills every glm_serve by PID on BOTH nodes, so a second pair
-# job started while a first is in flight destroys it. Measured 2026-11-27: two overlapping pair runs each
-# ended "a rank log lacks CHAIN_OK" because the other job's cleanup killed their ranks mid-flight.
+# Serialize benchmark jobs launched from this host. Each job owns its own ranks.
 LOCK=/tmp/vybforge_tppair.lock
 exec 8>"$LOCK"
 if ! flock -n 8; then
-  echo "ABORT: another tp_pair.sh job holds $LOCK (one pair job at a time -- cleanup_ranks kills both nodes' ranks)"
+  echo "ABORT: another tp_pair.sh job holds $LOCK (one pair job at a time)"
   exit 3
 fi
 
@@ -54,11 +52,48 @@ OUT="$ROOT/artifacts/tp2/$STAMP"
 
 say() { echo "== $*"; }
 
-cleanup_ranks() {   # kill by PID, never by pattern (a pattern matches the ssh command line itself)
-  for H in "$TS_L" "$TS_R"; do
-    ssh -o ConnectTimeout=5 "$H" 'for p in $(ps -eo pid,cmd | grep "[g]lm_serve.vyb" | awk "{print \$1}"); do kill -9 $p 2>/dev/null; done' || true
+# Only signal a rank launched by this invocation.
+RUN_OWNER="vybforge-pair-$$-$RANDOM-$RANDOM"
+declare -a OWNED_HOSTS=()
+
+check_rank_idle() {
+  local host=$1
+  if ! ssh -o ConnectTimeout=5 "$host" 'pgrep -f "[g]lm_serve[.]vyb" >/dev/null; case $? in 1) exit 0 ;; *) exit 1 ;; esac'; then
+    echo "ABORT: cannot confirm there is no running GLM rank on $host" >&2
+    return 1
+  fi
+}
+
+cleanup_ranks() {
+  local rank host cleanup quoted_cleanup
+  cleanup='
+    pid_file=$1
+    owner=$2
+    [[ -f "$pid_file" ]] || exit 0
+    read -r pid < "$pid_file" || exit 1
+    case "$pid" in ""|*[!0-9]*) exit 1 ;; esac
+    (( pid > 1 )) || exit 1
+    owned() { grep -Fzxq -- "VYBFORGE_PAIR_OWNER=$owner" "/proc/$pid/environ" 2>/dev/null; }
+    if owned; then
+      kill -TERM "$pid" 2>/dev/null || exit 0
+      for ((i=0; i<20; i++)); do
+        owned || break
+        sleep 0.1
+      done
+      if owned; then kill -KILL "$pid" 2>/dev/null || exit 0; fi
+    fi
+    rm -f -- "$pid_file"
+  '
+  printf -v quoted_cleanup '%q' "$cleanup"
+  for rank in "${!OWNED_HOSTS[@]}"; do
+    host="${OWNED_HOSTS[$rank]}"
+    ssh -o ConnectTimeout=5 "$host" "bash -c $quoted_cleanup bash /tmp/$RUN_OWNER.rank$rank.pid $RUN_OWNER" ||
+      echo "Could not clean up owned rank $rank on $host" >&2
   done
 }
+trap cleanup_ranks EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 stage() {
   say "staging runner + engine check"
@@ -142,7 +177,11 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   # rsynced over the 192.168.192.x rail at ~280 MB/s); set GX_DIR to it to take the network out.
   local GD=""
   if [ -n "${GX_DIR:-}" ]; then GD="VYBFORGE_GX_DIR=$GX_DIR"; fi
-  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge && RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/tp2_chain$R.txt $PUSH $EC $CT $VR $NS $BF $BC $DO $OD $GD setsid nohup ./scripts/tp_rank.sh > $LOG 2>&1 < /dev/null & echo launched" >/dev/null 2>&1
+  local runner quoted_runner
+  runner='set -e; printf "%s\n" "$$" > "$1"; exec ./scripts/tp_rank.sh'
+  printf -v quoted_runner '%q' "$runner"
+  OWNED_HOSTS[$R]=$H
+  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge || exit 1; RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/$RUN_OWNER.rank$R.chain VYBFORGE_PAIR_OWNER=$RUN_OWNER $PUSH $EC $CT $VR $NS $BF $BC $DO $OD $GD nohup setsid bash -c $quoted_runner bash /tmp/$RUN_OWNER.rank$R.pid > '$LOG' 2>&1 < /dev/null &" || return 1
   echo "   rank $R ($H) launched, log $LOG"
 }
 
@@ -161,19 +200,18 @@ wait_listen() {  # $1=host $2=log $3=label
 }
 
 do_single() {
+  check_rank_idle "$TS_L" && check_rank_idle "$TS_R" || return 1
   mkdir -p "$OUT"
   stage
   say "mode single: world=1 on lefty (baseline; the network is never touched)"
-  cleanup_ranks
-  start_rank "$TS_L" 0 1 "$HTTP0" /tmp/tp2_single.log
-  wait_listen "$TS_L" /tmp/tp2_single.log rank0 || { cleanup_ranks; exit 1; }
+  start_rank "$TS_L" 0 1 "$HTTP0" /tmp/tp2_single.log || return 1
+  wait_listen "$TS_L" /tmp/tp2_single.log rank0 || return 1
   say "request: nlayers=$NLAY nsteps=$NSTEPS (this is the whole 45-layer pass)"
   ssh -o ConnectTimeout=8 "$TS_L" "curl -s -m 2400 -X POST 'http://127.0.0.1:$HTTP0/v1/generate?ids=$IDS&nsteps=$NSTEPS${EXTRA_Q:+&$EXTRA_Q}' > /tmp/tp2_single_resp.json; echo \"   rc=\$? resp=\$(head -c 100 /tmp/tp2_single_resp.json)\""
   ssh -o ConnectTimeout=8 "$TS_L" 'grep -E "^LOGITS |LOGITS_SUM|CHAIN_OK|CHAIN_FAIL|TP_RANK|TP_COMM" /tmp/tp2_single.log > /tmp/tp2_single_logits.txt; wc -l < /tmp/tp2_single_logits.txt'
   scp -q "$TS_L":/tmp/tp2_single_logits.txt "$OUT/single_logits.txt"
   scp -q "$TS_L":/tmp/tp2_single.log "$OUT/single.log"
-  scp -q "$TS_L":/tmp/tp2_chain0.txt "$OUT/single_chain.txt" 2>/dev/null || echo "   (no chain file)"
-  cleanup_ranks
+  scp -q "$TS_L:/tmp/$RUN_OWNER.rank0.chain" "$OUT/single_chain.txt" 2>/dev/null || echo "   (no chain file)"
   # THE LAUNCHER'S EXIT CODE IS NOT THE RUN'S HEALTH. A rank that dies mid-step (CHAIN_FAIL, an
   # rc=700 fault, a `return 11` guard) still leaves curl exit 0 and a response body behind, and this
   # script used to return 0 for it -- which reads as a green run in any chained command. The engine's
@@ -197,6 +235,7 @@ do_single() {
 }
 
 do_pair() {
+  check_rank_idle "$TS_L" && check_rank_idle "$TS_R" || return 1
   mkdir -p "$OUT"
   stage
   # The split is per-expert: with OWNER_FILE set it is the census table (NOT contiguous ranges), without it the
@@ -204,35 +243,37 @@ do_pair() {
   SPLIT="parity (e % world)"
   [ -n "${OWNER_FILE:-}" ] && SPLIT="table ${OWNER_FILE}"
   say "mode pair: rank0 on lefty (http $HTTP0) + rank1 on righty (http $HTTP1), tp port $TPPORT, expert split: $SPLIT"
-  cleanup_ranks
   # PER-RUN remote log names. The old fixed /tmp/tp2_rank0.log is shared by every process on the node: when two
   # agents run pair jobs, one overwrites the other's log mid-run and the collected artifact belongs to neither.
   RUNID=$(basename "$OUT")
   RLOG0="/tmp/tp2_${RUNID}_rank0.log"
   RLOG1="/tmp/tp2_${RUNID}_rank1.log"
   # rank 1 first: it connects to rank 0's rendezvous, so an early client cannot deadlock a later server
-  start_rank "$TS_R" 1 2 "$HTTP1" "$RLOG1"
-  start_rank "$TS_L" 0 2 "$HTTP0" "$RLOG0"
-  wait_listen "$TS_L"  "$RLOG0" rank0 || true
-  wait_listen "$TS_R" "$RLOG1" rank1 || true
-  say "curling ONLY rank 0 on lefty -- lefty is the endpoint; rank 0 pushes the request to rank 1 itself"
-  ssh -o ConnectTimeout=8 "$TS_L" "curl -s -m 2400 -X POST 'http://127.0.0.1:$HTTP0/v1/generate?ids=$IDS&nsteps=$NSTEPS${EXTRA_Q:+&$EXTRA_Q}' > /tmp/tp2_r0_resp.json; echo \"   rank0 rc=\$? resp=\$(head -c 100 /tmp/tp2_r0_resp.json)\""
+  start_rank "$TS_R" 1 2 "$HTTP1" "$RLOG1" || return 1
+  start_rank "$TS_L" 0 2 "$HTTP0" "$RLOG0" || return 1
+  local ready=1
+  wait_listen "$TS_L" "$RLOG0" rank0 || ready=0
+  wait_listen "$TS_R" "$RLOG1" rank1 || ready=0
+  if [ "$ready" = "1" ]; then
+    say "querying rank 0 on lefty; it forwards the request to rank 1"
+    ssh -o ConnectTimeout=8 "$TS_L" "curl -s -m 2400 -X POST 'http://127.0.0.1:$HTTP0/v1/generate?ids=$IDS&nsteps=$NSTEPS${EXTRA_Q:+&$EXTRA_Q}' > /tmp/tp2_r0_resp.json; echo \"   rank0 rc=\$? resp=\$(head -c 100 /tmp/tp2_r0_resp.json)\""
+  fi
   for RK in 0 1; do
-    H="$TS_L"; [ "$RK" = "1" ] && H="$TS_R"
-    ssh -o ConnectTimeout=8 "$H" "grep -E '^LOGITS |LOGITS_SUM|CHAIN_OK|CHAIN_FAIL|TP_RANK|TP_COMM|TP_PUSH' "$([ $RK = 0 ] && echo "$RLOG0" || echo "$RLOG1")" > /tmp/tp2_r${RK}_logits.txt 2>/dev/null; echo \"   rank$RK logits lines: \$(wc -l < /tmp/tp2_r${RK}_logits.txt)\""
+    H="$TS_L"; RLOG="$RLOG0"
+    if [ "$RK" = "1" ]; then H="$TS_R"; RLOG="$RLOG1"; fi
+    ssh -o ConnectTimeout=8 "$H" "grep -E '^LOGITS |LOGITS_SUM|CHAIN_OK|CHAIN_FAIL|TP_RANK|TP_COMM|TP_PUSH' $RLOG > /tmp/tp2_r${RK}_logits.txt 2>/dev/null; echo \"   rank$RK logits lines: \$(wc -l < /tmp/tp2_r${RK}_logits.txt)\""
     scp -q "$H:/tmp/tp2_r${RK}_logits.txt" "$OUT/rank${RK}_logits.txt"
-    scp -q "$H:$([ $RK = 0 ] && echo "$RLOG0" || echo "$RLOG1")" "$OUT/rank$RK.log"
-    scp -q "$H:/tmp/tp2_chain$RK.txt" "$OUT/rank${RK}_chain.txt" 2>/dev/null || echo "   rank$RK: no chain file"
-    echo "   rank$RK tail:"; ssh -o ConnectTimeout=8 "$H" "tail -3 /tmp/tp2_rank$RK.log" | sed 's/^/      /'
+    scp -q "$H:$RLOG" "$OUT/rank$RK.log"
+    scp -q "$H:/tmp/$RUN_OWNER.rank$RK.chain" "$OUT/rank${RK}_chain.txt" 2>/dev/null || echo "   rank$RK: no chain file"
+    echo "   rank$RK tail:"; ssh -o ConnectTimeout=8 "$H" "tail -3 $RLOG" | sed 's/^/      /'
   done
   # same rule as do_single: CHAIN_OK in BOTH rank logs is the authority, not curl's exit code.
   # A rank that dies mid-step still leaves curl 0 and a response body behind.
-  local bad=0
+  local bad=$((1 - ready))
   for RK in 0 1; do
     if ! grep -q "^CHAIN_OK" "$OUT/rank${RK}.log" 2>/dev/null; then bad=1; fi
   done
   say "collected under $OUT"
-  cleanup_ranks
   if [ "$bad" = "1" ]; then
     echo "   RUN FAILED: a rank log lacks CHAIN_OK"
     grep -hE "CHAIN_FAIL|EXL3FAIL|MMSYNC|FDEC_FAIL|Segmentation" "$OUT"/rank*.log 2>/dev/null | tail -3 | sed 's/^/      /'

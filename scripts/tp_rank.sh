@@ -79,7 +79,7 @@ echo "TP_RANK_ENV rank=$RANK world=$WORLD nlay=$NLAY skip_mtp=${VYBFORGE_SKIP_MT
 #   4 projections x 64 MB = 8.7 GB plus ~0.2 GB, so 12 GB covers every KDA layer with headroom.
 #   Set P6_BF16_ATTN=0 to get the f64 dequant path back.
 #   VYBFORGE_BF16_CHECK=1 is the ref-vs-A-vs-B mode for f_a/g_a/f_b/g_b (verification only).
-env \
+exec env \
   VYB_STDLIB="$STD" \
   VYBFORGE_GX_DIR="$GX" \
   VYBFORGE_SKIP_MTP="${VYBFORGE_SKIP_MTP:-${SKIP_MTP:-1}}" \

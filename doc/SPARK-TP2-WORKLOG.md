@@ -78,3 +78,9 @@ Retain the gate artifacts and report any arithmetic change.
   for slab fill, prefill, and decode independently on both ranks.
   Before then, prepare the owned-rank launcher and the autoregressive
   benchmark verifier from the isolated branch.
+
+- The pair launcher now refuses to stage when a GLM rank is present, tracks
+  its own rank PIDs, and verifies a per-launch marker before signaling.
+  A local mock-SSH check started an owned dummy rank and preserved an
+  unrelated dummy PID. Both scripts passed `bash -n`. The modified launcher
+  has not run on the Spark pair yet.
