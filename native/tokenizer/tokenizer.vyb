@@ -97,7 +97,7 @@ struct ReadTok { token<String>, next<Int> }
 
 // Read a JSON quoted string starting at byte offset i (points at the opening
 // '"'). Unescapes \" \\ \n \t \r \b \f \/ and \uXXXX. Returns token + next offset.
-share(all) read_quoted(s<String>, i<Int>)<ReadTok> -> {
+share(all) read_quoted(s<their<String> const>, i<Int>)<ReadTok> -> {
     n<Int> = s.len()
     tok<String> = ""
     k<Int> = i + 1
@@ -151,7 +151,7 @@ share(all) read_quoted(s<String>, i<Int>)<ReadTok> -> {
 share(all)
 struct ReadInt { v<Int>, next<Int> }
 
-share(all) read_int(s<String>, i<Int>)<ReadInt> -> {
+share(all) read_int(s<their<String> const>, i<Int>)<ReadInt> -> {
     n<Int> = s.len()
     v<Int> = 0
     k<Int> = i
@@ -170,14 +170,18 @@ share(all) read_int(s<String>, i<Int>)<ReadInt> -> {
 
 // vocab.json: {"<token>":<id>, ...} -> token-string -> id map.
 share(all) build_vocab()<HashMap<String, Int>> -> {
+    return build_vocab_from("artifacts/vybos-configurator-lora")
+}
+
+share(all) build_vocab_from(dir<String>)<HashMap<String, Int>> -> {
     m<HashMap<String, Int>> = HashMap<String, Int>()
-    s<String> = read_file_or_empty("artifacts/vybos-configurator-lora/vocab.json")
+    s<String> = read_file_or_empty(dir + "/vocab.json")
     n<Int> = s.len()
     i<Int> = 0
     while (i < n) {
         c<Int> = (s.char_at(i) as Int) & 255
         if (c == 34) {
-            rt<ReadTok> = read_quoted(s, i)
+            rt<ReadTok> = read_quoted(borrow(s), i)
             key<String> = rt.token
             j<Int> = rt.next
             while (j < n) {
@@ -186,7 +190,7 @@ share(all) build_vocab()<HashMap<String, Int>> -> {
                 if (c2 == 44) { break }
                 j = j + 1
             }
-            ri<ReadInt> = read_int(s, j)
+            ri<ReadInt> = read_int(borrow(s), j)
             m.put(key, ri.v)
             i = ri.next
         } else { i = i + 1 }
@@ -196,8 +200,12 @@ share(all) build_vocab()<HashMap<String, Int>> -> {
 
 // merges.txt ("<a> <b>" per line, rank = line index) -> "<a><b>" -> rank map.
 share(all) build_merges()<HashMap<String, Int>> -> {
+    return build_merges_from("artifacts/vybos-configurator-lora")
+}
+
+share(all) build_merges_from(dir<String>)<HashMap<String, Int>> -> {
     m<HashMap<String, Int>> = HashMap<String, Int>()
-    s<String> = read_file_or_empty("artifacts/vybos-configurator-lora/merges.txt")
+    s<String> = read_file_or_empty(dir + "/merges.txt")
     n<Int> = s.len()
     rank<Int> = 0
     i<Int> = 0
@@ -376,7 +384,7 @@ share(all) absorb_crlf(wc<Vec<String>>, rr<Int>, n<Int>)<Int> -> {
 }
 
 // Byte-BPE wc[a..b) (a contiguous slice of byte-chars) -> Vec of ids.
-share(all) bpe_chars(vocab<HashMap<String, Int>>, merges<HashMap<String, Int>>, wc<Vec<String>>, a<Int>, b<Int>)<Vec<Int>> -> {
+share(all) bpe_chars(vocab<HashMap<String, Int>>, merges<HashMap<String, Int>>, wc<Vec<String>>, a<Int>, b<Int>, ignore_merges<Bool>)<Vec<Int>> -> {
     sw<String> = ""
     st<Vec<Int>> = Vec()
     st.push(0)
@@ -387,12 +395,20 @@ share(all) bpe_chars(vocab<HashMap<String, Int>>, merges<HashMap<String, Int>>, 
         acc = acc + wc.get(t).len()
         st.push(acc)
     }
+    if (ignore_merges) {
+        id<Int> = vocab.get(sw) else -1
+        if (id >= 0) {
+            ids<Vec<Int>> = Vec()
+            ids.push(id)
+            return ids
+        }
+    }
     return bpe_word_ids(vocab, merges, sw, st)
 }
 
 // Apply the Qwen2 pre-tokenize regex segmentation ([^L/N]?L+ | N | [^\sL/N]+)
 // inside one space-delimited word wc[0..n) and BPE each segment.
-share(all) segment_word(vocab<HashMap<String, Int>>, merges<HashMap<String, Int>>, wc<Vec<String>>, n<Int>)<Vec<Int>> -> {
+share(all) segment_word(vocab<HashMap<String, Int>>, merges<HashMap<String, Int>>, wc<Vec<String>>, n<Int>, digit_limit<Int>, ignore_merges<Bool>)<Vec<Int>> -> {
     res<Vec<Int>> = Vec()
     i<Int> = 0
     rr<Int> = 0
@@ -453,6 +469,10 @@ share(all) segment_word(vocab<HashMap<String, Int>>, merges<HashMap<String, Int>
         } else {
             if (c0 == 1) {
                 rr = i + 1
+                while (rr < n && rr - i < digit_limit) {
+                    if (cls_glyph(wc.get(rr)) != 1) { break }
+                    rr = rr + 1
+                }
             } else {
                 if (i + 1 < n) {
                     gB<String> = wc.get(i + 1)
@@ -478,7 +498,7 @@ share(all) segment_word(vocab<HashMap<String, Int>>, merges<HashMap<String, Int>
                 }
             }
         }
-        sub<Vec<Int>> = bpe_chars(vocab, merges, wc, i, rr)
+        sub<Vec<Int>> = bpe_chars(vocab, merges, wc, i, rr, ignore_merges)
         a2<Int> = 0
         for (a2 in 0..sub.len() - 1) { res.push(sub.get(a2)) }
         i = rr
@@ -487,6 +507,11 @@ share(all) segment_word(vocab<HashMap<String, Int>>, merges<HashMap<String, Int>
 }
 
 share(all) encode_with(vocab<HashMap<String, Int>>, merges<HashMap<String, Int>>, sp<String>, input<String>)<Vec<Int>> -> {
+    return encode_with_rules(vocab, merges, sp, input, 1, false)
+}
+
+share(all) encode_with_rules(vocab<HashMap<String, Int>>, merges<HashMap<String, Int>>, sp<String>, input<String>,
+                             digit_limit<Int>, ignore_merges<Bool>)<Vec<Int>> -> {
     ids<Vec<Int>> = Vec()
     chars<Vec<String>> = text_to_chars(input)
     n<Int> = chars.len()
@@ -502,7 +527,7 @@ share(all) encode_with(vocab<HashMap<String, Int>>, merges<HashMap<String, Int>>
                 wcS<Vec<String>> = Vec()
                 z<Int> = 0
                 for (z in 0..run - 1) { wcS.push(sp) }
-                subS<Vec<Int>> = segment_word(vocab, merges, wcS, wcS.len())
+                subS<Vec<Int>> = segment_word(vocab, merges, wcS, wcS.len(), digit_limit, ignore_merges)
                 a2<Int> = 0
                 for (a2 in 0..subS.len() - 1) { ids.push(subS.get(a2)) }
                 i = j
@@ -512,7 +537,7 @@ share(all) encode_with(vocab<HashMap<String, Int>>, merges<HashMap<String, Int>>
                     wcS<Vec<String>> = Vec()
                     z<Int> = 0
                     for (z in 0..standalone - 1) { wcS.push(sp) }
-                    subS<Vec<Int>> = segment_word(vocab, merges, wcS, wcS.len())
+                    subS<Vec<Int>> = segment_word(vocab, merges, wcS, wcS.len(), digit_limit, ignore_merges)
                     a2<Int> = 0
                     for (a2 in 0..subS.len() - 1) { ids.push(subS.get(a2)) }
                 }
@@ -523,7 +548,7 @@ share(all) encode_with(vocab<HashMap<String, Int>>, merges<HashMap<String, Int>>
                 wc<Vec<String>> = Vec()
                 qq2<Int> = j - 1
                 for (qq2 in (j - 1)..hi - 1) { wc.push(chars.get(qq2)) }
-                subw<Vec<Int>> = segment_word(vocab, merges, wc, wc.len())
+                subw<Vec<Int>> = segment_word(vocab, merges, wc, wc.len(), digit_limit, ignore_merges)
                 a2<Int> = 0
                 for (a2 in 0..subw.len() - 1) { ids.push(subw.get(a2)) }
                 i = hi
@@ -536,7 +561,7 @@ share(all) encode_with(vocab<HashMap<String, Int>>, merges<HashMap<String, Int>>
             wc<Vec<String>> = Vec()
             qq<Int> = i
             for (qq in i..hi - 1) { wc.push(chars.get(qq)) }
-            subw<Vec<Int>> = segment_word(vocab, merges, wc, wc.len())
+            subw<Vec<Int>> = segment_word(vocab, merges, wc, wc.len(), digit_limit, ignore_merges)
             a2<Int> = 0
             for (a2 in 0..subw.len() - 1) { ids.push(subw.get(a2)) }
             i = hi
@@ -577,7 +602,7 @@ share(all) build_revvocab()<HashMap<Int, String>> -> {
     while (i < n) {
         c<Int> = (s.char_at(i) as Int) & 255
         if (c == 34) {
-            rt<ReadTok> = read_quoted(s, i)
+            rt<ReadTok> = read_quoted(borrow(s), i)
             key<String> = rt.token
             j<Int> = rt.next
             while (j < n) {
@@ -586,7 +611,7 @@ share(all) build_revvocab()<HashMap<Int, String>> -> {
                 if (c2 == 44) { break }
                 j = j + 1
             }
-            ri<ReadInt> = read_int(s, j)
+            ri<ReadInt> = read_int(borrow(s), j)
             m.put(ri.v, key)
             i = ri.next
         } else { i = i + 1 }

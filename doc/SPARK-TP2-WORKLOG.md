@@ -21,6 +21,7 @@ The checkpoint metadata matched on both ranks on 2026-12-01.
 Use the checkpoint chat template with a single user message and an assistant
 generation prompt. Use the exact prompt text below and record the resulting
 input IDs and lengths with the pinned tokenizer before performance tuning.
+The Vyb verifier below pins 60 input tokens for code and 82 for math.
 No context truncation or padding. Run greedy, single-stream decode and cap it
 at 160 generated tokens. Run three independent serving trials per prompt.
 Require at least 128 emitted tokens in each measured window. Discard the
@@ -112,3 +113,33 @@ Retain the gate artifacts and report any arithmetic change.
   `artifacts/glm53-tokenizer` on Godzilla has extracted vocabulary,
   merges, and added tokens that can be checked against the pinned
   tokenizer.
+
+### GLM tokenizer and Vyb runtime fix
+
+- Froze the input sequences in `native/tokenizer/verify_glm53_benchmark_prompt.vyb`.
+  The pinned chat template produces 60 code tokens and 82 math tokens with
+  one user message, no tools, and default reasoning effort. The code and math
+  strings in the verifier are the prompts specified above. The extracted GLM
+  tokenizer on Godzilla matches the checkpoint on all 154,820 vocabulary
+  entries, 321,649 ordered merges, and 36 added tokens.
+- The compiler traced a crash in both the new GLM and unchanged Qwen tokenizer
+  to `read_all` handing a String with zero owners to an optional match that
+  transfers an owned reference. The buffer was retired in the match arm and
+  later freed while the caller was still parsing it. The Vyb fix is
+  `0acff7f65a7c0c2279f137b5a3649a124979a0ca` on
+  `rickenator/Vyb:codex/read-all-owned-string`. Its regression returns 7 with
+  the old runtime and 0 with the fixed runtime.
+- With that runtime, both Vyb benchmark inputs matched the frozen token IDs
+  exactly and the existing Qwen pretokenizer passed all 22 cases. To rerun
+  the GLM check, use the Vyb compiler built with the runtime fix:
+
+  ```sh
+  VYBFORGE_GLM_TOKENIZER_DIR=/path/to/extracted/glm53-tokenizer \
+    /path/to/fixed/vyb --module-path native/tokenizer \
+    native/tokenizer/verify_glm53_benchmark_prompt.vyb
+  ```
+
+- The Sparks are still serving TensorFold. Their installed Vyb binaries were
+  left in place. The next native serving work is the full target-model
+  logits path and an autoregressive request that supports the frozen inputs
+  and emits the committed tokens as they become available.
