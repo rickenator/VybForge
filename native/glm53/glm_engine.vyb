@@ -8078,12 +8078,14 @@ tp_share_rows(v<their<Vec<Float>>>, comm<Int>, db<Int>, mine<Int>, nwant<Int>)<I
 // the checkpoint's final RMSNorm and its untied, vocabulary-parallel BF16 head.
 share(all)
 struct TargetHead {
-    weight<Int>, exchange<Int>, norm<Vec<Float>>, first<Int>, count<Int>, world<Int>
+    weight<Int>, exchange<Int>, norm<Vec<Float>>, first<Int>, count<Int>, world<Int>,
+    gpu<Int>, project<Int>, pick<Int>
 }
 
 share(all)
 target_head_load(dir<String>, shards<Int>, rank<Int>, world<Int>, fbf<Int>)<TargetHead> -> {
-    empty<TargetHead> = TargetHead { weight = 0, exchange = 0, norm = Vec(), first = 0, count = 0, world = 0 }
+    empty<TargetHead> = TargetHead { weight = 0, exchange = 0, norm = Vec(), first = 0, count = 0, world = 0,
+        gpu = 0, project = 0, pick = 0 }
     if (world < 1 || world > 154880 || rank < 0 || rank >= world) { return empty }
 
     want<Vec<String>> = Vec()
@@ -8119,13 +8121,40 @@ target_head_load(dir<String>, shards<Int>, rank<Int>, world<Int>, fbf<Int>)<Targ
         row = row + rows
     }
 
+    gpu<Int> = 0
+    project<Int> = 0
+    pick<Int> = 0
     exchange<Int> = 0
-    if (world > 1) {
+    use_gpu<Bool> = (env_get("P6_GPU_TARGET_HEAD") else "0") == "1"
+    if (world > 1 || use_gpu) {
         // Two outgoing f64 values followed by two received values per rank.
         exchange = dev_alloc((2 + 2 * world) * 8)
         if (exchange == 0) { free_dev(weight); return empty }
     }
-    return TargetHead { weight = weight, exchange = exchange, norm = norm, first = first, count = count, world = world }
+    if (use_gpu) {
+        project = load_fn("native/build/lm_head.ptx", "glm_head_project")
+        pick = load_fn("native/build/lm_head.ptx", "glm_head_pick")
+        blocks<Int> = (count + 7) / 8
+        // Two aligned parameter blocks, one normalized row, then per-CTA candidates.
+        gpu = dev_alloc(256 + 32768 + blocks * 16)
+        if (project == 0 || pick == 0 || gpu == 0) {
+            if (gpu != 0) { free_dev(gpu) }
+            free_dev(exchange)
+            free_dev(weight)
+            return empty
+        }
+        pairs<Int> = gpu + 256 + 32768
+        if (wr_pblock9(gpu, gpu + 256, weight, pairs, 4096, count, first, 0, 0, 0) != 0 ||
+            wr_pblock9(gpu + 128, pairs, exchange, blocks, 0, 0, 0, 0, 0, 0) != 0) {
+            free_dev(gpu)
+            free_dev(exchange)
+            free_dev(weight)
+            return empty
+        }
+        println("GPU_TARGET_HEAD rank=" + rank.to_string() + " rows=" + count.to_string())
+    }
+    return TargetHead { weight = weight, exchange = exchange, norm = norm, first = first, count = count, world = world,
+        gpu = gpu, project = project, pick = pick }
 }
 
 share(all)
@@ -8207,26 +8236,48 @@ target_head_pick(candidates<their<Vec<Float> const>>)<Int> -> {
     return best
 }
 
+target_head_gpu_candidate(head<their<TargetHead> const>, streams<their<Vec<Float> const>>, row<Int>)<Int> -> {
+    hidden<Vec<Float>> = target_head_mean(streams, row, 4096, 4)
+    if (hidden.len() != 4096 || head.norm.len() != 4096) { return 1 }
+    state<Vec<Float>> = rms_rows(borrow(hidden), 1, 4096, head.norm)
+    if (bulk_htod(head.gpu + 256, borrow(state)) != 0) { return 1 }
+    if (launch_kernel(head.project, (head.count + 7) / 8, head.gpu) != 0) { return 1 }
+    return launch_kernel(head.pick, 1, head.gpu + 128)
+}
+
 share(all)
 target_head_greedy(head<their<TargetHead> const>, streams<their<Vec<Float> const>>, row<Int>,
                    fcast<Int>, fbfproj<Int>, freduce<Int>, comm<Int>)<Int> -> {
-    logits<Vec<Float>> = target_head_shard_logits(head, streams, row, fcast, fbfproj, freduce)
-    local<Int> = target_head_argmax(borrow(logits))
-    if (head.world == 1) {
-        if (local < 0) { return -1 }
-        return head.first + local
-    }
-    if (comm == 0 || head.exchange == 0) { return -1 }
-    pair<Vec<Float>> = Vec()
-    if (local < 0) {
-        pair.push(-1.0)
-        pair.push(0.0)
-    } else {
-        pair.push((head.first + local) as Float)
-        pair.push(logits.get(local))
-    }
     x<Int> = head.exchange
-    if (bulk_htod(x, borrow(pair)) != 0) { return -1 }
+    if (head.gpu != 0) {
+        if (target_head_gpu_candidate(head, streams, row) != 0) {
+            failed<Vec<Float>> = Vec()
+            failed.push(-1.0)
+            failed.push(0.0)
+            if (bulk_htod(x, borrow(failed)) != 0) { return -1 }
+        }
+        if (head.world == 1) {
+            choice<Vec<Float>> = bulk_dtoh(x, 2)
+            return target_head_pick(borrow(choice))
+        }
+    } else {
+        logits<Vec<Float>> = target_head_shard_logits(head, streams, row, fcast, fbfproj, freduce)
+        local<Int> = target_head_argmax(borrow(logits))
+        if (head.world == 1) {
+            if (local < 0) { return -1 }
+            return head.first + local
+        }
+        pair<Vec<Float>> = Vec()
+        if (local < 0) {
+            pair.push(-1.0)
+            pair.push(0.0)
+        } else {
+            pair.push((head.first + local) as Float)
+            pair.push(logits.get(local))
+        }
+        if (bulk_htod(x, borrow(pair)) != 0) { return -1 }
+    }
+    if (comm == 0 || x == 0) { return -1 }
     rc<Int> = 0
     freedom { rc = ncclAllGather(x, x + 16, 2, 8, comm, 0) as Int }
     if (rc != 0) { return -1 }

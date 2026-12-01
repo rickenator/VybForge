@@ -1,0 +1,107 @@
+// Vocabulary-projection kernels. Keep the BF16 rows in checkpoint order
+// and give the 32 lanes of a warp adjacent elements from one weight row.
+
+pick_head_pair(incoming<Float>, score<Float>, best<Float>, best_score<Float>)<Bool> -> {
+    if (best == -1.0) { return false }
+    if (incoming == -1.0) { return true }
+    if (incoming < 0.0) { return false }
+    return best < 0.0 || score > best_score || (score == best_score && incoming < best)
+}
+
+// Parameters: f64 input, row-major BF16 weights, block candidates, width,
+// rank vocabulary count and offset, optional f64 logits for the numerical gate.
+// Launch with 256 threads (eight complete warps) per CTA.
+glm_head_project(p<Int>) -> {
+    x<Int> = ld_i64(p)
+    w<Int> = ld_i64(p + 8)
+    pairs<Int> = ld_i64(p + 16)
+    width<Int> = ld_i64(p + 24)
+    count<Int> = ld_i64(p + 32)
+    first<Int> = ld_i64(p + 40)
+    logits<Int> = ld_i64(p + 48)
+    t<Int> = tid_x()
+    warp<Int> = t / 32
+    lane<Int> = t % 32
+    row<Int> = blk_x() * 8 + warp
+    token<Float> = -2.0
+    sum<Float> = 0.0
+    if (row < count) {
+        offset<Int> = w + row * width * 2
+        accum<Float32> = 0.0
+        k<Int> = lane
+        while (k < width) {
+            a<Float32> = ld_f64(x + k * 8) as Float32
+            b<Float32> = ld_bf16(offset + k * 2) as Float32
+            accum = accum + a * b
+            k = k + 32
+        }
+        sum = accum as Float
+        sum = sum + shfl_down_f64(sum, 16)
+        sum = sum + shfl_down_f64(sum, 8)
+        sum = sum + shfl_down_f64(sum, 4)
+        sum = sum + shfl_down_f64(sum, 2)
+        sum = sum + shfl_down_f64(sum, 1)
+        token = (first + row) as Float
+        if (sum - sum != 0.0) { token = -1.0 }
+    }
+    if (lane == 0) {
+        if (row < count && logits != 0) { st_f64(logits + row * 8, sum) }
+        st_shared_f64(warp * 2, token)
+        st_shared_f64(warp * 2 + 1, sum)
+    }
+    kernel_barrier()
+    if (t == 0) {
+        best<Float> = -2.0
+        best_score<Float> = 0.0
+        i<Int> = 0
+        while (i < 8) {
+            id<Float> = ld_shared_f64(i * 2)
+            score<Float> = ld_shared_f64(i * 2 + 1)
+            if (pick_head_pair(id, score, best, best_score)) { best = id; best_score = score }
+            i = i + 1
+        }
+        st_f64(pairs + blk_x() * 16, best)
+        st_f64(pairs + blk_x() * 16 + 8, best_score)
+    }
+}
+
+// Parameters: block candidates, final candidate, number of blocks.
+// Every non-finite row invalidates the local result; -2 denotes padding.
+glm_head_pick(p<Int>) -> {
+    pairs<Int> = ld_i64(p)
+    dst<Int> = ld_i64(p + 8)
+    count<Int> = ld_i64(p + 16)
+    t<Int> = tid_x()
+    best<Float> = -2.0
+    best_score<Float> = 0.0
+    j<Int> = t
+    while (j < count) {
+        id<Float> = ld_f64(pairs + j * 16)
+        score<Float> = ld_f64(pairs + j * 16 + 8)
+        if (pick_head_pair(id, score, best, best_score)) { best = id; best_score = score }
+        j = j + dim_x()
+    }
+    st_shared_f64(t * 2, best)
+    st_shared_f64(t * 2 + 1, best_score)
+    kernel_barrier()
+    stride<Int> = dim_x() / 2
+    while (stride > 0) {
+        if (t < stride) {
+            right<Int> = (t + stride) * 2
+            id2<Float> = ld_shared_f64(right)
+            score2<Float> = ld_shared_f64(right + 1)
+            if (pick_head_pair(id2, score2, best, best_score)) {
+                best = id2
+                best_score = score2
+            }
+            st_shared_f64(t * 2, best)
+            st_shared_f64(t * 2 + 1, best_score)
+        }
+        kernel_barrier()
+        stride = stride / 2
+    }
+    if (t == 0) {
+        st_f64(dst, best)
+        st_f64(dst + 8, best_score)
+    }
+}

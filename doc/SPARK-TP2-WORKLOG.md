@@ -212,3 +212,35 @@ copy each `bench.json` under its corresponding name for the report. The
 clean-build and GPU staging procedure for the final signed-off run is
 still pending. TensorFold remains resident on the pair. No model or CUDA
 benchmark ran there in this step.
+
+### Coalesced device projection and shard reduction
+
+- Added an opt-in `P6_GPU_TARGET_HEAD=1` path. The Vyb kernel maps one warp to
+  one BF16 vocabulary row, so lanes read consecutive weights. A second
+  kernel reduces the local maxima and leaves a 16-byte token/score pair
+  ready for NCCL. The default path uploads a normalized row and reads back
+  every tile of logits for host argmax. The new path keeps projection
+  outputs and reduction on the device. It still computes stream mean and
+  RMSNorm on the host. The arithmetic-preserving default is unchanged.
+- Lefty's and Righty's CUDA 13 assemblers both accepted the generated PTX
+  for the GPUs' reported SM 12.1. The projection uses 40 registers and
+  4,096 bytes of shared memory with zero spills on that target. The serving
+  entry point and CUDA test harness compiled on Godzilla, and the existing
+  native host-selection test passed in JIT. No CUDA kernel was executed on
+  the occupied pair.
+- The CUDA harness checks all logits for an odd-width, partial final block,
+  cross-block ties and nonfinite rejection. Once capacity is available,
+  require this and the 45-layer numerical comparison before using device
+  timings as evidence. The host and device paths sum in different orders,
+  so use the frozen error and token gates rather than requiring identical
+  floating-point bits for this change.
+
+```sh
+make -f native/Makefile VYB="$VYB" "$PWD/native/build/lm_head.ptx"
+"$VYB" --module-path native/tensor --module-path "$VYB_CUDA_BINDINGS" \
+  native/host/test_glm_head_gpu.vyb
+P6_GPU_TARGET_HEAD=1 BENCH_WORKLOAD=code BENCH_CLIENT=/path/on/lefty/glm_bench \
+  GX_DIR=/srv/models/glm53-checkpoint \
+  P6_BF16_ATTN=1 P6_BFCACHE_GB=16 SKIP_MTP=1 VRAM_GB=82 \
+  bash scripts/tp_pair.sh pair 45 160 unique-code-device-trial-1
+```
