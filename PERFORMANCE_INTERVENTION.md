@@ -165,7 +165,33 @@ largest varying one — and it is not only variance: **on average it is 2,082 ms
 reduces of a 32 KB f64 vector per step. That is 2.8 ms per layer in the best leg and 112 ms in the worst: a
 peer-arrival/transport wait, not payload.
 
-Two levers, now cleanly separated and both quantified:
+### The overlap works: 1.5 s of collective wait removed, hash unchanged
+
+`tpred_overlap1` is the same config as `gate16serv` (digest=1, bfgb=16, nosync=1, idx=0, moebatch=0) with the
+reduce launched before the shared-expert GEMMs instead of after them:
+
+| | gate16serv (before) | tpred_overlap1 (after) |
+|---|---|---|
+| step 1 | 32,929 ms | **31,110 ms (−1,819, −5.5%)** |
+| allreduce wait (42 layers) | 1,829 ms | **323 ms (−1,506, −82%)** |
+| worst single layer | 1,490 ms | **32 ms** |
+| `SEC_MOE2 shared` window | 2,198 ms | 612 ms |
+| chain md5, both ranks | 9b68b010… | **9b68b010…** |
+
+The mechanism is visible in the windows: the wait that used to sit between the shared-expert block and the
+combine is now absorbed by that block, so the `shared` window drops by roughly the same amount the wait lost.
+Arithmetic is untouched — both ranks still hash the reference chain, so this is a scheduling change only.
+
+Why it works despite everything running on stream 0: the shared-expert GEMMs are host-driven `mm_bf16` /
+dequantise work, so the host has real work to do while the collective is in flight, and the GPU side is
+already the smaller part of this engine's step. The remaining wait (323 ms, 7.7 ms/layer, max 32 ms) is the
+floor of the exchange itself rather than a peer-arrival stall.
+
+Not yet done: the same measurement in serving mode (digest off). The saving there is bounded by the shared
+block, which was 954 ms/step in the serving decomposition, so expect up to ~1 s rather than 1.5 s.
+
+
+Two levers, now cleanly separated and both quantified — the first one is now implemented:
 
 1. **The collective (0.3-4.7 s/step).** Each layer does htod -> ncclAllReduce -> sync -> dtoh, serialised
    inside the layer body. Even the best leg pays 318 ms for 42 of them. Overlapping the reduce for layer n
