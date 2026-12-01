@@ -916,3 +916,25 @@ export TP_VYB_SHA256="${pin%% *}"
   directories. TensorFold still occupied the GPUs during the check.
   No inference ran. Next, use these clean assets and a pinned native
   compiler for the eager reference and optimized candidate gates.
+
+### Frame the TP rank exchange
+
+- Rank 1 reads exactly 128 rendezvous bytes before calling NCCL.
+  A single TCP read could previously return part of a valid NCCL
+  ID. Rank 0 checks the UID send and full forwarded request.
+  The control sockets use a 600-second I/O timeout.
+- For greedy and speculative requests, rank 0 waits for rank 1's
+  complete HTTP acknowledgment before it logs success or emits the
+  client's done record. A short reply, disconnect, timeout, or error
+  response invalidates the trial. The launcher includes those
+  failures in its summary.
+- Godzilla built the optimized server object with Vyb `49c77d34`.
+  An AOT Vyb loopback fixture imported the production wire helper.
+  It round-tripped a 128-byte UID containing NUL and high-bit
+  bytes in four writes at offsets 1, 31, and 127. It rejected EOF
+  or a 350 ms test timeout after receiving only 80 UID bytes,
+  accepted a fragmented completion response, and rejected early EOF
+  and a same-length HTTP 500 response. No CUDA or NCCL job ran.
+- Live confirmation remains the full two-rank numerical capture,
+  followed by one streamed serving trial to confirm both ranks
+  complete before the native client accepts the trace.

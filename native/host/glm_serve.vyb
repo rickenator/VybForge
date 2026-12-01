@@ -33,13 +33,14 @@ extern "C" {
     ncclCommInitRank(comm<loc<Int>>, nranks<Int>, uid<loc<CVoid>>, rank<Int>)<CInt>
     ncclCommCount(comm<Int>, n<loc<Int>>)<CInt>
 }
-import network::{socket_open, socket_bind, socket_listen, socket_accept, socket_connect, socket_send, socket_recv, socket_close}
+import network::{socket_open, socket_bind, socket_listen, socket_accept, socket_connect, socket_set_timeout, socket_send, socket_recv, socket_close}
 import vmath::{vexp, vsqrt}
 import time::{time_mono_millis, time_epoch_secs}
 import json_parse
 import deq_cache::{cache_save, cache_load, deq_cache_dir}
 import glm_engine
 import glm_speculative::{GlmVerifiedTokens, glm_lookup_draft, glm_verify_window, glm_eos}
+import glm_tp_wire::{glm_tp_recv_exact, glm_tp_completion_response, glm_tp_expect_completion}
 import glm_memory_trace::{glm_host_memory_fields}
 import glm_numerical_trace::{glm_gate_inputs, glm_gate_begin, glm_gate_write}
 import glm_engine::{mb16_setup, mm_bf16, res_upload, ev_report, ev_enable, tp_share_rows, sh_split_set, rt_dg_set}
@@ -1147,6 +1148,7 @@ main()<Int> -> {
         tpv<String> = env_get("VYBFORGE_TP_PORT") else ""
         if (tpv.len() > 0) { tpPort = tpv.to_int() }
         tpPeer<String> = env_get("VYBFORGE_TP_PEER") else "192.168.192.1"
+        rank_timeout<Int> = 600000
         uidS<String> = ""
         ui<Int> = 0
         while (ui < 128) { uidS = uidS + " "; ui = ui + 1 }
@@ -1156,6 +1158,9 @@ main()<Int> -> {
             if (grc != 0) { println("TP_FAIL getuid rc=" + grc.to_string()); return 90 }
             fd<Int> = socket_open(2, 1, 0) else 0
             if (fd == 0) { println("TP_FAIL socket_open"); return 91 }
+            if (!(socket_set_timeout(fd, rank_timeout) else false)) {
+                println("TP_FAIL listener timeout setup"); return 91
+            }
             okb<Bool> = socket_bind(fd, "0.0.0.0", tpPort) else false
             if (!okb) { println("TP_FAIL bind"); return 92 }
             okl<Bool> = socket_listen(fd, 4) else false
@@ -1170,26 +1175,33 @@ main()<Int> -> {
             if (hppv.len() > 0) { hpport = hppv.to_int() }
             pfd = socket_open(2, 1, 0) else 0
             if (pfd == 0) { println("TP_PUSH_FAIL socket_open"); return 92 }
+            if (!(socket_set_timeout(pfd, rank_timeout) else false)) {
+                println("TP_PUSH_FAIL peer timeout setup"); return 92
+            }
             pokc<Bool> = socket_connect(pfd, hpp, hpport) else false
             if (!pokc) { println("TP_PUSH_FAIL connect " + hpp + ":" + hpport.to_string()); return 93 }
             preq<String> = "GET /v1/generate?" + q + " HTTP/1.1\r\nHost: " + hpp + "\r\nConnection: close\r\n\r\n"
-            psen<Int> = socket_send(pfd, preq) else 0
-            if (greedy && psen != preq.len()) { println("TP_PUSH_FAIL short send"); return 93 }
+            psen<Int> = http_send_all(pfd, preq)
+            if (psen != preq.len()) { println("TP_PUSH_FAIL short send"); return 93 }
             println("TP_PUSH rank1 " + hpp + ":" + hpport.to_string() + " sent=" + psen.to_string() + " q=" + q)
             c<Int> = socket_accept(fd) else 0
             if (c == 0) { println("TP_FAIL accept"); return 94 }
-            socket_send(c, uidS)
+            uid_sent<Int> = 0
+            if (socket_set_timeout(c, rank_timeout) else false) { uid_sent = socket_send(c, uidS) else 0 }
             socket_close(c)
             socket_close(fd)
+            if (uid_sent != 128) { println("TP_FAIL uid send"); return 94 }
         } else {
             d<Int> = socket_open(2, 1, 0) else 0
             if (d == 0) { println("TP_FAIL socket_open"); return 95 }
+            if (!(socket_set_timeout(d, rank_timeout) else false)) {
+                println("TP_FAIL uid timeout setup"); return 95
+            }
             okc<Bool> = socket_connect(d, tpPeer, tpPort) else false
             if (!okc) { println("TP_FAIL connect " + tpPeer + ":" + tpPort.to_string()); return 96 }
-            got<String> = socket_recv(d, 256) else ""
-            if (got.len() < 128) { println("TP_FAIL uid short"); return 97 }
-            uidS = got.substring(0, 128)
+            uidS = glm_tp_recv_exact(d, 128)
             socket_close(d)
+            if (uidS.len() != 128) { println("TP_FAIL uid incomplete"); return 97 }
         }
         commh<Int> = 0
         var<Int> irc2 = 0
@@ -3724,6 +3736,18 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     if (trace_mem) { glm_memory_log(trace_rank, "after_decode", true) }
                     tp_routed_stream_close(routed_stream)
                     dffn_graph_close()
+                    if (pfd != 0) {
+                        peer_done<Bool> = true
+                        if (greedy) {
+                            peer_done = glm_tp_expect_completion(pfd)
+                        } else {
+                            pdres<String> = socket_recv(pfd, 4096) else ""
+                            println("TP_PUSH rank1 done bytes=" + pdres.len().to_string())
+                        }
+                        socket_close(pfd)
+                        pfd = 0
+                        if (!peer_done) { println("TP_PUSH_FAIL rank1 completion"); return 8 }
+                    }
                     if (gate_capture) { println("GLM_GATE_CAPTURE_OK rank=" + tpRank.to_string()) }
                     if (speculative) {
                         println("SPECULATIVE_OK drafted=" + draft_attempts.to_string() + " accepted=" +
@@ -3738,21 +3762,14 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         println("BF16_USED used_gb=" + (bfst.get(1) / 1073741824).to_string() +
                                 " budget_gb=" + (bfst.get(0) / 1073741824).to_string())
                     }
-                    # rank 0: collect rank 1's response (its output is redundant -- attention and the
-                    # shared expert are duplicated and the routed experts are already combined by the
-                    # per-layer all-reduce -- but draining it keeps rank 1's write from hitting a
-                    # socket we closed).
-                    if (pfd != 0) {
-                        pdres<String> = socket_recv(pfd, 4096) else ""
-                        socket_close(pfd)
-                        pfd = 0
-                        println("TP_PUSH rank1 done bytes=" + pdres.len().to_string())
-                    }
                                 if (!greedy) {
                                     resp = http_response(200, "{\"draft_token\": " + cbesti.to_string() + "}")
                                     http_send_all(conn.fd, resp)
                                 } else if (tpRank != 0) {
-                                    http_send_all(conn.fd, http_response(200, "{\"rank_complete\":true}"))
+                                    ack<String> = glm_tp_completion_response()
+                                    if (http_send_all(conn.fd, ack) != ack.len()) {
+                                        println("TP_PUSH_FAIL send completion"); return 8
+                                    }
                                 } else if (client_stream) {
                                     http_send_all(conn.fd, "{\"done\":true}\n")
                                 }

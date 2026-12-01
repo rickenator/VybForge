@@ -428,7 +428,7 @@ do_pair() {
   say "collected under $OUT"
   if [ "$bad" = "1" ]; then
     echo "   RUN FAILED: readiness, client, or rank verification failed (expected $finish)"
-    grep -hE "GLM_GATE_FAIL|CHAIN_FAIL|GREEDY_FAIL|GPU_KDA_FAIL|GPU_DSA_MLA_FAIL|GPU_ROUTE_FAIL|GPU_SHARED_FAIL|TPRED_FAIL|EXL3FAIL|MMSYNC|FDEC_FAIL|Segmentation" "$OUT"/rank*.log 2>/dev/null | tail -3 | sed 's/^/      /'
+    grep -hE "GLM_GATE_FAIL|CHAIN_FAIL|GREEDY_FAIL|GPU_KDA_FAIL|GPU_DSA_MLA_FAIL|GPU_ROUTE_FAIL|GPU_SHARED_FAIL|TP_PUSH_FAIL|TP_FAIL|TPRED_FAIL|EXL3FAIL|MMSYNC|FDEC_FAIL|Segmentation" "$OUT"/rank*.log 2>/dev/null | tail -3 | sed 's/^/      /'
     return 1
   fi
 }
