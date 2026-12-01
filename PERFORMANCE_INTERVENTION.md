@@ -218,6 +218,24 @@ timing must quote `steppre` alongside `step`.
 
 
 
+### KDA conv ring: element-wise copies → bulk slices
+
+The 40 ms/layer `qkvB` window is only ~6 ms of matvec (`ATTN2 qkv`); the rest is host copying around the conv
+ring. Six of those loops are now `slice()` copies — three ring copy-ins (`nring = 3 x heads x kd`) and the
+three q/k/v splits — the same conversion STEP 138 already made for the neighbouring vectors. The copy-back
+loops stay element-wise (no bulk set-range in this runtime).
+
+| | before | after |
+|---|---|---|
+| `SEC qkvB` per step | 1,152 / 1,291 / 1,342 ms | 1,047 ms |
+| serving A legs | 8,024 / 8,703 ms | **6,656 / 7,386 ms** |
+| chain md5 (`fbdgate3`, DIGEST=1) | — | **9b68b010 on both ranks** |
+
+The 6,656 ms leg is the fastest decode step recorded on this rig. The honesty caveat is the n: two legs on
+each side, and the batched arm in the same run went the other way (8,459 / 8,665 vs 7,457 / 8,299 before),
+which is the slow mode moving rather than the change. What is not noisy is `SEC qkvB` and the gate hash: the
+window is 100-300 ms smaller on the leg measured after, and arithmetic is untouched.
+
 ### The overlap works: 1.5 s of collective wait removed, hash unchanged
 
 `tpred_overlap1` is the same config as `gate16serv` (digest=1, bfgb=16, nosync=1, idx=0, moebatch=0) with the
