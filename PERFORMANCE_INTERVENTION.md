@@ -236,6 +236,27 @@ each side, and the batched arm in the same run went the other way (8,459 / 8,665
 which is the slow mode moving rather than the change. What is not noisy is `SEC qkvB` and the gate hash: the
 window is 100-300 ms smaller on the leg measured after, and arithmetic is untouched.
 
+### Measured and cancelled: the conv ring rewrite, and what the qkvB remainder actually is
+
+The next planned change was to make `conv1_step` write its ring shift in place (signature change) to kill the
+copy-backs. Stamping the two halves first — `SEC qkvB` now prints `conv=` and `copy=` — killed the idea:
+
+| per layer | value |
+|---|---|
+| `qkvB` total | 37.6 ms |
+| three `conv1_step` calls | **1.9 ms** |
+| ring copy-backs + ringQ/K/V writes | **0.3 ms** |
+
+So the copies are 2.2 ms/layer of 37.6, and the ring rewrite would have risked the most sensitive recurrence in
+the engine (the KDA delta rule) to recover ~100 ms/step. Cancelled on measurement, not on taste. The remaining
+~35 ms/layer is the KDA gate/beta matvecs (`bet` via `mm_host`, `fa`/`fraw`/`ga`/`zraw`) plus `l2_rows`, which is
+real arithmetic and data movement rather than copying.
+
+The same leg is also the clearest record yet of what the overlap can and cannot do: it ran at 11,691 ms with
+**`ar` 4,482 ms** — a collective-mode leg. The overlap hides the wait only up to the length of the shared-expert
+block (~0.9-1.5 s), so a peer that is several seconds late still shows through. Hiding more needs the reduce to
+stay in flight across a layer boundary (a second stream + event), not more reordering inside the layer.
+
 ### The overlap works: 1.5 s of collective wait removed, hash unchanged
 
 `tpred_overlap1` is the same config as `gate16serv` (digest=1, bfgb=16, nosync=1, idx=0, moebatch=0) with the
