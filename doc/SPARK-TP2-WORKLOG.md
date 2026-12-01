@@ -938,3 +938,24 @@ export TP_VYB_SHA256="${pin%% *}"
 - Live confirmation remains the full two-rank numerical capture,
   followed by one streamed serving trial to confirm both ranks
   complete before the native client accepts the trace.
+
+### Widen embedding rows on the host
+
+- With `P6_HOST_EMBED=1`, native Vyb widens the embedding rows from
+  BF16 to f64 directly in host memory, for prefill and decode. This
+  removes the embedding upload, conversion kernel, device allocation
+  and download from each iteration. Checkpoint reads and token order
+  remain the same. Both ranks must log that they used this path.
+- An optimized AOT fixture on Godzilla matched all 65,280 finite
+  encodings, including both signed zeros and subnormals, and an
+  8,192-element two-row batch bit for bit against a reference formed by
+  shifting each BF16 encoding into f32 and widening to f64. It rejected
+  a wrong shape, NaN and infinity. A 2,000-batch CPU conversion loop
+  took 216 ms on Godzilla. The optimized server object compiled.
+- The fixture also reproduced eager evaluation of Boolean operands
+  with Vyb `49c77d34`: a conditional write on the right of `&&`
+  ran in all 2,000 iterations. The measurement above uses a nested
+  condition so exactly one output is written.
+- After the GPU pair is free, compare the full numerical capture
+  with an otherwise identical run at `P6_HOST_EMBED=0`. Repeat at
+  `DECODE_R=2` and use `SEC steppre` to compare embedding time.

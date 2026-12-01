@@ -41,6 +41,7 @@ import deq_cache::{cache_save, cache_load, deq_cache_dir}
 import glm_engine
 import glm_speculative::{GlmVerifiedTokens, glm_lookup_draft, glm_verify_window, glm_eos}
 import glm_tp_wire::{glm_tp_recv_exact, glm_tp_completion_response, glm_tp_expect_completion}
+import glm_embedding::{glm_embedding_bf16_scales, glm_embedding_bf16}
 import glm_memory_trace::{glm_host_memory_fields}
 import glm_numerical_trace::{glm_gate_inputs, glm_gate_begin, glm_gate_write}
 import glm_engine::{mb16_setup, mm_bf16, res_upload, ev_report, ev_enable, tp_share_rows, sh_split_set, rt_dg_set}
@@ -1363,6 +1364,9 @@ main()<Int> -> {
                     # embeddings for ids[0..19] -> streams (sv_HC copies), verbatim from glm_prefill.vyb
                     want0<Vec<String>> = Vec()
                     want0.push("model.language_model.embed_tokens.weight")
+                    host_embedding<Bool> = (env_get("P6_HOST_EMBED") else "0") == "1"
+                    embedding_scales<Vec<Float>> = Vec()
+                    if (host_embedding) { embedding_scales = glm_embedding_bf16_scales() }
                     tab = tabs.get(0)
                     ge0<GxLoc> = gx_resolve_tab(tab, dir, total, want0)
                     emb_off<Int> = ge0.off.get(0)
@@ -1382,10 +1386,19 @@ main()<Int> -> {
                         }
                         r = r + 1
                     }
-                    d_x = deq_bf16(fbf, raw_emb1, sv_R * sv_H, 0)
-                    if (d_x == 0) { println("CHAIN_FAIL emb deq"); return 10 }
-                    x<Vec<Float>> = bulk_dtoh(d_x, sv_R * sv_H)
-                    free_dev(d_x)
+                    x<Vec<Float>> = Vec()
+                    if (raw_emb1.len() != sv_R * sv_H * 2) {
+                        println("CHAIN_FAIL short prefill embeddings"); return 9
+                    }
+                    if (host_embedding) {
+                        x = glm_embedding_bf16(borrow(raw_emb1), sv_R * sv_H, borrow(embedding_scales))
+                    } else {
+                        d_x = deq_bf16(fbf, raw_emb1, sv_R * sv_H, 0)
+                        if (d_x == 0) { println("CHAIN_FAIL emb deq"); return 10 }
+                        x = bulk_dtoh(d_x, sv_R * sv_H)
+                        free_dev(d_x)
+                    }
+                    if (x.len() != sv_R * sv_H) { println("CHAIN_FAIL invalid prefill embeddings"); return 10 }
                     println(digest("x", x))
                     lines = lines + digest("x", x) + "\n"
                     streams<Vec<Float>> = Vec()
@@ -1821,10 +1834,16 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         if (raw_emb.len() != sv_R * sv_H * 2) {
                             println("CHAIN_FAIL short decode embeddings"); return 9
                         }
-                        d_x = deq_bf16(fbf, raw_emb, sv_R * sv_H, 0)
-                        if (d_x == 0) { println("CHAIN_FAIL emb deq step"); return 10 }
-                        x = bulk_dtoh(d_x, sv_R * sv_H)
-                        free_dev(d_x)
+                        if (host_embedding) {
+                            x = glm_embedding_bf16(borrow(raw_emb), sv_R * sv_H, borrow(embedding_scales))
+                        } else {
+                            d_x = deq_bf16(fbf, raw_emb, sv_R * sv_H, 0)
+                            if (d_x == 0) { println("CHAIN_FAIL emb deq step"); return 10 }
+                            x = bulk_dtoh(d_x, sv_R * sv_H)
+                            free_dev(d_x)
+                        }
+                        if (x.len() != sv_R * sv_H) { println("CHAIN_FAIL invalid decode embeddings"); return 10 }
+                        if (host_embedding && t == 0) { println("HOST_EMBED_OK") }
                         # STEP 169: the row offset. The prefill builds streams row-major
                         # (x.get(r * sv_H + d2)); the decode step pushed x.get(d2) for every hc slot, so with
                         # sv_R > 1 all R rows were fed ROW 0's embedding and the batch did no extra work -- the
