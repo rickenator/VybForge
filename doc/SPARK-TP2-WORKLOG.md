@@ -2746,11 +2746,19 @@ the model loaded for all eight requests. Three runs each use the
 frozen code and math prompts. One request each uses the longer
 code and math contexts.
 
-The first code request emitted all 160 tokens, with 144 measured
-after warmup. The caller measured 1.51396 tokens/s, TTFT 38,511 ms,
-p50 660 ms and p95 684 ms. Both ranks returned a completion marker.
-The CUDA per-process sample during decode was 90,409 MiB on each
-rank. The first passage's Linux RSS high-water marks were
+The three code requests each emitted 160 tokens, with 144 measured
+after warmup. All three emitted the same token IDs. The caller
+median was 1.51434 tokens/s.
+
+| Code run | Prompt tokens | Emitted | Measured | Tokens/s | TTFT (ms) | Decode p50 (ms) | Decode p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 60 | 160 | 144 | 1.51396 | 38,511 | 660 | 684 |
+| 2 | 60 | 160 | 144 | 1.51827 | 38,676 | 658 | 681 |
+| 3 | 60 | 160 | 144 | 1.51434 | 38,940 | 659 | 685 |
+
+Both ranks returned a completion marker for each request. The
+CUDA per-process sample during the first decode was 90,409 MiB
+on each rank. The first request's Linux RSS high-water marks were
 2,311,340 KiB on Lefty and 2,308,148 KiB on Righty. CUDA's device-wide
 used samples also include coherent-memory activity from the host.
 
@@ -2776,3 +2784,10 @@ It includes caller receipts, server logs, GPU memory samples and
 the SHA-256 of the exact staged source archive. The greedy
 comparison uses the native verifier with
 `VYBFORGE_BENCH_PARITY_CANDIDATE_MODE=greedy`.
+
+The [coding receipts](benchmarks/2026-12-02-spark-resident-http)
+include all three caller traces, client logs, the legacy comparison,
+and the per-rank process memory samples. The run was staged from
+c1651e6 with the HTTP changes. The generator in the staged archive
+is byte-identical to the HTTP entry point committed in 902fa70.
+The input manifest preserves the staged archive and PTX digests.
