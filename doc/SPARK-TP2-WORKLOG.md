@@ -3036,3 +3036,52 @@ all 65,536 final residual values and the final recurrent states with
 four single-row replays. Both probes passed host compilation and the
 updated KDA PTX passed `ptxas`. Their paired runs are queued after the
 serving benchmarks alongside the corrected FFN rerun.
+
+### Decode hot paths, ranked by CUDA time
+
+The per-rank Nsight trace captured a warmed code token before the
+coalesced BF16 and routing changes. Grouping by kernel role gives
+the following duration sums. NCCL runs on its own stream, so
+the columns include overlaps.
+
+| Kernel group | Lefty (ms) | Righty (ms) |
+| --- | ---: | ---: |
+| Routed EXL3 projections and transforms | 224.506 | 231.720 |
+| BF16 projections and FFN activation | 167.719 | 168.453 |
+| NCCL execution and rank waits | 80.015 | 80.328 |
+| Expert routing | 35.107 | 36.538 |
+| Hyperconnections | 34.174 | 35.428 |
+| KDA preprocessing and recurrence | 24.456 | 24.290 |
+| DSA attention and cache operations | 10.001 | 10.251 |
+| Vocabulary and output selection | 6.347 | 6.612 |
+
+Between the first and last observed GPU operation, kernels and copies
+occupied 571.720 of 574.041 ms on Lefty and 578.840 of 580.697 ms on
+Righty. The remaining timeline gaps were 2.321 and 1.858 ms.
+CUDA graph launch API durations summed to 6.517 and 6.377 ms on the
+CPU threads while queued work was executing.
+
+The routed hot kernel reserved 40,960 shared bytes per block on the
+pair. The dedicated Vyb module on `codex/spark-exl3-stage` at 6703d40
+preserves the 256-thread grid and FP32 reduction order. It removes the
+unused gap between the header and packed tiles. `cuobjdump` reports
+6,656 shared bytes and 40 registers in the candidate smoke cubin,
+versus 40,960 shared bytes and 40 registers in its same-source control.
+The paired layer-3 ABBA trial is queued with byte-exact attention and
+residual comparisons against the default stage.
+
+The KDA beta dot accounted for 17.913 ms of Lefty's 24.456 ms KDA
+kernel sum. The experiment at 9537272 assigns distinct groups of
+heads to eight CTAs and retains the FP64 add order within each head.
+The paired probe checks all 64 results and times both launches.
+
+The complete three-run coalesced coding result has a median of
+1.68228 caller tokens/s, about 11.1% above the 1.51434 baseline
+median. All 160 token IDs matched their prior resident receipts on
+each run. Math and longer-context measurements are still running.
+
+| Code run | Tokens/s | TTFT (ms) | Decode p50 (ms) | Decode p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 1.68749 | 34,958 | 592 | 613 |
+| 2 | 1.68228 | 35,070 | 594 | 611 |
+| 3 | 1.6776 | 35,269 | 597 | 613 |
