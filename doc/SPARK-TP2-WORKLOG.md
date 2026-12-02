@@ -1969,3 +1969,21 @@ outside the reported MoE windows remains the larger share. The
 separate attention metadata experiment at `3083778` caches immutable
 coefficients and replaces element-wise weight copies with bulk
 slices. It compiled and awaits a live numerical gate.
+
+The compact EXL3 run completed both teacher-forced passes on both
+ranks and logged the 64-row dispatch. Against the same repaired
+eager reference, all 138 tensors passed on each rank. The maximum
+squared relative L2 error was 1.3804e-11 on both ranks. Enable it
+with `P6_DFFN_COMPACT_TILE=1` on the resident routed-expert path.
+The raw gate captures and verifier result are archived in
+`native-diagnostics-20261201/live-routed-exl3-compact-gate-01`.
+
+A clean checkout of `7268042` built the server object, GLM PTX,
+benchmark client, and numerical verifier. The rebuilt benchmark
+client recomputed the 0.246475 tokens/s code result from the raw
+receipt and reported that the three-trial requirement was open.
+The same checkout is pinned for the corrected math trial and the
+code speculative parity run. The separate attention experiment at
+`575e9d9` applies residuals on the GPU using the Vyb MoE residual
+kernel. It compiled and assembled on both Sparks. Its live gate
+is pending.
