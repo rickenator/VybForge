@@ -2781,7 +2781,11 @@ are included with the coding receipts.
 
 The 185-token coding context emitted 160 tokens with 144 measured.
 It reached 1.49741 tokens/s with TTFT 120,288 ms and decode p50/p95
-of 668/698 ms. This is one context characterization run.
+of 668/698 ms. The longer math context used 202 input tokens and emitted 160 at 1.50327 tokens/s, with 131,068 ms TTFT and
+663/694 ms decode p50/p95. Each longer context was run once. Both ranks
+reported completion after all eight requests. The launcher then hit a
+shell parse error after its script changed in the active worktree.
+The caller receipts and both rank completion markers were recovered.
 
 The exact comparison against the archived legacy greedy code
 started to differ at index 22, where the legacy engine selected
@@ -2853,3 +2857,61 @@ timeline to account for overlap and idle time. Node tracing changes
 timing and is suitable for diagnosis. Use the uninstrumented HTTP
 receipts for throughput claims. The trace entry point compiled on
 Godzilla and the paired trace is queued behind the caller benchmark.
+
+### Coalesced BF16 projection path
+
+Paired Nsight diagnostics on one warmed code token recorded BF16
+projection kernel sums of 166.106 ms on Lefty and 166.779 ms on Righty.
+The routed EXL3 kernel sums were 212.693 ms and 219.021 ms. NCCL
+all-reduce kernel occupancy was about 80 ms per rank, with long waits
+on some layers. Kernel durations can overlap across streams.
+
+The checkpoint places BF16 projections in output-major order. The
+coalesced path transposes those BF16 words once during device loading.
+It reuses one bounded staging allocation, and preserves the eight
+split boundaries, FP32 multiply and add order, and widening reduction.
+
+The real layer-0 query matrix probe compared all 65,536 split-K
+partials exactly on both ranks. Median effective weight bandwidth:
+
+| GPU | Checkpoint GB/s | Coalesced GB/s |
+| --- | ---: | ---: |
+| Lefty | 92.39 | 200.23 |
+| Righty | 105.38 | 222.22 |
+
+This measures one projection. Full-stack parity and timing started
+separately from the checked-in coalesced loader:
+
+```bash
+VYB_STDLIB="$vyb_root/stdlib" make -f native/Makefile VYB="$vyb_root/build/vyb" glm53-ptx
+VYBFORGE_DEVICE_BF16_LAYOUT=coalesced bash scripts/device_gate_pair.sh numerical-bf16-coalesced-v1 "$artifact_root/device-numeric-bf16-coalesced-v1"
+VYBFORGE_DEVICE_BF16_LAYOUT=coalesced VYBFORGE_DEVICE_PROFILE=1 bash scripts/device_pair.sh code 16 bf16-coalesced-code-16-v1
+```
+
+The existing checkpoint-layout resident capture matched all 46 prefill
+frames on each rank, with maximum squared relative L2 of 3.55506e-12.
+All 92 decode frames per rank failed the frozen legacy comparison.
+The first error was 0.01959017 at decode step 0, layer 0, on both ranks.
+The BF16 layout comparison uses the checkpoint-layout resident capture
+to isolate the new memory layout. Fidelity still requires resolution of
+the resident-versus-legacy decode difference.
+
+[Diagnostic receipts](benchmarks/2026-12-02-spark-resident-diagnostics)
+include both traces' kernel summaries, the projection parity and timing
+logs, and the full numerical gate report.
+
+The independent checkpoint layer-0 oracle localized the first failure.
+On both ranks the resident relative L2-squared error was 3.65e-13 and
+2.97e-13 for the two decode rows. The archived metadata-borrow and
+routed-eager captures both differed from the independent oracle by
+0.0193 and 0.00662 on those rows. The error starts in the legacy decode
+reference at layer 0. This oracle covers one layer. Full-model fidelity
+still needs independent evidence through the subsequent layers.
+
+```bash
+OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 \
+  python native/glm53/prep/check_device_gate_layer0.py "$checkpoint" \
+  "$artifact_root/device-numeric-v1" \
+  "$artifact_root/live-metadata-borrow-gate-01" \
+  "$artifact_root/live-routed-eager-gate-01"
+```
