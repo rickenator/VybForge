@@ -1626,3 +1626,31 @@ next collective or token emission.
 The pinned Vyb server built to an optimized object on Godzilla.
 After the current gate, measure with identical serving settings and
 `P6_LAYER_PROFILE=0` and `1` on the pair before attributing a speedup.
+
+### Full one-row candidate executed but failed MoE parity
+
+`artifacts/tp2/live-device-seq-02` ran from
+`2b40510ee297d1f48e05ec32bba6a8891d54fce0`. Both ranks completed all
+45 layers and both teacher-forced decode steps. KDA output, DSA output,
+and routed FFN graph replay executed. The verifier rejected the first
+MoE layer, layer 3 of decode step 0, on both ranks. Its squared relative
+L2 error was `0.0025203194456168074`. Every prefill frame passed and
+the layer 3 decode attention digest matched the reference. The warm
+teacher-forced step was approximately 27.2 seconds. That is diagnostic
+wall time and supplies no streaming throughput evidence.
+
+Isolate router and shared-expert behavior with short two-rank probes.
+These runs are for attribution. The release gate remains 45 layers.
+Use the pinned toolchain exports above and the same checkpoint.
+
+```sh
+export P6_SLAB_DONTNEED=1 GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16
+export SKIP_MTP=1 VRAM_GB=2 SERVE_DUMP=0 IDX_REFRESH=0 MEM_TRACE=1
+P6_GPU_ROUTE=0 P6_GPU_SHARED=0 bash scripts/tp_pair.sh pair 4 2 live-moe-split-ref-01
+P6_GPU_ROUTE=1 P6_GPU_SHARED=0 bash scripts/tp_pair.sh pair 4 2 live-moe-split-route-01
+P6_GPU_ROUTE=0 P6_GPU_SHARED=1 bash scripts/tp_pair.sh pair 4 2 live-moe-split-shared-01
+```
+
+Compare `l3s0attn` and `l3s0 s2` in both rank chains. Where the router
+and shared paths agree, isolate the routed FFN and graph with host
+routes and `P6_DEVFFN_LAYER=shadow:3` before enabling the combined path.
