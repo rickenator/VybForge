@@ -6679,6 +6679,48 @@ shared_device_combine(routed<Int>, shared<Int>, count<Int>)<Vec<Float>> -> {
 }
 
 share(all)
+struct MoeHcConstants {
+    base<Vec<Float>>, scale<Vec<Float>>, post_norm<Vec<Float>>
+}
+
+MOE_HC_CACHE_LOGGED<Bool> = false
+
+moe_hc_constants(layer<Int>, gt<GxLoc>, sbase<Int>, sscale<Int>, sln2<Int>, fbf<Int>, bfOn<Int>,
+                 bfch<their<Vec<Int>>>, bfst<their<Vec<Int>>>, cache<their<Vec<MoeHcConstants>>>)<MoeHcConstants> -> {
+    constants<MoeHcConstants> = MoeHcConstants { base = Vec(), scale = Vec(), post_norm = Vec() }
+    if (layer < 0 || layer >= NLAY) { return constants }
+    use_cache<Bool> = (env_get("P6_MOE_HC_CACHE") else "0") == "1"
+    if (use_cache && cache.len() == NLAY) {
+        constants = cache.get(layer)
+        if (constants.post_norm.len() == H) {
+            if (!MOE_HC_CACHE_LOGGED) {
+                MOE_HC_CACHE_LOGGED = true
+                println("MOE_HC_CACHE_OK")
+            }
+            return constants
+        }
+    }
+    raw_base<String> = gx_read(gt, sbase)
+    raw_scale<String> = gx_read(gt, sscale)
+    if (raw_base.len() != 24 * 4 || raw_scale.len() != 3 * 4) { return constants }
+    i<Int> = 0
+    while (i < 24) { constants.base.push(f32_at(raw_base, i)); i = i + 1 }
+    i = 0
+    while (i < 3) { constants.scale.push(f32_at(raw_scale, i)); i = i + 1 }
+    norm_dev<Int> = deq_cached(fbf, bfOn, bfch, bfst, layer * 48 + 45, gt, sln2, H, 0)
+    if (norm_dev == 0) { return constants }
+    constants.post_norm = bulk_dtoh(norm_dev, H)
+    free_dev(norm_dev)
+    if (use_cache && constants.post_norm.len() == H) {
+        while (cache.len() < NLAY) {
+            cache.push(MoeHcConstants { base = Vec(), scale = Vec(), post_norm = Vec() })
+        }
+        cache.set(layer, constants)
+    }
+    return constants
+}
+
+share(all)
 moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, total<Int>, mapbody<String>,
               gt<GxLoc>, fgemm<Int>, fbf<Int>, fdeq32<Int>, fdqs<Int>, fhad132<Int>, fhad232<Int>, fcvt32<Int>, hdg32<Int>,
               arA<Int>, arB<Int>, arC<Int>, arD<Int>, arG<Int>, arH<Int>, arI<Int>, mapdev<Int>, invbase<Int>,
@@ -6686,7 +6728,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
               ech<their<Vec<String>>>, est<their<Vec<Int>>>, ekey<Int>, expLo<Int>, expHi<Int>,
               tpc<their<Vec<Int>>>, vram<their<Vec<Int>>>, sfn<Int>, sbase<Int>, sscale<Int>, sln2<Int>,
               fbpp<Int>, bfOn<Int>, bfch<their<Vec<Int>>>, bfst<their<Vec<Int>>>, vramB<Int>,
-              own<their<Vec<Int>>>, myr<Int>)<Vec<Float>> -> {
+              own<their<Vec<Int>>>, myr<Int>, hc_cache<their<Vec<MoeHcConstants>>>)<Vec<Float>> -> {
     ms0<Int> = time_mono_millis()
     if (RT_DG == 1) { println("RT_IN ekey=" + ekey.to_string() + " " + digest("rtin", streams1)) }
     nonev<Vec<Float>> = Vec()
@@ -6827,7 +6869,6 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     wt<Float> = 0.0
     i0<Int> = 0
     d_fnF<Int> = 0
-    d_ln2<Int> = 0
     body<String> = mapbody
 
     # lkey: this layer's index in the bfch key space (key = lkey * 48 + slot). Hoisted above the
@@ -6842,26 +6883,8 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         d_fnF = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 44, gt, sfn, 24 * HC * H, HC * H)
         if (d_fnF == 0) { return nonev }
     }
-    baseF<Vec<Float>> = Vec()
-    g_gt_18 = gx_read(gt, sbase)
-    raw_baseF<String> = g_gt_18
-    j = 0
-    while (j < 24) {
-        baseF.push(f32_at(raw_baseF, j))
-        j = j + 1
-    }
-    scaleF<Vec<Float>> = Vec()
-    g_gt_19 = gx_read(gt, sscale)
-    raw_scaleF<String> = g_gt_19
-    j = 0
-    while (j < 3) {
-        scaleF.push(f32_at(raw_scaleF, j))
-        j = j + 1
-    }
-    d_ln2 = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 45, gt, sln2, H, 0)
-    if (d_ln2 == 0) { return nonev }
-    post_ln<Vec<Float>> = bulk_dtoh(d_ln2, H)
-    free_dev(d_ln2)
+    constants<MoeHcConstants> = moe_hc_constants(lkey, gt, sbase, sscale, sln2, fbf, bfOn, bfch, bfst, hc_cache)
+    if (constants.post_norm.len() != H) { return nonev }
     # STEP 89 attribution: the prelude between function entry and the expert loop is now the largest term in
     # the expert path (~128 ms/layer). Three stamps split it: p1 = hn_ffn/post_ln residency + 2 reads,
     # p2 = flat rms + the 24-row GEMM, p3 = hc_glue + the post-LN rms, p4 = the router (already in SEC_MOE2).
@@ -6886,7 +6909,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     free_dev(d_fnF)
     msP2<Int> = time_mono_millis()
 
-    res2<Vec<Float>> = hc_glue(mv2, baseF, scaleF, streams1)
+    res2<Vec<Float>> = hc_glue(mv2, constants.base, constants.scale, streams1)
     collapsed2<Vec<Float>> = Vec()
     i = 0
     while (i < R * H) {
@@ -6905,7 +6928,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         comb2.push(res2.get(R * H + R * HC + i))
         i = i + 1
     }
-    h2<Vec<Float>> = rms_rows(borrow(collapsed2), R, H, post_ln)
+    h2<Vec<Float>> = rms_rows(borrow(collapsed2), R, H, constants.post_norm)
     msP3<Int> = time_mono_millis()
     # P6_MOEDET=1: the MoE is proven bit-identical when re-run on the same inputs (max=0 over all 22
     # DSA layer-steps), so a divergence must come from an INPUT. This digests the one activation input,
@@ -7100,7 +7123,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
                 " l0=" + rsel.get(0).to_string() + " l7=" + rsel.get(ROUTE_TOPK - 1).to_string() + " w0=" + rwt.get(0).to_string() +
                 " v=" + logits.get(0).to_string() + "/" + scores.get(0).to_string() + "/" + bias.get(0).to_string() +
                 " h2nan=" + h2nan.to_string() + "/" + h2.len().to_string() + " h20=" + h2.get(0).to_string() +
-                " pl0=" + post_ln.get(0).to_string() +
+                " pl0=" + constants.post_norm.get(0).to_string() +
                 " c2nan=" + c2nan.to_string() + "/" + collapsed2.len().to_string() + " c20=" + collapsed2.get(0).to_string())
     }
 

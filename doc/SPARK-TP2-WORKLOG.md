@@ -1146,3 +1146,36 @@ done
   full numerical gate and compare `P6_MOE_RESIDENT_META=0` and
   `1` with `P6_GPU_ROUTE=1 P6_GPU_SHARED=1` and the same residency
   budget. Compare serving only after both ranks pass the gate.
+
+### Cache the MoE hyperconnection constants in the request
+
+- With `P6_MOE_HC_CACHE=1`, each layer reads its immutable BF16
+  post-normalization weight and the two f32 hyperconnection tensors
+  once. Warm decode reuses the host vectors, removing two checkpoint
+  reads, a CUDA dequantization and an f64 download per MoE layer.
+  The request owns the cache and only complete entries are stored.
+- At 42 MoE layers the stored value payload is 1,385,328 bytes per
+  rank, plus container overhead. There is no new CUDA allocation
+  for the cache itself. The same constants feed the reference
+  arithmetic and the disabled mode keeps the existing loading path.
+- The CPU-only Vyb fixture ran on Godzilla and Lefty with the
+  pinned compiler. It checked 400 warm accesses, independent layer
+  entries and caller mutation, incomplete source or download results,
+  retry after failure, and disabled-mode reads and CUDA calls.
+- Both Spark GPUs remained occupied by TensorFold. With the pinned
+  launcher, compare the full numerical gate at `P6_MOE_HC_CACHE=0`
+  and `1` at otherwise identical settings. Each enabled rank must
+  log a warm cache hit. Then compare the `SEC moestage` preparation
+  counters and actual code and math decode throughput.
+
+The full server compiled on Godzilla to an optimized x86-64 object
+at `/tmp/vybforge-moe-hc-cache-server.o`.
+
+```sh
+for enabled in 0 1; do
+  GATE_FULL=1 P6_MOE_HC_CACHE="$enabled" P6_DEVFFN_LAYER=all \
+    P6_GPU_ROUTE=1 P6_GPU_ROUTE_FFN=1 P6_GPU_SHARED=1 P6_TP_ASYNC=1 \
+    GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+    SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 "gate-moe-hc-cache-$enabled"
+done
+```
