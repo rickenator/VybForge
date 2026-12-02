@@ -1,0 +1,82 @@
+// Load one DSA layer into a packed BF16 image. The normalization and
+// pool constants expand to f64 once during startup.
+import gx::{GxLoc, gx_resolve}
+import tensor::{dev_alloc, dev_free, tensor_upload_on}
+import cuda_graph::{cuda_stream_sync}
+import glm_device_kda_load::{glm_device_read_slice, glm_device_unpack_weight}
+import glm_device_dsa::{GlmDsaWeights}
+import glm_device_dsa_projection::{GlmDsaProjectionWeights}
+
+share(all)
+struct GlmDsaLayerImage {
+    arena<Int>, projection<GlmDsaProjectionWeights>, mla<GlmDsaWeights>
+}
+
+share(all)
+glm_dsa_load_scratch_bytes()<Int> -> { return 4096 * 16384 * 2 + 1536 * 8 }
+
+share(all)
+glm_dsa_load_weights(dir<String>, shards<Int>, layer<Int>, stream<Int>, pinned<Int>)<GlmDsaLayerImage> -> {
+    missing_proj<GlmDsaProjectionWeights> = GlmDsaProjectionWeights {
+        q_a = 0, q_b = 0, kv_a = 0, index_key = 0, index_gate = 0, index_weight = 0, index_query = 0,
+        q_norm = 0, kv_norm = 0, key_norm = 0, key_bias = 0, output = 0
+    }
+    missing_mla<GlmDsaWeights> = GlmDsaWeights {
+        key_absorb = 0, value_expand = 0, pool_ape = 0, attention_scale = 0.0, index_scale = 0.0, packed_kv = true
+    }
+    empty<GlmDsaLayerImage> = GlmDsaLayerImage { arena = 0, projection = missing_proj, mla = missing_mla }
+    if (layer < 0 || layer >= 45 || layer % 4 != 3 || shards <= 0 || stream == 0 || pinned == 0) { return empty }
+    prefix<String> = "model.language_model.layers." + layer.to_string() + ".self_attn."
+    names<[String;14]> = ["q_a_proj.weight", "q_b_proj.weight", "kv_a_proj_with_mqa.weight", "indexer.wk.weight",
+        "indexer.index_kpool_compress_gate", "indexer.weights_proj.weight", "indexer.wq_b.weight", "o_proj.weight",
+        "kv_b_proj.weight", "q_a_layernorm.weight", "kv_a_layernorm.weight", "indexer.k_norm.weight",
+        "indexer.k_norm.bias", "indexer.index_kpool_compress_ape"]
+    counts<[Int;14]> = [1536 * 4096, 16384 * 1536, 512 * 4096, 128 * 4096, 128 * 4096, 32 * 4096,
+        4096 * 1536, 4096 * 16384, 32768 * 512, 1536, 512, 128, 128, 512]
+    want<Vec<String>> = Vec()
+    offsets<Vec<Int>> = Vec()
+    size<Int> = 0
+    for (i in 0..13) {
+        want.push(prefix + names[i])
+        offsets.push(size)
+        width<Int> = 2
+        if (i >= 9) { width = 8 }
+        size = size + width * counts[i]
+    }
+    tensors<GxLoc> = gx_resolve(dir, shards, want)
+    for (i in 0..13) {
+        if (tensors.found.get(i) != 1 || tensors.dts.get(i) != "BF16" || tensors.nbytes.get(i) != 2 * counts[i]) {
+            println("GLM_DEVICE_DSA_LOAD_FAIL tensor=" + names[i])
+            return empty
+        }
+    }
+    arena<Int> = dev_alloc(size)
+    if (arena == 0) { return empty }
+    expanded<Int> = pinned + 4096 * 16384 * 2
+    for (i in 0..13) {
+        bytes<Int> = 2 * counts[i]
+        if (!glm_device_read_slice(tensors.paths.get(i), tensors.off.get(i), pinned, bytes)) {
+            dev_free(arena)
+            return empty
+        }
+        input<Int> = pinned
+        if (i >= 9) {
+            glm_device_unpack_weight(pinned, expanded, counts[i], true, false)
+            input = expanded
+            bytes = counts[i] * 8
+        }
+        if (tensor_upload_on(stream, arena + offsets.get(i), input, bytes) != 0 ||
+            cuda_stream_sync(stream) != 0) { dev_free(arena); return empty }
+    }
+    proj<GlmDsaProjectionWeights> = GlmDsaProjectionWeights {
+        q_a = arena + offsets.get(0), q_b = arena + offsets.get(1), kv_a = arena + offsets.get(2),
+        index_key = arena + offsets.get(3), index_gate = arena + offsets.get(4), index_weight = arena + offsets.get(5),
+        index_query = arena + offsets.get(6), output = arena + offsets.get(7), q_norm = arena + offsets.get(9),
+        kv_norm = arena + offsets.get(10), key_norm = arena + offsets.get(11), key_bias = arena + offsets.get(12)
+    }
+    mla<GlmDsaWeights> = GlmDsaWeights {
+        key_absorb = arena + offsets.get(8), value_expand = arena + offsets.get(8), pool_ape = arena + offsets.get(13),
+        attention_scale = 0.0625, index_scale = 0.08838834764831843, packed_kv = true
+    }
+    return GlmDsaLayerImage { arena = arena, projection = proj, mla = mla }
+}

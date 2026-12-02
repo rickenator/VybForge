@@ -2609,3 +2609,33 @@ VYB_STDLIB="$vyb_root/stdlib" "$vyb_root/build/vyb" \
 ```
 
 The raw logs and hashes are in `native-diagnostics-20261201/device-dsa-v1`.
+
+### Checkpoint DSA projections and packed K/V
+
+The resident DSA entry now captures BF16 query, latent, index
+projections and output projection. Its loader keeps the checkpoint
+K/V matrix in BF16 order and expands each load exactly for f64
+absorption and value accumulation. The five small DSA normalization
+and pool tensors are decoded from checkpoint BF16 once at startup.
+
+Layer 3 attention passed five consecutive growing-context rows on
+each Spark. All 4,096 attention output coordinates were compared to
+the independent expanded K/V oracle on each row. Maximum squared
+relative L2 was 1.2884728372238346e-12 against the fixed 1e-9 limit.
+The resident cache growth and older mask and MLA tests also passed
+with the same PTX. The wrapper that connects this attention stage
+to routed MoE compiled. It is covered separately from this gate.
+
+Pack the independent fixture on Godzilla and stage it on each Spark:
+
+```bash
+OPENBLAS_NUM_THREADS=12 ~/venvs/exl3/bin/python native/glm53/prep/pack_device_dsa_fixture.py \
+    /mnt/apex/rick/vybforge/glm53-checkpoint /tmp/layer3.bin
+VYBFORGE_DSA_FIXTURE=/tmp/layer3.bin VYB_STDLIB="$vyb_root/stdlib" \
+    "$vyb_root/build/vyb" --module-path native/glm53 --module-path native/tensor \
+    --module-path native/torchload --module-path native/json \
+    --module-path "$vyb_root/bindings/cuda" native/host/test_glm_device_dsa_checkpoint.vyb
+```
+
+The raw logs and hashes are in
+`native-diagnostics-20261201/device-dsa-checkpoint-v1`.

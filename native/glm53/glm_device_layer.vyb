@@ -3,6 +3,8 @@
 // device state and parameter addresses for each new input token.
 import glm_device_hc::{GlmDeviceHc, glm_device_hc_enqueue, glm_device_hc_attention_enqueue}
 import glm_device_kda::{GlmDeviceKda, glm_device_kda_enqueue}
+import glm_device_dsa::{GlmDeviceDsa}
+import glm_device_dsa_projection::{GlmDeviceDsaProjection, glm_device_dsa_attention_enqueue}
 import glm_device_route::{GlmDeviceRoute}
 import glm_device_experts::{GlmDeviceExperts}
 import glm_device_shared::{GlmDeviceShared, glm_device_shared_enqueue, glm_device_residual_enqueue}
@@ -43,4 +45,22 @@ kda_layer_prepare(before_attn<their<GlmDeviceHc> const>, attn<their<GlmDeviceKda
     rc = glm_device_hc_enqueue(before_ffn)
     if (rc != 0) { return rc }
     return 0
+}
+
+share(all)
+glm_device_dsa_layer_enqueue(before_attn<their<GlmDeviceHc> const>, projection<their<GlmDeviceDsaProjection> const>,
+                            attention<their<GlmDeviceDsa> const>, before_ffn<their<GlmDeviceHc> const>,
+                            route<their<GlmDeviceRoute> const>, experts<their<GlmDeviceExperts> const>,
+                            shared<their<GlmDeviceShared> const>, collective<their<GlmDeviceCollective> const>)<Int> -> {
+    if (attention.stream == 0 || before_attn.stream != attention.stream ||
+        before_ffn.stream != attention.stream || route.stream != attention.stream) { return -1 }
+    rc<Int> = glm_device_hc_enqueue(before_attn)
+    if (rc != 0) { return rc }
+    rc = glm_device_dsa_attention_enqueue(projection, attention)
+    if (rc != 0) { return rc }
+    rc = glm_device_hc_attention_enqueue(before_attn)
+    if (rc != 0) { return rc }
+    rc = glm_device_hc_enqueue(before_ffn)
+    if (rc != 0) { return rc }
+    return glm_device_moe_enqueue(route, experts, shared, collective)
 }

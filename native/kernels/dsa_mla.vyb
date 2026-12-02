@@ -1,10 +1,10 @@
 // Absorbed MLA for one decode row. Keep the cache in its 512-wide latent
 // representation, so there are no [context, heads, head_width] K/V tensors.
-import vmath::{vexp}
+import vmath::{vexp, vsqrt}
 
 // q[head, query], UK[latent, head, query], absorbed[head, latent],
 // heads, query width, latent width. One warp owns each output element.
-dsa_mla_absorb(p<Int>) -> {
+dsa_mla_absorb_core(p<Int>, packed<Bool>) -> {
     q<Int> = ld_i64(p)
     uk<Int> = ld_i64(p + 8)
     out<Int> = ld_i64(p + 16)
@@ -21,7 +21,10 @@ dsa_mla_absorb(p<Int>) -> {
         sum<Float> = 0.0
         c<Int> = lane
         while (c < qdim) {
-            sum = sum + ld_f64(q + (start + c) * 8) * ld_f64(kb + c * 8)
+            weight<Float> = 0.0
+            if (packed) { weight = ld_bf16(uk + ((head * qdim * 2 + c) * latent + d) * 2) }
+            else { weight = ld_f64(kb + c * 8) }
+            sum = sum + ld_f64(q + (start + c) * 8) * weight
             c = c + 32
         }
         sum = sum + shfl_down_f64(sum, 16)
@@ -119,7 +122,7 @@ dsa_mla_mix_rows(p<Int>, rows<Int>) -> {
 
 // mix[head, latent], UV[latent, head, value], output[head, value],
 // heads, value width, latent width.
-dsa_mla_value(p<Int>) -> {
+dsa_mla_value_core(p<Int>, packed<Bool>) -> {
     mix<Int> = ld_i64(p)
     uv<Int> = ld_i64(p + 8)
     out<Int> = ld_i64(p + 16)
@@ -133,8 +136,10 @@ dsa_mla_value(p<Int>) -> {
         sum<Float> = 0.0
         k<Int> = 0
         while (k < latent) {
-            sum = sum + ld_f64(mix + (head * latent + k) * 8) *
-                        ld_f64(uv + (k * heads * vdim + col) * 8)
+            weight<Float> = 0.0
+            if (packed) { weight = ld_bf16(uv + ((head * vdim * 2 + vdim + i) * latent + k) * 2) }
+            else { weight = ld_f64(uv + (k * heads * vdim + col) * 8) }
+            sum = sum + ld_f64(mix + (head * latent + k) * 8) * weight
             k = k + 1
         }
         st_f64(out + col * 8, sum)
@@ -255,3 +260,54 @@ dsa_mla_mask_live(p<Int>) -> {
     rows<Int> = ld_i64(ld_i64(p + 48))
     if (rows >= 1 && rows <= ld_i64(p + 64)) { dsa_mla_mask_rows(p, rows) }
 }
+// Preserve the reference normalization's left-to-right sums.
+
+dsa_decode_norm(p<Int>) -> {
+    input<Int> = ld_i64(p)
+    output<Int> = ld_i64(p + 8)
+    weights<Int> = ld_i64(p + 16)
+    bias<Int> = ld_i64(p + 24)
+    width<Int> = ld_i64(p + 32)
+    eps<Float> = ld_f64(p + 40)
+    lane<Int> = tid_x()
+    if (lane == 0) {
+        mean<Float> = 0.0
+        if (bias != 0) {
+            i<Int> = 0
+            while (i < width) { mean = mean + ld_f64(input + i * 8); i = i + 1 }
+            mean = mean / (width as Float)
+        }
+        square<Float> = 0.0
+        i<Int> = 0
+        while (i < width) {
+            v<Float> = ld_f64(input + i * 8) - mean
+            square = square + v * v
+            i = i + 1
+        }
+        st_shared_f64(0, mean)
+        st_shared_f64(1, 1.0 / vsqrt(square / (width as Float) + eps, 40))
+    }
+    kernel_barrier()
+    i<Int> = lane
+    while (i < width) {
+        v2<Float> = (ld_f64(input + i * 8) - ld_shared_f64(0)) * ld_shared_f64(1) * ld_f64(weights + i * 8)
+        if (bias != 0) { v2 = v2 + ld_f64(bias + i * 8) }
+        st_f64(output + i * 8, v2)
+        i = i + dim_x()
+    }
+}
+
+dsa_decode_scale(p<Int>) -> {
+    weights<Int> = ld_i64(p)
+    scale<Float> = ld_f64(p + 8)
+    i<Int> = tid_x()
+    if (i < 32) { st_f64(weights + i * 8, ld_f64(weights + i * 8) * scale) }
+}
+
+dsa_mla_absorb(p<Int>) -> { dsa_mla_absorb_core(p, false) }
+dsa_mla_value(p<Int>) -> { dsa_mla_value_core(p, false) }
+
+// The resident GLM loader retains kv_b in checkpoint BF16 [head, K/V,
+// channel, latent] order. A load converts each element exactly to f64.
+dsa_mla_absorb_packed(p<Int>) -> { dsa_mla_absorb_core(p, true) }
+dsa_mla_value_packed(p<Int>) -> { dsa_mla_value_core(p, true) }
