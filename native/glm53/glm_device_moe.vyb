@@ -1,0 +1,32 @@
+// The MoE sublayer consumes normalized activations and residual streams
+// from device memory and publishes the next residuals on the compute stream.
+import glm_device_route::{GlmDeviceRoute, glm_device_route_enqueue}
+import glm_device_experts::{GlmDeviceExperts, glm_device_experts_enqueue}
+import glm_device_shared::{GlmDeviceShared, glm_device_shared_enqueue, glm_device_residual_enqueue}
+import glm_device_collective::{GlmDeviceCollective, glm_device_reduce_enqueue, glm_device_reduce_join}
+
+// A single-rank caller uses the local result directly. Multi-rank callers
+// schedule the shared expert while the routed contribution reduces.
+share(all)
+glm_device_moe_enqueue(route<their<GlmDeviceRoute> const>, experts<their<GlmDeviceExperts> const>,
+                      shared<their<GlmDeviceShared> const>, collective<their<GlmDeviceCollective> const>)<Int> -> {
+    distributed<Bool> = collective.comm != 0
+    if (route.stream != experts.stream || route.stream != shared.stream || route.graph != experts.route_graph ||
+        (!distributed && experts.output != shared.reduced) ||
+        (distributed && route.stream != collective.compute)) { return -1 }
+    rc<Int> = glm_device_route_enqueue(route)
+    if (rc != 0) { return rc }
+    rc = glm_device_experts_enqueue(experts)
+    if (rc != 0) { return rc }
+    if (distributed) {
+        rc = glm_device_reduce_enqueue(collective, experts.output, shared.reduced, 4096)
+        if (rc != 0) { return rc }
+    }
+    rc = glm_device_shared_enqueue(shared)
+    if (rc != 0) { return rc }
+    if (distributed) {
+        rc = glm_device_reduce_join(collective)
+        if (rc != 0) { return rc }
+    }
+    return glm_device_residual_enqueue(shared)
+}

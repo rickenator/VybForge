@@ -1,0 +1,28 @@
+// One resident KDA / MoE transformer layer. The loader gives each graph
+// the producer's output address at construction. Replay uses the same
+// device state and parameter addresses for each new input token.
+import glm_device_hc::{GlmDeviceHc, glm_device_hc_enqueue, glm_device_hc_attention_enqueue}
+import glm_device_kda::{GlmDeviceKda, glm_device_kda_enqueue}
+import glm_device_route::{GlmDeviceRoute}
+import glm_device_experts::{GlmDeviceExperts}
+import glm_device_shared::{GlmDeviceShared}
+import glm_device_collective::{GlmDeviceCollective}
+import glm_device_moe::{glm_device_moe_enqueue}
+
+share(all)
+glm_device_kda_layer_enqueue(before_attn<their<GlmDeviceHc> const>, attn<their<GlmDeviceKda> const>,
+                            before_ffn<their<GlmDeviceHc> const>, route<their<GlmDeviceRoute> const>,
+                            experts<their<GlmDeviceExperts> const>, shared<their<GlmDeviceShared> const>,
+                            collective<their<GlmDeviceCollective> const>)<Int> -> {
+    if (attn.stream == 0 || before_attn.stream != attn.stream || before_ffn.stream != attn.stream ||
+        route.stream != attn.stream) { return -1 }
+    rc<Int> = glm_device_hc_enqueue(before_attn)
+    if (rc != 0) { return rc }
+    rc = glm_device_kda_enqueue(attn)
+    if (rc != 0) { return rc }
+    rc = glm_device_hc_attention_enqueue(before_attn)
+    if (rc != 0) { return rc }
+    rc = glm_device_hc_enqueue(before_ffn)
+    if (rc != 0) { return rc }
+    return glm_device_moe_enqueue(route, experts, shared, collective)
+}

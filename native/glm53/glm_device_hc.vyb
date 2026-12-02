@@ -1,0 +1,69 @@
+// Device-side hyperconnection collapse, normalization and residual expansion.
+// prepared is [4096 values, 4 post coefficients, 16 mixing coefficients].
+import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
+import device_bf16::{device_parameter_block}
+
+share(all)
+struct GlmDeviceHc {
+    graph<Int>, stream<Int>, params<Int>, prepared<Int>, residual<Int>, residual_out<Int>
+}
+
+share(all)
+glm_device_hc_create(stream<Int>, hc_module<Int>, streams<Int>, weights<Int>, constants<Int>, projection<Int>,
+                     prepared<Int>, attn_output<Int>, residual_out<Int>)<GlmDeviceHc> -> {
+    empty<GlmDeviceHc> = GlmDeviceHc {
+        graph = 0, stream = 0, params = 0, prepared = 0, residual = 0, residual_out = 0
+    }
+    if (stream == 0 || hc_module == 0 || streams == 0 || weights == 0 || constants == 0 || projection == 0 ||
+        prepared == 0 || ((attn_output == 0) != (residual_out == 0))) { return empty }
+    project<Int> = module_func(hc_module, "glm_hc_packed_project")
+    prepare<Int> = module_func(hc_module, "glm_hc_prepare")
+    residual<Int> = module_func(hc_module, "glm_shared_hc_apply")
+    if (project == 0 || prepare == 0 || residual == 0) { return empty }
+    bytes<Int> = 240
+    params<Int> = dev_alloc(bytes)
+    if (params == 0) { return empty }
+    host<Int> = pinned_alloc(bytes)
+    if (host == 0) { dev_free(params); return empty }
+    device_parameter_block(host, [streams, weights, projection, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 80, [streams, projection, constants, prepared, 1, 0, 0, 0, 0])
+    device_parameter_block(host + 160, [attn_output, 0, streams, prepared + 4096 * 8, residual_out, 1, 0, 0, 0])
+    freedom {
+        at(from<loc<Float>>(host + 24)) = 1e-5
+        at(from<loc<Float>>(host + 120)) = 1e-6
+        at(from<loc<Float>>(host + 128)) = 1e-5
+    }
+    rc<Int> = tensor_upload_on(stream, params, host, bytes)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
+    rc = launch1_on(stream, project, 24, 32, params) as Int
+    if (rc == 0) { rc = launch1_on(stream, prepare, 1, 256, params + 80) as Int }
+    graph<Int> = cuda_graph_end(stream, rc)
+    if (graph == 0) { dev_free(params); return empty }
+    return GlmDeviceHc { graph = graph, stream = stream, params = params, prepared = prepared,
+        residual = residual, residual_out = residual_out }
+}
+
+share(all)
+glm_device_hc_enqueue(hc<their<GlmDeviceHc> const>)<Int> -> {
+    if (hc.graph == 0) { return -1 }
+    return cuda_graph_enqueue(hc.graph, hc.stream)
+}
+
+share(all)
+glm_device_hc_attention_enqueue(hc<their<GlmDeviceHc> const>)<Int> -> {
+    if (hc.residual_out == 0 || hc.params == 0 || hc.residual == 0) { return -1 }
+    return launch1_on(hc.stream, hc.residual, 64, 256, hc.params + 160) as Int
+}
+
+share(all)
+glm_device_hc_destroy(hc<their<GlmDeviceHc>>) -> {
+    if (hc.params == 0) { return }
+    cuda_stream_sync(hc.stream)
+    cuda_graph_release(hc.graph, 0)
+    dev_free(hc.params)
+    hc.params = 0
+    hc.graph = 0
+}

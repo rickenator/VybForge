@@ -1,0 +1,88 @@
+// Resident BF16 shared expert and hyperconnection residual. Parameter
+// addresses are fixed at construction and no writes are needed for replay.
+import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
+
+import device_bf16::{device_parameter_block, device_bf16_params, device_bf16_enqueue}
+
+share(all)
+struct GlmDeviceShared {
+    graph<Int>, stream<Int>, params<Int>, residual<Int>, reduced<Int>
+}
+
+share(all)
+glm_device_shared_workspace_bytes()<Int> -> {
+    // Four padded input rows for GEMM, eight partials per output,
+    // and three intermediate vectors for gate, up and activation.
+    return 4 * 4096 * 4 + 8 * 4096 * 4 + 3 * 2048 * 8
+}
+
+share(all)
+glm_device_shared_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared_module<Int>, scratch<Int>,
+                         hidden<Int>, gate_weight<Int>, up_weight<Int>, down_weight<Int>, shared_out<Int>,
+                         reduced<Int>, streams<Int>, coefficients<Int>, output<Int>)<GlmDeviceShared> -> {
+    empty<GlmDeviceShared> = GlmDeviceShared { graph = 0, stream = 0, params = 0, residual = 0, reduced = 0 }
+    if (stream == 0 || bf16_module == 0 || layer_module == 0 || shared_module == 0 || scratch == 0 ||
+        hidden == 0 || gate_weight == 0 || up_weight == 0 || down_weight == 0 || shared_out == 0 ||
+        reduced == 0 || streams == 0 || coefficients == 0 || output == 0) { return empty }
+    cast<Int> = module_func(layer_module, "cast32")
+    project<Int> = module_func(bf16_module, "bfgemm_p")
+    reduce<Int> = module_func(layer_module, "gemm32_r")
+    swiglu<Int> = module_func(shared_module, "glm_shared_swiglu")
+    residual<Int> = module_func(shared_module, "glm_shared_hc_apply")
+    if (cast == 0 || project == 0 || reduce == 0 || swiglu == 0 || residual == 0) { return empty }
+    bytes<Int> = 800
+    params<Int> = dev_alloc(bytes)
+    if (params == 0) { return empty }
+    host<Int> = pinned_alloc(bytes)
+    if (host == 0) { dev_free(params); return empty }
+    cast_input<Int> = scratch
+    partials<Int> = cast_input + 4 * 4096 * 4
+    gate<Int> = partials + 8 * 4096 * 4
+    up<Int> = gate + 2048 * 8
+    activated<Int> = up + 2048 * 8
+    device_parameter_block(host, [hidden, cast_input, 4096, 0, 0, 0, 0, 0, 0])
+    device_bf16_params(host + 80, cast_input, gate_weight, partials, gate, 4096, 2048)
+    device_bf16_params(host + 240, cast_input, up_weight, partials, up, 4096, 2048)
+    device_parameter_block(host + 400, [gate, up, activated, 2048, 0, 0, 0, 0, 0])
+    freedom { at(from<loc<Float>>(host + 432)) = 10.0 }
+    device_parameter_block(host + 480, [activated, cast_input, 2048, 0, 0, 0, 0, 0, 0])
+    device_bf16_params(host + 560, cast_input, down_weight, partials, shared_out, 2048, 4096)
+    device_parameter_block(host + 720, [reduced, shared_out, streams, coefficients, output, 1, 0, 0, 0])
+    rc<Int> = tensor_upload_on(stream, params, host, bytes)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
+    rc = launch1_on(stream, cast, 16, 256, params) as Int
+    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 80, 2048) }
+    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 240, 2048) }
+    if (rc == 0) { rc = launch1_on(stream, swiglu, 8, 256, params + 400) as Int }
+    if (rc == 0) { rc = launch1_on(stream, cast, 8, 256, params + 480) as Int }
+    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 560, 4096) }
+    graph<Int> = cuda_graph_end(stream, rc)
+    if (graph == 0) { dev_free(params); return empty }
+    return GlmDeviceShared { graph = graph, stream = stream, params = params, residual = residual, reduced = reduced }
+}
+
+share(all)
+glm_device_shared_enqueue(shared<their<GlmDeviceShared> const>)<Int> -> {
+    if (shared.graph == 0) { return -1 }
+    return cuda_graph_enqueue(shared.graph, shared.stream)
+}
+
+// Call after the shared graph and the dependency wait for reduced output.
+share(all)
+glm_device_residual_enqueue(shared<their<GlmDeviceShared> const>)<Int> -> {
+    if (shared.residual == 0 || shared.params == 0) { return -1 }
+    return launch1_on(shared.stream, shared.residual, 64, 256, shared.params + 720) as Int
+}
+
+share(all)
+glm_device_shared_destroy(shared<their<GlmDeviceShared>>) -> {
+    if (shared.params == 0) { return }
+    cuda_stream_sync(shared.stream)
+    cuda_graph_release(shared.graph, 0)
+    dev_free(shared.params)
+    shared.params = 0
+    shared.graph = 0
+}

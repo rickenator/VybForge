@@ -2481,3 +2481,33 @@ match the archived greedy code prefix. The launcher still returned
 a failed result because its broader DSA projection-coverage predicate
 was unsatisfied. The smoke gives acceptance evidence at one short
 code prefix. It gives no release throughput or full numerical gate.
+
+### Complete KDA layer replay
+
+The device KDA layer chains attention hyperconnection, BF16 Q/K/V and
+gate projections, convolution and recurrence, gated normalization and
+output projection. It then runs the residual expansion, FFN
+hyperconnection, expert routing and shared and routed FFNs. The rank
+collective API orders routed output on a separate NCCL stream, overlaps
+it with the shared expert, and joins before residual expansion.
+
+The first full-layer gate ran on both Sparks on December 2. Each rank
+passed two replays of the full KDA layer graph sequence with different
+four-stream input vectors. All 16,384 output values per replay
+matched the CPU hyperconnection calculation within 1e-12. The fixture
+uses zero attention and FFN weights and local reduction so it checks
+device wiring, carried-state execution and the residual calculation.
+Real expert weights were separately checked in the component gate.
+A full real-checkpoint layer and this path's live NCCL join still need
+numerical validation before serving.
+
+After building PTX as above, run on each Spark:
+
+```bash
+VYB_STDLIB="$vyb_root/stdlib" "$vyb_root/build/vyb" \
+    --module-path native/glm53 --module-path native/tensor \
+    --module-path "$vyb_root/bindings/cuda" native/host/test_glm_device_layer.vyb
+```
+
+The raw logs and staged source and PTX checksums are in
+`native-diagnostics-20261201/device-layer-v1`.

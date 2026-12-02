@@ -1,0 +1,131 @@
+// Exercise the complete resident KDA layer with two deterministic rows.
+// The zero-weight fixture isolates hyperconnection arithmetic and catches
+// graph wiring, state or workspace faults before using checkpoint layer inputs.
+import tensor::{tensor_init, module_load_path, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import glm_device_hc::{GlmDeviceHc, glm_device_hc_create}
+import glm_device_kda::{GlmDeviceKda, GlmKdaWeights, GlmKdaState, glm_device_kda_workspace_bytes, glm_device_kda_create}
+import glm_device_route::{GlmDeviceRoute, glm_device_route_create}
+import glm_device_experts::{GlmDeviceExperts, GlmExpertWorkspace, glm_expert_workspace_bytes, glm_expert_workspace,
+    glm_expert_lut_init, glm_device_experts_create}
+import glm_device_shared::{GlmDeviceShared, glm_device_shared_workspace_bytes, glm_device_shared_create}
+import glm_device_collective::{GlmDeviceCollective}
+import glm_device_layer::{glm_device_kda_layer_enqueue}
+
+extern "C" {
+    cuMemsetD8Async(dst<Int>, value<UInt8>, bytes<Int>, stream<Int>)<CInt>
+}
+
+zero_on(stream<Int>, bytes<Int>)<Int> -> {
+    p<Int> = dev_alloc(bytes)
+    if (p == 0) { return 0 }
+    freedom { if (cuMemsetD8Async(p, 0 as UInt8, bytes, stream) != 0) { return 0 } }
+    return p
+}
+
+input_value(step<Int>, head<Int>, col<Int>)<Float> -> {
+    return ((2 + step) * (head + 1) + col % 7) as Float / 8.0
+}
+
+write_fixture(host<Int>, step<Int>) -> {
+    freedom {
+        col<Int> = 0
+        while (col < 16384) {
+            at(from<loc<Float>>(host + col * 8)) = input_value(step, col / 4096, col % 4096)
+            col = col + 1
+        }
+    }
+}
+
+check_result(host<Int>, step<Int>)<Bool> -> {
+    eps<Float> = 1e-6
+    c<Float> = 0.25 + eps
+    c = c / (4.0 * c + eps)
+    for (i in 1..19) {
+        c = c / (4.0 * c + eps)
+        c = c / (4.0 * c + eps)
+    }
+    freedom {
+        col<Int> = 0
+        while (col < 16384) {
+            sum<Float> = 0.0
+            h<Int> = 0
+            while (h < 4) {
+                sum = sum + c * input_value(step, h, col % 4096)
+                h = h + 1
+            }
+            value<Float> = at(from<loc<Float>>(host + col * 8))
+            diff<Float> = value - 4.0 * c * sum
+            if (diff != diff || diff < -1e-12 || diff > 1e-12) {
+                println("GLM_DEVICE_LAYER_MISMATCH column=" + col.to_string() + " output=" + value.to_string_precise())
+                return false
+            }
+            col = col + 1
+        }
+        return true
+    }
+}
+
+main()<Int> -> {
+    if (tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    if (stream == 0) { return 2 }
+    base<String> = "native/build/"
+    hc_module<Int> = module_load_path(base + "glm_shared_ffn.ptx")
+    layer_module<Int> = module_load_path(base + "layer.ptx")
+    bf16_module<Int> = module_load_path(base + "bfgemm.ptx")
+    kda_module<Int> = module_load_path(base + "kda_decode.ptx")
+    router_module<Int> = module_load_path(base + "glm_route_select.ptx")
+    exl3_module<Int> = module_load_path(base + "exl3mv.ptx")
+    blank<Int> = zero_on(stream, 8192 * 4096 * 2)
+    history<Int> = zero_on(stream, 3 * 3 * 8192 * 8)
+    recur<Int> = zero_on(stream, 64 * 128 * 128 * 8)
+    memory<Int> = dev_alloc(3 * 16384 * 8 + (2 * (24 + 4116) + 3 * 4096) * 8)
+    if (blank == 0 || history == 0 || recur == 0 || memory == 0) { return 3 }
+    input<Int> = memory
+    attn_residual<Int> = input + 16384 * 8
+    result<Int> = attn_residual + 16384 * 8
+    projection<Int> = result + 16384 * 8
+    attn_in<Int> = projection + 24 * 8
+    ffn_in<Int> = attn_in + 4116 * 8
+    attn_out<Int> = ffn_in + 4116 * 8
+    routed<Int> = attn_out + 4096 * 8
+    shared_out<Int> = routed + 4096 * 8
+    lut<Int> = dev_alloc(65536 * 4)
+    if (glm_expert_lut_init(exl3_module, stream, lut) != 0) { return 4 }
+
+    weights<GlmKdaWeights> = GlmKdaWeights {
+        query = blank, key = blank, value = blank, decay_a = blank, decay_b = blank, beta = blank,
+        gate_a = blank, gate_b = blank, norm = blank, output = blank, conv_decay = blank
+    }
+    state<GlmKdaState> = GlmKdaState {
+        state = recur, history_q = history, history_k = history + 3 * 8192 * 8, history_v = history + 6 * 8192 * 8
+    }
+    before_attn<GlmDeviceHc> = glm_device_hc_create(stream, hc_module, input, blank, blank, projection, attn_in, attn_out, attn_residual)
+    attention<GlmDeviceKda> = glm_device_kda_create(stream, kda_module, bf16_module, layer_module,
+        dev_alloc(glm_device_kda_workspace_bytes()), attn_in, attn_out, borrow(weights), borrow(state))
+    before_ffn<GlmDeviceHc> = glm_device_hc_create(stream, hc_module, attn_residual, blank, blank, projection, ffn_in, 0, 0)
+    route<GlmDeviceRoute> = glm_device_route_create(router_module, stream, ffn_in, blank, blank, blank)
+    work<GlmExpertWorkspace> = glm_expert_workspace(exl3_module, stream, dev_alloc(glm_expert_workspace_bytes()), blank, blank, blank)
+    experts<GlmDeviceExperts> = glm_device_experts_create(borrow(work), borrow(route), ffn_in, blank, lut, routed)
+    shared<GlmDeviceShared> = glm_device_shared_create(stream, bf16_module, layer_module, hc_module,
+        dev_alloc(glm_device_shared_workspace_bytes()), ffn_in, blank, blank, blank, shared_out, routed,
+        attn_residual, ffn_in + 4096 * 8, result)
+    local<GlmDeviceCollective> = GlmDeviceCollective { compute = 0, communication = 0, comm = 0, produced = 0, reduced = 0 }
+    host<Int> = pinned_alloc(16384 * 8)
+    if (before_attn.graph == 0 || attention.graph == 0 || before_ffn.graph == 0 || route.graph == 0 ||
+        experts.graph == 0 || shared.graph == 0 || host == 0) {
+        println("GLM_DEVICE_LAYER_FAIL construct")
+        return 5
+    }
+    for (step in 0..1) {
+        write_fixture(host, step)
+        if (tensor_upload_on(stream, input, host, 16384 * 8) != 0) { return 6 }
+        if (glm_device_kda_layer_enqueue(borrow(before_attn), borrow(attention), borrow(before_ffn), borrow(route),
+            borrow(experts), borrow(shared), borrow(local)) != 0) { return 7 }
+        if (tensor_download_on(stream, host, result, 16384 * 8) != 0 || cuda_stream_sync(stream) != 0) { return 8 }
+        if (!check_result(host, step)) { return 9 }
+    }
+    println("GLM_DEVICE_LAYER_OK kda=1 routed=1 shared=1 residual=1 replays=2")
+    return 0
+}

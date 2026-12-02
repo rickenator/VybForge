@@ -1,0 +1,28 @@
+// Fixed-address BF16 split-K projection used in captured decode graphs.
+import tensor::{launch1_on}
+
+share(all)
+device_parameter_block(p<Int>, words<[Int;9]>) -> {
+    freedom {
+        i<Int> = 0
+        while (i < 9) {
+            at(from<loc<Int>>(p + i * 8)) = words[i]
+            i = i + 1
+        }
+    }
+}
+
+share(all)
+device_bf16_params(p<Int>, cast_input<Int>, weight<Int>, partials<Int>, output<Int>,
+                   width<Int>, columns<Int>) -> {
+    device_parameter_block(p, [cast_input, weight, partials, 1, columns, width, 0, 8, 1])
+    device_parameter_block(p + 80, [partials, output, 1, columns, 0, 0, 8, 0, 0])
+}
+
+share(all)
+device_bf16_enqueue(stream<Int>, project<Int>, reduce<Int>, p<Int>, columns<Int>)<Int> -> {
+    blocks<Int> = (columns + 255) / 256
+    rc<Int> = launch1_on(stream, project, blocks * 8, 256, p) as Int
+    if (rc != 0) { return rc }
+    return launch1_on(stream, reduce, blocks, 256, p + 80) as Int
+}

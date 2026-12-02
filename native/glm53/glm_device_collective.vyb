@@ -1,0 +1,60 @@
+// Dependency ordering for an expert-parallel or hybrid layer. The owning
+// engine provides the rank communicator and both nonblocking CUDA streams.
+import cuda_graph::{cuda_dependency_create, cuda_dependency_destroy, cuda_dependency_record, cuda_stream_wait_event,
+    cuda_stream_sync}
+
+share(all)
+ncclAllReduce(src<Int>, dst<Int>, count<Int>, dtype<Int>, op<Int>, comm<Int>, stream<Int>)<CInt>
+
+share(all)
+struct GlmDeviceCollective {
+    compute<Int>, communication<Int>, comm<Int>, produced<Int>, reduced<Int>
+}
+
+share(all)
+glm_device_collective_create(compute<Int>, communication<Int>, comm<Int>)<GlmDeviceCollective> -> {
+    empty<GlmDeviceCollective> = GlmDeviceCollective { compute = 0, communication = 0, comm = 0, produced = 0, reduced = 0 }
+    if (compute == 0 || communication == 0 || compute == communication || comm == 0) { return empty }
+    produced<Int> = cuda_dependency_create()
+    reduced<Int> = cuda_dependency_create()
+    if (produced == 0 || reduced == 0) {
+        cuda_dependency_destroy(produced)
+        cuda_dependency_destroy(reduced)
+        return empty
+    }
+    return GlmDeviceCollective { compute = compute, communication = communication, comm = comm,
+        produced = produced, reduced = reduced }
+}
+
+// Call after scheduling the rank-local output. This returns after submission.
+// The compute stream can run independent work while NCCL reads src.
+share(all)
+glm_device_reduce_enqueue(c<their<GlmDeviceCollective> const>, src<Int>, dst<Int>, count<Int>)<Int> -> {
+    if (c.produced == 0 || c.reduced == 0 || src == 0 || dst == 0 || count <= 0) { return -1 }
+    rc<Int> = cuda_dependency_record(c.compute, c.produced)
+    if (rc != 0) { return rc }
+    rc = cuda_stream_wait_event(c.communication, c.produced)
+    if (rc != 0) { return rc }
+    freedom { rc = ncclAllReduce(src, dst, count, 8, 0, c.comm, c.communication) as Int }
+    if (rc != 0) { return rc }
+    return cuda_dependency_record(c.communication, c.reduced)
+}
+
+// Place immediately before a consumer of dst or reuse of src. Each collective
+// instance has one outstanding reduction and must be joined before reuse.
+share(all)
+glm_device_reduce_join(c<their<GlmDeviceCollective> const>)<Int> -> {
+    if (c.reduced == 0) { return -1 }
+    return cuda_stream_wait_event(c.compute, c.reduced)
+}
+
+// The engine owns the streams and communicator and releases them afterwards.
+share(all)
+glm_device_collective_destroy(c<their<GlmDeviceCollective>>) -> {
+    if (c.produced == 0) { return }
+    cuda_stream_sync(c.communication)
+    cuda_dependency_destroy(c.produced)
+    cuda_dependency_destroy(c.reduced)
+    c.produced = 0
+    c.reduced = 0
+}

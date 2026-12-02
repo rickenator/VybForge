@@ -1,0 +1,133 @@
+// One KDA row on the explicit compute stream. State and convolution history
+// stay device-resident. Input/output are separate normalized/attention rows.
+import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
+import device_bf16::{device_parameter_block, device_bf16_params, device_bf16_enqueue}
+
+share(all)
+struct GlmKdaWeights {
+    query<Int>, key<Int>, value<Int>, decay_a<Int>, decay_b<Int>, beta<Int>,
+    gate_a<Int>, gate_b<Int>, norm<Int>, output<Int>, conv_decay<Int>
+}
+
+share(all)
+struct GlmKdaState {
+    state<Int>, history_q<Int>, history_k<Int>, history_v<Int>
+}
+
+share(all)
+struct GlmDeviceKda {
+    graph<Int>, stream<Int>, params<Int>, output<Int>
+}
+
+share(all)
+glm_device_kda_workspace_bytes()<Int> -> {
+    return 4 * 8192 * 4 + 8 * 8192 * 4 + (7 * 8192 + 64) * 8
+}
+
+share(all)
+glm_device_kda_create(stream<Int>, kda_module<Int>, bf16_module<Int>, layer_module<Int>, scratch<Int>,
+                      input<Int>, output<Int>, weights<their<GlmKdaWeights> const>,
+                      state<their<GlmKdaState> const>)<GlmDeviceKda> -> {
+    empty<GlmDeviceKda> = GlmDeviceKda { graph = 0, stream = 0, params = 0, output = 0 }
+    if (stream == 0 || kda_module == 0 || bf16_module == 0 || layer_module == 0 || scratch == 0 ||
+        input == 0 || output == 0 || weights.query == 0 || weights.key == 0 || weights.value == 0 ||
+        weights.decay_a == 0 || weights.decay_b == 0 || weights.beta == 0 || weights.gate_a == 0 ||
+        weights.gate_b == 0 || weights.norm == 0 || weights.output == 0 || weights.conv_decay == 0 ||
+        state.state == 0 || state.history_q == 0 || state.history_k == 0 || state.history_v == 0) { return empty }
+    cast<Int> = module_func(layer_module, "cast32")
+    project<Int> = module_func(bf16_module, "bfgemm_p")
+    reduce<Int> = module_func(layer_module, "gemm32_r")
+    beta<Int> = module_func(kda_module, "kda_beta_raw")
+    conv<Int> = module_func(kda_module, "kda_prepare_step")
+    recur<Int> = module_func(kda_module, "kda_recur_step")
+    gated_rms<Int> = module_func(kda_module, "kda_gated_rms")
+    if (cast == 0 || project == 0 || reduce == 0 || beta == 0 || conv == 0 || recur == 0 ||
+        gated_rms == 0) { return empty }
+
+    bytes<Int> = 1952
+    params<Int> = dev_alloc(bytes)
+    if (params == 0) { return empty }
+    host<Int> = pinned_alloc(bytes)
+    if (host == 0) { dev_free(params); return empty }
+
+    cast_input<Int> = scratch
+    partials<Int> = cast_input + 4 * 8192 * 4
+    q<Int> = partials + 8 * 8192 * 4
+    span<Int> = 8192 * 8
+    k<Int> = q + span
+    v<Int> = k + span
+    decay<Int> = v + span
+    recur_out<Int> = decay + span
+    beta_out<Int> = recur_out + span
+    gate<Int> = beta_out + 64 * 8
+    normalized<Int> = gate + span
+    // The gate scratch also holds the two 128-element intermediary rows.
+    device_parameter_block(host, [input, cast_input, 4096, 0, 0, 0, 0, 0, 0])
+    device_bf16_params(host + 80, cast_input, weights.query, partials, q, 4096, 8192)
+    device_bf16_params(host + 240, cast_input, weights.key, partials, k, 4096, 8192)
+    device_bf16_params(host + 400, cast_input, weights.value, partials, v, 4096, 8192)
+    device_bf16_params(host + 560, cast_input, weights.decay_a, partials, gate, 4096, 128)
+    device_bf16_params(host + 720, cast_input, weights.gate_a, partials, gate + 1024, 4096, 128)
+    device_parameter_block(host + 880, [gate, cast_input, 128, 0, 0, 0, 0, 0, 0])
+    device_bf16_params(host + 960, cast_input, weights.decay_b, partials, decay, 128, 8192)
+    device_parameter_block(host + 1120, [gate + 1024, cast_input, 128, 0, 0, 0, 0, 0, 0])
+    device_bf16_params(host + 1200, cast_input, weights.gate_b, partials, gate, 128, 8192)
+    device_parameter_block(host + 1360, [input, weights.beta, beta_out, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 1440, [q, state.history_q, state.history_k, state.history_v,
+        weights.conv_decay, 64, 128, 4, 0])
+    freedom {
+        at(from<loc<Float>>(host + 1504)) = 0.08838834764831843
+        at(from<loc<Float>>(host + 1512)) = 1e-6
+        at(from<loc<Float>>(host + 1520)) = -5.0
+        at(from<loc<Int>>(host + 1528)) = state.history_q
+        at(from<loc<Int>>(host + 1536)) = state.history_k
+        at(from<loc<Int>>(host + 1544)) = state.history_v
+    }
+    device_parameter_block(host + 1552, [state.state, q, k, v, decay, beta_out, recur_out, 64, 128])
+    freedom { at(from<loc<Int>>(host + 1624)) = state.state }
+    device_parameter_block(host + 1632, [recur_out, gate, weights.norm, normalized, 0, 0, 0, 0, 0])
+    freedom { at(from<loc<Float>>(host + 1664)) = 1e-5 }
+    device_parameter_block(host + 1712, [normalized, cast_input, 8192, 0, 0, 0, 0, 0, 0])
+    device_bf16_params(host + 1792, cast_input, weights.output, partials, output, 8192, 4096)
+
+    rc<Int> = tensor_upload_on(stream, params, host, bytes)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
+    rc = launch1_on(stream, cast, 16, 256, params) as Int
+    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 80, 8192) }
+    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 240, 8192) }
+    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 400, 8192) }
+    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 560, 128) }
+    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 720, 128) }
+    if (rc == 0) { rc = launch1_on(stream, cast, 1, 256, params + 880) as Int }
+    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 960, 8192) }
+    if (rc == 0) { rc = launch1_on(stream, cast, 1, 256, params + 1120) as Int }
+    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 1200, 8192) }
+    if (rc == 0) { rc = launch1_on(stream, beta, 1, 64, params + 1360) as Int }
+    if (rc == 0) { rc = launch1_on(stream, conv, 64, 256, params + 1440) as Int }
+    if (rc == 0) { rc = launch1_on(stream, recur, 64, 256, params + 1552) as Int }
+    if (rc == 0) { rc = launch1_on(stream, gated_rms, 64, 128, params + 1632) as Int }
+    if (rc == 0) { rc = launch1_on(stream, cast, 32, 256, params + 1712) as Int }
+    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 1792, 4096) }
+    graph<Int> = cuda_graph_end(stream, rc)
+    if (graph == 0) { dev_free(params); return empty }
+    return GlmDeviceKda { graph = graph, stream = stream, params = params, output = output }
+}
+
+share(all)
+glm_device_kda_enqueue(attention<their<GlmDeviceKda> const>)<Int> -> {
+    if (attention.graph == 0) { return -1 }
+    return cuda_graph_enqueue(attention.graph, attention.stream)
+}
+
+share(all)
+glm_device_kda_destroy(attention<their<GlmDeviceKda>>) -> {
+    if (attention.params == 0) { return }
+    cuda_stream_sync(attention.stream)
+    cuda_graph_release(attention.graph, 0)
+    dev_free(attention.params)
+    attention.params = 0
+    attention.graph = 0
+}
