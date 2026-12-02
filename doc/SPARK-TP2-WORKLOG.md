@@ -1946,3 +1946,26 @@ partials and changes only the grouping of the FP32 sum. The
 server compiled on Godzilla and both Sparks assembled the Vyb
 kernel for SM 12.1 with 39 registers and no spills. The full
 numerical comparison and serving timings are pending.
+
+### Full numerical gate for GPU MoE preparation
+
+The eager run `live-routed-eager-gate-01` and GPU run
+`live-routed-hc-prepare-gate-01` both completed 45 layers and two
+teacher-forced decode passes on Lefty and Righty with routed
+prefill enabled. The Vyb numerical verifier checked all 138
+tensors on each rank against that eager reference. The maximum
+squared relative L2 error was 1.620e-13 on Lefty and 3.311e-13 on
+Righty. A clean rebuild of the verifier reproduced the comparison.
+The tested GPU path is available with both `P6_MOE_HC_PACKED=1`
+and `P6_MOE_HC_DEVICE_PREP=1`. The gate compares model tensors.
+It does not measure emitted-token throughput.
+
+The repaired code trial gives a warm latency breakdown across decode
+steps 80 to 149. The median rank wall time was 4,046 ms per step.
+Summed MoE windows accounted for 1,032 ms on Lefty and 1,036 ms on
+Righty. About 675 ms of that was the MoE prelude. Routed collective
+spans accounted for 124 ms and 128 ms, including peer waits. Time
+outside the reported MoE windows remains the larger share. The
+separate attention metadata experiment at `3083778` caches immutable
+coefficients and replaces element-wise weight copies with bulk
+slices. It compiled and awaits a live numerical gate.
