@@ -1555,3 +1555,32 @@ done
 
 Compare peak observations and numerical captures, then run the device
 candidate and its rollback gate against the saved reference before timing.
+
+`artifacts/tp2/live-slab-hint-01` ran from
+`b0365fe7fc64a3532bdc3053d6098ea4743bb1ae`. Both ranks passed the
+native verifier with 138 tensors each and a maximum squared relative L2
+error of zero. The numeric captures were byte-identical to the
+reference. CUDA memory samples are device-wide observations.
+
+| Sample | Lefty reference | Lefty hint | Righty reference | Righty hint |
+| --- | ---: | ---: | ---: | ---: |
+| After expert residency, bytes | 128303423488 | 113248092160 | 129427263488 | 102683066368 |
+| Maximum sampled CUDA use, bytes | 129037266944 | 128181698560 | 129686663168 | 128047616000 |
+| Process RSS high-water mark, KiB | 15563592 | 15703472 | 15854436 | 15805272 |
+
+The hint reduced the after-residency reading by 14.0 GiB and 24.9 GiB.
+Peak samples moved from eager residency to the end of prefill. Reduce
+prefill cache pressure separately and keep a device baseline before
+attributing any serving speedup. After the hint passed, Godzilla
+started the one-row device gate with the previous toolchain pins.
+
+```sh
+export P6_SLAB_DONTNEED=1 GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 SKIP_MTP=1 VRAM_GB=82
+export P6_GPU_KDA=1 P6_KDA_PROJ_DEVICE=1 P6_KDA_OUTPUT_DEVICE=1 P6_KDA_GATE_DEVICE=1 P6_KDA_DECAY_DEVICE=1 P6_KDA_BETA_DEVICE=1
+export P6_GPU_DSA_MLA=1 P6_DSA_PROJ_BUNDLE=1 P6_DSA_OUTPUT_DEVICE=1 P6_GPU_TARGET_HEAD=1
+export P6_GPU_ROUTE=1 P6_GPU_ROUTE_FFN=1 P6_GPU_SHARED=1 P6_GPU_MOE_REUSE=1 P6_MOE_RESIDENT_META=1 P6_MOE_HC_CACHE=1 P6_TP_ASYNC=1
+export P6_DEVFFN_LAYER=all P6_DFFN_TABLE_CACHE=1 P6_DFFN_GRAPH=1 P6_DFFN_GRAPH_ASYNC=1
+GATE_FULL=1 bash scripts/tp_pair.sh pair 45 2 live-device-seq-01
+VYBFORGE_GATE_REFERENCE="$PWD/artifacts/tp2/live-73470ee-ref-01" \
+  VYBFORGE_GATE_CANDIDATE="$PWD/artifacts/tp2/live-device-seq-01" /tmp/vybforge-73470ee-glm-gate
+```
