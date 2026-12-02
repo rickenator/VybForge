@@ -2,9 +2,9 @@
 // the same four decode rows from an identical carried-state fixture.
 import env::{env_get}
 import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime}
-import tensor::{tensor_init, module_load_path, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on}
+import tensor::{tensor_init, module_load_path, module_func, launch1_on, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on}
 import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
-import device_bf16::{GlmBf16Layout, device_bf16_layout_create}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_parameter_block}
 import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
 import glm_device_kda_load::{GlmKdaWeightImage, glm_kda_load_weights_from, glm_kda_load_scratch_bytes, glm_device_read_slice}
 import glm_device_kda::{GlmKdaState, GlmDeviceKda, glm_device_kda_create, glm_device_kda_batch_create,
@@ -53,6 +53,45 @@ measure(graphs<their<Vec<GlmDeviceKda> const>>, stream<Int>, first<Int>, last<In
     }
 }
 
+beta_probe(stream<Int>, kda_module<Int>, input<Int>, weight<Int>, scratch<Int>, host<Int>)<Bool> -> {
+    default_fn<Int> = module_func(kda_module, "kda_beta_raw")
+    split_fn<Int> = module_func(kda_module, "kda_beta_split_heads")
+    a<Int> = scratch + 160
+    b<Int> = a + 512
+    if (default_fn == 0 || split_fn == 0) { return false }
+    device_parameter_block(host, [input, weight, a, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 80, [input, weight, b, 0, 0, 0, 0, 0, 0])
+    if (tensor_upload_on(stream, scratch, host, 160) != 0 ||
+        launch1_on(stream, default_fn, 1, 64, scratch) != 0 ||
+        launch1_on(stream, split_fn, 8, 32, scratch + 80) != 0 ||
+        !compare(stream, host, a, b, 512, "beta")) { return false }
+    println("GLM_DEVICE_KDA_BETA_EXACT heads=64")
+    first<Int> = 0
+    last<Int> = 0
+    freedom { if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return false } }
+    for (trial in 0..3) {
+        fun<Int> = default_fn
+        blocks<Int> = 1
+        threads<Int> = 64
+        args<Int> = scratch
+        name<String> = "default"
+        if (trial == 1 || trial == 2) { fun = split_fn; blocks = 8; threads = 32; args = scratch + 80; name = "split" }
+        freedom { if (cuEventRecord(first, from<loc<CVoid>>(stream)) != 0) { return false } }
+        for (i in 1..128) {
+            if (launch1_on(stream, fun, blocks, threads, args) != 0) { return false }
+        }
+        freedom { if (cuEventRecord(last, from<loc<CVoid>>(stream)) != 0) { return false } }
+        if (cuda_stream_sync(stream) != 0) { return false }
+        freedom {
+            ms<Float32> = 0.0 as Float32
+            if (cuEventElapsedTime(loc(ms), first, last) != 0) { return false }
+            elapsed<Float> = (ms as Float) / 128.0
+            println("GLM_DEVICE_KDA_BETA_TIME mode=" + name + " gpu_ms=" + elapsed.to_string_precise())
+        }
+    }
+    return true
+}
+
 main()<Int> -> {
     checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
     fixture<String> = env_get("VYBFORGE_KDA_FIXTURE") else ""
@@ -90,6 +129,8 @@ main()<Int> -> {
         if (!glm_device_read_slice(fixture + "/row" + which.to_string() + ".bin", 0, host + row * row_bytes, row_bytes)) { return 7 }
     }
     if (tensor_upload_on(stream, input, host, span) != 0 || cuda_stream_sync(stream) != 0) { return 7 }
+    if ((env_get("VYBFORGE_KDA_BETA_PROBE") else "0") == "1" &&
+        !beta_probe(stream, kda_module, input, weights.weights.beta, scratch, host)) { return 13 }
     serial<Vec<GlmDeviceKda>> = Vec()
     for (row in 0..rows - 1) {
         graph<GlmDeviceKda> = glm_device_kda_create(stream, kda_module, bf16, layer_module, scratch,

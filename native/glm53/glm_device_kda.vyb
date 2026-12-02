@@ -1,5 +1,6 @@
 // One KDA row on the explicit compute stream. State and convolution history
 // stay device-resident. Input/output are separate normalized/attention rows.
+import env::{env_get}
 import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
 import device_bf16::{device_parameter_block, device_bf16_params, device_bf16_enqueue,
@@ -39,7 +40,15 @@ glm_device_kda_create(stream<Int>, kda_module<Int>, bf16_module<Int>, layer_modu
     cast<Int> = module_func(layer_module, "cast32")
     project<Int> = module_func(bf16_module, "bfgemm_p")
     reduce<Int> = module_func(layer_module, "gemm32_r")
-    beta<Int> = module_func(kda_module, "kda_beta_raw")
+    beta_name<String> = "kda_beta_raw"
+    beta_blocks<Int> = 1
+    beta_threads<Int> = 64
+    if ((env_get("VYBFORGE_DEVICE_KDA_BETA_SPLIT") else "0") == "1") {
+        beta_name = "kda_beta_split_heads"
+        beta_blocks = 8
+        beta_threads = 32
+    }
+    beta<Int> = module_func(kda_module, beta_name)
     conv<Int> = module_func(kda_module, "kda_prepare_step")
     recur<Int> = module_func(kda_module, "kda_recur_step")
     gated_rms<Int> = module_func(kda_module, "kda_gated_rms")
@@ -106,7 +115,7 @@ glm_device_kda_create(stream<Int>, kda_module<Int>, bf16_module<Int>, layer_modu
     if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 960, 8192) }
     if (rc == 0) { rc = launch1_on(stream, cast, 1, 256, params + 1120) as Int }
     if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 1200, 8192) }
-    if (rc == 0) { rc = launch1_on(stream, beta, 1, 64, params + 1360) as Int }
+    if (rc == 0) { rc = launch1_on(stream, beta, beta_blocks, beta_threads, params + 1360) as Int }
     if (rc == 0) { rc = launch1_on(stream, conv, 64, 256, params + 1440) as Int }
     if (rc == 0) { rc = launch1_on(stream, recur, 64, 256, params + 1552) as Int }
     if (rc == 0) { rc = launch1_on(stream, gated_rms, 64, 128, params + 1632) as Int }
@@ -155,7 +164,15 @@ glm_device_kda_batch_create(stream<Int>, kda_module<Int>, bf16_module<Int>, laye
     project<Int> = module_func(bf16_module, "glm_bf16_batch_p")
     reduce<Int> = module_func(layer_module, "gemm32_r")
     stage<Int> = module_func(kda_module, "kda_stage_batched_row")
-    beta<Int> = module_func(kda_module, "kda_beta_raw")
+    beta_name<String> = "kda_beta_raw"
+    beta_blocks<Int> = 1
+    beta_threads<Int> = 64
+    if ((env_get("VYBFORGE_DEVICE_KDA_BETA_SPLIT") else "0") == "1") {
+        beta_name = "kda_beta_split_heads"
+        beta_blocks = 8
+        beta_threads = 32
+    }
+    beta<Int> = module_func(kda_module, beta_name)
     conv<Int> = module_func(kda_module, "kda_prepare_step")
     recur<Int> = module_func(kda_module, "kda_recur_step")
     rms<Int> = module_func(kda_module, "kda_gated_rms")
@@ -233,7 +250,7 @@ glm_device_kda_batch_create(stream<Int>, kda_module<Int>, bf16_module<Int>, laye
     for (row in 0..rows - 1) {
         p<Int> = params + step_offset + row * row_stride
         if (rc == 0) { rc = launch1_on(stream, stage, 32, 256, p) as Int }
-        if (rc == 0) { rc = launch1_on(stream, beta, 1, 64, p + 80) as Int }
+        if (rc == 0) { rc = launch1_on(stream, beta, beta_blocks, beta_threads, p + 80) as Int }
         if (rc == 0) { rc = launch1_on(stream, conv, 64, 256, p + 160) as Int }
         if (rc == 0) { rc = launch1_on(stream, recur, 64, 256, p + 288) as Int }
         if (rc == 0) { rc = launch1_on(stream, rms, 64, 128, p + 368) as Int }
