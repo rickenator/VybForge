@@ -5801,10 +5801,11 @@ dsa_mla_device_step_at(device<their<DsaMlaDevice> const>, slot<Int>, rows<Int>,
     gate_row<their<Vec<Float> const>>, index_query<their<Vec<Float> const>>,
     pool_ape<their<Vec<Float> const>>, weights<their<Vec<Float> const>>,
     uk<Int>, uv<Int>, index_scale<Float>, scale<Float>,
-    width<Int>, source_row<Int>, destination<Int>)<Int> -> {
+    width<Int>, source_row<Int>, destination<Int>, query_device<Int>, latent_device<Int>)<Int> -> {
     full<Bool> = dsa_mla_full_context(rows)
     if (device.scratch == 0 || slot < 0 || slot >= device.slots || rows < 1 || rows > device.capacity ||
-        latent_row.len() != width * KV_LORA || query.len() != width * HEADS * NOPE ||
+        (query_device == 0 && (latent_row.len() != width * KV_LORA || query.len() != width * HEADS * NOPE)) ||
+        (query_device != 0 && (!full || latent_device == 0)) ||
         (!full && (key_row.len() != width * IDIM || gate_row.len() != width * IDIM ||
             index_query.len() != width * IHEADS * IDIM || pool_ape.len() != KPOOL * IDIM ||
             weights.len() != width * IHEADS)) || uk == 0 || uv == 0) {
@@ -5825,8 +5826,15 @@ dsa_mla_device_step_at(device<their<DsaMlaDevice> const>, slot<Int>, rows<Int>,
     iq<Int> = ape + KPOOL * IDIM * 8
     iw<Int> = iq + IHEADS * IDIM * 8
     if (destination != 0) { out = destination }
-    if (upload_f64_row(q, query, source_row, HEADS * NOPE) != 0 ||
-        upload_f64_row(ck + pos * KV_LORA * 8, latent_row, source_row, KV_LORA) != 0) { return 0 }
+    latent_dst<Int> = ck + pos * KV_LORA * 8
+    if (query_device != 0) {
+        q = query_device + source_row * HEADS * NOPE * 8
+        latent_src<Int> = latent_device + source_row * KV_LORA * 8
+        rc<Int> = -1
+        freedom { rc = cuMemcpyDtoDAsync_v2(latent_dst, latent_src, KV_LORA * 8, 0) as Int }
+        if (rc != 0) { return 0 }
+    } else if (upload_f64_row(q, query, source_row, HEADS * NOPE) != 0 ||
+        upload_f64_row(latent_dst, latent_row, source_row, KV_LORA) != 0) { return 0 }
     if (full) { m = 0 }
     else {
         if (upload_f64_row(ik + pos * IDIM * 8, key_row, source_row, IDIM) != 0 ||
@@ -5860,7 +5868,7 @@ dsa_mla_device_step(device<their<DsaMlaDevice> const>, slot<Int>, rows<Int>,
     gate_row<their<Vec<Float> const>>, index_query<their<Vec<Float> const>>,
     pool_ape<their<Vec<Float> const>>, weights<their<Vec<Float> const>>,
     uk<Int>, uv<Int>, index_scale<Float>, scale<Float>)<Vec<Float>> -> {
-    out<Int> = dsa_mla_device_step_at(device, slot, rows, query, latent_row, key_row, gate_row, index_query, pool_ape, weights, uk, uv, index_scale, scale, 1, 0, 0)
+    out<Int> = dsa_mla_device_step_at(device, slot, rows, query, latent_row, key_row, gate_row, index_query, pool_ape, weights, uk, uv, index_scale, scale, 1, 0, 0, 0, 0)
     if (out == 0) { return Vec<Float>() }
     return bulk_dtoh(out, HEADS * VDIM)
 }
@@ -5873,8 +5881,17 @@ dsa_mla_device_result(device<their<DsaMlaDevice> const>, slot<Int>, rows<Int>,
     gate_row<their<Vec<Float> const>>, index_query<their<Vec<Float> const>>,
     pool_ape<their<Vec<Float> const>>, weights<their<Vec<Float> const>>,
     uk<Int>, uv<Int>, index_scale<Float>, scale<Float>, width<Int>)<Int> -> {
+    return dsa_mla_execute(device, slot, rows, query, latent_row, key_row, gate_row, index_query, pool_ape,
+        weights, uk, uv, index_scale, scale, width, 0, 0)
+}
+
+dsa_mla_execute(device<their<DsaMlaDevice> const>, slot<Int>, rows<Int>,
+    query<their<Vec<Float> const>>, latent_row<their<Vec<Float> const>>, key_row<their<Vec<Float> const>>,
+    gate_row<their<Vec<Float> const>>, index_query<their<Vec<Float> const>>,
+    pool_ape<their<Vec<Float> const>>, weights<their<Vec<Float> const>>,
+    uk<Int>, uv<Int>, index_scale<Float>, scale<Float>, width<Int>, query_device<Int>, latent_device<Int>)<Int> -> {
     if (width == 1) {
-        return dsa_mla_device_step_at(device, slot, rows, query, latent_row, key_row, gate_row, index_query, pool_ape, weights, uk, uv, index_scale, scale, 1, 0, 0)
+        return dsa_mla_device_step_at(device, slot, rows, query, latent_row, key_row, gate_row, index_query, pool_ape, weights, uk, uv, index_scale, scale, 1, 0, 0, query_device, latent_device)
     }
     if (width != 2) { return 0 }
     if (rows < 2 || rows > device.capacity) { return 0 }
@@ -5884,9 +5901,9 @@ dsa_mla_device_result(device<their<DsaMlaDevice> const>, slot<Int>, rows<Int>,
         if (DSA_PAIR_MLA_OUTPUT == 0) { return 0 }
     }
     if (dsa_mla_device_step_at(device, slot, rows - 1, query, latent_row, key_row, gate_row, index_query, pool_ape, weights, uk, uv, index_scale, scale,
-        2, 0, DSA_PAIR_MLA_OUTPUT) == 0) { return 0 }
+        2, 0, DSA_PAIR_MLA_OUTPUT, query_device, latent_device) == 0) { return 0 }
     if (dsa_mla_device_step_at(device, slot, rows, query, latent_row, key_row, gate_row, index_query, pool_ape, weights, uk, uv, index_scale, scale,
-        2, 1, DSA_PAIR_MLA_OUTPUT + span) == 0) { return 0 }
+        2, 1, DSA_PAIR_MLA_OUTPUT + span, query_device, latent_device) == 0) { return 0 }
     return DSA_PAIR_MLA_OUTPUT
 }
 
@@ -5899,6 +5916,66 @@ dsa_mla_device_pair(device<their<DsaMlaDevice> const>, slot<Int>, rows<Int>,
     out<Int> = dsa_mla_device_result(device, slot, rows, query, latent_row, key_row, gate_row, index_query, pool_ape, weights, uk, uv, index_scale, scale, 2)
     if (out == 0) { return Vec<Float>() }
     return bulk_dtoh(out, 2 * HEADS * VDIM)
+}
+
+DSA_FULL_PROJECT_ARENA<Int> = 0
+DSA_FULL_PROJECT_RMS<Int> = 0
+DSA_FULL_PROJECT_NORMS<Int> = 0
+DSA_FULL_PROJECT_LOGGED<Bool> = false
+
+dsa_full_device_rms(params<Int>, input<Int>, output<Int>, weight<Int>, rows<Int>, cols<Int>)<Bool> -> {
+    return wr_pblock9(params, input, weight, output, rows, cols, 0, 0, 0, 0) == 0 &&
+        wr_pfdev(params, 40, EPS) == 0 && launch_kernel(DSA_FULL_PROJECT_RMS, rows, params) == 0
+}
+
+// The covered-prefix path needs only Q and latent KV. Their device
+// pointers feed MLA directly and the causal append never returns to the host.
+share(all)
+dsa_full_project_mla(device<their<DsaMlaDevice> const>, slot<Int>, rows<Int>, width<Int>,
+    hidden<their<Vec<Float> const>>, q_norm<their<Vec<Float> const>>, kv_norm<their<Vec<Float> const>>,
+    qa<Int>, qb<Int>, kva<Int>, uk<Int>, uv<Int>, scale<Float>,
+    cast_fn<Int>, project<Int>, reduce_fn<Int>)<Int> -> {
+    query_cols<Int> = HEADS * NOPE
+    if (!dsa_mla_full_context(rows) || slot < 0 || slot >= device.slots || rows > device.capacity ||
+        width < 1 || width > 2 || rows < width || qa == 0 || qb == 0 || kva == 0 ||
+        hidden.len() != width * H || q_norm.len() != Q_LORA || kv_norm.len() != KV_LORA ||
+        !bf16_device_fits(width, H, Q_LORA) || !bf16_device_fits(width, Q_LORA, query_cols)) { return 0 }
+    norm_size<Int> = (Q_LORA + KV_LORA) * 8
+    if (DSA_FULL_PROJECT_ARENA == 0) {
+        DSA_FULL_PROJECT_RMS = load_fn("native/build/rmsnorm_blk.ptx", "rmsnorm_blk")
+        if (DSA_FULL_PROJECT_RMS == 0) { return 0 }
+        DSA_FULL_PROJECT_ARENA = dev_alloc(256 + (device.slots + 4) * norm_size + 2 * query_cols * 8)
+        if (DSA_FULL_PROJECT_ARENA == 0) { return 0 }
+    }
+    arena<Int> = DSA_FULL_PROJECT_ARENA
+    weight<Int> = arena + 256 + slot * norm_size
+    bit<Int> = 1 << slot
+    if ((DSA_FULL_PROJECT_NORMS & bit) == 0) {
+        if (bulk_htod(weight, q_norm) != 0 || bulk_htod(weight + Q_LORA * 8, kv_norm) != 0) { return 0 }
+        DSA_FULL_PROJECT_NORMS = DSA_FULL_PROJECT_NORMS | bit
+    }
+    raw_qa<Int> = arena + 256 + device.slots * norm_size
+    raw_kv<Int> = raw_qa + 2 * Q_LORA * 8
+    norm_qa<Int> = raw_kv + 2 * KV_LORA * 8
+    norm_kv<Int> = norm_qa + 2 * Q_LORA * 8
+    query<Int> = norm_kv + 2 * KV_LORA * 8
+    if (bulk_htod(gbA64, hidden) != 0 || !bf16_cast_device(gbA64, width * H, cast_fn) ||
+        !bf16_project_cast(width, H, qa, Q_LORA, project, reduce_fn, raw_qa) ||
+        !bf16_project_cast(width, H, kva, KV_LORA, project, reduce_fn, raw_kv) ||
+        !dsa_full_device_rms(arena, raw_qa, norm_qa, weight, width, Q_LORA) ||
+        !dsa_full_device_rms(arena + 128, raw_kv, norm_kv, weight + Q_LORA * 8, width, KV_LORA) ||
+        !bf16_cast_device(norm_qa, width * Q_LORA, cast_fn) ||
+        !bf16_project_cast(width, Q_LORA, qb, query_cols, project, reduce_fn, query)) { return 0 }
+    BF16CALLS = BF16CALLS + 3
+    BF16FLOP = BF16FLOP + 2.0 * ((width * (H * (Q_LORA + KV_LORA) + Q_LORA * query_cols)) as Float)
+    empty<Vec<Float>> = Vec()
+    result<Int> = dsa_mla_execute(device, slot, rows, borrow(empty), borrow(empty), borrow(empty),
+        borrow(empty), borrow(empty), borrow(empty), borrow(empty), uk, uv, 0.0, scale, width, query, norm_kv)
+    if (result != 0 && !DSA_FULL_PROJECT_LOGGED) {
+        DSA_FULL_PROJECT_LOGGED = true
+        println("DSA_FULL_PROJECTION_OK")
+    }
+    return result
 }
 
 DSA_PROJECTED_OUTPUT<Int> = 0
