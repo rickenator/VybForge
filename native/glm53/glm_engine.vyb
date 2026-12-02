@@ -6976,11 +6976,10 @@ SHARED_HC_LOGGED<Int> = 0
 shared_device_prepare()<Bool> -> {
     if (!bf16_device_fits(R, H, EINTER) || !bf16_device_fits(R, EINTER, H) || R > 4) { return false }
     if (SHARED_DEVICE_ARENA == 0) {
-        module_addr<Int> = module_load_path("native/build/glm_shared_ffn.ptx")
-        if (module_addr == 0) { return false }
-        SHARED_DEVICE_SWIGLU = module_func(module_addr, "glm_shared_swiglu")
-        SHARED_DEVICE_COMBINE = module_func(module_addr, "glm_shared_combine")
-        SHARED_HC_MODULE = module_addr
+        if (SHARED_HC_MODULE == 0) { SHARED_HC_MODULE = module_load_path("native/build/glm_shared_ffn.ptx") }
+        if (SHARED_HC_MODULE == 0) { return false }
+        SHARED_DEVICE_SWIGLU = module_func(SHARED_HC_MODULE, "glm_shared_swiglu")
+        SHARED_DEVICE_COMBINE = module_func(SHARED_HC_MODULE, "glm_shared_combine")
         if (SHARED_DEVICE_SWIGLU == 0 || SHARED_DEVICE_COMBINE == 0) { return false }
         SHARED_DEVICE_ARENA = dev_alloc(256 + 4 * (2 * H + 3 * EINTER) * 8)
     }
@@ -7022,11 +7021,13 @@ shared_device_combine(routed<Int>, shared<Int>, count<Int>)<Vec<Float>> -> {
 }
 
 shared_hc_prepare()<Bool> -> {
-    if (R < 1 || R > 4 || HC != 4 || H != 4096 || SHARED_HC_MODULE == 0) { return false }
+    if (R < 1 || R > 4 || HC != 4 || H != 4096) { return false }
     if (SHARED_HC_ARENA == 0) {
+        if (SHARED_HC_MODULE == 0) { SHARED_HC_MODULE = module_load_path("native/build/glm_shared_ffn.ptx") }
+        if (SHARED_HC_MODULE == 0) { return false }
         SHARED_HC_FN = module_func(SHARED_HC_MODULE, "glm_shared_hc_apply")
         if (SHARED_HC_FN == 0) { return false }
-        SHARED_HC_ARENA = dev_alloc(128 + 4 * (2 * HC * H + HC + HC * HC) * 8)
+        SHARED_HC_ARENA = dev_alloc(128 + 4 * (2 * HC * H + HC + HC * HC + H) * 8)
     }
     return SHARED_HC_ARENA != 0
 }
@@ -7064,6 +7065,15 @@ moe_hc_packed_project(hidden<their<Vec<Float> const>>, weight<Int>)<Bool> -> {
     F64CALLS = F64CALLS + 1
     F64FLOP = F64FLOP + 2.0 * ((R * 24 * HC * H) as Float)
     return true
+}
+
+share(all)
+attention_hc_apply_gpu(attention<their<Vec<Float> const>>, streams<their<Vec<Float> const>>,
+                       post<their<Vec<Float> const>>, comb<their<Vec<Float> const>>)<Vec<Float>> -> {
+    if (attention.len() != R * H || !shared_hc_prepare()) { return Vec<Float>() }
+    scratch<Int> = SHARED_HC_ARENA + 128 + 4 * (2 * HC * H + HC + HC * HC) * 8
+    if (bulk_htod(scratch, attention) != 0) { return Vec<Float>() }
+    return shared_hc_apply(scratch, 0, streams, post, comb)
 }
 
 share(all)
