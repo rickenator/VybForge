@@ -7023,6 +7023,24 @@ shared_hc_apply(routed<Int>, shared_y<Int>, streams<their<Vec<Float> const>>,
     return bulk_dtoh(output, count)
 }
 
+MOE_HC_PACKED_PROJECT<Int> = 0
+MOE_HC_PACKED_LOGGED<Bool> = false
+
+moe_hc_packed_project(hidden<their<Vec<Float> const>>, weight<Int>)<Vec<Float>> -> {
+    if (HC != 4 || H != 4096 || weight == 0 || gbO == 0 ||
+        hidden.len() != R * HC * H || !bf16_device_fits(R, HC * H, 24)) { return Vec<Float>() }
+    if (MOE_HC_PACKED_PROJECT == 0) {
+        MOE_HC_PACKED_PROJECT = load_fn("native/build/glm_shared_ffn.ptx", "glm_hc_packed_project")
+        if (MOE_HC_PACKED_PROJECT == 0) { return Vec<Float>() }
+    }
+    if (bulk_htod(gbA64, hidden) != 0 ||
+        wr_pblock9(gbPB, gbA64, weight, gbO, 0, 0, 0, 0, 0, 0) != 0 ||
+        launch1(MOE_HC_PACKED_PROJECT, R * 24, 32, gbPB) != 0) { return Vec<Float>() }
+    F64CALLS = F64CALLS + 1
+    F64FLOP = F64FLOP + 2.0 * ((R * 24 * HC * H) as Float)
+    return bulk_dtoh(gbO, R * 24)
+}
+
 share(all)
 struct MoeHcConstants {
     base<Vec<Float>>, scale<Vec<Float>>, post_norm<Vec<Float>>
@@ -7223,7 +7241,8 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     # the packed bytes resident (deq on the device copy, same f64 output); FNBF=1 goes one step further
     # and consumes them as bf16 via mm_bf16, so the 3.1 MB f64 matrix is never formed at all.
     vfnF<Int> = 0
-    if (bfOn == 1 && FNBF == 1) { vfnF = bf16_map_dev(bfch, bfst, lkey * 48 + 44, gt, sfn) }
+    hc_packed<Bool> = (env_get("P6_MOE_HC_PACKED") else "0") == "1"
+    if (bfOn == 1 && (hc_packed || FNBF == 1)) { vfnF = bf16_map_dev(bfch, bfst, lkey * 48 + 44, gt, sfn) }
     if (vfnF == 0) {
         d_fnF = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 44, gt, sfn, 24 * HC * H, HC * H)
         if (d_fnF == 0) { return nonev }
@@ -7237,7 +7256,15 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
 
     flat<Vec<Float>> = rms_rows(borrow(streams1), R, HC * H, vecf())
     mv2<Vec<Float>> = vecf()
-    if (vfnF != 0) { mv2 = mm_bf16(flat, R, HC * H, vfnF, 24, fcast32, fbpp, fgr) }
+    if (vfnF != 0 && hc_packed) {
+        mv2 = moe_hc_packed_project(borrow(flat), vfnF)
+        if (mv2.len() != R * 24) {
+            println("MOE_HC_PACKED_FAIL layer=" + lkey.to_string()); return nonev
+        }
+        if (!MOE_HC_PACKED_LOGGED) { MOE_HC_PACKED_LOGGED = true; println("MOE_HC_PACKED_OK") }
+    } else if (vfnF != 0) {
+        mv2 = mm_bf16(flat, R, HC * H, vfnF, 24, fcast32, fbpp, fgr)
+    }
     if (mv2.len() == 0) {
         d_flat2 = alloc_dev(R * HC * H * 8)
         d_mv2 = alloc_dev(R * 24 * 8)

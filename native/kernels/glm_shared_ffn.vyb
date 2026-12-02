@@ -59,3 +59,28 @@ glm_shared_hc_apply(p<Int>) -> {
         st_f64(out + i * 8, acc)
     }
 }
+
+
+// One warp computes one coefficient of the GLM-5.3 FFN hyperconnection
+// from the 4 x 4096 normalized inputs and checkpoint-order BF16 weights.
+glm_hc_packed_project(p<Int>) -> {
+    hidden<Int> = ld_i64(p)
+    packed<Int> = ld_i64(p + 8)
+    output<Int> = ld_i64(p + 16)
+    item<Int> = blk_x()
+    lane<Int> = tid_x()
+    x<Int> = hidden + (item / 24) * 16384 * 8
+    w<Int> = packed + (item % 24) * 16384 * 2
+    acc<Float> = 0.0
+    k<Int> = lane
+    while (k < 16384) {
+        acc = acc + ld_f64(x + k * 8) * ld_bf16(w + k * 2)
+        k = k + 32
+    }
+    acc = acc + shfl_down_f64(acc, 16)
+    acc = acc + shfl_down_f64(acc, 8)
+    acc = acc + shfl_down_f64(acc, 4)
+    acc = acc + shfl_down_f64(acc, 2)
+    acc = acc + shfl_down_f64(acc, 1)
+    if (lane == 0) { st_f64(output + item * 8, acc) }
+}

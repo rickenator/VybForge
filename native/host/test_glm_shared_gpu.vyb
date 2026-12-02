@@ -1,6 +1,51 @@
 import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod,
-                bulk_dtoh, upload_bytes_ptr, launch1, htod}
+                bulk_dtoh, upload_bytes, upload_bytes_ptr, launch1, htod}
 import vmath::{vexp}
+
+check_packed_hc(mod_addr<Int>)<Int> -> {
+    fn_addr<Int> = module_func(mod_addr, "glm_hc_packed_project")
+    width<Int> = 16384
+    columns<Int> = 24
+    hidden<Vec<Float>> = Vec()
+    for (row in 0..1) {
+        for (k in 0..width - 1) {
+            value<Float> = 0.0
+            if (k == 0) { value = 33554432.0 }
+            if (k == 32) { value = (1 + row) as Float }
+            if (k == 64) { value = -33554432.0 }
+            if (k == width - 1) { value = (3 - 2 * row) as Float }
+            hidden.push(value)
+        }
+    }
+    packed<Vec<UInt8>> = Vec()
+    for (col in 0..columns - 1) {
+        for (k in 0..width - 1) {
+            // BF16 1.0 for even columns and 2.0 for odd columns.
+            if (col % 2 == 0) { packed.push(128 as UInt8); packed.push(63 as UInt8) }
+            else { packed.push(0 as UInt8); packed.push(64 as UInt8) }
+        }
+    }
+    x<Int> = dev_alloc(hidden.len() * 8)
+    w<Int> = dev_alloc(packed.len())
+    y<Int> = dev_alloc(2 * columns * 8)
+    p<Int> = dev_alloc(24)
+    if (fn_addr == 0 || x == 0 || w == 0 || y == 0 || p == 0) { return 8 }
+    args<[Int;3]> = [x, w, y]
+    address<Int> = 0
+    freedom { address = addr(args) }
+    if (bulk_htod(x, borrow(hidden)) != 0 || upload_bytes(w, borrow(packed)) != 0 ||
+        upload_bytes_ptr(p, address, 24) != 0 || launch1(fn_addr, 2 * columns, 32, p) != 0) { return 9 }
+    actual<Vec<Float>> = bulk_dtoh(y, 2 * columns)
+    if (actual.len() != 2 * columns) { return 10 }
+    for (row in 0..1) {
+        for (col in 0..columns - 1) {
+            expected<Float> = ((4 - row) * (1 + col % 2)) as Float
+            if (actual.get(row * columns + col) != expected) { return 11 }
+        }
+    }
+    println("GLM_HC_PACKED_GPU_OK packed weights, two rows, FP64 cancellation and warp sum")
+    return 0
+}
 
 main()<Int> -> {
     if (tensor_init() != 0) { return 1 }
@@ -54,5 +99,5 @@ main()<Int> -> {
         i = i + 1
     }
     println("GLM_SHARED_GPU_OK asymmetric clamp and routed combine match")
-    return 0
+    return check_packed_hc(mod_addr)
 }
