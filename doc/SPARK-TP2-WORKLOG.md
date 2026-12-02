@@ -1256,3 +1256,41 @@ for rows in 1 2; do
   done
 done
 ```
+
+### Keep KDA q/k/v projections on the device through recurrence
+
+- With `P6_KDA_PROJ_DEVICE=1` and all three packed KDA projection
+  weights resident, BF16 q/k/v write directly into the device
+  recurrence scratch. The normalized input is uploaded once, and
+  decoding reads back the recurrent result. Existing decay and beta
+  inputs still come from the host. A missing packed weight keeps the
+  original projection path.
+- One-row decode removes three q/k/v downloads and the corresponding
+  three uploads, 192 KiB per direction per layer, and shares its
+  activation cast. Two-row decoding submits projections and recurrence
+  in causal row order, then reads both recurrent outputs together. It
+  uses 128 KiB of additional device scratch and more projection launches
+  than the two-row host staging path. Measure the two widths separately.
+- Both paths share the existing recurrence submission and address
+  selection. The second row uses the tentative bank when requested.
+  Godzilla and Lefty passed a CPU mock of the production helpers
+  covering both bank directions, transfer addresses and counts,
+  persistent output reuse, and early failure. No GPU workload ran.
+
+```sh
+for rows in 1 2; do
+  for enabled in 0 1; do
+    GATE_FULL=1 DECODE_R="$rows" P6_KDA_PROJ_DEVICE="$enabled" \
+      P6_GPU_KDA=1 P6_GPU_DSA_MLA=1 P6_GPU_TARGET_HEAD=1 \
+      GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+      SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 "gate-kda-proj-$rows-$enabled"
+  done
+done
+```
+
+Repeat the two-row candidate with `GATE_ROLLBACK=1`, compare
+to the one-row reference, and then test greedy and speculative
+serving. TensorFold still occupies both Spark GPUs.
+
+Godzilla compiled the complete server with the pinned compiler to
+`/tmp/vybforge-kda-proj-device-final.o`.

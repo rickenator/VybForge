@@ -1737,6 +1737,8 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     moe_hc_cache<Vec<MoeHcConstants>> = Vec()
                     dsa_proj_enabled<Bool> = (env_get("P6_DSA_PROJ_BUNDLE") else "0") == "1"
                     dsa_proj_logged<Int> = 0
+                    kda_proj_enabled<Bool> = (env_get("P6_KDA_PROJ_DEVICE") else "0") == "1"
+                    kda_proj_logged<Int> = 0
                     deferred_trace<Vec<Float>> = Vec()
                     decode_pos<Int> = prefill_rows
                     draft_attempts<Int> = 0
@@ -3188,15 +3190,19 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
 
                                 println("SEC parseA " + (now_ms() - secT).to_string())
                                 secT = now_ms()
+                                kda_projected<Bool> = kda_proj_enabled && use_gpu_kda && sv_R <= 2 &&
+                                    vq != 0 && vk != 0 && vv != 0
                                 qp<Vec<Float>> = Vec()
-                                if (vq != 0) { qp = mm_bf16(h_a, sv_R, sv_H, vq, sv_HEADS * sv_KD, fcast32, fbpp, fgr) }
-                                if (qp.len() == 0) { qp = mm_host(h_a, sv_R, sv_H, d_q, sv_HEADS * sv_KD, fgemm) }
                                 kp<Vec<Float>> = Vec()
-                                if (vk != 0) { kp = mm_bf16(h_a, sv_R, sv_H, vk, sv_HEADS * sv_KD, fcast32, fbpp, fgr) }
-                                if (kp.len() == 0) { kp = mm_host(h_a, sv_R, sv_H, d_k, sv_HEADS * sv_KD, fgemm) }
                                 vp<Vec<Float>> = Vec()
-                                if (vv != 0) { vp = mm_bf16(h_a, sv_R, sv_H, vv, sv_HEADS * sv_KD, fcast32, fbpp, fgr) }
-                                if (vp.len() == 0) { vp = mm_host(h_a, sv_R, sv_H, d_v, sv_HEADS * sv_KD, fgemm) }
+                                if (!kda_projected) {
+                                    if (vq != 0) { qp = mm_bf16(h_a, sv_R, sv_H, vq, sv_HEADS * sv_KD, fcast32, fbpp, fgr) }
+                                    if (qp.len() == 0) { qp = mm_host(h_a, sv_R, sv_H, d_q, sv_HEADS * sv_KD, fgemm) }
+                                    if (vk != 0) { kp = mm_bf16(h_a, sv_R, sv_H, vk, sv_HEADS * sv_KD, fcast32, fbpp, fgr) }
+                                    if (kp.len() == 0) { kp = mm_host(h_a, sv_R, sv_H, d_k, sv_HEADS * sv_KD, fgemm) }
+                                    if (vv != 0) { vp = mm_bf16(h_a, sv_R, sv_H, vv, sv_HEADS * sv_KD, fcast32, fbpp, fgr) }
+                                    if (vp.len() == 0) { vp = mm_host(h_a, sv_R, sv_H, d_v, sv_HEADS * sv_KD, fgemm) }
+                                }
                                 secP2 = now_ms()
 
                                 secC0<Int> = now_ms()
@@ -3302,7 +3308,19 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 secA1 = now_ms()
                                 att0<Vec<Float>> = Vec()
                                 if (use_gpu_kda) {
-                                    if (sv_R == 1) {
+                                    if (kda_projected) {
+                                        att0 = kda_decode_projected(borrow(kda_device), kslot, sv_R, borrow(h_a),
+                                            borrow(fraw), borrow(bet), vq, vk, vv, fcast32, fbpp, fgr,
+                                            sv_R == 2 && (batch_gate || speculative))
+                                        if (att0.len() != sv_R * sv_HEADS * sv_KD) {
+                                            println("KDA_PROJ_DEVICE_FAIL layer=" + n.to_string()); return 8
+                                        }
+                                        bit<Int> = 1 << sv_R
+                                        if ((kda_proj_logged & bit) == 0) {
+                                            kda_proj_logged = kda_proj_logged | bit
+                                            println("KDA_PROJ_DEVICE_OK rows=" + sv_R.to_string())
+                                        }
+                                    } else if (sv_R == 1) {
                                         att0 = kda_decode_device_step(borrow(kda_device), kslot, borrow(qp), borrow(kp), borrow(vp),
                                             borrow(fraw), borrow(bet), false)
                                     } else {

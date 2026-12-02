@@ -5902,6 +5902,20 @@ kda_decode_device_weights(device<their<KdaDecodeDevice> const>, slot<Int>,
         bulk_htod(base + (3 * taps + lane) * 8, alog) == 0
 }
 
+kda_decode_work(device<their<KdaDecodeDevice> const>)<Int> -> {
+    return device.buffers + device.slots * device.banks * device.banks * 256
+}
+
+kda_decode_submit(device<their<KdaDecodeDevice> const>, slot<Int>, tentative<Bool>)<Bool> -> {
+    dest_bank<Int> = device.bank
+    if (tentative) { dest_bank = 1 - device.bank }
+    transitions<Int> = device.banks * device.banks
+    path<Int> = device.bank * device.banks + dest_bank
+    recur<Int> = device.buffers + (slot * transitions + path) * 256
+    if (launch_kernel(device.prepare_fn, HEADS, recur + 128) != 0) { return false }
+    return launch_kernel(device.kernel_fn, HEADS, recur) == 0
+}
+
 share(all)
 kda_decode_device_step(device<their<KdaDecodeDevice> const>, slot<Int>,
     q<their<Vec<Float> const>>, k<their<Vec<Float> const>>, v<their<Vec<Float> const>>,
@@ -5910,18 +5924,65 @@ kda_decode_device_step(device<their<KdaDecodeDevice> const>, slot<Int>,
     if (device.state == 0 || slot < 0 || slot >= device.slots || q.len() != lane ||
         k.len() != lane || v.len() != lane || decay_input.len() != lane || beta_input.len() != HEADS) { return Vec<Float>() }
     if (tentative && device.banks != 2) { return Vec<Float>() }
-    dest_bank<Int> = device.bank
-    if (tentative) { dest_bank = 1 - device.bank }
-    transitions<Int> = device.banks * device.banks
-    start<Int> = device.buffers + device.slots * transitions * 256
+    start<Int> = kda_decode_work(device)
     span<Int> = lane * 8
     if (bulk_htod(start, q) != 0 || bulk_htod(start + span, k) != 0 || bulk_htod(start + 2 * span, v) != 0 ||
         bulk_htod(start + 3 * span, decay_input) != 0 || bulk_htod(start + 5 * span, beta_input) != 0) { return Vec<Float>() }
-    path<Int> = device.bank * device.banks + dest_bank
-    recur<Int> = device.buffers + (slot * transitions + path) * 256
-    if (launch_kernel(device.prepare_fn, HEADS, recur + 128) != 0 ||
-        launch_kernel(device.kernel_fn, HEADS, recur) != 0) { return Vec<Float>() }
+    if (!kda_decode_submit(device, slot, tentative)) { return Vec<Float>() }
     return bulk_dtoh(start + 4 * span, lane)
+}
+
+KDA_PROJECTED_BATCH_OUT<Int> = 0
+
+kda_upload_row(dst<Int>, src<their<Vec<Float> const>>, row<Int>, width<Int>)<Int> -> {
+    address<Int> = 0
+    freedom { address = at(from<loc<Int>>(addr(src))) }
+    if (address == 0) { return 1 }
+    return upload_bytes_ptr(dst, address + row * width * 8, width * 8)
+}
+
+// q/k/v go straight from the BF16 projections to the recurrent scratch.
+// Decode rows are submitted in causal order on the same legacy stream.
+share(all)
+kda_decode_projected(device<their<KdaDecodeDevice> const>, slot<Int>, rows<Int>,
+    hidden<their<Vec<Float> const>>, decay<their<Vec<Float> const>>, beta<their<Vec<Float> const>>,
+    q_weight<Int>, k_weight<Int>, v_weight<Int>, cast_fn<Int>, project<Int>, reduce_fn<Int>,
+    tentative_second<Bool>)<Vec<Float>> -> {
+    lane<Int> = HEADS * KD
+    if (device.state == 0 || slot < 0 || slot >= device.slots || rows < 1 || rows > 2 ||
+        hidden.len() != rows * H || decay.len() != rows * lane || beta.len() != rows * HEADS ||
+        q_weight == 0 || k_weight == 0 || v_weight == 0 || !bf16_device_fits(1, H, lane) ||
+        rows * H > GBK || (tentative_second && (rows != 2 || device.banks != 2))) { return Vec<Float>() }
+    start<Int> = kda_decode_work(device)
+    span<Int> = lane * 8
+    output<Int> = start + 4 * span
+    if (rows == 2) {
+        if (KDA_PROJECTED_BATCH_OUT == 0) {
+            KDA_PROJECTED_BATCH_OUT = dev_alloc(2 * span)
+            if (KDA_PROJECTED_BATCH_OUT == 0) { return Vec<Float>() }
+        }
+    }
+    if (bulk_htod(gbA64, hidden) != 0) { return Vec<Float>() }
+    row<Int> = 0
+    while (row < rows) {
+        if (!bf16_cast_device(gbA64 + row * H * 8, H, cast_fn)) { return Vec<Float>() }
+        if (!bf16_project_cast(1, H, q_weight, lane, project, reduce_fn, start)) { return Vec<Float>() }
+        if (!bf16_project_cast(1, H, k_weight, lane, project, reduce_fn, start + span)) { return Vec<Float>() }
+        if (!bf16_project_cast(1, H, v_weight, lane, project, reduce_fn, start + 2 * span)) { return Vec<Float>() }
+        if (kda_upload_row(start + 3 * span, decay, row, lane) != 0 ||
+            kda_upload_row(start + 5 * span, beta, row, HEADS) != 0) { return Vec<Float>() }
+        if (!kda_decode_submit(device, slot, tentative_second && row == 1)) { return Vec<Float>() }
+        if (rows == 2) {
+            rc<Int> = -1
+            freedom { rc = cuMemcpyDtoDAsync_v2(KDA_PROJECTED_BATCH_OUT + row * span, output, span, 0) as Int }
+            if (rc != 0) { return Vec<Float>() }
+        }
+        row = row + 1
+    }
+    BF16CALLS = BF16CALLS + 3
+    BF16FLOP = BF16FLOP + 6.0 * ((rows * H * lane) as Float)
+    if (rows == 2) { output = KDA_PROJECTED_BATCH_OUT }
+    return bulk_dtoh(output, rows * lane)
 }
 
 // A speculative window processes its known first row in place and writes
