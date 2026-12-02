@@ -3011,3 +3011,28 @@ but the reduction grid covered only the first row. Commit 3e1a7e6 in
 `codex/spark-batched-projections` fixes the launch extent and adds the
 first differing coordinate to the probe. The corrected paired replay
 is queued under `device-ffn-batch-v2`.
+
+### Combined coalesced caller and dense-prefix work
+
+The first paired caller coding run with both coalesced layouts
+emitted 160 tokens and measured 144 after warmup. It delivered
+1.68749 tokens/s, with 34,958 ms TTFT and 592/613 ms decode
+p50/p95. Its 160 output IDs exactly matched the earlier
+checkpoint-layout caller run for the same 60-token prompt.
+The full coding and math suites are still running. See the
+[caller receipts](benchmarks/2026-12-02-spark-coalesced-http).
+
+The batched KDA graph at a9188b6 shares each packed projection read
+across two to four rows. It runs convolution and recurrence in token
+order and uses a batched output projection. Its paired checkpoint
+probe compares every attention output and all bytes of the final
+recurrent state and convolution histories.
+
+Commit adb20fd connects batched hyperconnections, attention and FFN
+in the actual resident stack used by the first three dense layers.
+The experimental loader accepts up to four rows for this prefix.
+The paired probe feeds four frozen checkpoint embeddings and compares
+all 65,536 final residual values and the final recurrent states with
+four single-row replays. Both probes passed host compilation and the
+updated KDA PTX passed `ptxas`. Their paired runs are queued after the
+serving benchmarks alongside the corrected FFN rerun.
