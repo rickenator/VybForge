@@ -1453,3 +1453,32 @@ for paired in 0 1; do
     SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 "gate-kda-pair-proj-$paired"
 done
 ```
+
+### Read both DSA attention rows back together
+
+- With `P6_DSA_PAIR_MLA=1`, the two-row device MLA path uses
+  separate output slots and one final download. It uploads rows
+  directly from the existing host vectors rather than allocating
+  six slices per row. The immutable pooling coefficients upload
+  once per pair. Added device storage is 256 KiB per rank.
+- The two rows keep distinct causal cache lengths. The first
+  append and score launch before the second append, including at
+  a pooling boundary. Both paths share the same existing GPU
+  operations and numerical parameters.
+- Godzilla compiled the optimized server. The CPU dispatch fixture
+  passed on Godzilla and Lefty. It checked both cache positions,
+  launch order, independent output addresses, one download, first
+  row failure, and the single-row path. TensorFold still occupied
+  both GPUs, so actual model parity and throughput are pending.
+
+```sh
+for paired in 0 1; do
+  GATE_FULL=1 DECODE_R=2 P6_DSA_PAIR_MLA="$paired" \
+    P6_GPU_KDA=1 P6_GPU_DSA_MLA=1 P6_GPU_TARGET_HEAD=1 \
+    GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+    SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 "gate-dsa-pair-$paired"
+done
+```
+
+Repeat for the rollback fixture and speculative serving while
+checking both rank logs for the two-row execution marker.
