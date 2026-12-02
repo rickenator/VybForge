@@ -1,0 +1,50 @@
+import network::{socket_open, socket_bind, socket_listen, socket_accept, socket_connect, socket_send, socket_recv, socket_close}
+
+share(all)
+ncclGetUniqueId(uid<String>)<CInt>
+share(all)
+ncclCommInitRank(comm<loc<Int>>, ranks<Int>, uid<loc<CVoid>>, rank<Int>)<CInt>
+share(all)
+ncclCommDestroy(comm<Int>)<CInt>
+
+share(all)
+glm_device_comm_create(rank<Int>, peer<String>, port<Int>)<Int> -> {
+    uid<String> = ""
+    if (rank == 0) {
+        for (i in 0..127) { uid = uid + " " }
+        freedom { if (ncclGetUniqueId(uid) != 0) { return 0 } }
+        server<Int> = socket_open(2, 1, 0) else 0
+        if (server == 0) { return 0 }
+        bound<Bool> = socket_bind(server, "0.0.0.0", port) else false
+        if (!bound) { socket_close(server); return 0 }
+        listening<Bool> = socket_listen(server, 1) else false
+        if (!listening) { socket_close(server); return 0 }
+        client<Int> = socket_accept(server) else 0
+        socket_close(server)
+        if (client == 0) { return 0 }
+        sent<Int> = socket_send(client, uid) else 0
+        socket_close(client)
+        if (sent != 128) { return 0 }
+    } else {
+        client<Int> = socket_open(2, 1, 0) else 0
+        if (client == 0) { return 0 }
+        connected<Bool> = socket_connect(client, peer, port) else false
+        if (!connected) { socket_close(client); return 0 }
+        while (uid.len() < 128) {
+            chunk<String> = socket_recv(client, 128 - uid.len()) else ""
+            if (chunk.len() == 0) { socket_close(client); return 0 }
+            uid = uid.concat(chunk)
+        }
+        socket_close(client)
+    }
+    freedom {
+        comm<Int> = 0
+        if (ncclCommInitRank(loc(comm), 2, uid, rank) != 0) { return 0 }
+        return comm
+    }
+}
+
+share(all)
+glm_device_comm_destroy(comm<Int>)<Int> -> {
+    freedom { return ncclCommDestroy(comm) as Int }
+}

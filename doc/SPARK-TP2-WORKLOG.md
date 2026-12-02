@@ -2639,3 +2639,47 @@ VYBFORGE_DSA_FIXTURE=/tmp/layer3.bin VYB_STDLIB="$vyb_root/stdlib" \
 
 The raw logs and hashes are in
 `native-diagnostics-20261201/device-dsa-checkpoint-v1`.
+
+### Full checkpoint layer 3 across the pair
+
+The startup loader places all 144 owned experts per rank into one
+device allocation and builds its nine-pointer table. Each rank
+holds 1,817,247,744 packed weight bytes for layer 3. The ownership
+test checked all 2,592 pointers, including every peer entry, and
+compared a sampled tail expert against checkpoint bytes.
+
+The complete routed layer gate starts with the independent 22-row
+prefill caches and runs tokens 13 and 10788. Both ranks passed
+the attention and residual gates. The maximum squared relative
+L2 for attention was 8.863587105796128e-13. The resident residual
+matched the archived native Vyb result at a maximum of
+5.5749810045013823e-13. It also passed the original independent
+oracle's 2e-4 digest gate.
+
+The first attempt added a 1e-8 elementwise-vector squared relative
+L2 limit against the independent EXL3 oracle. It rejected the
+second residual at 2.9341289630826623e-8. The archived original
+Vyb residue differs from the independent oracle by
+2.9337125347392812e-8 for that row. The rerun keeps the independent
+oracle's established digest gate and requires a separate 1e-9
+squared relative L2 comparison against the original native Vyb
+arrays. Both comparisons are reported. The second layer replay
+took 29–30 ms wall time, including its input upload and output
+readback. This is a single-layer teacher-forced measurement.
+
+Pack the layer fixture on Godzilla with the existing independent
+`gold_l3dec_*` files and the original `l3dec_vyb.txt` capture:
+
+```bash
+~/venvs/exl3/bin/python native/glm53/prep/pack_device_routed_fixture.py \
+    ~/Projects/VybForge/native/out /mnt/apex/rick/vybforge/glm53-checkpoint \
+    /tmp/vybforge-device-routed-fixture
+```
+
+Run the paired collective command above on port 18443. Add
+`--module-path native/json --module-path native/torchload`, set
+`VYBFORGE_ROUTED_FIXTURE` to the staged fixture directory on
+each Spark, and select `native/host/test_glm_device_routed_layer.vyb`.
+Raw logs and hashes are in
+`native-diagnostics-20261201/device-routed-layer-v2`. The first
+failed comparison is retained in `device-routed-layer-v1`.

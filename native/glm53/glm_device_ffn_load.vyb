@@ -1,0 +1,83 @@
+// Stage resident hyperconnections, router and dense or shared FFN weights.
+import gx::{GxLoc, gx_resolve}
+import tensor::{dev_alloc, dev_free, tensor_upload_on}
+import cuda_graph::{cuda_stream_sync}
+import glm_device_kda_load::{glm_device_read_slice, glm_device_unpack_weight}
+
+share(all)
+struct GlmFfnLayerImage {
+    arena<Int>, attn_hc<Int>, attn_constants<Int>, ffn_hc<Int>, ffn_constants<Int>,
+    gate<Int>, up<Int>, down<Int>, router<Int>, router_bias<Int>
+}
+
+share(all)
+glm_ffn_layer_scratch_bytes()<Int> -> { return 12288 * 4096 * 2 + 4096 * 8 }
+
+share(all)
+glm_ffn_layer_load(dir<String>, shards<Int>, layer<Int>, stream<Int>, pinned<Int>)<GlmFfnLayerImage> -> {
+    empty<GlmFfnLayerImage> = GlmFfnLayerImage {
+        arena = 0, attn_hc = 0, attn_constants = 0, ffn_hc = 0, ffn_constants = 0, gate = 0, up = 0, down = 0, router = 0, router_bias = 0
+    }
+    if (layer < 0 || layer >= 45 || shards <= 0 || stream == 0 || pinned == 0) { return empty }
+    prefix<String> = "model.language_model.layers." + layer.to_string() + "."
+    names<[String;13]> = ["hc_attn_fn", "hc_attn_base", "hc_attn_scale", "input_layernorm.weight",
+        "hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale", "post_attention_layernorm.weight",
+        "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight",
+        "mlp.gate.weight", "mlp.gate.e_score_correction_bias"]
+    intermediate<Int> = 12288
+    tensors_used<Int> = 11
+    if (layer >= 3) {
+        intermediate = 2048
+        tensors_used = 13
+        names[8] = "mlp.shared_experts.gate_proj.weight"
+        names[9] = "mlp.shared_experts.up_proj.weight"
+        names[10] = "mlp.shared_experts.down_proj.weight"
+    }
+    counts<[Int;13]> = [24 * 16384, 24, 3, 4096, 24 * 16384, 24, 3, 4096,
+        intermediate * 4096, intermediate * 4096, 4096 * intermediate, 4096 * 288, 288]
+    want<Vec<String>> = Vec()
+    offsets<Vec<Int>> = Vec()
+    bytes<Int> = 0
+    for (i in 0..tensors_used - 1) {
+        want.push(prefix + names[i])
+        offsets.push(bytes)
+        width<Int> = 2
+        if ((i % 4 != 0 && i < 8) || i == 12) { width = 8 }
+        bytes = bytes + width * counts[i]
+    }
+    tensors<GxLoc> = gx_resolve(dir, shards, want)
+    for (i in 0..tensors_used - 1) {
+        dtype<String> = "BF16"
+        width<Int> = 2
+        if (i == 1 || i == 2 || i == 5 || i == 6 || i == 12) { dtype = "F32"; width = 4 }
+        if (tensors.found.get(i) != 1 || tensors.dts.get(i) != dtype || tensors.nbytes.get(i) != width * counts[i]) {
+            println("GLM_DEVICE_FFN_LOAD_FAIL tensor=" + names[i])
+            return empty
+        }
+    }
+    arena<Int> = dev_alloc(bytes)
+    if (arena == 0) { return empty }
+    expanded<Int> = pinned + 12288 * 4096 * 2
+    for (i in 0..tensors_used - 1) {
+        raw_bytes<Int> = tensors.nbytes.get(i)
+        if (!glm_device_read_slice(tensors.paths.get(i), tensors.off.get(i), pinned, raw_bytes)) {
+            dev_free(arena)
+            return empty
+        }
+        input<Int> = pinned
+        copy_bytes<Int> = raw_bytes
+        if ((i % 4 != 0 && i < 8) || i == 12) {
+            glm_device_unpack_weight(pinned, expanded, counts[i], i == 3 || i == 7, false)
+            input = expanded
+            copy_bytes = counts[i] * 8
+        }
+        if (tensor_upload_on(stream, arena + offsets.get(i), input, copy_bytes) != 0 ||
+            cuda_stream_sync(stream) != 0) { dev_free(arena); return empty }
+    }
+    router<Int> = 0
+    bias<Int> = 0
+    if (layer >= 3) { router = arena + offsets.get(11); bias = arena + offsets.get(12) }
+    return GlmFfnLayerImage { arena = arena, attn_hc = arena + offsets.get(0), attn_constants = arena + offsets.get(1),
+        ffn_hc = arena + offsets.get(4), ffn_constants = arena + offsets.get(5),
+        gate = arena + offsets.get(8), up = arena + offsets.get(9), down = arena + offsets.get(10), router = router, router_bias = bias }
+}

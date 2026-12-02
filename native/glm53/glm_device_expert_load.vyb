@@ -1,0 +1,83 @@
+// Resolve and stage a complete rank's expert table before decode. Every
+// nonzero slot belongs to this rank and has passed the checkpoint dtype gate.
+import gx::{GxLoc, gx_expert_window, gx_resolve_win}
+import tensor::{dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on}
+import cuda_graph::{cuda_stream_sync}
+import glm_device_kda_load::{glm_device_read_slice}
+
+share(all)
+struct GlmExpertWeightImage {
+    arena<Int>, table<Int>, count<Int>, packed_bytes<Int>
+}
+
+share(all)
+glm_expert_load_scratch_bytes()<Int> -> { return 4096 * 2048 / 2 }
+
+share(all)
+glm_device_expert_load(dir<String>, index<String>, shards<Int>, layer<Int>, ranks<Int>, rank<Int>,
+                       stream<Int>, pinned<Int>)<GlmExpertWeightImage> -> {
+    empty<GlmExpertWeightImage> = GlmExpertWeightImage { arena = 0, table = 0, count = 0, packed_bytes = 0 }
+    if (layer < 3 || layer >= 45 || (ranks != 1 && ranks != 2) || rank < 0 || rank >= ranks ||
+        shards <= 0 || stream == 0 || pinned == 0) { return empty }
+    prefix<String> = "model.language_model.layers." + layer.to_string() + "."
+    names<Vec<String>> = Vec()
+    projections<[String;3]> = ["gate_proj", "up_proj", "down_proj"]
+    parts<[String;3]> = ["trellis", "suh", "svh"]
+    bytes<[Int;9]> = [4194304, 8192, 4096, 4194304, 8192, 4096, 4194304, 4096, 8192]
+    expert<Int> = rank
+    while (expert < 288) {
+        path<String> = prefix + "mlp.experts." + expert.to_string() + "."
+        for (proj in 0..2) {
+            for (part in 0..2) { names.push(path + projections[proj] + "." + parts[part]) }
+        }
+        expert = expert + ranks
+    }
+    window<Vec<Int>> = gx_expert_window(index, prefix)
+    tensors<GxLoc> = gx_resolve_win(index, dir, shards, names, window.get(0), window.get(1))
+    packed_bytes<Int> = 0
+    for (i in 0..names.len() - 1) {
+        count<Int> = bytes[i % 9]
+        dtype<String> = "F16"
+        if (i % 3 == 0) { dtype = "I16" }
+        if (tensors.found.get(i) != 1 || tensors.dts.get(i) != dtype || tensors.nbytes.get(i) != count) {
+            println("GLM_DEVICE_EXPERT_LOAD_FAIL layer=" + layer.to_string() + " tensor=" + i.to_string())
+            return empty
+        }
+        packed_bytes = packed_bytes + count
+    }
+    table_bytes<Int> = 9 * 288 * 8
+    arena<Int> = dev_alloc(table_bytes + packed_bytes)
+    if (arena == 0) { return empty }
+    table<Int> = pinned_alloc(table_bytes)
+    if (table == 0) { dev_free(arena); return empty }
+    freedom {
+        t<Int> = 0
+        while (t < table_bytes) {
+            at(from<loc<Int>>(table + t)) = 0
+            t = t + 8
+        }
+    }
+    destination<Int> = arena + table_bytes
+    i<Int> = 0
+    while (i < names.len()) {
+        count2<Int> = bytes[i % 9]
+        if (!glm_device_read_slice(tensors.paths.get(i), tensors.off.get(i), pinned, count2) ||
+            tensor_upload_on(stream, destination, pinned, count2) != 0 ||
+            cuda_stream_sync(stream) != 0) {
+            pinned_free(table)
+            dev_free(arena)
+            return empty
+        }
+        owner_slot<Int> = (i / 9) * ranks + rank
+        field<Int> = i % 9
+        slot<Int> = table + (field * 288 + owner_slot) * 8
+        freedom { at(from<loc<Int>>(slot)) = destination }
+        destination = destination + count2
+        i = i + 1
+    }
+    rc<Int> = tensor_upload_on(stream, arena, table, table_bytes)
+    finished<Int> = cuda_stream_sync(stream)
+    pinned_free(table)
+    if (rc != 0 || finished != 0) { dev_free(arena); return empty }
+    return GlmExpertWeightImage { arena = arena, table = arena, count = 288 / ranks, packed_bytes = packed_bytes }
+}

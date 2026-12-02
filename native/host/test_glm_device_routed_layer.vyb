@@ -1,0 +1,196 @@
+// Complete checkpoint layer 3 with all resident experts split across two ranks.
+import env::{env_get}
+import time::{time_mono_millis}
+import gx::{gx_read_index}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, pinned_alloc,
+    tensor_upload_on, tensor_download_on, launch1_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import glm_device_rank::{glm_device_comm_create}
+import glm_device_collective::{GlmDeviceCollective, glm_device_collective_create}
+import glm_device_hc::{GlmDeviceHc, glm_device_hc_create}
+import glm_device_kda_load::{glm_device_read_slice}
+import glm_device_dsa::{GlmDsaInputs, GlmDsaCache, GlmDeviceDsa, glm_device_dsa_workspace_bytes, glm_device_dsa_create}
+import glm_device_dsa_projection::{GlmDeviceDsaProjection, glm_device_dsa_projection_workspace_bytes, glm_device_dsa_projection_create}
+import glm_device_dsa_load::{GlmDsaLayerImage, glm_dsa_load_scratch_bytes, glm_dsa_load_weights}
+import glm_device_ffn_load::{GlmFfnLayerImage, glm_ffn_layer_load}
+import glm_device_route::{GlmDeviceRoute, glm_device_route_create}
+import glm_device_experts::{GlmExpertWorkspace, GlmDeviceExperts, glm_expert_workspace_bytes,
+    glm_expert_workspace, glm_device_experts_create, glm_expert_lut_init}
+import glm_device_expert_load::{GlmExpertWeightImage, glm_device_expert_load}
+import glm_device_shared::{GlmDeviceShared, glm_device_shared_workspace_bytes, glm_device_shared_create}
+import glm_device_layer::{glm_device_dsa_layer_enqueue}
+
+setup_exl3(stream<Int>, setup<Int>, map<Int>, had<Int>, host<Int>)<Bool> -> {
+    params<Int> = dev_alloc(32)
+    if (params == 0 || !glm_device_read_slice("native/exl3/map.bin", 0, host, 4112) ||
+        tensor_upload_on(stream, map, host, 4112) != 0) { return false }
+    freedom {
+        at(from<loc<Int>>(host + 4112)) = had
+        at(from<loc<Int>>(host + 4120)) = map
+        at(from<loc<Int>>(host + 4128)) = 4096
+    }
+    return tensor_upload_on(stream, params, host + 4112, 24) == 0 &&
+        launch1_on(stream, module_func(setup, "exl3hgen32"), 64, 256, params) == 0 &&
+        launch1_on(stream, module_func(setup, "exl3inv"), 1, 256, params + 8) == 0 &&
+        cuda_stream_sync(stream) == 0
+}
+
+restore_cache(fixture<String>, cache<their<GlmDsaCache> const>, stream<Int>, host<Int>)<Bool> -> {
+    fields<[String;3]> = ["ckv", "ik", "igsc"]
+    targets<[Int;3]> = [cache.latent, cache.keys, cache.gates]
+    widths<[Int;3]> = [512, 128, 128]
+    for (part in 0..2) {
+        bytes<Int> = 22 * widths[part] * 8
+        if (!glm_device_read_slice(fixture + "/gold_l3dec_" + fields[part] + ".bin", 0, host, bytes) ||
+            tensor_upload_on(stream, targets[part], host, bytes) != 0 || cuda_stream_sync(stream) != 0) { return false }
+    }
+    return true
+}
+
+compare(expected<Int>, actual<Int>, n<Int>, name<String>, step<Int>)<Bool> -> {
+    freedom {
+        squared<Float> = 0.0
+        norm<Float> = 0.0
+        sum_gold<Float> = 0.0
+        sum_got<Float> = 0.0
+        abs_gold<Float> = 0.0
+        abs_got<Float> = 0.0
+        max_gold<Float> = 0.0
+        max_got<Float> = 0.0
+        norm_got<Float> = 0.0
+        i<Int> = 0
+        while (i < n) {
+            a<Float> = at(from<loc<Float>>(expected + i * 8))
+            b<Float> = at(from<loc<Float>>(actual + i * 8))
+            delta<Float> = a - b
+            aa<Float> = a
+            bb<Float> = b
+            if (aa < 0.0) { aa = -aa }
+            if (bb < 0.0) { bb = -bb }
+            squared = squared + delta * delta
+            norm = norm + a * a
+            norm_got = norm_got + b * b
+            sum_gold = sum_gold + a
+            sum_got = sum_got + b
+            abs_gold = abs_gold + aa
+            abs_got = abs_got + bb
+            if (aa > max_gold) { max_gold = aa }
+            if (bb > max_got) { max_got = bb }
+            i = i + 1
+        }
+        value<Float> = squared / norm
+        println("GLM_DEVICE_ROUTED_COMPARE " + name + " step=" + step.to_string() + " relative_l2_squared=" +
+            value.to_string_precise())
+        if (name == "attention" || name == "legacy-residual") { return norm > 0.0 && value <= 1e-9 }
+        sum_gap<Float> = sum_got - sum_gold
+        abs_gap<Float> = abs_got - abs_gold
+        norm_gap<Float> = norm_got - norm
+        max_gap<Float> = max_got - max_gold
+        norm_scale<Float> = norm
+        if (norm_scale < 1.0) { norm_scale = 1.0 }
+        max_scale<Float> = max_gold
+        if (max_scale < 1.0) { max_scale = 1.0 }
+        abs_scale<Float> = abs_gold
+        if (abs_scale < 1.0) { abs_scale = 1.0 }
+        return norm > 0.0 && value == value &&
+            sum_gap <= abs_gold * 2e-4 && sum_gap >= -abs_gold * 2e-4 &&
+            abs_gap <= abs_scale * 2e-4 && abs_gap >= -abs_scale * 2e-4 &&
+            norm_gap <= norm_scale * 2e-4 && norm_gap >= -norm_scale * 2e-4 &&
+            max_gap <= max_scale * 2e-4 && max_gap >= -max_scale * 2e-4
+    }
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    fixture<String> = env_get("VYBFORGE_ROUTED_FIXTURE") else ""
+    rank<Int> = 0
+    if ((env_get("RANK") else "0") == "1") { rank = 1 }
+    peer<String> = env_get("PEER_IP") else "192.168.192.1"
+    port_text<String> = env_get("PORT") else "18443"
+    if (fixture.len() == 0 || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    communication<Int> = cuda_stream_nonblocking()
+    comm<Int> = glm_device_comm_create(rank, peer, port_text.to_int())
+    collective<GlmDeviceCollective> = glm_device_collective_create(stream, communication, comm)
+    host<Int> = pinned_alloc(glm_dsa_load_scratch_bytes())
+    if (collective.comm == 0 || host == 0) { return 2 }
+    start<Int> = time_mono_millis()
+    dsa<GlmDsaLayerImage> = glm_dsa_load_weights(checkpoint, 83, 3, stream, host)
+    ffn<GlmFfnLayerImage> = glm_ffn_layer_load(checkpoint, 83, 3, stream, host)
+    expert_weights<GlmExpertWeightImage> = glm_device_expert_load(checkpoint, gx_read_index(checkpoint),
+        83, 3, 2, rank, stream, host)
+    if (dsa.arena == 0 || ffn.arena == 0 || expert_weights.arena == 0) { return 3 }
+    println("GLM_DEVICE_ROUTED_LOAD rank=" + rank.to_string() + " elapsed_ms=" +
+        (time_mono_millis() - start).to_string())
+
+    dsa_module<Int> = module_load_path("native/build/dsa_mla.ptx")
+    layer_module<Int> = module_load_path("native/build/layer.ptx")
+    bf16_module<Int> = module_load_path("native/build/bfgemm.ptx")
+    hc_module<Int> = module_load_path("native/build/glm_shared_ffn.ptx")
+    route_module<Int> = module_load_path("native/build/glm_route_select.ptx")
+    experts_module<Int> = module_load_path("native/build/exl3mv.ptx")
+    setup_module<Int> = module_load_path("native/build/exl3.ptx")
+    map<Int> = dev_alloc(8192)
+    had<Int> = dev_alloc(128 * 128 * 4)
+    lut<Int> = dev_alloc(65536 * 4)
+    if (map == 0 || had == 0 || lut == 0 || !setup_exl3(stream, setup_module, map, had, host) ||
+        glm_expert_lut_init(experts_module, stream, lut) != 0) { return 4 }
+
+    cap<Int> = 32
+    count<Int> = dev_alloc(8)
+    cache_data<Int> = dev_alloc(cap * 768 * 8)
+    cache<GlmDsaCache> = GlmDsaCache { latent = cache_data, keys = cache_data + cap * 512 * 8,
+        gates = cache_data + cap * 640 * 8, row_count = count, capacity = cap }
+    rows<Int> = dev_alloc(3 * 16384 * 8)
+    prep<Int> = dev_alloc((24 + 2 * 4116) * 8)
+    attn_scratch<Int> = dev_alloc((768 + 2 * 16384 + 32 + 4096) * 8 + 4096 * 8)
+    ffn_scratch<Int> = dev_alloc(3 * 4096 * 8)
+    if (cache_data == 0 || count == 0 || rows == 0 || prep == 0 || attn_scratch == 0 ||
+        ffn_scratch == 0 || !restore_cache(fixture, borrow(cache), stream, host)) { return 5 }
+    inputs<GlmDsaInputs> = GlmDsaInputs { new_cache_row = attn_scratch, query = attn_scratch + 768 * 8,
+        index_query = attn_scratch + (768 + 16384) * 8,
+        index_weights = attn_scratch + (768 + 16384 + 4096) * 8 }
+    mlx<Int> = inputs.index_weights + 32 * 8
+    attention_out<Int> = mlx + 16384 * 8
+    attn_in<Int> = prep + 24 * 8
+    mlp_in<Int> = attn_in + 4116 * 8
+    middle<Int> = rows + 16384 * 8
+    output<Int> = middle + 16384 * 8
+    before_attn<GlmDeviceHc> = glm_device_hc_create(stream, hc_module, rows, ffn.attn_hc, ffn.attn_constants,
+        prep, attn_in, attention_out, middle)
+    core<GlmDeviceDsa> = glm_device_dsa_create(stream, dsa_module, dev_alloc(glm_device_dsa_workspace_bytes(cap)),
+        mlx, borrow(inputs), borrow(dsa.mla), borrow(cache))
+    projection<GlmDeviceDsaProjection> = glm_device_dsa_projection_create(stream, dsa_module, bf16_module,
+        layer_module, dev_alloc(glm_device_dsa_projection_workspace_bytes()), attn_in, mlx, attention_out, borrow(inputs), borrow(dsa.projection))
+    before_ffn<GlmDeviceHc> = glm_device_hc_create(stream, hc_module, middle, ffn.ffn_hc, ffn.ffn_constants, prep, mlp_in, 0, 0)
+    route<GlmDeviceRoute> = glm_device_route_create(route_module, stream, mlp_in, ffn.router, ffn.router_bias, expert_weights.table)
+    work<GlmExpertWorkspace> = glm_expert_workspace(experts_module, stream, dev_alloc(glm_expert_workspace_bytes()), had, map, map + 4112)
+    experts<GlmDeviceExperts> = glm_device_experts_create(borrow(work), borrow(route), mlp_in, expert_weights.table, lut, ffn_scratch)
+    shared<GlmDeviceShared> = glm_device_shared_create(stream, bf16_module, layer_module, hc_module,
+        dev_alloc(glm_device_shared_workspace_bytes()), mlp_in, ffn.gate, ffn.up, ffn.down, ffn_scratch + 4096 * 8,
+        ffn_scratch + 8192 * 8, middle, mlp_in + 4096 * 8, output)
+
+    row_bytes<Int> = 16384 * 8
+    attn_bytes<Int> = 4096 * 8
+    fixture_bytes<Int> = 3 * row_bytes + attn_bytes
+    actual<Int> = host + fixture_bytes
+    row_count_host<Int> = actual + row_bytes + attn_bytes
+    for (step in 0..1) {
+        if (!glm_device_read_slice(fixture + "/layer3.bin", fixture_bytes * step, host, fixture_bytes)) { return 6 }
+        freedom { at(from<loc<Int>>(row_count_host)) = 23 + step }
+        started<Int> = time_mono_millis()
+        if (tensor_upload_on(stream, rows, host, row_bytes) != 0 ||
+            tensor_upload_on(stream, count, row_count_host, 8) != 0 ||
+            glm_device_dsa_layer_enqueue(borrow(before_attn), borrow(projection), borrow(core), borrow(before_ffn),
+                borrow(route), borrow(experts), borrow(shared), borrow(collective)) != 0 ||
+            tensor_download_on(stream, actual, output, row_bytes) != 0 ||
+            tensor_download_on(stream, actual + row_bytes, attention_out, attn_bytes) != 0 ||
+            cuda_stream_sync(stream) != 0) { return 7 }
+        println("GLM_DEVICE_ROUTED_TIME step=" + step.to_string() + " wall_ms=" + (time_mono_millis() - started).to_string())
+        if (!compare(host + 2 * row_bytes, actual + row_bytes, 4096, "attention", step) ||
+            !compare(host + row_bytes, actual, 16384, "independent-residual", step) ||
+            !compare(host + 2 * row_bytes + attn_bytes, actual, 16384, "legacy-residual", step)) { return 8 }
+    }
+    println("GLM_DEVICE_ROUTED_LAYER_OK rank=" + rank.to_string() + " layer=3 consecutive_rows=2")
+    return 0
+}
