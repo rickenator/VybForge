@@ -2087,3 +2087,48 @@ copies the prepared KDA input and residual coefficients to the
 host for downstream consumers. The candidate gate is queued after
 math parity. Its exact source and launcher are archived under
 `native-diagnostics-20261201/kda-hc-prep`.
+
+### Combined code throughput and rank timing
+
+Clean `51c2e0b` completed `live-combined-code-01` with
+`P6_MOE_HC_PACKED=1 P6_MOE_HC_DEVICE_PREP=1 P6_DFFN_COMPACT_TILE=1`.
+The Vyb client measured 0.296022 emitted tokens/s over 144 measured
+tokens, with 269,198 ms TTFT, 3,802 ms p50 and 3,853 ms p95. The
+combined greedy trial emitted the same 160 token IDs as repaired
+greedy code. The increase from 0.246475 tokens/s is 20.1%. Both
+are single trials.
+
+The largest reported device-wide samples were 129,586,356,224 bytes
+on Lefty and 129,577,275,392 on Righty. Host RSS high-water marks
+were 22,462,344 and 22,472,024 KiB. The raw rank logs, client receipt,
+GPU utilization samples, source SHA and launcher are in
+`native-diagnostics-20261201/live-combined-code-01`.
+
+Median rank decode wall time rose from 2,805/2,804 ms in steps 20–78
+to 3,829/3,823 ms in steps 79–158. Lefty spent most of the difference
+in the reported MoE combine window, which includes peer waits. A
+30-second sample before the change measured median GPU utilization
+of 20.5% on Lefty and 24% on Righty. The phase timing candidate
+`0c6efae` adds opt-in decode timing with `P6_LAYER_TIMES=1`.
+It built on Godzilla. The launcher and patch are archived under
+`native-diagnostics-20261201/decode-phase-times`.
+
+On `codex/spark-tp2-kda-resident`, `68bf08c` passes the prepared
+KDA input to projection in device memory when Q/K/V, beta, decay
+and gate projection all use the GPU. `af29045` adds
+`P6_KDA_GRAPH=1` for Vyb recurrence graph replay, with a fixed
+graph for each slot and state-bank transition. Both revisions built.
+Their numerical gates are queued. The CPU HC fallback borrow
+experiment `9aae251` matched the scalar reference on all 1-, 2-,
+4-, and 20-row cases. Its one-row timing runs overlapped the owned
+timing runs. It stays out of the throughput candidate.
+
+On `codex/spark-tp2-mtp-draft`, `dc3dce9` builds an opt-in
+checkpoint MTP proposal by pairing each committed target state with
+the next known token. It extends the MTP cache through committed
+target rows and uses the shared sharded vocabulary head. The short
+Vyb smoke client requires 12 complete streamed IDs and checks them
+against the repaired greedy prefix. It accepted an identical fixture
+and rejected a changed token at index 5 on Godzilla. Live execution
+is queued after the legacy MTP layout smoke. The throughput verifier
+continues to require the full measured window and three trials.
