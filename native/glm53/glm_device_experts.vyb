@@ -6,7 +6,7 @@ import glm_device_route::{GlmDeviceRoute}
 
 share(all)
 struct GlmExpertWorkspace {
-    stream<Int>, scratch<Int>, h<Int>, map<Int>, inverse<Int>,
+    stream<Int>, scratch<Int>, h<Int>, map<Int>, inverse<Int>, tile<Int>,
     xhat<Int>, matvec<Int>, reduce<Int>, yhat<Int>, activate<Int>, combine<Int>, convert<Int>
 }
 
@@ -20,8 +20,20 @@ glm_expert_workspace_bytes()<Int> -> { return 36000000 }
 
 share(all)
 glm_expert_workspace(cuda_module<Int>, stream<Int>, scratch<Int>, h<Int>, map<Int>, inverse<Int>)<GlmExpertWorkspace> -> {
-    return GlmExpertWorkspace { stream = stream, scratch = scratch, h = h, map = map, inverse = inverse,
-        xhat = module_func(cuda_module, "exl3xhat_dyn"), matvec = module_func(cuda_module, "mvnodB_det_dyn_stage"),
+    return glm_expert_workspace_for(cuda_module, 0, stream, scratch, h, map, inverse)
+}
+
+share(all)
+glm_expert_workspace_for(cuda_module<Int>, compact_module<Int>, stream<Int>, scratch<Int>,
+                         h<Int>, map<Int>, inverse<Int>)<GlmExpertWorkspace> -> {
+    tile<Int> = 8
+    matvec<Int> = module_func(cuda_module, "mvnodB_det_dyn_stage")
+    if (compact_module != 0) {
+        tile = 64
+        matvec = module_func(compact_module, "mvnodB_det_dyn_compact")
+    }
+    return GlmExpertWorkspace { stream = stream, scratch = scratch, h = h, map = map, inverse = inverse, tile = tile,
+        xhat = module_func(cuda_module, "exl3xhat_dyn"), matvec = matvec,
         reduce = module_func(cuda_module, "mvnodR_dyn"), yhat = module_func(cuda_module, "exl3yhat_dyn"),
         activate = module_func(cuda_module, "exl3_swiglu32"), combine = module_func(cuda_module, "exl3_combine_ordered_checked"),
         convert = module_func(cuda_module, "exl3_route_input") }
@@ -33,7 +45,7 @@ expert_word(p<Int>, slot<Int>, value<Int>) -> {
 
 expert_projection_params(p<Int>, work<their<GlmExpertWorkspace> const>, src<Int>, dst<Int>,
                          table<Int>, ids<Int>, lut<Int>, width<Int>, channels<Int>) -> {
-    tiles<Int> = width / 8
+    tiles<Int> = width / work.tile
     cast<Int> = work.scratch
     accum<Int> = cast + 131072
     partials<Int> = work.scratch + 1048576
@@ -84,7 +96,7 @@ expert_projection_params(p<Int>, work<their<GlmExpertWorkspace> const>, src<Int>
 expert_projection_enqueue(work<their<GlmExpertWorkspace> const>, params<Int>, width<Int>, channels<Int>)<Int> -> {
     stream<Int> = work.stream
     if (launch1_on(stream, work.xhat, 8 * (width / 128), 256, params) != 0 ||
-        launch1_on(stream, work.matvec, 8 * (width / 8) * (channels / 128), 256, params + 256) != 0 ||
+        launch1_on(stream, work.matvec, 8 * (width / work.tile) * (channels / 128), 256, params + 256) != 0 ||
         launch1_on(stream, work.reduce, 8 * (channels / 256), 256, params + 512) != 0) { return -1 }
     return launch1_on(stream, work.yhat, 8 * (channels / 128), 256, params + 768) as Int
 }

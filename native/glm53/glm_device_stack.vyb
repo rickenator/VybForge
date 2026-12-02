@@ -1,6 +1,7 @@
 // Resident GLM decode stack. A pair shares expert ownership and keeps
 // attention, history and stable launch parameters local to each rank.
 import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
+import env::{env_get}
 import tensor::{module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_graph_release, cuda_stream_sync}
 import glm_device_hc::{GlmDeviceHc, glm_device_hc_create}
@@ -11,7 +12,7 @@ import glm_device_dsa_projection::{GlmDeviceDsaProjection, glm_device_dsa_projec
 import glm_device_dsa_load::{GlmDsaLayerImage, glm_dsa_load_scratch_bytes, glm_dsa_load_weights_from}
 import glm_device_ffn_load::{GlmFfnLayerImage, glm_ffn_layer_load_from}
 import glm_device_route::{GlmDeviceRoute, glm_device_route_create}
-import glm_device_experts::{GlmExpertWorkspace, GlmDeviceExperts, glm_expert_workspace, glm_expert_workspace_bytes,
+import glm_device_experts::{GlmExpertWorkspace, GlmDeviceExperts, glm_expert_workspace_for, glm_expert_workspace_bytes,
     glm_device_experts_create, glm_expert_lut_init}
 import glm_device_expert_load::{GlmExpertWeightImage, GlmExpertPlan, glm_device_expert_plan, glm_device_expert_load_planned}
 import glm_device_shared::{GlmDeviceShared, glm_device_dense_workspace_bytes, glm_device_dense_create, glm_device_shared_create}
@@ -162,7 +163,12 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     }
     mla_out<Int> = dsa_inputs.index_weights + 32 * 8
     attention_out<Int> = mla_out + 16384 * 8
-    expert_layout<GlmExpertWorkspace> = glm_expert_workspace(exl_module, stream, expert_work, had, map, map + 4112)
+    compact<Int> = 0
+    if ((env_get("VYBFORGE_DEVICE_EXPERT_TILE") else "8") == "64") {
+        compact = module_load_path("native/build/exl3mv_compact.ptx")
+        if (compact == 0) { return false }
+    }
+    expert_layout<GlmExpertWorkspace> = glm_expert_workspace_for(exl_module, compact, stream, expert_work, had, map, map + 4112)
     state_ptr<Int> = stack.state_base
     source<Int> = rows
     destination<Int> = partner

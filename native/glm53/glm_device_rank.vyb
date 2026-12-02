@@ -1,4 +1,5 @@
-import network::{socket_open, socket_bind, socket_listen, socket_accept, socket_connect, socket_send, socket_recv, socket_close}
+import network::{socket_open, socket_bind, socket_listen, socket_accept, socket_connect, socket_send, socket_recv, socket_close, socket_set_timeout}
+import time::{sleep_ms}
 
 share(all)
 ncclGetUniqueId(uid<String>)<CInt>
@@ -6,6 +7,24 @@ share(all)
 ncclCommInitRank(comm<loc<Int>>, ranks<Int>, uid<loc<CVoid>>, rank<Int>)<CInt>
 share(all)
 ncclCommDestroy(comm<Int>)<CInt>
+
+device_rank_connect(peer<String>, port<Int>)<Int> -> {
+    // Rank startup compiles the driver before it binds the rendezvous socket.
+    // A warm cache on Righty can make it reach connect before Lefty listens.
+    for (attempt in 1..30) {
+        client<Int> = socket_open(2, 1, 0) else 0
+        if (client == 0) { return 0 }
+        socket_set_timeout(client, 1000)
+        if (socket_connect(client, peer, port) else false) {
+            socket_set_timeout(client, 30000)
+            return client
+        }
+        socket_close(client)
+        if (attempt < 30) { sleep_ms(1000) }
+    }
+    println("GLM_DEVICE_RANK_FAIL rank=1 phase=rendezvous_connect")
+    return 0
+}
 
 share(all)
 glm_device_comm_create(rank<Int>, peer<String>, port<Int>)<Int> -> {
@@ -26,10 +45,8 @@ glm_device_comm_create(rank<Int>, peer<String>, port<Int>)<Int> -> {
         socket_close(client)
         if (sent != 128) { return 0 }
     } else {
-        client<Int> = socket_open(2, 1, 0) else 0
+        client<Int> = device_rank_connect(peer, port)
         if (client == 0) { return 0 }
-        connected<Bool> = socket_connect(client, peer, port) else false
-        if (!connected) { socket_close(client); return 0 }
         while (uid.len() < 128) {
             chunk<String> = socket_recv(client, 128 - uid.len()) else ""
             if (chunk.len() == 0) { socket_close(client); return 0 }
