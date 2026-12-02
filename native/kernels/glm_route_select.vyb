@@ -24,6 +24,25 @@ glm_route_project(p<Int>) -> {
     st_f64(logits + output * 8, acc)
 }
 
+// A warp handles 16 adjoining experts. More CTAs can run concurrently
+// while lanes read adjacent BF16 words. Each expert keeps its FP64 order.
+glm_route_project_coalesced(p<Int>) -> {
+    lane<Int> = tid_x()
+    if (lane >= 16) { return }
+    hidden<Int> = ld_i64(p)
+    weights<Int> = ld_i64(p + 8)
+    logits<Int> = ld_i64(p + 16)
+    row<Int> = blk_x() / 18
+    expert<Int> = (blk_x() % 18) * 16 + lane
+    x<Int> = hidden + row * 4096 * 8
+    w<Int> = weights + expert * 2
+    acc<Float> = 0.0
+    for (k in 0..4095) {
+        acc = acc + ld_f64(x + k * 8) * ld_bf16(w + k * 288 * 2)
+    }
+    st_f64(logits + (row * 288 + expert) * 8, acc)
+}
+
 route_score(x<Float>)<Float> -> { return 1.0 / (1.0 + vexp(0.0 - x)) }
 
 route_better(score<Float>, id<Int>, best<Float>, best_id<Int>)<Bool> -> {

@@ -1,9 +1,11 @@
 import env::{env_get}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime, cuEventDestroy_v2}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_bf16_stage}
 import tensor::{tensor_init, module_load_path, dev_alloc, dev_free, pinned_alloc, pinned_free,
     tensor_upload_on, tensor_download_on}
 import cuda_graph::{cuda_stream_nonblocking, cuda_stream_wait_event, cuda_stream_sync, cuda_stream_destroy,
     cuda_dependency_create, cuda_dependency_record, cuda_dependency_destroy}
-import glm_device_route::{GlmDeviceRoute, glm_device_route_create, glm_device_route_enqueue, glm_device_route_destroy}
+import glm_device_route::{GlmDeviceRoute, glm_device_route_create, glm_device_route_create_layout, glm_device_route_enqueue, glm_device_route_destroy}
 
 seed(addr_base<Int>, rank<Int>) -> {
     weights<Int> = addr_base + 4096 * 8
@@ -62,6 +64,79 @@ exercise(route<their<GlmDeviceRoute> const>, transfer<Int>, input_ready<Int>, ro
     return 0
 }
 
+route_time(route<their<GlmDeviceRoute> const>, first<Int>, last<Int>)<Float> -> {
+    if (glm_device_route_enqueue(route) != 0 || cuda_stream_sync(route.stream) != 0) { return -1.0 }
+    freedom { if (cuEventRecord(first, from<loc<CVoid>>(route.stream)) != 0) { return -1.0 } }
+    for (i in 1..128) {
+        if (glm_device_route_enqueue(route) != 0) { return -1.0 }
+    }
+    freedom { if (cuEventRecord(last, from<loc<CVoid>>(route.stream)) != 0) { return -1.0 } }
+    if (cuda_stream_sync(route.stream) != 0) { return -1.0 }
+    freedom {
+        ms<Float32> = 0.0 as Float32
+        if (cuEventElapsedTime(loc(ms), first, last) != 0) { return -1.0 }
+        return (ms as Float) / 128.0
+    }
+}
+
+compare_layouts(module_handle<Int>, route_module<Int>, baseline<their<GlmDeviceRoute> const>, hidden<Int>, bias<Int>,
+                table<Int>, host<Int>, rank<Int>)<Int> -> {
+    weight_bytes<Int> = 4096 * 288 * 2
+    captured<Int> = 288 * 8 + 16 * 8 + 8 * 4 + 8 * 8 + 8
+    gpu<Int> = dev_alloc(weight_bytes)
+    layout<GlmBf16Layout> = device_bf16_layout_create(module_handle, weight_bytes, host + 4096 * 8 + weight_bytes)
+    if (gpu == 0 || layout.transpose == 0) { return 9 }
+    // Non-dyadic activations and signed BF16 weights exercise accumulation
+    // order for every logit and the same score and rank-pack outputs.
+    freedom {
+        for (i in 0..4095) {
+            x<Float> = ((i * 2219 % 997) as Float - 490.0) / 4997.13
+            at(from<loc<Float>>(host + i * 8)) = x
+        }
+        for (i in 0..4096 * 288 - 1) {
+            bits<Int> = 15360 + (i * 4771 + i / 4096 * 719) % 640
+            if (i % 7 < 3) { bits = bits + 32768 }
+            at(from<loc<UInt16>>(host + 4096 * 8 + i * 2)) = bits as UInt16
+        }
+    }
+    stream<Int> = baseline.stream
+    if (tensor_upload_on(stream, hidden, host, 4096 * 8 + weight_bytes) != 0 ||
+        device_bf16_stage(layout, stream, gpu, host + 4096 * 8, 4096, 288) != 0) { return 10 }
+    faster<GlmDeviceRoute> = glm_device_route_create_layout(route_module,
+        stream, hidden, gpu, bias, table, true)
+    if (faster.graph == 0 || glm_device_route_enqueue(baseline) != 0 || glm_device_route_enqueue(borrow(faster)) != 0 ||
+        tensor_download_on(stream, host, baseline.pairs - 288 * 8, captured) != 0 ||
+        tensor_download_on(stream, host + captured, faster.pairs - 288 * 8, captured) != 0 ||
+        cuda_stream_sync(stream) != 0) { return 11 }
+    freedom {
+        for (i in 0..captured / 8 - 1) {
+            if (at(from<loc<Int>>(host + i * 8)) != at(from<loc<Int>>(host + captured + i * 8))) { return 12 }
+        }
+    }
+    println("GLM_DEVICE_ROUTER_PARITY rank=" + rank.to_string() + " bytes=" + captured.to_string())
+    first<Int> = 0
+    last<Int> = 0
+    freedom {
+        if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 13 }
+    }
+    for (i in 0..3) {
+        if (i == 0 || i == 3) {
+            ms<Float> = route_time(baseline, first, last)
+            if (ms <= 0.0) { return 14 }
+            println("GLM_DEVICE_ROUTE_TIME layout=checkpoint gpu_ms=" + ms.to_string_precise())
+        } else {
+            ms<Float> = route_time(borrow(faster), first, last)
+            if (ms <= 0.0) { return 14 }
+            println("GLM_DEVICE_ROUTE_TIME layout=coalesced gpu_ms=" + ms.to_string_precise())
+        }
+    }
+    freedom { cuEventDestroy_v2(first); cuEventDestroy_v2(last) }
+    glm_device_route_destroy(borrow(faster))
+    dev_free(gpu)
+    dev_free(layout.scratch)
+    return 0
+}
+
 main()<Int> -> {
     path<String> = env_get("VYBFORGE_ROUTE_PTX") else "native/build/glm_route_select.ptx"
     rank<Int> = 0
@@ -86,6 +161,10 @@ main()<Int> -> {
     route<GlmDeviceRoute> = glm_device_route_create(cuda_module, compute, gpu, gate, bias, table)
     if (route.graph == 0) { return 5 }
     rc<Int> = exercise(borrow(route), transfer, input_ready, route_ready, gpu, host, host + bytes, rank)
+    if (rc == 0 && (env_get("VYBFORGE_ROUTE_COMPARE_LAYOUT") else "0") == "1") {
+        rows_module<Int> = module_load_path("native/build/glm_bf16_row.ptx")
+        rc = compare_layouts(rows_module, cuda_module, borrow(route), gpu, bias, table, host, rank)
+    }
     cuda_stream_sync(transfer)
     glm_device_route_destroy(borrow(route))
     cuda_dependency_destroy(input_ready)
