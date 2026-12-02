@@ -2267,3 +2267,30 @@ The native report verifier now requires 100 accepted tokens/s on
 each workload. Synthetic receipts at exactly 100 passed for both
 workloads and receipts at 90.9091 failed for both. These fixtures
 exercise the release predicate. They are not hardware results.
+
+### MTP layout and diagnostic memory
+
+The legacy `live-routed-mtp-layout-01` run staged all 25 draft
+tensors, processed the full 45-layer chain and emitted draft ID 685
+at logit 13.1922 on both ranks. The launcher was interrupted during
+collection in response to high host memory. The original rank logs
+were recovered and both recorded `CHAIN_OK` for both passes. The
+layout smoke does not exercise acceptance by the native verifier.
+
+Peak RSS was 92,129,064 KiB on Lefty and 92,175,256 KiB on Righty.
+At final MTP output the old code built a single 154,880-element
+text line by repeated string concatenation. The fix streams the
+same format in bounded chunks into the configured chain file and
+checks each write. A Godzilla probe preserved all 154,880 values
+and their order. The write took 213 ms and the whole probe process,
+including JIT, peaked at 131,504 KiB. A fresh native serving object
+also built. Live memory validation for the patched dump is open.
+
+The first hardware reservation saw the preceding CUDA context
+during teardown and released the pair to the queued math
+speculative trial. The next reservation waits for both devices
+to become idle after math. It runs the Vyb streaming, copy and
+launch probes, host-buffer RoCE controls, NCCL collectives and
+the existing EXL3 harness before resuming the KDA queue. The
+launchers and the MTP failure snapshots are in
+`native-diagnostics-20261201/home-run-envelope`.
