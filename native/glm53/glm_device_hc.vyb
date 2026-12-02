@@ -6,17 +6,26 @@ import device_bf16::{device_parameter_block}
 
 share(all)
 struct GlmDeviceHc {
-    graph<Int>, stream<Int>, params<Int>, prepared<Int>, residual<Int>, residual_out<Int>
+    graph<Int>, stream<Int>, params<Int>, prepared<Int>, residual<Int>, residual_out<Int>, rows<Int>
 }
 
 share(all)
 glm_device_hc_create(stream<Int>, hc_module<Int>, streams<Int>, weights<Int>, constants<Int>, projection<Int>,
                      prepared<Int>, attn_output<Int>, residual_out<Int>)<GlmDeviceHc> -> {
+    return glm_device_hc_create_rows(stream, hc_module, streams, weights, constants, projection,
+        prepared, attn_output, residual_out, 1)
+}
+
+// prepared stores all hidden rows, all four-element post rows, then the
+// row-major 4x4 combine matrices. One CTA prepares each independent row.
+share(all)
+glm_device_hc_create_rows(stream<Int>, hc_module<Int>, streams<Int>, weights<Int>, constants<Int>, projection<Int>,
+                          prepared<Int>, attn_output<Int>, residual_out<Int>, rows<Int>)<GlmDeviceHc> -> {
     empty<GlmDeviceHc> = GlmDeviceHc {
-        graph = 0, stream = 0, params = 0, prepared = 0, residual = 0, residual_out = 0
+        graph = 0, stream = 0, params = 0, prepared = 0, residual = 0, residual_out = 0, rows = 0
     }
     if (stream == 0 || hc_module == 0 || streams == 0 || weights == 0 || constants == 0 || projection == 0 ||
-        prepared == 0 || ((attn_output == 0) != (residual_out == 0))) { return empty }
+        prepared == 0 || rows < 1 || rows > 4 || ((attn_output == 0) != (residual_out == 0))) { return empty }
     project<Int> = module_func(hc_module, "glm_hc_packed_project")
     prepare<Int> = module_func(hc_module, "glm_hc_prepare")
     residual<Int> = module_func(hc_module, "glm_shared_hc_apply")
@@ -27,8 +36,8 @@ glm_device_hc_create(stream<Int>, hc_module<Int>, streams<Int>, weights<Int>, co
     host<Int> = pinned_alloc(bytes)
     if (host == 0) { dev_free(params); return empty }
     device_parameter_block(host, [streams, weights, projection, 0, 0, 0, 0, 0, 0])
-    device_parameter_block(host + 80, [streams, projection, constants, prepared, 1, 0, 0, 0, 0])
-    device_parameter_block(host + 160, [attn_output, 0, streams, prepared + 4096 * 8, residual_out, 1, 0, 0, 0])
+    device_parameter_block(host + 80, [streams, projection, constants, prepared, rows, 0, 0, 0, 0])
+    device_parameter_block(host + 160, [attn_output, 0, streams, prepared + rows * 4096 * 8, residual_out, rows, 0, 0, 0])
     freedom {
         at(from<loc<Float>>(host + 24)) = 1e-5
         at(from<loc<Float>>(host + 120)) = 1e-6
@@ -38,12 +47,12 @@ glm_device_hc_create(stream<Int>, hc_module<Int>, streams<Int>, weights<Int>, co
     ready<Int> = cuda_stream_sync(stream)
     pinned_free(host)
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
-    rc = launch1_on(stream, project, 24, 32, params) as Int
-    if (rc == 0) { rc = launch1_on(stream, prepare, 1, 256, params + 80) as Int }
+    rc = launch1_on(stream, project, rows * 24, 32, params) as Int
+    if (rc == 0) { rc = launch1_on(stream, prepare, rows, 256, params + 80) as Int }
     graph<Int> = cuda_graph_end(stream, rc)
     if (graph == 0) { dev_free(params); return empty }
     return GlmDeviceHc { graph = graph, stream = stream, params = params, prepared = prepared,
-        residual = residual, residual_out = residual_out }
+        residual = residual, residual_out = residual_out, rows = rows }
 }
 
 share(all)
@@ -55,7 +64,7 @@ glm_device_hc_enqueue(hc<their<GlmDeviceHc> const>)<Int> -> {
 share(all)
 glm_device_hc_attention_enqueue(hc<their<GlmDeviceHc> const>)<Int> -> {
     if (hc.residual_out == 0 || hc.params == 0 || hc.residual == 0) { return -1 }
-    return launch1_on(hc.stream, hc.residual, 64, 256, hc.params + 160) as Int
+    return launch1_on(hc.stream, hc.residual, hc.rows * 64, 256, hc.params + 160) as Int
 }
 
 share(all)

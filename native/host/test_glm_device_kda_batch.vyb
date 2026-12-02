@@ -1,0 +1,126 @@
+// Compare four batched checkpoint KDA rows, including recurrent state, with
+// the same four decode rows from an identical carried-state fixture.
+import env::{env_get}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime}
+import tensor::{tensor_init, module_load_path, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create}
+import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
+import glm_device_kda_load::{GlmKdaWeightImage, glm_kda_load_weights_from, glm_kda_load_scratch_bytes, glm_device_read_slice}
+import glm_device_kda::{GlmKdaState, GlmDeviceKda, glm_device_kda_create, glm_device_kda_batch_create,
+    glm_device_kda_batch_workspace_bytes, glm_device_kda_enqueue}
+
+state_at(base<Int>)<GlmKdaState> -> {
+    ring<Int> = base + 64 * 128 * 128 * 8
+    return GlmKdaState { state = base, history_q = ring, history_k = ring + 3 * 8192 * 8, history_v = ring + 6 * 8192 * 8 }
+}
+
+compare(stream<Int>, host<Int>, left<Int>, right<Int>, bytes<Int>, label<String>)<Bool> -> {
+    if (tensor_download_on(stream, host, left, bytes) != 0 ||
+        tensor_download_on(stream, host + bytes, right, bytes) != 0 || cuda_stream_sync(stream) != 0) { return false }
+    freedom {
+        for (i in 0..bytes / 8 - 1) {
+            a<Int> = at(from<loc<Int>>(host + i * 8))
+            b<Int> = at(from<loc<Int>>(host + bytes + i * 8))
+            if (a != b) {
+                println("GLM_DEVICE_KDA_BATCH_FAIL tensor=" + label + " coordinate=" + i.to_string())
+                return false
+            }
+        }
+    }
+    return true
+}
+
+replay(graphs<their<Vec<GlmDeviceKda> const>>)<Bool> -> {
+    for (i in 0..graphs.len() - 1) {
+        graph<GlmDeviceKda> = graphs.get(i)
+        if (glm_device_kda_enqueue(borrow(graph)) != 0) { return false }
+    }
+    return true
+}
+
+measure(graphs<their<Vec<GlmDeviceKda> const>>, stream<Int>, first<Int>, last<Int>)<Float> -> {
+    freedom { if (cuEventRecord(first, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    for (i in 1..24) {
+        if (!replay(graphs)) { return -1.0 }
+    }
+    freedom { if (cuEventRecord(last, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    if (cuda_stream_sync(stream) != 0) { return -1.0 }
+    freedom {
+        ms<Float32> = 0.0 as Float32
+        if (cuEventElapsedTime(loc(ms), first, last) != 0) { return -1.0 }
+        return (ms as Float) / 24.0
+    }
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    fixture<String> = env_get("VYBFORGE_KDA_FIXTURE") else ""
+    if (fixture == "" || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    kda_module<Int> = module_load_path("native/build/kda_decode.ptx")
+    bf16<Int> = module_load_path("native/build/glm_bf16_row.ptx")
+    layer_module<Int> = module_load_path("native/build/layer.ptx")
+    staging<Int> = glm_kda_load_scratch_bytes()
+    host<Int> = pinned_alloc(staging + 72)
+    if (stream == 0 || kda_module == 0 || bf16 == 0 || layer_module == 0 || host == 0) { return 2 }
+    layout<GlmBf16Layout> = device_bf16_layout_create(bf16, 4096 * 8192 * 2, host + staging)
+    if (layout.transpose == 0) { return 3 }
+    catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
+    weights<GlmKdaWeightImage> = glm_kda_load_weights_from(borrow(catalog), checkpoint, 83, 0, stream, host, layout)
+    if (weights.arena == 0) { return 4 }
+    rows<Int> = 4
+    row_bytes<Int> = 4096 * 8
+    span<Int> = rows * row_bytes
+    state_bytes<Int> = (64 * 128 * 128 + 9 * 8192) * 8
+    data<Int> = dev_alloc(2 * state_bytes + 3 * span)
+    scratch<Int> = dev_alloc(glm_device_kda_batch_workspace_bytes(rows))
+    if (data == 0 || scratch == 0) { return 5 }
+    serial_state<GlmKdaState> = state_at(data)
+    batch_state<GlmKdaState> = state_at(data + state_bytes)
+    input<Int> = data + 2 * state_bytes
+    output<Int> = input + span
+    batch_out<Int> = output + span
+    if (!glm_device_read_slice(fixture + "/start.bin", 0, host, state_bytes) ||
+        tensor_upload_on(stream, serial_state.state, host, state_bytes) != 0 ||
+        tensor_upload_on(stream, batch_state.state, host, state_bytes) != 0 ||
+        cuda_stream_sync(stream) != 0) { return 6 }
+    for (row in 0..rows - 1) {
+        which<Int> = (row + 1) % 2
+        if (!glm_device_read_slice(fixture + "/row" + which.to_string() + ".bin", 0, host + row * row_bytes, row_bytes)) { return 7 }
+    }
+    if (tensor_upload_on(stream, input, host, span) != 0 || cuda_stream_sync(stream) != 0) { return 7 }
+    serial<Vec<GlmDeviceKda>> = Vec()
+    for (row in 0..rows - 1) {
+        graph<GlmDeviceKda> = glm_device_kda_create(stream, kda_module, bf16, layer_module, scratch,
+            input + row * row_bytes, output + row * row_bytes, borrow(weights.weights), borrow(serial_state))
+        if (graph.graph == 0) { return 8 }
+        serial.push(graph)
+    }
+    batched<Vec<GlmDeviceKda>> = Vec()
+    graph<GlmDeviceKda> = glm_device_kda_batch_create(stream, kda_module, bf16, layer_module, scratch,
+        input, batch_out, borrow(weights.weights), borrow(batch_state), rows)
+    if (graph.graph == 0) { return 9 }
+    batched.push(graph)
+    if (!replay(borrow(serial)) || !replay(borrow(batched)) ||
+        !compare(stream, host, output, batch_out, span, "attention") ||
+        !compare(stream, host, serial_state.state, batch_state.state, state_bytes, "state_and_history")) { return 10 }
+    println("GLM_DEVICE_KDA_BATCH_EXACT rows=4 attention_values=16384 state_bytes=" + state_bytes.to_string())
+    first<Int> = 0
+    last<Int> = 0
+    freedom {
+        if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 11 }
+    }
+    for (i in 0..3) {
+        ms<Float> = 0.0
+        if (i == 0 || i == 3) {
+            ms = measure(borrow(serial), stream, first, last)
+            println("GLM_DEVICE_KDA_TIME mode=serial rows=4 gpu_ms=" + ms.to_string_precise())
+        } else {
+            ms = measure(borrow(batched), stream, first, last)
+            println("GLM_DEVICE_KDA_TIME mode=batch rows=4 gpu_ms=" + ms.to_string_precise())
+        }
+        if (ms <= 0.0) { return 12 }
+    }
+    return 0
+}
