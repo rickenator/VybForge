@@ -1392,3 +1392,33 @@ for rows in 1 2; do
   done
 done
 ```
+
+### Keep raw KDA beta on the device
+
+- With `P6_KDA_BETA_DEVICE=1` and the device Q/K/V path active,
+  a native Vyb kernel uses the retained f64 input and existing
+  resident beta matrix. Each head preserves the reference dot
+  product order and writes directly to the recurrent beta input.
+  This removes the host-mediated beta projection and its two
+  context fences, temporary allocations, result download, and
+  return upload. A persistent 72-byte parameter block is added.
+- Godzilla compiled the server. The exact kernel body matched the
+  scalar result for all 64 heads in a CPU fixture, including
+  NaN-filled output storage. The dispatch mock passed on Godzilla
+  and Righty. It verified the f64 input offsets, no beta upload,
+  and ordered speculative recurrence. Both Sparks assembled the
+  kernel with 40 registers and no spills. TensorFold still occupied
+  the GPUs, so no live numerical or speed gate ran.
+
+```sh
+make -f native/Makefile VYB="$VYB" VYBDIR="$VYB_DIR" glm53-ptx
+for rows in 1 2; do
+  for beta in 0 1; do
+    GATE_FULL=1 DECODE_R="$rows" P6_KDA_BETA_DEVICE="$beta" \
+      P6_KDA_PROJ_DEVICE=1 P6_KDA_OUTPUT_DEVICE=1 P6_KDA_GATE_DEVICE=1 \
+      P6_KDA_DECAY_DEVICE=1 P6_GPU_KDA=1 P6_GPU_DSA_MLA=1 P6_GPU_TARGET_HEAD=1 \
+      GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+      SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 "gate-kda-beta-$rows-$beta"
+  done
+done
+```
