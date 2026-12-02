@@ -53,3 +53,55 @@ bfgemm_p(p<Int>) -> {
         st_f32(partial + (split * columns + column) * 4, sum)
     }
 }
+
+// Share each packed weight read across up to four consecutive target rows.
+// The FP32 addition order is the single-row order for each row independently.
+glm_bf16_batch_p(p<Int>) -> {
+    activations<Int> = ld_i64(p)
+    weight<Int> = ld_i64(p + 8)
+    partial<Int> = ld_i64(p + 16)
+    rows<Int> = ld_i64(p + 24)
+    columns<Int> = ld_i64(p + 32)
+    width<Int> = ld_i64(p + 40)
+    splits<Int> = ld_i64(p + 56)
+    blocks<Int> = (columns + 255) / 256
+    split<Int> = blk_x() / blocks
+    column<Int> = blk_x() % blocks * 256 + tid_x()
+    if (column < columns && rows >= 2 && rows <= 4) {
+        span<Int> = (width + splits - 1) / splits
+        begin<Int> = split * span
+        end<Int> = begin + span
+        if (end > width) { end = width }
+        input_ptr<Int> = activations + begin * 4
+        row_stride<Int> = width * 4
+        weight_ptr<Int> = weight + (begin * columns + column) * 2
+        sum0<Float32> = 0.0
+        sum1<Float32> = 0.0
+        sum2<Float32> = 0.0
+        sum3<Float32> = 0.0
+        while (begin < end) {
+            coef<Float32> = ld_bf16(weight_ptr) as Float32
+            a<Float32> = ld_f32(input_ptr)
+            b<Float32> = ld_f32(input_ptr + row_stride)
+            sum0 = sum0 + a * coef
+            sum1 = sum1 + b * coef
+            if (rows > 2) {
+                c<Float32> = ld_f32(input_ptr + 2 * row_stride)
+                sum2 = sum2 + c * coef
+            }
+            if (rows > 3) {
+                d<Float32> = ld_f32(input_ptr + 3 * row_stride)
+                sum3 = sum3 + d * coef
+            }
+            input_ptr = input_ptr + 4
+            weight_ptr = weight_ptr + columns * 2
+            begin = begin + 1
+        }
+        output<Int> = partial + (split * rows * columns + column) * 4
+        stride<Int> = columns * 4
+        st_f32(output, sum0)
+        st_f32(output + stride, sum1)
+        if (rows > 2) { st_f32(output + 2 * stride, sum2) }
+        if (rows > 3) { st_f32(output + 3 * stride, sum3) }
+    }
+}

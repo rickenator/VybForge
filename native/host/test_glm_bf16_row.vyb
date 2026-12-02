@@ -29,11 +29,13 @@ measure(graph<Int>, stream<Int>, start<Int>, stop<Int>, times<Int>)<Float> -> {
 
 main()<Int> -> {
     checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
-    if (tensor_init() != 0) { return 1 }
+    rows<Int> = (env_get("VYBFORGE_BF16_PROBE_ROWS") else "1").to_int()
+    if (rows < 1 || rows > 4 || tensor_init() != 0) { return 1 }
     stream<Int> = cuda_stream_nonblocking()
     baseline<Int> = module_func(module_load_path("native/build/bfgemm.ptx"), "bfgemm_p")
     candidate<Int> = module_load_path("native/build/glm_bf16_row.ptx")
     row_fn<Int> = module_func(candidate, "bfgemm_p")
+    if (rows > 1) { row_fn = module_func(candidate, "glm_bf16_batch_p") }
     transpose<Int> = module_func(candidate, "glm_bf16_transpose")
     if (stream == 0 || baseline == 0 || row_fn == 0 || transpose == 0) { return 2 }
     k<Int> = 4096
@@ -41,7 +43,7 @@ main()<Int> -> {
     split<Int> = 8
     weight_bytes<Int> = n * k * 2
     activation_bytes<Int> = k * 4 * 4
-    result_bytes<Int> = n * split * 4
+    result_bytes<Int> = n * split * rows * 4
     cpu<Int> = pinned_alloc(weight_bytes)
     old_weight<Int> = dev_alloc(weight_bytes)
     new_weight<Int> = dev_alloc(weight_bytes)
@@ -63,6 +65,8 @@ main()<Int> -> {
     device_bf16_params(cpu + 80, x, old_weight, old_partial, old_partial, k, n)
     device_bf16_params(cpu + 240, x, new_weight, new_partial, new_partial, k, n)
     freedom {
+        at(from<loc<Int>>(cpu + 104)) = rows
+        at(from<loc<Int>>(cpu + 264)) = rows
         for (i in 0..k * 4 - 1) {
             value<Float32> = (((i * 7151) % 16381) as Float32) / 8192.0 - 1.0
             at(from<loc<Float32>>(cpu + 400 + i * 4)) = value
@@ -86,14 +90,14 @@ main()<Int> -> {
     mismatches<Int> = 0
     nonzero<Int> = 0
     freedom {
-        for (i in 0..n * split - 1) {
+        for (i in 0..n * split * rows - 1) {
             a<UInt32> = at(from<loc<UInt32>>(cpu + i * 4))
             b<UInt32> = at(from<loc<UInt32>>(cpu + result_bytes + i * 4))
             if (a != b) { mismatches = mismatches + 1 }
             if (a != 0) { nonzero = nonzero + 1 }
         }
     }
-    println("GLM_BF16_ROW_PARITY partials=" + (n * split).to_string() + " mismatches=" + mismatches.to_string() +
+    println("GLM_BF16_ROW_PARITY rows=" + rows.to_string() + " partials=" + (n * split * rows).to_string() + " mismatches=" + mismatches.to_string() +
         " nonzero=" + nonzero.to_string())
     if (mismatches != 0 || nonzero == 0) { return 9 }
     start<Int> = 0
@@ -107,7 +111,7 @@ main()<Int> -> {
         if (repeat % 4 == 1 || repeat % 4 == 2) { graph = new_graph; layout = "coalesced" }
         ms<Float> = measure(graph, stream, start, stop, 30)
         if (ms <= 0.0) { return 11 }
-        println("GLM_BF16_ROW_TIME try=" + repeat.to_string() + " layout=" + layout +
+        println("GLM_BF16_ROW_TIME rows=" + rows.to_string() + " try=" + repeat.to_string() + " layout=" + layout +
             " mean_gpu_ms=" + ms.to_string_precise() + " gbps=" + ((weight_bytes as Float) / (ms * 1000000.0)).to_string_precise())
     }
     return 0
