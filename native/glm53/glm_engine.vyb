@@ -435,12 +435,16 @@ res_upload(raw<String>)<Int> -> {
 // caller keeps the gx_read + deq path, so the budget can never be silently over-committed.
 share(all)
 bf16_map_dev(ch<their<Vec<Int>>>, st<their<Vec<Int>>>, key<Int>, lg<GxLoc>, slot<Int>)<Int> -> {
+    return bf16_map_dev_borrowed(ch, st, key, borrow(lg), slot)
+}
+
+bf16_map_dev_borrowed(ch<their<Vec<Int>>>, st<their<Vec<Int>>>, key<Int>, lg<their<GxLoc> const>, slot<Int>)<Int> -> {
     if (ch.len() < 3 || st.len() < 2 || key < 0 || key + 2 >= ch.len()) { return 0 }
     have<Int> = ch.get(2 + key)
     if (have != 0) { return have }
     maxB<Int> = st.get(0)
     if (maxB <= 0) { return 0 }
-    raw<String> = gx_read(lg, slot)
+    raw<String> = gx_read_borrowed(lg, slot)
     if (raw.len() == 0) { return 0 }
     used<Int> = st.get(1)
     if (used + raw.len() > maxB) { return 0 }
@@ -469,11 +473,17 @@ bf16_map_dev(ch<their<Vec<Int>>>, st<their<Vec<Int>>>, key<Int>, lg<GxLoc>, slot
 // read for an interleaved A/B without touching a call site.
 share(all)
 deq_cached(faddr<Int>, onc<Int>, ch<their<Vec<Int>>>, st<their<Vec<Int>>>, key<Int>, lg<GxLoc>, slot<Int>, n<Int>, z<Int>)<Int> -> {
+    return deq_cached_borrowed(faddr, onc, ch, st, key, borrow(lg), slot, n, z)
+}
+
+share(all)
+deq_cached_borrowed(faddr<Int>, onc<Int>, ch<their<Vec<Int>>>, st<their<Vec<Int>>>, key<Int>,
+                    lg<their<GxLoc> const>, slot<Int>, n<Int>, z<Int>)<Int> -> {
     if (onc == 1 && DQRES == 1) {
-        qp<Int> = bf16_map_dev(ch, st, key, lg, slot)
+        qp<Int> = bf16_map_dev_borrowed(ch, st, key, lg, slot)
         if (qp != 0) { return deq_bf16_res(faddr, qp, n, z) }
     }
-    return deq_bf16(faddr, gx_read(lg, slot), n, z)
+    return deq_bf16(faddr, gx_read_borrowed(lg, slot), n, z)
 }
 
 share(all)
@@ -7097,7 +7107,7 @@ moe_hc_prepare(layer<Int>, constants<their<MoeHcConstants> const>)<Vec<Float>> -
 
 MOE_HC_CACHE_LOGGED<Bool> = false
 
-moe_hc_constants(layer<Int>, gt<GxLoc>, sbase<Int>, sscale<Int>, sln2<Int>, fbf<Int>, bfOn<Int>,
+moe_hc_constants(layer<Int>, gt<their<GxLoc> const>, sbase<Int>, sscale<Int>, sln2<Int>, fbf<Int>, bfOn<Int>,
                  bfch<their<Vec<Int>>>, bfst<their<Vec<Int>>>, cache<their<Vec<MoeHcConstants>>>)<MoeHcConstants> -> {
     constants<MoeHcConstants> = MoeHcConstants { base = Vec(), scale = Vec(), post_norm = Vec() }
     if (layer < 0 || layer >= NLAY) { return constants }
@@ -7112,14 +7122,14 @@ moe_hc_constants(layer<Int>, gt<GxLoc>, sbase<Int>, sscale<Int>, sln2<Int>, fbf<
             return constants
         }
     }
-    raw_base<String> = gx_read(gt, sbase)
-    raw_scale<String> = gx_read(gt, sscale)
+    raw_base<String> = gx_read_borrowed(gt, sbase)
+    raw_scale<String> = gx_read_borrowed(gt, sscale)
     if (raw_base.len() != 24 * 4 || raw_scale.len() != 3 * 4) { return constants }
     i<Int> = 0
     while (i < 24) { constants.base.push(f32_at(raw_base, i)); i = i + 1 }
     i = 0
     while (i < 3) { constants.scale.push(f32_at(raw_scale, i)); i = i + 1 }
-    norm_dev<Int> = deq_cached(fbf, bfOn, bfch, bfst, layer * 48 + 45, gt, sln2, H, 0)
+    norm_dev<Int> = deq_cached_borrowed(fbf, bfOn, bfch, bfst, layer * 48 + 45, gt, sln2, H, 0)
     if (norm_dev == 0) { return constants }
     constants.post_norm = bulk_dtoh(norm_dev, H)
     free_dev(norm_dev)
@@ -7134,7 +7144,7 @@ moe_hc_constants(layer<Int>, gt<GxLoc>, sbase<Int>, sscale<Int>, sln2<Int>, fbf<
 
 share(all)
 moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, total<Int>, mapbody<String>,
-              gt<GxLoc>, fgemm<Int>, fbf<Int>, fdeq32<Int>, fdqs<Int>, fhad132<Int>, fhad232<Int>, fcvt32<Int>, hdg32<Int>,
+              gt<their<GxLoc> const>, fgemm<Int>, fbf<Int>, fdeq32<Int>, fdqs<Int>, fhad132<Int>, fhad232<Int>, fcvt32<Int>, hdg32<Int>,
               arA<Int>, arB<Int>, arC<Int>, arD<Int>, arG<Int>, arH<Int>, arI<Int>, mapdev<Int>, invbase<Int>,
               fcast32<Int>, fgp<Int>, fgr<Int>, pb32<Int>,
               ech<their<Vec<String>>>, est<their<Vec<Int>>>, ekey<Int>, expLo<Int>, expHi<Int>,
@@ -7291,9 +7301,9 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     # and consumes them as bf16 via mm_bf16, so the 3.1 MB f64 matrix is never formed at all.
     vfnF<Int> = 0
     hc_packed<Bool> = (env_get("P6_MOE_HC_PACKED") else "0") == "1"
-    if (bfOn == 1 && (hc_packed || FNBF == 1)) { vfnF = bf16_map_dev(bfch, bfst, lkey * 48 + 44, gt, sfn) }
+    if (bfOn == 1 && (hc_packed || FNBF == 1)) { vfnF = bf16_map_dev_borrowed(bfch, bfst, lkey * 48 + 44, gt, sfn) }
     if (vfnF == 0) {
-        d_fnF = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 44, gt, sfn, 24 * HC * H, HC * H)
+        d_fnF = deq_cached_borrowed(fbf, bfOn, bfch, bfst, lkey * 48 + 44, gt, sfn, 24 * HC * H, HC * H)
         if (d_fnF == 0) { return nonev }
     }
     constants<MoeHcConstants> = moe_hc_constants(lkey, gt, sbase, sscale, sln2, fbf, bfOn, bfch, bfst, hc_cache)
@@ -7400,9 +7410,9 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         want.push(lpre + "mlp.gate.weight")
         want.push(lpre + "mlp.gate.e_score_correction_bias")
         g<GxLoc> = gx_resolve_tab(tab, dir, total, want)
-        if (vgw == 0 && packed_router) { vgw = bf16_map_dev(bfch, bfst, router_key, g, 0) }
+        if (vgw == 0 && packed_router) { vgw = bf16_map_dev_borrowed(bfch, bfst, router_key, borrow(g), 0) }
         if (vgw == 0) {
-            d_gw = deq_cached(fbf, bfOn, bfch, bfst, router_key, g, 0, NE * H, H)
+            d_gw = deq_cached_borrowed(fbf, bfOn, bfch, bfst, router_key, borrow(g), 0, NE * H, H)
             if (d_gw == 0) { return nonev }
         }
         if (!bias_resident) { raw_bias = gx_read(g, 1) }
@@ -7967,9 +7977,9 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         w3.push(lpre + "mlp.shared_experts.down_proj.weight")
         gs<GxLoc> = gx_resolve_tab(tab, dir, total, w3)
         if (packed_shared) {
-            if (vshg == 0) { vshg = bf16_map_dev(bfch, bfst, shared_key, gs, 0) }
-            if (vshu == 0) { vshu = bf16_map_dev(bfch, bfst, shared_key + 1, gs, 1) }
-            if (vshd == 0) { vshd = bf16_map_dev(bfch, bfst, shared_key + 2, gs, 2) }
+            if (vshg == 0) { vshg = bf16_map_dev_borrowed(bfch, bfst, shared_key, borrow(gs), 0) }
+            if (vshu == 0) { vshu = bf16_map_dev_borrowed(bfch, bfst, shared_key + 1, borrow(gs), 1) }
+            if (vshd == 0) { vshd = bf16_map_dev_borrowed(bfch, bfst, shared_key + 2, borrow(gs), 2) }
         }
         if (vshg == 0 || vshu == 0 || vshd == 0) {
             d_sg = deq_bf16(fbf, gx_read(gs, 0), EINTER * H, H)
