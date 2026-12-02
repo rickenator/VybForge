@@ -2132,3 +2132,27 @@ against the repaired greedy prefix. It accepted an identical fixture
 and rejected a changed token at index 5 on Godzilla. Live execution
 is queued after the legacy MTP layout smoke. The throughput verifier
 continues to require the full measured window and three trials.
+
+### Metadata borrowing gate and decode memory
+
+Both ranks completed two teacher-forced passes through 45 layers at
+`17db591`. The Vyb checker passed all 138 tensors per rank against
+the repaired eager capture. The maximum squared relative L2 error
+was 1.3804e-11 on each rank. Raw captures, launch commands and
+verifier output are in
+`native-diagnostics-20261201/live-metadata-borrow-gate-01`. The
+matched 160-token code benchmark uses the same candidate and flags.
+
+Memory tracing now samples at every 16 generated tokens during
+streaming, supplementing the startup, prefill and end-of-decode
+samples. This gives a time series for checking stability after the
+caches warm. It built on Godzilla. The running timing comparison
+remains pinned to its original source and flags.
+
+Candidate `0b16a30` on `codex/spark-tp2-moe-resident` keeps the
+prepared input and residual coefficients on the GPU through routing,
+the shared expert and TP combine. The host build passed. A numerical
+gate and a conditional matched serving run are queued after phase
+timing. They require the metadata borrow gate to pass first. Exact
+commands and compiler output are in
+`native-diagnostics-20261201/moe-resident-combined`.
