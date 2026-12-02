@@ -1,0 +1,79 @@
+// A block covers 64 input rows by 128 output columns of one selected
+// expert. Stage each packed tile and the shared EXL3 slot map once.
+exl3_compact_nibble(trellis<Int>, index<Int>)<Int> -> {
+    word<Int> = ld_shared_u32(trellis + (index / 8) * 4) as Int
+    return (word >> ((index % 8) * 4)) & 15
+}
+
+exl3_compact_weight(map<Int>, trellis<Int>, lut<Int>)<Float32> -> {
+    first<Int> = ld_shared_u32(map) as Int
+    second<Int> = ld_shared_u32(map + 4) as Int
+    shifts<Int> = ld_shared_u32(map + 8) as Int
+    a<Int> = exl3_compact_nibble(trellis, first & 65535) << ((shifts & 255) * 4)
+    b<Int> = exl3_compact_nibble(trellis, (first >> 16) & 65535) << (((shifts >> 8) & 255) * 4)
+    c<Int> = exl3_compact_nibble(trellis, second & 65535) << (((shifts >> 16) & 255) * 4)
+    d<Int> = exl3_compact_nibble(trellis, (second >> 16) & 65535) << (((shifts >> 24) & 255) * 4)
+    packed<Int> = a | b | c | d
+    product<Int> = (packed * 3417055213) & 4294967295
+    halves<Int> = (product & 2415890431) ^ 996162400
+    return ld_f32n(lut + (halves & 65535) * 4) + ld_f32n(lut + (halves >> 16) * 4)
+}
+
+mvnodB_det_dyn_compact(p<Int>) -> {
+    width<Int> = ld_i64(p + 24)
+    tiles_per_row<Int> = width / 16
+    splits<Int> = ld_i64(p + 32)
+    blocks_per_expert<Int> = ld_i64(p + 200)
+    expert<Int> = blk_x() / blocks_per_expert
+    block<Int> = blk_x() % blocks_per_expert
+    expert_ids<Int> = ld_i64(p + 208)
+    selected<Int> = ld_u32(expert_ids + expert * 4) as Int
+    if (selected == 4294967295) { return }
+
+    block_cols<Int> = width / 128
+    row_block<Int> = block / block_cols
+    col_block<Int> = block % block_cols
+    packed_table<Int> = ld_i64(p + 40)
+    packed<Int> = ld_i64(packed_table + selected * 8)
+    directory<Int> = ld_i64(p + 48)
+    inverse<Int> = ld_i64(p + 56)
+    input<Int> = ld_i64(p + 8)
+    nin<Int> = ld_i64(p + 176)
+    lut<Int> = ld_i64(p + 144)
+    partials<Int> = ld_i64(p + 184)
+    tid<Int> = tid_x()
+
+    slot<Int> = ld_u32(inverse + tid * 4) as Int
+    entry<Int> = directory + 16 + slot * 16
+    st_shared_u32(tid * 12, ld_u32(entry))
+    st_shared_u32(tid * 12 + 4, ld_u32(entry + 4))
+    st_shared_u32(tid * 12 + 8, ld_u32(entry + 8))
+
+    tile<Int> = (row_block * 4 + tid / 64) * tiles_per_row + col_block * 8 + (tid % 64) / 8
+    source<Int> = packed + tile * 128 + (tid % 8) * 16
+    target<Int> = 4096 + tid * 16
+    st_shared_u32(target, ld_v4_u32(source, 0))
+    st_shared_u32(target + 4, ld_v4_u32(source, 1))
+    st_shared_u32(target + 8, ld_v4_u32(source, 2))
+    st_shared_u32(target + 12, ld_v4_u32(source, 3))
+
+    if (tid < 64) {
+        st_shared_f32(8192 + tid * 4, ld_f32n(input + (expert * nin + row_block * 64 + tid) * 4))
+    }
+    kernel_barrier()
+
+    if (tid < 128) {
+        col<Int> = col_block * 128 + tid
+        dot<Float32> = 0.0
+        row<Int> = 0
+        while (row < 64) {
+            lookup<Int> = ((row % 16) * 16 + tid % 16) * 12
+            trellis<Int> = 4096 + ((row / 16) * 8 + tid / 16) * 128
+            value<Float32> = exl3_compact_weight(lookup, trellis, lut)
+            dot = dot + value * ld_shared_f32(8192 + row * 4)
+            row = row + 1
+        }
+        output<Int> = (expert * splits + row_block) * width + col
+        st_f32(partials + output * 4, dot)
+    }
+}

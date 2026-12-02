@@ -6534,10 +6534,11 @@ DFFN_TABLE_CACHE_BASE<Int> = 0
 DFFN_TABLE_CACHE_EXTENT<Int> = 0
 DFFN_TABLE_CACHE_LAYERS<Int> = 0
 DFFN_TABLE_CACHE_LOGGED<Int> = 0
+DFFN_TILE_ROWS<Int> = 8
 
 dffn_blocks(pb<Int>, input<Int>, output<Int>, xp<Int>, yr<Int>, partial<Int>,
             h<Int>, map<Int>, inv<Int>, lut<Int>, tab<Int>, ids<Int>, nin<Int>, cw<Int>)<Int> -> {
-    ns<Int> = nin / 8
+    ns<Int> = nin / DFFN_TILE_ROWS
     rc<Int> = 0
     rc = rc + wr_pblock24(pb, xp, input, h, cw, tab + 2304, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, nin, 0)
     rc = rc + wr_pblock24(pb + 256, yr, xp, 0, cw, ns, tab, map, inv, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, lut, 0, 0, 1, nin, partial)
@@ -6560,7 +6561,8 @@ dffn_dispatch(stream<Int>, function_addr<Int>, blocks<Int>, pb<Int>)<Int> -> {
 
 dffn_projection(stream<Int>, pb<Int>, nin<Int>, cw<Int>)<Int> -> {
     if (dffn_dispatch(stream, DFFN_X, 8 * (nin / 128), pb) != 0) { return 1 }
-    if (dffn_dispatch(stream, DFFN_MAT, nin * (cw / 128), pb + 256) != 0) { return 1 }
+    blocks<Int> = 8 * (nin / DFFN_TILE_ROWS) * (cw / 128)
+    if (dffn_dispatch(stream, DFFN_MAT, blocks, pb + 256) != 0) { return 1 }
     if (dffn_dispatch(stream, DFFN_RED, 8 * (cw / 256), pb + 512) != 0) { return 1 }
     return dffn_dispatch(stream, DFFN_Y, 8 * (cw / 128), pb + 768)
 }
@@ -6677,8 +6679,12 @@ dffn_setup(ekey<Int>, slab<their<Vec<Int>>>, h<Int>, map<Int>, inv<Int>)<Int> ->
         DFFN_SLAB_BYTES = slab.get(1)
         return 1
     }
+    compact<Bool> = (env_get("P6_DFFN_COMPACT_TILE") else "0") == "1"
+    if (compact) { DFFN_TILE_ROWS = 64 }
     names<Vec<String>> = Vec()
-    names.push("exl3xhat_dyn"); names.push("mvnodB_det_dyn_stage")
+    names.push("exl3xhat_dyn")
+    if (compact) { names.push("mvnodB_det_dyn_compact") }
+    else { names.push("mvnodB_det_dyn_stage") }
     names.push("mvnodR_dyn"); names.push("exl3yhat_dyn")
     names.push("exl3_swiglu32")
     if ((env_get("P6_GPU_ROUTE_FFN") else "0") == "1") {
@@ -6690,7 +6696,9 @@ dffn_setup(ekey<Int>, slab<their<Vec<Int>>>, h<Int>, map<Int>, inv<Int>)<Int> ->
     handles<Vec<Int>> = Vec()
     i<Int> = 0
     while (i < names.len()) {
-        f<Int> = load_fn("native/build/exl3mv.ptx", names.get(i))
+        module_path<String> = "native/build/exl3mv.ptx"
+        if (compact && i == 1) { module_path = "native/build/exl3mv_compact.ptx" }
+        f<Int> = load_fn(module_path, names.get(i))
         if (f == 0) { return 0 }
         handles.push(f)
         i = i + 1
@@ -6740,6 +6748,7 @@ dffn_setup(ekey<Int>, slab<their<Vec<Int>>>, h<Int>, map<Int>, inv<Int>)<Int> ->
     DFFN_ARENA = a
     DFFN_SOURCE = src
     DFFN_DESTINATION = out
+    if (compact) { println("DFFN_COMPACT_TILE_OK rows=64") }
     return 1
 }
 
