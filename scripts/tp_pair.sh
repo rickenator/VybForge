@@ -199,7 +199,7 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   local VR="VYBFORGE_VRAM_GB=${VRAM_GB:-${VYBFORGE_VRAM_GB:-0}}"
   # M0 experiment passthrough: 1 = drop the five blocking syncs inside one fused projection
   # (default stream is already ordered). Measured A/B; arithmetic unchanged.
-  local NS="P6_HOST_EMBED=${P6_HOST_EMBED:-0} P6_LAYER_PROFILE=${P6_LAYER_PROFILE:-0} P6_GPU_SHARED=${P6_GPU_SHARED:-0} P6_GPU_MOE_REUSE=${P6_GPU_MOE_REUSE:-0} P6_MOE_RESIDENT_META=${P6_MOE_RESIDENT_META:-0} P6_MOE_HC_CACHE=${P6_MOE_HC_CACHE:-0} P6_GPU_MOE_HC=${P6_GPU_MOE_HC:-0} P6_GPU_ROUTE_FFN=${P6_GPU_ROUTE_FFN:-0} P6_GPU_ROUTE=${P6_GPU_ROUTE:-0} P6_TP_ASYNC=${P6_TP_ASYNC:-0} P6_GPU_DSA_MLA=${P6_GPU_DSA_MLA:-0} P6_GPU_KDA=${P6_GPU_KDA:-0} P6_GPU_TARGET_HEAD=${P6_GPU_TARGET_HEAD:-0} P6_DEVFFN_LAYER=${P6_DEVFFN_LAYER:-} P6_DFFN_GRAPH=${P6_DFFN_GRAPH:-0} P6_DFFN_GRAPH_ASYNC=${P6_DFFN_GRAPH_ASYNC:-0} P6_DFFN_TABLE_CACHE=${P6_DFFN_TABLE_CACHE:-0} P6_FPROJ_NOSYNC=${P6_FPROJ_NOSYNC:-1} P6_MOE_BATCH=${P6_MOE_BATCH:-0} P6_EVT=${P6_EVT:-0} P6_FFNSYNC=${P6_FFNSYNC:-0}"
+  local NS="P6_HOST_EMBED=${P6_HOST_EMBED:-0} P6_LAYER_PROFILE=${P6_LAYER_PROFILE:-0} P6_GPU_SHARED=${P6_GPU_SHARED:-0} P6_GPU_MOE_REUSE=${P6_GPU_MOE_REUSE:-0} P6_MOE_RESIDENT_META=${P6_MOE_RESIDENT_META:-0} P6_MOE_HC_CACHE=${P6_MOE_HC_CACHE:-0} P6_GPU_MOE_HC=${P6_GPU_MOE_HC:-0} P6_GPU_ROUTE_FFN=${P6_GPU_ROUTE_FFN:-0} P6_GPU_ROUTE=${P6_GPU_ROUTE:-0} P6_TP_ASYNC=${P6_TP_ASYNC:-0} P6_GPU_DSA_MLA=${P6_GPU_DSA_MLA:-0} P6_DSA_PROJ_BUNDLE=${P6_DSA_PROJ_BUNDLE:-0} P6_GPU_KDA=${P6_GPU_KDA:-0} P6_GPU_TARGET_HEAD=${P6_GPU_TARGET_HEAD:-0} P6_DEVFFN_LAYER=${P6_DEVFFN_LAYER:-} P6_DFFN_GRAPH=${P6_DFFN_GRAPH:-0} P6_DFFN_GRAPH_ASYNC=${P6_DFFN_GRAPH_ASYNC:-0} P6_DFFN_TABLE_CACHE=${P6_DFFN_TABLE_CACHE:-0} P6_FPROJ_NOSYNC=${P6_FPROJ_NOSYNC:-1} P6_MOE_BATCH=${P6_MOE_BATCH:-0} P6_EVT=${P6_EVT:-0} P6_FFNSYNC=${P6_FFNSYNC:-0}"
   local BF="P6_BF16_ATTN=${P6_BF16_ATTN:-0} P6_BFCACHE_GB=${P6_BFCACHE_GB:-0}"
   # Ref-vs-A-vs-B mode for the four small KDA GEMM inputs (VYBFORGE_BF16_CHECK=1). Verification only:
   # it pays the f64 deq calls the flat cache removes, so its timings are NOT serving timings.
@@ -401,6 +401,14 @@ do_pair() {
       echo "   rank$RK: missing GPU shared-expert execution" >&2
       bad=1
     fi
+    if [ "${P6_DSA_PROJ_BUNDLE:-0}" = 1 ]; then
+      local dsa_rows="${DECODE_R:-1}"
+      if [[ -n "$workload" && "$mode" = speculative ]]; then dsa_rows='[12]'; fi
+      if ! grep -Eq "^DSA_PROJ_BUNDLE_OK rows=$dsa_rows$" "$OUT/rank$RK.log"; then
+        echo "   rank$RK: missing DSA projection bundle for the requested decode shape" >&2
+        bad=1
+      fi
+    fi
     if [[ "${P6_GPU_ROUTE_FFN:-0}" = 1 || "${P6_GPU_MOE_REUSE:-0}" = 1 || "${P6_GPU_MOE_HC:-0}" = 1 ]]; then
       local row_pattern="${DECODE_R:-1}"
       if [[ -n "$workload" && "$mode" = speculative ]]; then row_pattern='[12]'; fi
@@ -465,7 +473,7 @@ do_pair() {
   say "collected under $OUT"
   if [ "$bad" = "1" ]; then
     echo "   RUN FAILED: readiness, client, or rank verification failed (expected $finish)"
-    grep -hE "GLM_GATE_FAIL|CHAIN_FAIL|GREEDY_FAIL|GPU_KDA_FAIL|GPU_DSA_MLA_FAIL|GPU_ROUTE_FAIL|GPU_SHARED_FAIL|GPU_MOE_HC_FAIL|TP_PUSH_FAIL|TP_FAIL|TPRED_FAIL|EXL3FAIL|MMSYNC|FDEC_FAIL|Segmentation" "$OUT"/rank*.log 2>/dev/null | tail -3 | sed 's/^/      /'
+    grep -hE "GLM_GATE_FAIL|CHAIN_FAIL|GREEDY_FAIL|GPU_KDA_FAIL|GPU_DSA_MLA_FAIL|DSA_PROJ_BUNDLE_FAIL|GPU_ROUTE_FAIL|GPU_SHARED_FAIL|GPU_MOE_HC_FAIL|TP_PUSH_FAIL|TP_FAIL|TPRED_FAIL|EXL3FAIL|MMSYNC|FDEC_FAIL|Segmentation" "$OUT"/rank*.log 2>/dev/null | tail -3 | sed 's/^/      /'
     return 1
   fi
 }

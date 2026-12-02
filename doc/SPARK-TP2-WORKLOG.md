@@ -1218,3 +1218,41 @@ for rows in 1 2; do
   done
 done
 ```
+
+### Batch DSA's projections from the same normalized activation
+
+- With `P6_DSA_PROJ_BUNDLE=1` and all five BF16 weights resident,
+  DSA's q_a, latent KV, index key, index gate and index weight
+  projections use one input upload and f32 cast. The same packed
+  BF16 projections write separate contiguous segments of a
+  74,752-byte persistent device workspace. The server reads them
+  back together before the existing normalization and causal
+  attention paths.
+- This eliminates four input uploads, four casts and four output
+  readback calls per eligible DSA layer. Total output bytes are the
+  same. A missing weight or the one-row device RMS path retains
+  its existing projection sequence. A failed launch does not
+  continue from partial output. Both ranks must report the
+  requested row width if enabled.
+- CPU mocks using the production dispatch and serving selection
+  verified offsets and slicing at widths one and two, allocation
+  reuse, transfers, error handling and ineligible-path selection.
+  Righty's pinned AArch64 compiler also passed the dispatch
+  fixture. Godzilla compiled the optimized server.
+- TensorFold still occupied both Spark GPUs. Compare the pinned
+  gate and serving times with the same weight budget and
+  `P6_DSA_PROJ_BUNDLE` as the changed variable. Keep
+  `P6_DEVRMS=0` for this comparison.
+
+```sh
+for rows in 1 2; do
+  for bundled in 0 1; do
+    GATE_FULL=1 DECODE_R="$rows" P6_DSA_PROJ_BUNDLE="$bundled" P6_DEVRMS=0 \
+      P6_GPU_KDA=1 P6_GPU_DSA_MLA=1 P6_GPU_TARGET_HEAD=1 \
+      P6_GPU_ROUTE=1 P6_GPU_ROUTE_FFN=1 P6_GPU_SHARED=1 \
+      P6_DEVFFN_LAYER=all P6_TP_ASYNC=1 \
+      GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+      SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 "gate-dsa-proj-$rows-$bundled"
+  done
+done
+```

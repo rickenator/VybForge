@@ -1290,6 +1290,36 @@ bf16_device_fits(rows<Int>, width<Int>, cols<Int>)<Bool> -> {
         rows > 0 && width > 0 && cols > 0 && rows * width <= GBK && GBKSP * rows * cols <= GBN
 }
 
+DSA_PROJECTION_OUTPUT<Int> = 0
+
+// Five BF16 matrices consume the same normalized input. Each result
+// occupies a contiguous section of a single f64 readback.
+share(all)
+dsa_project_input(hidden<their<Vec<Float> const>>, rows<Int>, qa<Int>, kva<Int>, wk<Int>, gate<Int>, wp<Int>,
+                  cast_fn<Int>, project<Int>, reduce_fn<Int>)<Vec<Float>> -> {
+    columns<Int> = Q_LORA + KV_LORA + 2 * IDIM + IHEADS
+    if (rows > 4 || hidden.len() != rows * H || !bf16_device_fits(rows, H, Q_LORA) ||
+        qa == 0 || kva == 0 || wk == 0 || gate == 0 || wp == 0) { return Vec<Float>() }
+    if (DSA_PROJECTION_OUTPUT == 0) {
+        DSA_PROJECTION_OUTPUT = dev_alloc(4 * columns * 8)
+        if (DSA_PROJECTION_OUTPUT == 0) { return Vec<Float>() }
+    }
+    if (bulk_htod(gbA64, hidden) != 0 || !bf16_cast_device(gbA64, rows * H, cast_fn)) { return Vec<Float>() }
+    dst<Int> = DSA_PROJECTION_OUTPUT
+    if (!bf16_project_cast(rows, H, qa, Q_LORA, project, reduce_fn, dst)) { return Vec<Float>() }
+    dst = dst + rows * Q_LORA * 8
+    if (!bf16_project_cast(rows, H, kva, KV_LORA, project, reduce_fn, dst)) { return Vec<Float>() }
+    dst = dst + rows * KV_LORA * 8
+    if (!bf16_project_cast(rows, H, wk, IDIM, project, reduce_fn, dst)) { return Vec<Float>() }
+    dst = dst + rows * IDIM * 8
+    if (!bf16_project_cast(rows, H, gate, IDIM, project, reduce_fn, dst)) { return Vec<Float>() }
+    dst = dst + rows * IDIM * 8
+    if (!bf16_project_cast(rows, H, wp, IHEADS, project, reduce_fn, dst)) { return Vec<Float>() }
+    BF16CALLS = BF16CALLS + 5
+    BF16FLOP = BF16FLOP + 2.0 * ((rows * H * columns) as Float)
+    return bulk_dtoh(DSA_PROJECTION_OUTPUT, rows * columns)
+}
+
 share(all)
 mm_bf16_d(aDev<Int>, rows<Int>, K<Int>, dB<Int>, N<Int>, fcast32<Int>, fbpp<Int>, fr<Int>, outDev<Int>)<Int> -> {
     if (aDev == 0 || dB == 0 || outDev == 0 || !bf16_device_fits(rows, K, N)) { return 0 }

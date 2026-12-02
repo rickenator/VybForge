@@ -1735,6 +1735,8 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             " dsav=" + sv_dcQa.len().to_string())
 
                     moe_hc_cache<Vec<MoeHcConstants>> = Vec()
+                    dsa_proj_enabled<Bool> = (env_get("P6_DSA_PROJ_BUNDLE") else "0") == "1"
+                    dsa_proj_logged<Int> = 0
                     deferred_trace<Vec<Float>> = Vec()
                     decode_pos<Int> = prefill_rows
                     draft_attempts<Int> = 0
@@ -2378,6 +2380,33 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 qa_ln<Vec<Float>> = Vec()
                                 qfull<Vec<Float>> = Vec()
                                 qDev<Int> = 0
+                                ckraw<Vec<Float>> = Vec()
+                                kraw<Vec<Float>> = Vec()
+                                gsc_new<Vec<Float>> = Vec()
+                                wproj<Vec<Float>> = Vec()
+                                bundle_ready<Bool> = dsa_proj_enabled && sv_R <= 4 && (devRms != 1 || sv_R != 1) &&
+                                    vqa != 0 && vkva != 0 && vwk != 0 && vga != 0 && vwproj != 0
+                                if (bundle_ready) {
+                                    values<Vec<Float>> = dsa_project_input(borrow(h_a), sv_R, vqa, vkva, vwk, vga,
+                                        vwproj, fcast32, fbpp, fgr)
+                                    qa_items<Int> = sv_R * sv_Q_LORA
+                                    kv_items<Int> = sv_R * sv_KV_LORA
+                                    index_items<Int> = sv_R * sv_IDIM
+                                    head_items<Int> = sv_R * sv_IHEADS
+                                    if (values.len() != qa_items + kv_items + 2 * index_items + head_items) {
+                                        println("DSA_PROJ_BUNDLE_FAIL layer=" + n.to_string()); return 8
+                                    }
+                                    qres = values.slice(0, qa_items)
+                                    ckraw = values.slice(qa_items, kv_items)
+                                    kraw = values.slice(qa_items + kv_items, index_items)
+                                    gsc_new = values.slice(qa_items + kv_items + index_items, index_items)
+                                    wproj = values.slice(qa_items + kv_items + 2 * index_items, head_items)
+                                    width_bit<Int> = 1 << sv_R
+                                    if ((dsa_proj_logged & width_bit) == 0) {
+                                        dsa_proj_logged = dsa_proj_logged | width_bit
+                                        println("DSA_PROJ_BUNDLE_OK rows=" + sv_R.to_string())
+                                    }
+                                }
                                 if (devRms == 1 && sv_R == 1) {
                                     bulk_htod(ddA, view(h_a))
                                     bulk_htod(ddW, view(qaln_w))
@@ -2391,14 +2420,13 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     }
                                 }
                                 if (qDev == 0) {
-                                    if (vqa != 0) { qres = mm_bf16(h_a, sv_R, sv_H, vqa, sv_Q_LORA, fcast32, fbpp, fgr) }
+                                    if (qres.len() == 0 && vqa != 0) { qres = mm_bf16(h_a, sv_R, sv_H, vqa, sv_Q_LORA, fcast32, fbpp, fgr) }
                                     if (qres.len() == 0) { qres = mm_host(h_a, sv_R, sv_H, d_qa, sv_Q_LORA, fgemm) }
                                     qa_ln = rms_rows(borrow(qres), sv_R, sv_Q_LORA, qaln_w)
                                     if (vqb != 0) { qfull = mm_bf16(qa_ln, sv_R, sv_Q_LORA, vqb, sv_HEADS * sv_NOPE, fcast32, fbpp, fgr) }
                                     if (qfull.len() == 0) { qfull = mm_host(qa_ln, sv_R, sv_Q_LORA, d_qb, sv_HEADS * sv_NOPE, fgemm) }
                                 }
-                                ckraw<Vec<Float>> = Vec()
-                                if (vkva != 0) { ckraw = mm_bf16(h_a, sv_R, sv_H, vkva, sv_KV_LORA, fcast32, fbpp, fgr) }
+                                if (ckraw.len() == 0 && vkva != 0) { ckraw = mm_bf16(h_a, sv_R, sv_H, vkva, sv_KV_LORA, fcast32, fbpp, fgr) }
                                 if (ckraw.len() == 0) { ckraw = mm_host(h_a, sv_R, sv_H, d_kva, sv_KV_LORA, fgemm) }
                                 ckv_new<Vec<Float>> = rms_rows(borrow(ckraw), sv_R, sv_KV_LORA, kvaln_w)
                                 nckv = decode_pos                # rows already in this layer's cache
@@ -2423,8 +2451,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     if (vwqb != 0) { qidx = mm_bf16(qres, sv_R, sv_Q_LORA, vwqb, sv_IHEADS * sv_IDIM, fcast32, fbpp, fgr) }
                                     if (qidx.len() == 0) { qidx = mm_host(qres, sv_R, sv_Q_LORA, d_wqb, sv_IHEADS * sv_IDIM, fgemm) }
                                 }
-                                kraw<Vec<Float>> = Vec()
-                                if (vwk != 0) { kraw = mm_bf16(h_a, sv_R, sv_H, vwk, sv_IDIM, fcast32, fbpp, fgr) }
+                                if (kraw.len() == 0 && vwk != 0) { kraw = mm_bf16(h_a, sv_R, sv_H, vwk, sv_IDIM, fcast32, fbpp, fgr) }
                                 if (kraw.len() == 0) { kraw = mm_host(h_a, sv_R, sv_H, d_wk, sv_IDIM, fgemm) }
                                 k_new<Vec<Float>> = ln_rows(borrow(kraw), sv_R, sv_IDIM, knw, knb)
                                 i = 0
@@ -2432,16 +2459,14 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     ikAll.set(dslot * sv_CAPT * sv_IDIM + nckv * sv_IDIM + i, k_new.get(i))
                                     i = i + 1
                                 }
-                                gsc_new<Vec<Float>> = Vec()
-                                if (vga != 0) { gsc_new = mm_bf16(h_a, sv_R, sv_H, vga, sv_IDIM, fcast32, fbpp, fgr) }
+                                if (gsc_new.len() == 0 && vga != 0) { gsc_new = mm_bf16(h_a, sv_R, sv_H, vga, sv_IDIM, fcast32, fbpp, fgr) }
                                 if (gsc_new.len() == 0) { gsc_new = mm_host(h_a, sv_R, sv_H, d_gatei, sv_IDIM, fgemm) }
                                 i = 0
                                 while (i < sv_R * sv_IDIM) {
                                     gscAll.set(dslot * sv_CAPT * sv_IDIM + nckv * sv_IDIM + i, gsc_new.get(i))
                                     i = i + 1
                                 }
-                                wproj<Vec<Float>> = Vec()
-                                if (vwproj != 0) { wproj = mm_bf16(h_a, sv_R, sv_H, vwproj, sv_IHEADS, fcast32, fbpp, fgr) }
+                                if (wproj.len() == 0 && vwproj != 0) { wproj = mm_bf16(h_a, sv_R, sv_H, vwproj, sv_IHEADS, fcast32, fbpp, fgr) }
                                 if (wproj.len() == 0) { wproj = mm_host(h_a, sv_R, sv_H, d_wproj, sv_IHEADS, fgemm) }
                                 i = 0
                                 while (i < wproj.len()) {
