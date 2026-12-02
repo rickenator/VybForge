@@ -1750,3 +1750,37 @@ with each missing warm-cache marker on both ranks.
 
 `live-device-rollback-01` runs the two-row rejection and one-row replay
 against the same native sequential reference before streaming.
+
+### First streaming code result and benchmark overhead
+
+The full rollback capture in `artifacts/tp2/live-device-rollback-01`
+passed both ranks at the same error as the pair capture. It rejected
+1920 and replayed 1919. The last teacher-forced pass, with digests
+already disabled, took 2,122 ms on Lefty and 2,141 ms on Righty.
+
+`live-code-greedy-01` used commit `7d1f8aaa493f789c9e155ba2be4f19ed3845578c`,
+72 GiB expert slabs, and the one-row optimized settings above. Both
+ranks completed, but emitted only nine tokens. The client correctly
+rejected the sample. Its raw trace gives TTFT 230,480 ms and 0.2358
+emitted tokens/s over the final four gaps, below the required measurement
+length. The tokens decode to `</think>I can't assist with that request.`
+`live-code-reference-head-01` used the same settings with
+`P6_GPU_TARGET_HEAD=0` and emitted the identical nine IDs. Both prompt
+fixtures were independently decoded against the pinned vocabulary and
+matched the rendered checkpoint chat template exactly (60 and 82 IDs).
+
+The code profile attributes about 2.0 s per late pass on Lefty to the
+routed collective span, with much of it waiting for Righty. The rank
+wrapper also enabled Vyb's String registry scans and prefix histogram
+by passing empty environment variables. The default launch now unsets
+those values. Explicit diagnostic settings still pass through. The
+prefill digest scans, DSA index formatting, and historical trace-file
+writes are behind `P6_LAYER_PROFILE=1` in serving. These changes do
+not affect captured layer values or EOS. The server compiled on
+Godzilla. The Vyb digest and shell environment fixtures passed.
+
+Keep the original prompts and EOS handling. The existing TensorFold
+container's EXL3 snapshot matches the four pinned metadata hashes.
+Compare the fixed prompts with that independent engine before changing
+model arithmetic. Retain tokens and raw caller timing even when a
+run ends earlier than the release benchmark requires.

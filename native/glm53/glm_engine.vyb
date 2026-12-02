@@ -185,6 +185,18 @@ digest(name<String>, v<Vec<Float>>)<String> -> {
     return out
 }
 
+PREFILL_DETAIL<Bool> = true
+
+share(all)
+set_prefill_detail(enabled<Bool>) -> {
+    PREFILL_DETAIL = enabled
+}
+
+prefill_digest(name<String>, values<their<Vec<Float> const>>)<String> -> {
+    if (!PREFILL_DETAIL) { return "" }
+    return digest(name, values)
+}
+
 share(all)
 sigmoid(x<Float>)<Float> -> {
     return 1.0 / (1.0 + vexp(0.0 - x))
@@ -2871,8 +2883,8 @@ attn_site_c(h_a<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>, ck
     if (d_qa == 0 || d_qb == 0 || d_kva == 0 || d_kvb == 0 || d_o == 0) { return nonev }
 
     qres<Vec<Float>> = mm_host(h_a, R, H, d_qa, Q_LORA, fgemm)
-    dg0<String> = digest("qres", qres)
-    println(dg0)
+    dg0<String> = prefill_digest("qres", borrow(qres))
+    if (PREFILL_DETAIL) { println(dg0) }
     lines = lines + dg0 + "
 "
 
@@ -2883,8 +2895,8 @@ attn_site_c(h_a<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>, ck
     qaln_w<Vec<Float>> = bulk_dtoh(d_qaln, Q_LORA)
     qa_ln<Vec<Float>> = rms_rows(view(qres), R, Q_LORA, qaln_w)
     qfull<Vec<Float>> = mm_host(qa_ln, R, Q_LORA, d_qb, HEADS * NOPE, fgemm)
-    dg1<String> = digest("qb", qfull)
-    println(dg1)
+    dg1<String> = prefill_digest("qb", borrow(qfull))
+    if (PREFILL_DETAIL) { println(dg1) }
     lines = lines + dg1 + "
 "
 
@@ -2895,16 +2907,16 @@ attn_site_c(h_a<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>, ck
     if (d_kvaln == 0) { return nonev }
     kvaln_w<Vec<Float>> = bulk_dtoh(d_kvaln, KV_LORA)
     ckv<Vec<Float>> = rms_rows(view(ckraw), R, KV_LORA, kvaln_w)
-    dg2<String> = digest("ckv", ckv)
-    println(dg2)
+    dg2<String> = prefill_digest("ckv", borrow(ckv))
+    if (PREFILL_DETAIL) { println(dg2) }
     lines = lines + dg2 + "
 "
 
     t2<Int> = now_ms()
     # ---- per-head absorbed keys/values from kv_b ----
     kvb<Vec<Float>> = bulk_dtoh(d_kvb, HEADS * (NOPE + VDIM) * KV_LORA)
-    dg3<String> = digest("kvb", kvb)
-    println(dg3)
+    dg3<String> = prefill_digest("kvb", borrow(kvb))
+    if (PREFILL_DETAIL) { println(dg3) }
     lines = lines + dg3 + "
 "
 
@@ -2950,16 +2962,16 @@ attn_site_c(h_a<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>, ck
         capi = capi + 1
     }
     wproj<Vec<Float>> = mm_host(h_a, R, H, d_wproj, IHEADS, fgemm)
-    dg4<String> = digest("kidx", kn)
-    println(dg4)
+    dg4<String> = prefill_digest("kidx", borrow(kn))
+    if (PREFILL_DETAIL) { println(dg4) }
     lines = lines + dg4 + "
 "
-    dg5<String> = digest("gsc", gsc)
-    println(dg5)
+    dg5<String> = prefill_digest("gsc", borrow(gsc))
+    if (PREFILL_DETAIL) { println(dg5) }
     lines = lines + dg5 + "
 "
-    dg6<String> = digest("wproj", wproj)
-    println(dg6)
+    dg6<String> = prefill_digest("wproj", borrow(wproj))
+    if (PREFILL_DETAIL) { println(dg6) }
     lines = lines + dg6 + "
 "
 
@@ -3001,8 +3013,8 @@ attn_site_c(h_a<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>, ck
     V<Vec<Float>> = mm_host(ckv, R, KV_LORA, d_uvm, HEADS * VDIM, fgemm)
     free_dev(d_ukm)
     free_dev(d_uvm)
-    dg7<String> = digest("K", K)
-    println(dg7)
+    dg7<String> = prefill_digest("K", borrow(K))
+    if (PREFILL_DETAIL) { println(dg7) }
     lines = lines + dg7 + "
 "
 
@@ -3052,8 +3064,8 @@ attn_site_c(h_a<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>, ck
         }
         p = p + 1
     }
-    dg8<String> = digest("poolk", poolk)
-    println(dg8)
+    dg8<String> = prefill_digest("poolk", borrow(poolk))
+    if (PREFILL_DETAIL) { println(dg8) }
     lines = lines + dg8 + "
 "
 
@@ -3148,27 +3160,29 @@ attn_site_c(h_a<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>, ck
         }
         q2 = q2 + 1
     }
-    selline = "sel"
-    q2 = 0
-    while (q2 < R) {
-        selline = selline + " q" + q2.to_string() + "=["
-        first = 1
-        i = 0
-        while (i < R) {
-            tv = sel.get(q2 * R + i)
-            if (tv >= 0) {
-                if (first == 0) { selline = selline + "," }
-                selline = selline + tv.to_string()
-                first = 0
+    if (PREFILL_DETAIL) {
+        selline = "sel"
+        q2 = 0
+        while (q2 < R) {
+            selline = selline + " q" + q2.to_string() + "=["
+            first = 1
+            i = 0
+            while (i < R) {
+                tv = sel.get(q2 * R + i)
+                if (tv >= 0) {
+                    if (first == 0) { selline = selline + "," }
+                    selline = selline + tv.to_string()
+                    first = 0
+                }
+                i = i + 1
             }
-            i = i + 1
+            selline = selline + "]"
+            q2 = q2 + 1
         }
-        selline = selline + "]"
-        q2 = q2 + 1
-    }
-    lines = lines + selline + "
+        lines = lines + selline + "
 "
-    println(selline)
+        println(selline)
+    }
 
     t6<Int> = now_ms()
     # ---- masked MLA attention per head, then o_proj ----
@@ -3262,13 +3276,13 @@ attn_site_c(h_a<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>, ck
         }
         hh = hh + 1
     }
-    dg9<String> = digest("ao", ao)
-    println(dg9)
+    dg9<String> = prefill_digest("ao", borrow(ao))
+    if (PREFILL_DETAIL) { println(dg9) }
     lines = lines + dg9 + "
 "
     attn<Vec<Float>> = mm_host(ao, R, HEADS * VDIM, d_o, H, fgemm)
-    dg10<String> = digest("attn", attn)
-    println(dg10)
+    dg10<String> = prefill_digest("attn", borrow(attn))
+    if (PREFILL_DETAIL) { println(dg10) }
     lines = lines + dg10 + "
 "
 
@@ -3387,17 +3401,17 @@ dsa_attn_site_c(streams0<Vec<Float>>, tab<String>, dir<String>, total<Int>, lpre
     }
     tB<Int> = now_ms() - tD
     tD = now_ms()
-    dg36<String> = digest("h_a", h_a)
-    dg37<String> = digest("attn", attn)
-    println(dg37)
+    dg36<String> = prefill_digest("h_a", borrow(h_a))
+    dg37<String> = prefill_digest("attn", borrow(attn))
+    if (PREFILL_DETAIL) { println(dg37) }
     lines = lines + dg36 + "
 " + dg37 + "
 "
 
     # ---- join: hc_apply -> streams1 ----
     streams1<Vec<Float>> = hc_apply(streams0, attn, postA, combA)
-    dg31<String> = digest("streams1", streams1)
-    println(dg31)
+    dg31<String> = prefill_digest("streams1", borrow(streams1))
+    if (PREFILL_DETAIL) { println(dg31) }
     lines = lines + dg31 + "
 "
     tC<Int> = now_ms() - tD
@@ -3586,8 +3600,8 @@ kda_attn_site_c(streams<their<Vec<Float> const>>, tab<String>, dir<String>, tota
     t1 = time_mono_millis()
     tm = tm + (t1 - t0)
     t0 = t1
-    dg11<String> = digest("mv_attn", mv)
-    println(dg11)
+    dg11<String> = prefill_digest("mv_attn", borrow(mv))
+    if (PREFILL_DETAIL) { println(dg11) }
     lines = lines + dg11 + "
 "
 
@@ -3613,16 +3627,16 @@ kda_attn_site_c(streams<their<Vec<Float> const>>, tab<String>, dir<String>, tota
         combA.push(res.get(R * H + R * HC + i))
         i = i + 1
     }
-    dg12<String> = digest("collapsed", collapsed)
-    println(dg12)
+    dg12<String> = prefill_digest("collapsed", borrow(collapsed))
+    if (PREFILL_DETAIL) { println(dg12) }
     lines = lines + dg12 + "
 "
-    dg13<String> = digest("post_attn", postA)
-    println(dg13)
+    dg13<String> = prefill_digest("post_attn", borrow(postA))
+    if (PREFILL_DETAIL) { println(dg13) }
     lines = lines + dg13 + "
 "
-    dg14<String> = digest("comb_attn", combA)
-    println(dg14)
+    dg14<String> = prefill_digest("comb_attn", borrow(combA))
+    if (PREFILL_DETAIL) { println(dg14) }
     lines = lines + dg14 + "
 "
     var<Int> dump_rc = 0
@@ -3640,8 +3654,8 @@ kda_attn_site_c(streams<their<Vec<Float> const>>, tab<String>, dir<String>, tota
     in_ln<Vec<Float>> = bulk_dtoh(d_ln, H)
     free_dev(d_ln)
     h_a<Vec<Float>> = rms_rows(view(collapsed), R, H, in_ln)
-    dg15<String> = digest("h", h_a)
-    println(dg15)
+    dg15<String> = prefill_digest("h", borrow(h_a))
+    if (PREFILL_DETAIL) { println(dg15) }
     lines = lines + dg15 + "
 "
     # =============================================================== KDA attention
@@ -3696,8 +3710,8 @@ kda_attn_site_c(streams<their<Vec<Float> const>>, tab<String>, dir<String>, tota
         }
         capr = capr + 1
     }
-    dg16<String> = digest("qpre", qp)
-    println(dg16)
+    dg16<String> = prefill_digest("qpre", borrow(qp))
+    if (PREFILL_DETAIL) { println(dg16) }
     lines = lines + dg16 + "
 "
 
@@ -3726,14 +3740,14 @@ kda_attn_site_c(streams<their<Vec<Float> const>>, tab<String>, dir<String>, tota
     kd3 = kd3 + (time_mono_millis() - t0)
     t0 = time_mono_millis()
     tq0<Int> = time_mono_millis()
-    dg17<String> = digest("qc", qc)
+    dg17<String> = prefill_digest("qc", borrow(qc))
     tq1<Int> = time_mono_millis()
-    println(dg17)
+    if (PREFILL_DETAIL) { println(dg17) }
     lines = lines + dg17 + "
 "
-    dg18<String> = digest("vc", vc)
+    dg18<String> = prefill_digest("vc", borrow(vc))
     tq2<Int> = time_mono_millis()
-    println(dg18)
+    if (PREFILL_DETAIL) { println(dg18) }
     lines = lines + dg18 + "
 "
     qn<Vec<Float>> = l2_rows(qc, R * HEADS, KD)
@@ -3744,17 +3758,17 @@ kda_attn_site_c(streams<their<Vec<Float> const>>, tab<String>, dir<String>, tota
         t2 = t2 + 1
     }
 
-    dg19<String> = digest("qn", qn)
+    dg19<String> = prefill_digest("qn", borrow(qn))
     tq3<Int> = time_mono_millis()
-    println(dg19)
+    if (PREFILL_DETAIL) { println(dg19) }
     lines = lines + dg19 + "
 "
     tq4<Int> = time_mono_millis()
     dump_rc = 0
     tq5<Int> = time_mono_millis()
-    dg20<String> = digest("kn", kn)
+    dg20<String> = prefill_digest("kn", borrow(kn))
     tq6<Int> = time_mono_millis()
-    println(dg20)
+    if (PREFILL_DETAIL) { println(dg20) }
     lines = lines + dg20 + "
 "
     kd4 = kd4 + (time_mono_millis() - t0)
@@ -3769,8 +3783,8 @@ kda_attn_site_c(streams<their<Vec<Float> const>>, tab<String>, dir<String>, tota
         t2 = t2 + 1
     }
 
-    dg21<String> = digest("beta", bet)
-    println(dg21)
+    dg21<String> = prefill_digest("beta", borrow(bet))
+    if (PREFILL_DETAIL) { println(dg21) }
     lines = lines + dg21 + "
 "
     fa<Vec<Float>> = mm_host(h_a, R, H, d_fa, 128, fgemm)
@@ -3792,19 +3806,19 @@ kda_attn_site_c(streams<their<Vec<Float> const>>, tab<String>, dir<String>, tota
         alog.push(f32_at(raw_alog, t2))
         t2 = t2 + 1
     }
-    dg22<String> = digest("fraw", fraw)
-    println(dg22)
+    dg22<String> = prefill_digest("fraw", borrow(fraw))
+    if (PREFILL_DETAIL) { println(dg22) }
     lines = lines + dg22 + "
 "
-    dg23<String> = digest("zraw", zraw)
-    println(dg23)
+    dg23<String> = prefill_digest("zraw", borrow(zraw))
+    if (PREFILL_DETAIL) { println(dg23) }
     lines = lines + dg23 + "
 "
     kd5 = kd5 + (time_mono_millis() - t0)
     t0 = time_mono_millis()
     gdec<Vec<Float>> = log_decay(view(fraw), dt, alog)
-    dg24<String> = digest("gdec", gdec)
-    println(dg24)
+    dg24<String> = prefill_digest("gdec", borrow(gdec))
+    if (PREFILL_DETAIL) { println(dg24) }
     lines = lines + dg24 + "
 "
     kd5 = kd5 + (time_mono_millis() - t0)
@@ -3813,8 +3827,8 @@ kda_attn_site_c(streams<their<Vec<Float> const>>, tab<String>, dir<String>, tota
     att<Vec<Float>> = delta_rule(view(qn), view(kn), view(vc), view(gdec), bet)
     kd6<Int> = time_mono_millis() - t0
     t0 = time_mono_millis()
-    dg25<String> = digest("delta", att)
-    println(dg25)
+    dg25<String> = prefill_digest("delta", borrow(att))
+    if (PREFILL_DETAIL) { println(dg25) }
     lines = lines + dg25 + "
 "
 
@@ -3833,16 +3847,16 @@ kda_attn_site_c(streams<their<Vec<Float> const>>, tab<String>, dir<String>, tota
         " conv=" + kd3.to_string() + " digests1=" + kd4.to_string() +
         " mm_bfz+parse=" + kd5.to_string() + " delta=" + kd6.to_string() +
         " tail=" + kd7.to_string())
-    dg26<String> = digest("attn", attn)
-    println(dg26)
+    dg26<String> = prefill_digest("attn", borrow(attn))
+    if (PREFILL_DETAIL) { println(dg26) }
     lines = lines + dg26 + "
 "
 
     streams1<Vec<Float>> = hc_apply(streams, attn, postA, combA)
     kd8<Int> = time_mono_millis() - t0
     t0 = time_mono_millis()
-    dg27<String> = digest("streams1", streams1)
-    println(dg27)
+    dg27<String> = prefill_digest("streams1", borrow(streams1))
+    if (PREFILL_DETAIL) { println(dg27) }
     lines = lines + dg27 + "
 "
     kd9<Int> = time_mono_millis() - t0
@@ -3989,8 +4003,8 @@ ffn_dense_site(streams1<Vec<Float>>, tab<String>, dir<String>, total<Int>, lpre<
         t2 = t2 + 1
     }
     h2<Vec<Float>> = rms_rows(view(collapsed2), R, H, post_ln)
-    dg28<String> = digest("h2", h2)
-    println(dg28)
+    dg28<String> = prefill_digest("h2", borrow(h2))
+    if (PREFILL_DETAIL) { println(dg28) }
     lines = lines + dg28 + "
 "
 
@@ -4010,8 +4024,8 @@ ffn_dense_site(streams1<Vec<Float>>, tab<String>, dir<String>, total<Int>, lpre<
         t2 = t2 + 1
     }
     mlp<Vec<Float>> = mm_host(act, R, INTER, d_down, H, fgemm)
-    dg29<String> = digest("mlp", mlp)
-    println(dg29)
+    dg29<String> = prefill_digest("mlp", borrow(mlp))
+    if (PREFILL_DETAIL) { println(dg29) }
     lines = lines + dg29 + "
 "
     free_dev(d_gate)
@@ -4019,8 +4033,8 @@ ffn_dense_site(streams1<Vec<Float>>, tab<String>, dir<String>, total<Int>, lpre<
     free_dev(d_down)
 
     streams2<Vec<Float>> = hc_apply(streams1, mlp, postF, combF)
-    dg30<String> = digest("streams2", streams2)
-    println(dg30)
+    dg30<String> = prefill_digest("streams2", borrow(streams2))
+    if (PREFILL_DETAIL) { println(dg30) }
     lines = lines + dg30 + "
 "
 
@@ -4195,8 +4209,8 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
         i = i + 1
     }
     h2<Vec<Float>> = rms_rows(view(collapsed2), R, H, post_ln)
-    dg35<String> = digest("h2", h2)
-    println(dg35)
+    dg35<String> = prefill_digest("h2", borrow(h2))
+    if (PREFILL_DETAIL) { println(dg35) }
     lines = dg35 + "
 "
 
@@ -4930,15 +4944,17 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
     mM<Int> = time_mono_millis()      # end of the routed+shared combine
     streams2<Vec<Float>> = hc_apply(streams1, mlp, post2, comb2)
     mH<Int> = time_mono_millis()      # end of hc_apply
-    dg33<String> = digest("mlp", mlp)
-    dg34<String> = digest("streams2", streams2)
-    println(dg34)
+    dg33<String> = prefill_digest("mlp", borrow(mlp))
+    dg34<String> = prefill_digest("streams2", borrow(streams2))
+    if (PREFILL_DETAIL) { println(dg34) }
     lines = lines + dg33 + "
 " + dg34 + "
 "
-    match (open_write("native/out/l3tail_vyb.txt")) {
-        f -> { write_str(f, lines); close(f) }
-        ? -> { }
+    if (PREFILL_DETAIL) {
+        match (open_write("native/out/l3tail_vyb.txt")) {
+            f -> { write_str(f, lines); close(f) }
+            ? -> { }
+        }
     }
 
     println("T_TAIL total=" + (time_mono_millis() - tt0).to_string() +
