@@ -6305,7 +6305,7 @@ vram_slab_experts(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, ids<the
             vix<Int> = 4 + (l * ne + e) * 18
             if (tbl.get(vix) == 0) {
                 ge<GxLoc> = vram_resolve_expert(dir, tab, total, lpre, e)
-                next<Int> = vram_upload_expert(ge, l, e, base, used, budget, vix, tbl)
+                next<Int> = vram_upload_expert(ge, l, e, base, used, budget, vix, tbl, 0)
                 if (next > 0) {
                     used = next
                     nfill = nfill + 1
@@ -6349,6 +6349,8 @@ share(vram_slab_seal)
 extern "C" {
     vyb_pread_into(fd<Int>, off<Int>, dst<Int>, n<Int>)<CInt>
     vyb_scratch_get_to(out<loc<Int>>, n<Int>)<CInt>
+    getpagesize()<CInt>
+    posix_fadvise(fd<CInt>, offset<Int>, length<Int>, advice<CInt>)<CInt>
 }
 
 # An assignment to an outer variable INSIDE a freedom block does not take effect (only `return` does), which is why
@@ -6370,10 +6372,37 @@ slab_read_at(fd<Int>, off<Int>, dst<Int>, n<Int>)<Int> -> {
     return -1
 }
 
-slab_read_tensor(g<GxLoc>, i<Int>, scratch<Int>)<Int> -> {
+share(all)
+slab_cache_page_size()<Int> -> {
+    freedom { return getpagesize() as Int }
+    return 0
+}
+
+SLAB_FADVISE_RC<Int> = 0
+
+slab_discard_read(fd<Int>, offset<Int>, bytes<Int>, page_bytes<Int>)<Int> -> {
+    start<Int> = ((offset + page_bytes - 1) / page_bytes) * page_bytes
+    end<Int> = ((offset + bytes) / page_bytes) * page_bytes
+    if (end > start) {
+        // POSIX_FADV_DONTNEED on Linux. Keep pages shared with adjacent tensors.
+        freedom { return posix_fadvise(fd as CInt, start, end - start, 4 as CInt) as Int }
+    }
+    return 0
+}
+
+slab_read_tensor(g<GxLoc>, i<Int>, scratch<Int>, page_bytes<Int>)<Int> -> {
     match (open_read(g.paths.get(i))) {
         f -> {
-            n<Int> = slab_read_at(f.fd, g.off.get(i), scratch, g.nbytes.get(i))
+            offset<Int> = g.off.get(i)
+            bytes<Int> = g.nbytes.get(i)
+            n<Int> = slab_read_at(f.fd, offset, scratch, bytes)
+            if (page_bytes > 0 && n == bytes) {
+                rc<Int> = slab_discard_read(f.fd, offset, n, page_bytes)
+                if (rc != 0 && SLAB_FADVISE_RC == 0) {
+                    SLAB_FADVISE_RC = rc
+                    println("VRAM_READ_HINT_FAIL rc=" + rc.to_string())
+                }
+            }
             close(f)
             return n
         }
@@ -6401,7 +6430,7 @@ vram_resolve_expert(dir<String>, tab<String>, total<Int>, prefix<String>, expert
 # only after the complete group was copied. A failed group leaves both the
 # table and its reservation available to the next upload.
 vram_upload_expert(src<GxLoc>, layer<Int>, expert<Int>, base<Int>, used<Int>, budget<Int>,
-                   vix<Int>, tbl<their<Vec<Int>>>)<Int> -> {
+                   vix<Int>, tbl<their<Vec<Int>>>, page_bytes<Int>)<Int> -> {
     offsets<[Int;9]> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
     end<Int> = used
     scratch_bytes<Int> = 0
@@ -6427,7 +6456,7 @@ vram_upload_expert(src<GxLoc>, layer<Int>, expert<Int>, base<Int>, used<Int>, bu
     k = 0
     while (k < 9) {
         read_start<Int> = time_mono_millis()
-        nb<Int> = slab_read_tensor(src, k, scratch)
+        nb<Int> = slab_read_tensor(src, k, scratch, page_bytes)
         VF_RD = VF_RD + (time_mono_millis() - read_start)
         if (nb != src.nbytes.get(k)) {
             println("VRAM_READ_FAIL layer=" + layer.to_string() + " expert=" + expert.to_string() + " tensor=" + k.to_string())
@@ -6455,7 +6484,7 @@ vram_upload_expert(src<GxLoc>, layer<Int>, expert<Int>, base<Int>, used<Int>, bu
 
 share(all)
 vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int>, expHi<Int>, stp<Int>, budget<Int>, tbl<their<Vec<Int>>>,
-                 own<their<Vec<Int>>>, myr<Int>) -> {
+                 own<their<Vec<Int>>>, myr<Int>, page_bytes<Int>) -> {
     if (tbl.len() < 4 || budget <= 0) { return }
     ownOn<Bool> = own.len() >= (l + 1) * ne
     stepF<Int> = stp
@@ -6473,7 +6502,7 @@ vram_slab_layer(dir<String>, tab<String>, total<Int>, l<Int>, ne<Int>, expLo<Int
             seenE = seenE + 1
             vix<Int> = 4 + (l * ne + expert) * 18
             ge<GxLoc> = vram_resolve_expert(dir, tab, total, lpre, expert)
-            next<Int> = vram_upload_expert(ge, l, expert, base, used, budget, vix, tbl)
+            next<Int> = vram_upload_expert(ge, l, expert, base, used, budget, vix, tbl, page_bytes)
             if (next > 0) {
                 used = next
                 committed = committed + 1

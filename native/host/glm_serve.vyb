@@ -44,7 +44,7 @@ import glm_tp_wire::{glm_tp_recv_exact, glm_tp_completion_response, glm_tp_expec
 import glm_embedding::{glm_embedding_bf16_scales, glm_embedding_bf16}
 import glm_memory_trace::{glm_host_memory_fields}
 import glm_numerical_trace::{glm_gate_inputs, glm_gate_begin, glm_gate_write}
-import glm_engine::{mb16_setup, mm_bf16, res_upload, ev_report, ev_enable, tp_share_rows, sh_split_set, rt_dg_set}
+import glm_engine::{slab_cache_page_size, mb16_setup, mm_bf16, res_upload, ev_report, ev_enable, tp_share_rows, sh_split_set, rt_dg_set}
 import cuda_binding::{cuMemFree_v2, cuMemAlloc_v2, cuMemcpyHtoD_v2, cuMemcpyDtoH_v2, cuCtxSynchronize, cuModuleLoadData, cuModuleGetFunction}
 
 
@@ -1309,9 +1309,15 @@ main()<Int> -> {
             vrT0<Int> = now_ms()
             stpV<Int> = 1
             if (epStride == 1 && tpWorld > 1) { stpV = tpWorld }
+            slab_page_bytes<Int> = 0
+            if ((env_get("P6_SLAB_DONTNEED") else "0") == "1") {
+                slab_page_bytes = slab_cache_page_size()
+                if (slab_page_bytes <= 0) { println("VRAM_READ_HINT_FAIL page size"); return 8 }
+                println("VRAM_READ_HINT page_bytes=" + slab_page_bytes.to_string())
+            }
             vrl<Int> = 0
             while (vrl < nlay) {
-                vram_slab_layer(dir, tabs.get(vrl), total, vrl, sv_NE, expLo, expHi, stpV, vramB, borrow(vramT), borrow(ownT), tpRank)
+                vram_slab_layer(dir, tabs.get(vrl), total, vrl, sv_NE, expLo, expHi, stpV, vramB, borrow(vramT), borrow(ownT), tpRank, slab_page_bytes)
                 if (trace_mem) { glm_memory_log(trace_rank, "slab_layer_" + vrl.to_string(), true) }
                 vrl = vrl + 1
             }

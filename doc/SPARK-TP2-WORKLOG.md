@@ -1510,3 +1510,48 @@ done
 
 Run the pinned parity and serving benchmarks on Lefty and Righty
 before attributing any speed gain to this path.
+
+### First live 45-layer run and eager checkpoint cache pressure
+
+- After the user released both nodes, Docker stopped the two TensorFold
+  containers. Each node then reported about 116 GiB available. Rebuilt
+  all 13 PTX modules and ran `73470ee3955444171bc9f14ef97895f73bd1670f`
+  from the pinned toolchain with the eager reference configuration below.
+- `artifacts/tp2/live-73470ee-ref-01` holds the raw logs and 138 numeric
+  tensors per rank. Both ranks matched `9b68b010ba055641bc5af083c1086196`.
+  The numeric verifier accepted every tensor in a self-comparison.
+  The warm teacher-forced step took 29,211 ms on Lefty and 29,102 ms on
+  Righty. This run did not measure streamed token throughput.
+- The 82 GiB slab held about 71 GiB of expert weights after upload. The
+  highest *sampled device-wide* CUDA use was 129,037,266,944 bytes on
+  Lefty and 129,686,663,168 bytes on Righty, both in eager residency.
+  The processes reached RSS high-water marks of 15,563,592 and
+  15,854,436 KiB through decode. During eager fill, `nvidia-smi`
+  attributed 85,375 MiB to each rank while `/proc/meminfo` showed 27.3 GB
+  and 32.1 GB of cached file pages. Warm buffered reads are a large
+  contributor to CUDA's apparent startup peak on these unified-memory
+  hosts. The reference completed, so this does not establish the cause
+  of the old serving run's termination.
+- `P6_SLAB_DONTNEED=1` advises the kernel that complete pages from each
+  successfully read eager expert tensor may be reclaimed. The hint is
+  scoped to the source file and keeps partial pages shared by adjacent
+  weights. It does not modify host settings or affect on-demand reads.
+  The optimized server compiled. The focused Vyb fixture called libc
+  successfully on Godzilla, skipped partial ranges, and detected an
+  invalid descriptor for a complete page.
+
+```sh
+export TP_VYB_DIR=/srv/models/vybforge/toolchains/vyb-d78b0f69
+export TP_VYB_SHA256=6784618e01b581af52cbcdbc42a6569e564ba500b96be542fc6510747f12d99f
+make -j2 -f native/Makefile VYB="$VYB" VYBDIR="$VYB_DIR" glm53-ptx
+for mode in 0 1; do
+  stamp=live-73470ee-ref-01
+  if [ "$mode" = 1 ]; then stamp=live-slab-hint-01; fi
+  P6_SLAB_DONTNEED="$mode" GATE_FULL=1 GX_DIR=/srv/models/glm53-checkpoint \
+    P6_BF16_ATTN=1 P6_BFCACHE_GB=16 SKIP_MTP=1 VRAM_GB=82 \
+    bash scripts/tp_pair.sh pair 45 2 "$stamp"
+done
+```
+
+Compare peak observations and numerical captures, then run the device
+candidate and its rollback gate against the saved reference before timing.
