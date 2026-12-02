@@ -25,7 +25,7 @@ set -u
 # Serialize benchmark jobs launched from this host. Each job owns its own ranks.
 LOCK=/tmp/vybforge_tppair.lock
 exec 8>"$LOCK"
-if ! flock -n 8; then
+if ! flock -w "0" 8; then
   echo "ABORT: another tp_pair.sh job holds $LOCK (one pair job at a time)"
   exit 3
 fi
@@ -318,8 +318,15 @@ do_pair() {
   fi
   if [[ -n "$workload" || "${GATE_FULL:-0}" = 1 ]]; then MEM_TRACE=1; fi
   if [ "${PREFILL_TRACE:-0}" = 1 ] && [ -z "$workload" ]; then
-    echo "PREFILL_TRACE requires a streaming benchmark workload" >&2
-    return 1
+    if [[ "${EXTRA_Q:-}" != generate=greedy || "$NLAY" != 45 || "$NSTEPS" != 1 ]]; then
+      echo "Explicit PREFILL_TRACE needs 45 layers, one generated token, and EXTRA_Q=generate=greedy" >&2
+      return 1
+    fi
+    finish="^GREEDY_OK"
+    SERVE_DUMP=0
+    DIGEST=0
+    IDX_REFRESH=0
+    expect_warm_reuse=0
   fi
   if [ -n "$workload" ]; then
     if [[ "$workload" != code && "$workload" != math && "$workload" != code-context && "$workload" != math-context ]] || [ "$NLAY" != 45 ]; then

@@ -1,0 +1,87 @@
+// Compare the resident decode layers with independent batched prefill of
+// the same prefixes. Each expected row comes from a 21- or 22-token
+// legacy prefill trace taken before autoregressive decode.
+import env::{env_get}
+import io::{File, open_read, read_at, close}
+import glm_numerical_trace::{glm_gate_header, glm_gate_read, glm_gate_relative_squared}
+
+replay_buffer()<Vec<Float>> -> {
+    row<Vec<Float>> = Vec()
+    for (i in 0..16383) { row.push(0.0) }
+    return row
+}
+
+compare_rows(reference<File>, resident<File>, rank<Int>, step<Int>)<Int> -> {
+    ids<String> = "785,1234,4321,111,222,333,444,555,666,777,888,999,1010,1111,1212,1313,1414,1515,1616,1717,1818"
+    if (step == 1) { ids = ids + ",1919" }
+    ref_header<String> = "VYB-GLM53-PREFILL-F64-V1 rank=" + rank.to_string() +
+        " layers=45 width=16384 ids=" + ids + "\n"
+    got_header<String> = glm_gate_header(rank)
+    if ((read_at(reference, 0, ref_header.len()) else "") != ref_header ||
+        (read_at(resident, 0, got_header.len()) else "") != got_header) {
+        println("GLM_PREFILL_REPLAY_FAIL fixture rank=" + rank.to_string() + " step=" + step.to_string())
+        return 1
+    }
+
+    row_bytes<Int> = 16384 * 8
+    logits_bytes<Int> = 77440 * 8
+    gate_offset<Int> = got_header.len() + (20 + step) * 45 * row_bytes + (1 + step) * logits_bytes
+    expected<Vec<Float>> = replay_buffer()
+    got<Vec<Float>> = replay_buffer()
+    worst<Float> = 0.0
+    failures<Int> = 0
+    for (layer in 0..44) {
+        // Each prefill trace starts with the last input embedding row.
+        if (!glm_gate_read(reference, ref_header.len() + (layer + 1) * row_bytes, borrow(expected)) ||
+            !glm_gate_read(resident, gate_offset + layer * row_bytes, borrow(got))) {
+            println("GLM_PREFILL_REPLAY_FAIL truncated rank=" + rank.to_string() + " step=" + step.to_string())
+            return 1
+        }
+        error<Float> = glm_gate_relative_squared(borrow(expected), borrow(got))
+        if (error < 0.0 || error > 1e-6) {
+            failures = failures + 1
+            println("GLM_PREFILL_REPLAY_FAIL rank=" + rank.to_string() + " step=" + step.to_string() +
+                " layer=" + layer.to_string() + " relative_l2_squared=" + error.to_string_precise())
+        }
+        if (error > worst) { worst = error }
+    }
+    summary<String> = "GLM_PREFILL_REPLAY_OK"
+    if (failures != 0) { summary = "GLM_PREFILL_REPLAY_FAIL" }
+    println(summary + " rank=" + rank.to_string() + " step=" + step.to_string() + " layers=45" +
+        " failures=" + failures.to_string() + " max_relative_l2_squared=" + worst.to_string_precise())
+    if (failures != 0) { return 1 }
+    return 0
+}
+
+compare_files(ref_path<String>, got_path<String>, rank<Int>, step<Int>)<Int> -> {
+    match (open_read(ref_path)) {
+        reference -> {
+            match (open_read(got_path)) {
+                resident -> {
+                    rc<Int> = compare_rows(reference, resident, rank, step)
+                    close(resident)
+                    close(reference)
+                    return rc
+                }
+                ? -> { close(reference) }
+            }
+        }
+        ? -> { }
+    }
+    println("GLM_PREFILL_REPLAY_FAIL missing rank=" + rank.to_string() + " step=" + step.to_string())
+    return 1
+}
+
+main()<Int> -> {
+    root21<String> = env_get("VYBFORGE_PREFILL_REFERENCE_21") else ""
+    root22<String> = env_get("VYBFORGE_PREFILL_REFERENCE_22") else ""
+    root_device<String> = env_get("VYBFORGE_GATE_CANDIDATE") else ""
+    if (root21 == "" || root22 == "" || root_device == "") { return 2 }
+    rc<Int> = 0
+    for (rank in 0..1) {
+        name<String> = "/rank" + rank.to_string()
+        if (compare_files(root21 + name + ".prefill", root_device + name + ".numeric", rank, 0) != 0) { rc = 1 }
+        if (compare_files(root22 + name + ".prefill", root_device + name + ".numeric", rank, 1) != 0) { rc = 1 }
+    }
+    return rc
+}
