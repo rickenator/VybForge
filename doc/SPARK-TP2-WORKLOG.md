@@ -1882,3 +1882,47 @@ runner forwards the effective prefill options. Compare the repaired
 code trace with the CPU layer 3 oracle, then recapture the full eager
 and optimized gates with routed prefill enabled before timing either
 workload for release.
+
+The repaired code trace was staged from `be90fdd`. Both ranks
+reported `fused_gate=1`. At the same frozen prompt and checkpoint,
+the native residual after layer 3 had a relative L2 error of
+0.000243057 and a maximum absolute error of 0.000105753 versus
+the CPU calculation on each rank. The two ranks matched exactly.
+The earlier error of 0.752928 was from the configuration that
+dropped the routed experts. Godzilla retained the early traces
+and `layer03-verify.log` in the repaired run's diagnostics directory.
+
+The optional packed FP64 hyperconnection projection passed the
+older fixture as a decode-only experiment on both ranks. The
+Vyb verifier reported 138 tensors per rank and maximum squared
+relative L2 errors of 1.344e-13 and 2.099e-13. That fixture used
+the old prefill configuration.
+
+The updated packed experiment is at `2addaca` in the isolated
+Godzilla worktree `/tmp/vybforge-routed-hc-packed`. It starts from
+the routed prefill fix. Each warp computes a coefficient from the
+packed BF16 weights and normalizes the input in FP64. This removes
+the temporary unpacked matrix and the host RMS pass while preserving
+the reference scaling. The Vyb server and GPU test driver compiled.
+Both Sparks assembled the PTX for SM 12.1 with 34 registers and no
+spills for the new kernel. Compare a fresh eager capture with the
+new packed path before using it for serving measurements.
+
+The repaired full code trial emitted 160 tokens and measured
+144 after warmup. It took 322,034 ms to first token, with 4,058 ms
+p50 and 4,087 ms p95 emission latency, for 0.246475 tokens/s.
+The first 22 emitted IDs match the tokenized TensorFold reasoning
+prefix. The maximum sampled device-wide use during prefill was
+129,648,467,968 bytes on Lefty and 129,703,374,848 on Righty.
+Process RSS high-water marks were 22,487,100 and 22,369,260 KiB.
+The raw receipt, timing, and both rank logs are archived under
+`native-diagnostics-20261201/live-code-prefill-repaired-01`.
+This is one greedy code trial. The repaired math trial, repeated
+runs, and speculative parity are still open.
+
+The follow-up GPU preparation experiment at `112a6aa` moves
+hyperconnection collapse, Sinkhorn normalization, and the FFN
+input RMS into a second Vyb kernel. It compiled on Godzilla and
+assembled without spills on both Sparks. The benchmark still
+uses the host prepare path at `be90fdd`. The new kernel will enter
+the full numerical gate after the repaired eager reference.
