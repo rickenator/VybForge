@@ -2952,3 +2952,47 @@ The first attempt at this A/B stopped at rank startup. A bounded
 rendezvous retry on Righty and a fresh port range allowed the four
 arms above to run. Per-rank logs and the staged bundle hash are in
 the diagnostic receipts.
+
+### Coalesced resident timing and batched weights
+
+The 16-token warmed diagnostic emitted the same IDs with both layouts.
+Engine emission rose from 1.53453 to 1.66371 tokens/s. Layer
+events on Lefty summed to 667.144 ms versus 614.231 ms and on Righty
+to 666.709 ms versus 613.854 ms. This is an engine trace for one
+short run. TTFT moved from 39,387 ms to 55,817 ms in these
+separate sessions. The paired caller suite will characterize that
+variation and measure the combined layout change.
+
+The resident decode outputs matched 21- and 22-token causal prefill
+references at all 45 layer boundaries on both ranks. The maximum
+relative L2-squared error was 3.03989e-11. The independent checkpoint
+calculation for layer 0 also passed, while the archived legacy
+single-row decode failed there. This residual comparison covers
+both teacher-forced decode steps, with final logits and speculative
+greedy token parity still release requirements.
+
+The real layer-0 BF16 query matrix matched every FP32 split-K partial
+for 1, 2 and 4 rows on both Sparks, including all 262,144 four-row
+results on each. Median coalesced kernel time in these probes:
+
+| Rank | One row (ms) | Two rows (ms) | Four rows (ms) |
+| --- | ---: | ---: | ---: |
+| Lefty | 0.3129 | 0.3115 | 0.3174 |
+| Righty | 0.3419 | 0.3136 | 0.3172 |
+
+The batched FFN graph loads each packed gate, up and down weight
+once per step and computes four rows of SwiGLU and residuals on the
+device. The graph and its paired checkpoint FFN probe compile from
+the `codex/spark-batched-projections` branch at 4a17c7c. The probe is
+queued to compare the four rows with single-row replays.
+
+### Coalesced routing
+
+The coalesced resident loader now transposes the router BF16 matrix
+at load time. The graph spreads independent expert dots across more
+CTAs and keeps each expert's left-to-right FP64 sum. Both Sparks
+matched all 288 logits and all rank-pack output bytes in the
+dense probe. Median GPU time for the route graph moved from
+0.7513 to 0.4205 ms on Lefty and 0.7743 to 0.4329 ms on Righty.
+The combined layout is opt-in and a new 45-layer byte comparison
+is running before the caller benchmark.
