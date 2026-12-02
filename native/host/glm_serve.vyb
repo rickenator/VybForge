@@ -1796,6 +1796,8 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     }
                     attn_hc_logged<Bool> = false
                     attn_hc_apply_gpu_enabled<Bool> = (env_get("P6_ATTN_HC_APPLY_GPU") else "0") == "1"
+                    kda_hc_gpu_enabled<Bool> = (env_get("P6_KDA_HC_DEVICE_PREP") else "0") == "1"
+                    kda_hc_gpu_logged<Bool> = false
                     attn_hc_apply_logged<Bool> = false
                     dsa_proj_enabled<Bool> = (env_get("P6_DSA_PROJ_BUNDLE") else "0") == "1"
                     dsa_proj_logged<Int> = 0
@@ -3214,66 +3216,85 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 }
                                 secM = now_ms()
                                 # ---- attn site: hc mix -> input_layernorm -> KDA -> o_proj -> hc apply
-                                flat<Vec<Float>> = rms_rows(borrow(streams), sv_R, sv_HC * sv_H, Vec())
-                                secM1 = now_ms()
-                                mv<Vec<Float>> = Vec()
-                                if (vfnA != 0) {
-                                    mv = mm_bf16(flat, sv_R, sv_HC * sv_H, vfnA, 24, fcast32, fbpp, fgr)
-                                }
-                                rmv<Vec<Float>> = Vec()
-                                if (mv.len() > 0 && bfChk == 1) {
-                                    rflat<Vec<Float>> = flat
-                                    rd_flat<Int> = alloc_dev(sv_R * sv_HC * sv_H * 8)
-                                    rd_mv<Int> = alloc_dev(sv_R * 24 * 8)
-                                    rd_scr<Int> = alloc_dev(64)
-                                    if (rd_flat != 0 && rd_mv != 0 && rd_scr != 0) {
-                                        bulk_htod(rd_flat, view(rflat))
-                                        if (gemm(fgemm, rd_scr, rd_flat, d_fnA, rd_mv, sv_R, 24, sv_HC * sv_H, 1.0, 0.0) == 0) {
-                                            sync()
-                                            rmv = bulk_dtoh(rd_mv, sv_R * 24)
-                                        }
-                                    }
-                                    free_dev(rd_flat)
-                                    free_dev(rd_mv)
-                                    free_dev(rd_scr)
-                                    var<Float> mxf = 0.0
-                                    var<Int> jf = 0
-                                    while (jf < rmv.len()) {
-                                        dvf<Float> = mv.get(jf) - rmv.get(jf)
-                                        if (dvf < 0.0) { dvf = 0.0 - dvf }
-                                        if (dvf > mxf) { mxf = dvf }
-                                        jf = jf + 1
-                                    }
-                                    println("BF16_CHECK n=" + n.to_string() + " hcmix=" + mxf.to_string_precise())
-                                }
-                                if (mv.len() == 0) {
-                                    d_flat = alloc_dev(sv_R * sv_HC * sv_H * 8)
-                                    d_mv = alloc_dev(sv_R * 24 * 8)
-                                    d_scr = alloc_dev(64)
-                                    if (d_flat == 0 || d_mv == 0 || d_scr == 0) { println("CHAIN_FAIL alloc"); return 17 }
-                                    bulk_htod(d_flat, view(flat))
-                                    if (gemm(fgemm, d_scr, d_flat, d_fnA, d_mv, sv_R, 24, sv_HC * sv_H, 1.0, 0.0) != 0) { return 17 }
-                                    sync()
-                                    mv = bulk_dtoh(d_mv, sv_R * 24)
-                                    free_dev(d_flat)
-                                    free_dev(d_mv)
-                                    free_dev(d_scr)
-                                }
-                                free_dev(d_fnA)
-
-                                secM2 = now_ms()
-                                res<Vec<Float>> = hc_glue(mv, base, scale, streams)
-                                secM3 = now_ms()
-                                collapsed<Vec<Float>> = Vec()
-                                i = 0
-                                while (i < sv_R * sv_H) { collapsed.push(res.get(i)); i = i + 1 }
                                 postA<Vec<Float>> = Vec()
-                                i = 0
-                                while (i < sv_R * sv_HC) { postA.push(res.get(sv_R * sv_H + i)); i = i + 1 }
                                 combA<Vec<Float>> = Vec()
-                                i = 0
-                                while (i < sv_R * sv_HC * sv_HC) { combA.push(res.get(sv_R * sv_H + sv_R * sv_HC + i)); i = i + 1 }
-                                h_a<Vec<Float>> = rms_rows(borrow(collapsed), sv_R, sv_H, in_ln)
+                                h_a<Vec<Float>> = Vec()
+                                if (kda_hc_gpu_enabled && vfnA != 0 && bfChk == 0) {
+                                    prepared<Vec<Float>> = kda_hc_prepare(n, borrow(streams), vfnA,
+                                        borrow(base), borrow(scale), borrow(in_ln))
+                                    if (prepared.len() != sv_R * (sv_H + sv_HC + sv_HC * sv_HC)) {
+                                        println("KDA_HC_PREP_FAIL layer=" + n.to_string()); return 8
+                                    }
+                                    h_a = prepared.slice(0, sv_R * sv_H)
+                                    postA = prepared.slice(sv_R * sv_H, sv_R * sv_HC)
+                                    combA = prepared.slice(sv_R * (sv_H + sv_HC), sv_R * sv_HC * sv_HC)
+                                    secM1 = now_ms()
+                                    secM2 = secM1
+                                    secM3 = secM1
+                                    if (!kda_hc_gpu_logged) {
+                                        kda_hc_gpu_logged = true
+                                        println("KDA_HC_PREP_OK")
+                                    }
+                                } else {
+                                    flat<Vec<Float>> = rms_rows(borrow(streams), sv_R, sv_HC * sv_H, Vec())
+                                    secM1 = now_ms()
+                                    mv<Vec<Float>> = Vec()
+                                    if (vfnA != 0) {
+                                        mv = mm_bf16(flat, sv_R, sv_HC * sv_H, vfnA, 24, fcast32, fbpp, fgr)
+                                    }
+                                    rmv<Vec<Float>> = Vec()
+                                    if (mv.len() > 0 && bfChk == 1) {
+                                        rflat<Vec<Float>> = flat
+                                        rd_flat<Int> = alloc_dev(sv_R * sv_HC * sv_H * 8)
+                                        rd_mv<Int> = alloc_dev(sv_R * 24 * 8)
+                                        rd_scr<Int> = alloc_dev(64)
+                                        if (rd_flat != 0 && rd_mv != 0 && rd_scr != 0) {
+                                            bulk_htod(rd_flat, view(rflat))
+                                            if (gemm(fgemm, rd_scr, rd_flat, d_fnA, rd_mv, sv_R, 24, sv_HC * sv_H, 1.0, 0.0) == 0) {
+                                                sync()
+                                                rmv = bulk_dtoh(rd_mv, sv_R * 24)
+                                            }
+                                        }
+                                        free_dev(rd_flat)
+                                        free_dev(rd_mv)
+                                        free_dev(rd_scr)
+                                        var<Float> mxf = 0.0
+                                        var<Int> jf = 0
+                                        while (jf < rmv.len()) {
+                                            dvf<Float> = mv.get(jf) - rmv.get(jf)
+                                            if (dvf < 0.0) { dvf = 0.0 - dvf }
+                                            if (dvf > mxf) { mxf = dvf }
+                                            jf = jf + 1
+                                        }
+                                        println("BF16_CHECK n=" + n.to_string() + " hcmix=" + mxf.to_string_precise())
+                                    }
+                                    if (mv.len() == 0) {
+                                        d_flat = alloc_dev(sv_R * sv_HC * sv_H * 8)
+                                        d_mv = alloc_dev(sv_R * 24 * 8)
+                                        d_scr = alloc_dev(64)
+                                        if (d_flat == 0 || d_mv == 0 || d_scr == 0) { println("CHAIN_FAIL alloc"); return 17 }
+                                        bulk_htod(d_flat, view(flat))
+                                        if (gemm(fgemm, d_scr, d_flat, d_fnA, d_mv, sv_R, 24, sv_HC * sv_H, 1.0, 0.0) != 0) { return 17 }
+                                        sync()
+                                        mv = bulk_dtoh(d_mv, sv_R * 24)
+                                        free_dev(d_flat)
+                                        free_dev(d_mv)
+                                        free_dev(d_scr)
+                                    }
+                                    free_dev(d_fnA)
+
+                                    secM2 = now_ms()
+                                    res<Vec<Float>> = hc_glue(mv, base, scale, streams)
+                                    secM3 = now_ms()
+                                    collapsed<Vec<Float>> = Vec()
+                                    i = 0
+                                    while (i < sv_R * sv_H) { collapsed.push(res.get(i)); i = i + 1 }
+                                    i = 0
+                                    while (i < sv_R * sv_HC) { postA.push(res.get(sv_R * sv_H + i)); i = i + 1 }
+                                    i = 0
+                                    while (i < sv_R * sv_HC * sv_HC) { combA.push(res.get(sv_R * sv_H + sv_R * sv_HC + i)); i = i + 1 }
+                                    h_a = rms_rows(borrow(collapsed), sv_R, sv_H, in_ln)
+                                }
                                 secP1 = now_ms()
 
                                 if (profile_layers) {

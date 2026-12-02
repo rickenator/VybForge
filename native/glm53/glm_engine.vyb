@@ -7085,34 +7085,51 @@ MOE_HC_PREPARE<Int> = 0
 MOE_HC_PREP_CONSTANTS<Int> = 0
 MOE_HC_PREP_RESULT<Int> = 0
 MOE_HC_PREP_READY<Int> = 0
+ATTN_HC_PREP_READY<Int> = 0
 MOE_HC_PREP_LOGGED<Bool> = false
 
 // Packed projection keeps the original streams in gbA64 and its coefficients
-// in gbO. Prepare the normalized FFN input and residual coefficients together.
-moe_hc_prepare(layer<Int>, constants<their<MoeHcConstants> const>)<Vec<Float>> -> {
+// in gbO. Attention and FFN cache separate immutable weights per layer.
+hc_prepare(layer<Int>, attention<Bool>, base<their<Vec<Float> const>>,
+           scale<their<Vec<Float> const>>, norm<their<Vec<Float> const>>)<Vec<Float>> -> {
     if (layer < 0 || layer >= NLAY || R < 1 || R > 4 ||
-        constants.base.len() != 24 || constants.scale.len() != 3 ||
-        constants.post_norm.len() != H) { return Vec<Float>() }
+        base.len() != 24 || scale.len() != 3 ||
+        norm.len() != H) { return Vec<Float>() }
     stride<Int> = (27 + H) * 8
     count<Int> = R * (H + HC + HC * HC)
     if (MOE_HC_PREPARE == 0) {
         MOE_HC_PREPARE = load_fn("native/build/glm_shared_ffn.ptx", "glm_hc_prepare")
     }
-    if (MOE_HC_PREP_CONSTANTS == 0) { MOE_HC_PREP_CONSTANTS = dev_alloc(NLAY * stride) }
+    if (MOE_HC_PREP_CONSTANTS == 0) { MOE_HC_PREP_CONSTANTS = dev_alloc(2 * NLAY * stride) }
     if (MOE_HC_PREP_RESULT == 0) { MOE_HC_PREP_RESULT = dev_alloc(4 * (H + HC + HC * HC) * 8) }
     if (MOE_HC_PREPARE == 0 || MOE_HC_PREP_CONSTANTS == 0 || MOE_HC_PREP_RESULT == 0) { return Vec<Float>() }
-    device<Int> = MOE_HC_PREP_CONSTANTS + layer * stride
+    slot<Int> = layer
+    ready<Int> = MOE_HC_PREP_READY
+    if (attention) {
+        slot = slot + NLAY
+        ready = ATTN_HC_PREP_READY
+    }
+    device<Int> = MOE_HC_PREP_CONSTANTS + slot * stride
     bit<Int> = 1 << layer
-    if ((MOE_HC_PREP_READY & bit) == 0) {
-        if (bulk_htod(device, view(constants.base)) != 0 ||
-            bulk_htod(device + 24 * 8, view(constants.scale)) != 0 ||
-            bulk_htod(device + 27 * 8, view(constants.post_norm)) != 0) { return Vec<Float>() }
-        MOE_HC_PREP_READY = MOE_HC_PREP_READY | bit
+    if ((ready & bit) == 0) {
+        if (bulk_htod(device, base) != 0 ||
+            bulk_htod(device + 24 * 8, scale) != 0 ||
+            bulk_htod(device + 27 * 8, norm) != 0) { return Vec<Float>() }
+        if (attention) { ATTN_HC_PREP_READY = ready | bit }
+        else { MOE_HC_PREP_READY = ready | bit }
     }
     if (wr_pblock9(gbPB, gbA64, gbO, device, MOE_HC_PREP_RESULT, R, 0, 0, 0, 0) != 0 ||
         wr_pfdev(gbPB, 40, HC_EPS) != 0 || wr_pfdev(gbPB, 48, EPS) != 0 ||
         launch1(MOE_HC_PREPARE, R, 256, gbPB) != 0) { return Vec<Float>() }
     return bulk_dtoh(MOE_HC_PREP_RESULT, count)
+}
+
+share(all)
+kda_hc_prepare(layer<Int>, streams<their<Vec<Float> const>>, weight<Int>,
+               base<their<Vec<Float> const>>, scale<their<Vec<Float> const>>,
+               norm<their<Vec<Float> const>>)<Vec<Float>> -> {
+    if (!moe_hc_packed_project(streams, weight)) { return Vec<Float>() }
+    return hc_prepare(layer, true, base, scale, norm)
 }
 
 MOE_HC_CACHE_LOGGED<Bool> = false
@@ -7330,7 +7347,8 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             println("MOE_HC_PACKED_FAIL layer=" + lkey.to_string()); return nonev
         }
         if ((env_get("P6_MOE_HC_DEVICE_PREP") else "0") == "1") {
-            prepared = moe_hc_prepare(lkey, borrow(constants))
+            prepared = hc_prepare(lkey, false, borrow(constants.base),
+                                  borrow(constants.scale), borrow(constants.post_norm))
             if (prepared.len() != R * (H + HC + HC * HC)) {
                 println("MOE_HC_PREP_FAIL layer=" + lkey.to_string()); return nonev
             }
