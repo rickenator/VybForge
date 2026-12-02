@@ -5,7 +5,7 @@ import glm_device_hc::{GlmDeviceHc, glm_device_hc_enqueue, glm_device_hc_attenti
 import glm_device_kda::{GlmDeviceKda, glm_device_kda_enqueue}
 import glm_device_route::{GlmDeviceRoute}
 import glm_device_experts::{GlmDeviceExperts}
-import glm_device_shared::{GlmDeviceShared}
+import glm_device_shared::{GlmDeviceShared, glm_device_shared_enqueue, glm_device_residual_enqueue}
 import glm_device_collective::{GlmDeviceCollective}
 import glm_device_moe::{glm_device_moe_enqueue}
 
@@ -14,8 +14,26 @@ glm_device_kda_layer_enqueue(before_attn<their<GlmDeviceHc> const>, attn<their<G
                             before_ffn<their<GlmDeviceHc> const>, route<their<GlmDeviceRoute> const>,
                             experts<their<GlmDeviceExperts> const>, shared<their<GlmDeviceShared> const>,
                             collective<their<GlmDeviceCollective> const>)<Int> -> {
+    rc<Int> = kda_layer_prepare(before_attn, attn, before_ffn, route.stream)
+    if (rc != 0) { return rc }
+    return glm_device_moe_enqueue(route, experts, shared, collective)
+}
+
+share(all)
+glm_device_kda_dense_layer_enqueue(before_attn<their<GlmDeviceHc> const>, attn<their<GlmDeviceKda> const>,
+                                  before_ffn<their<GlmDeviceHc> const>, ffn<their<GlmDeviceShared> const>)<Int> -> {
+    if (ffn.reduced != 0) { return -1 }
+    rc<Int> = kda_layer_prepare(before_attn, attn, before_ffn, ffn.stream)
+    if (rc != 0) { return rc }
+    rc = glm_device_shared_enqueue(ffn)
+    if (rc != 0) { return rc }
+    return glm_device_residual_enqueue(ffn)
+}
+
+kda_layer_prepare(before_attn<their<GlmDeviceHc> const>, attn<their<GlmDeviceKda> const>,
+                  before_ffn<their<GlmDeviceHc> const>, ffn_stream<Int>)<Int> -> {
     if (attn.stream == 0 || before_attn.stream != attn.stream || before_ffn.stream != attn.stream ||
-        route.stream != attn.stream) { return -1 }
+        ffn_stream != attn.stream) { return -1 }
     rc<Int> = glm_device_hc_enqueue(before_attn)
     if (rc != 0) { return rc }
     rc = glm_device_kda_enqueue(attn)
@@ -24,5 +42,5 @@ glm_device_kda_layer_enqueue(before_attn<their<GlmDeviceHc> const>, attn<their<G
     if (rc != 0) { return rc }
     rc = glm_device_hc_enqueue(before_ffn)
     if (rc != 0) { return rc }
-    return glm_device_moe_enqueue(route, experts, shared, collective)
+    return 0
 }

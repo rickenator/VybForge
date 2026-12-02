@@ -2562,3 +2562,24 @@ VYB_STDLIB="$vyb_root/stdlib" "$vyb_root/build/vyb" \
 
 Raw logs and hashes are in
 `native-diagnostics-20261201/device-resident-kda-comm-v1`.
+
+### Full checkpoint layer 0
+
+The device path now supports the checkpoint's 12,288-wide dense FFN
+with unclamped SwiGLU. The loader stages the two hyperconnection
+weights, their normalization constants and the three packed dense
+matrices once per layer. The complete layer runs using resident
+weights and state between request-level upload and readback.
+
+On both Sparks, full checkpoint layer 0 matched the independent
+oracle at every output coordinate for two consecutive decode rows
+in aggregate squared relative L2 of 4.0328925599198686e-13 and
+3.9196748010846491e-13. Each comparison covers all 16,384 values.
+The tolerance was 1e-9. The resident KDA/MoE fixture also passed
+again on the amended shared/dense FFN code.
+
+Pack the same fixture as above, including `layer0.bin` and
+`layer1.bin`. Run the KDA verification command with
+`native/host/test_glm_device_dense.vyb` as its entry point.
+The raw logs and hashes are stored in
+`native-diagnostics-20261201/device-dense-v1`.

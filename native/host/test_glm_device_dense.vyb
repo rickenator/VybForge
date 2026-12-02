@@ -1,0 +1,84 @@
+// Full checkpoint layer 0, from input residual streams to FFN residuals.
+import env::{env_get}
+import tensor::{tensor_init, module_load_path, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import glm_device_hc::{GlmDeviceHc, glm_device_hc_create}
+import glm_device_kda::{GlmDeviceKda, GlmKdaState, glm_device_kda_workspace_bytes, glm_device_kda_create}
+import glm_device_shared::{GlmDeviceShared, glm_device_dense_workspace_bytes, glm_device_dense_create}
+import glm_device_layer::{glm_device_kda_dense_layer_enqueue}
+import glm_device_kda_load::{GlmKdaWeightImage, glm_device_read_slice, glm_kda_load_weights}
+import glm_device_dense_load::{GlmDenseLayerImage, glm_dense_layer_scratch_bytes, glm_dense_layer_load}
+
+verify(expected<Int>, actual<Int>, step<Int>)<Bool> -> {
+    freedom {
+        difference<Float> = 0.0
+        norm<Float> = 0.0
+        i<Int> = 0
+        while (i < 16384) {
+            want<Float> = at(from<loc<Float>>(expected + i * 8))
+            got<Float> = at(from<loc<Float>>(actual + i * 8))
+            diff<Float> = got - want
+            difference = difference + diff * diff
+            norm = norm + want * want
+            i = i + 1
+        }
+        error<Float> = difference / norm
+        println("GLM_DEVICE_DENSE_COMPARE step=" + step.to_string() + " relative_l2_squared=" + error.to_string_precise())
+        return norm > 0.0 && error <= 1e-9
+    }
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    fixture<String> = env_get("VYBFORGE_KDA_FIXTURE") else ""
+    if (fixture.len() == 0 || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    host<Int> = pinned_alloc(glm_dense_layer_scratch_bytes())
+    if (stream == 0 || host == 0) { return 2 }
+    weights<GlmKdaWeightImage> = glm_kda_load_weights(checkpoint, 83, 0, stream, host)
+    dense<GlmDenseLayerImage> = glm_dense_layer_load(checkpoint, 83, 0, stream, host)
+    if (weights.arena == 0 || dense.arena == 0) { return 3 }
+
+    state_bytes<Int> = (64 * 128 * 128 + 9 * 8192) * 8
+    state_device<Int> = dev_alloc(state_bytes)
+    ring<Int> = state_device + 64 * 128 * 128 * 8
+    state<GlmKdaState> = GlmKdaState { state = state_device,
+        history_q = ring, history_k = ring + 3 * 8192 * 8, history_v = ring + 6 * 8192 * 8 }
+    row_bytes<Int> = 16384 * 8
+    memory<Int> = dev_alloc(3 * row_bytes + (24 + 2 * 4116 + 2 * 4096) * 8)
+    if (state_device == 0 || memory == 0) { return 4 }
+    input<Int> = memory
+    middle<Int> = input + row_bytes
+    output<Int> = middle + row_bytes
+    projection<Int> = output + row_bytes
+    attn_norm<Int> = projection + 24 * 8
+    ffn_norm<Int> = attn_norm + 4116 * 8
+    attn_out<Int> = ffn_norm + 4116 * 8
+    ffn_out<Int> = attn_out + 4096 * 8
+    kda_module<Int> = module_load_path("native/build/kda_decode.ptx")
+    bf16_module<Int> = module_load_path("native/build/bfgemm.ptx")
+    layer_module<Int> = module_load_path("native/build/layer.ptx")
+    hc_module<Int> = module_load_path("native/build/glm_shared_ffn.ptx")
+    before_attn<GlmDeviceHc> = glm_device_hc_create(stream, hc_module, input, dense.attn_hc,
+        dense.attn_constants, projection, attn_norm, attn_out, middle)
+    attention<GlmDeviceKda> = glm_device_kda_create(stream, kda_module, bf16_module, layer_module,
+        dev_alloc(glm_device_kda_workspace_bytes()), attn_norm, attn_out, borrow(weights.weights), borrow(state))
+    before_ffn<GlmDeviceHc> = glm_device_hc_create(stream, hc_module, middle, dense.ffn_hc,
+        dense.ffn_constants, projection, ffn_norm, 0, 0)
+    ffn<GlmDeviceShared> = glm_device_dense_create(stream, bf16_module, layer_module, hc_module,
+        dev_alloc(glm_device_dense_workspace_bytes()), ffn_norm, dense.gate, dense.up, dense.down,
+        ffn_out, middle, ffn_norm + 4096 * 8, output)
+    if (before_attn.graph == 0 || attention.graph == 0 || before_ffn.graph == 0 || ffn.graph == 0) { return 5 }
+    if (!glm_device_read_slice(fixture + "/start.bin", 0, host, state_bytes) ||
+        tensor_upload_on(stream, state_device, host, state_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 6 }
+    for (step in 0..1) {
+        path<String> = fixture + "/layer" + step.to_string() + ".bin"
+        if (!glm_device_read_slice(path, 0, host, 2 * row_bytes)) { return 7 }
+        rc<Int> = tensor_upload_on(stream, input, host, row_bytes)
+        if (rc != 0 || glm_device_kda_dense_layer_enqueue(borrow(before_attn), borrow(attention), borrow(before_ffn), borrow(ffn)) != 0 ||
+            tensor_download_on(stream, host + 2 * row_bytes, output, row_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 8 }
+        if (!verify(host + row_bytes, host + 2 * row_bytes, step)) { return 9 }
+    }
+    println("GLM_DEVICE_DENSE_CHECKPOINT_OK layer=0 consecutive_rows=2")
+    return 0
+}

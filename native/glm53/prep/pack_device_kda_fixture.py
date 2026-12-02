@@ -37,6 +37,8 @@ def main():
             np.testing.assert_array_equal(hidden, np.load(args.oracle / "gold_dec_step0_h.npy").ravel())
         attention = np.load(args.oracle / f"gold_dec_step{step}_attn.npy").ravel()
         np.concatenate((hidden, attention)).astype("<f8").tofile(args.output / f"row{step}.bin")
+        expected = np.load(args.oracle / f"gold_dec_step{step}_streams2.npy").ravel()
+        np.concatenate((streams.ravel(), expected)).astype("<f8").tofile(args.output / f"layer{step}.bin")
 
     names = ("gold_dec_state_kda_start.bin", "gold_dec_ring_q.bin", "gold_dec_ring_k.bin", "gold_dec_ring_v.bin")
     with (args.output / "start.bin").open("wb") as out:
