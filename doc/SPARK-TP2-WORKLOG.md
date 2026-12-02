@@ -1684,3 +1684,21 @@ ranks. `live-moe-bias-graph-01` did as well with `P6_GPU_ROUTE=1`,
 `P6_TP_ASYNC=1`, `P6_DFFN_GRAPH=1`, and `P6_DFFN_GRAPH_ASYNC=1`.
 Repeat the full one-row command above as `live-device-seq-03` to
 verify all model layers and the activation reuse option.
+
+### Remove duplicate FFN staging from DSA attention
+
+The DSA attention branch still resolved and staged FFN tensors from
+its old inline MoE implementation. Its `moe_tail_step` call loads the
+same tensors under its own cache. In particular, attention allocated a
+3,145,728-byte unpacked FFN mixing matrix on each DSA layer each pass
+and never freed it. Dropping that work removes 33 MiB of allocated
+bytes per rank per 45-layer decode pass. It also removes the unused
+DSA-specific copy of the FFN norm, router weights, and bias. The dense
+FFN's already resident mixing weights no longer trigger a file read
+on warm steps. The teacher-forced completion line now reports actual
+layer and pass counts, including short diagnostic runs.
+
+Godzilla emitted the optimized Vyb object. Live verification will
+compare full two-row and rollback captures against the sequential
+reference. These changes do not by themselves establish memory
+stability during streaming.
