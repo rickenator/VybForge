@@ -2059,3 +2059,31 @@ code trial, then repeats the corresponding checks with the borrow
 candidate. The MTP layout smoke is queued after those runs. The native
 microbenchmark, compiler log and candidate launchers are archived
 under `native-diagnostics-20261201/metadata-borrow`.
+
+### Combined GPU rollback gate and next runs
+
+Clean `51c2e0b` passed the 45-layer rollback gate with packed GPU
+MoE preparation and compact EXL3 enabled together. Both ranks
+dispatched the paired KDA, paired DSA, and 64-row EXL3 paths. Each
+rejected token 1920, replayed token 1919 and passed all 138 Vyb
+numerical comparisons against the corrected eager capture. Squared
+relative L2 peaked at 1.3804e-11 on both ranks. The raw captures,
+rank logs, verifier output and exact launcher are archived under
+`native-diagnostics-20261201/live-combined-rollback-01`.
+
+The same settings are scheduled for a full greedy code trial on
+`51c2e0b`, then for the Vyb checkpoint metadata borrow candidate.
+After the MTP layout smoke, clean `7268042` is queued for the
+160-token math speculative run and Vyb receipt comparison against
+`live-math-routed-reclaim-01`. The launcher and follow-up command
+are archived in `native-diagnostics-20261201/math-speculation`.
+
+Candidate `3a62d14` applies the existing Vyb GPU preparation kernel
+to KDA input normalization and hyperconnections under
+`P6_KDA_HC_DEVICE_PREP=1`. It uses separate attention and FFN
+parameter slots. The server built on Godzilla and the shared Vyb
+kernel assembled for SM121 on both Sparks. The candidate still
+copies the prepared KDA input and residual coefficients to the
+host for downstream consumers. The candidate gate is queued after
+math parity. Its exact source and launcher are archived under
+`native-diagnostics-20261201/kda-hc-prep`.
