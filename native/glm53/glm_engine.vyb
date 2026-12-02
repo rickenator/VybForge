@@ -9095,6 +9095,13 @@ target_head_pick(candidates<their<Vec<Float> const>>)<Int> -> {
     return best
 }
 
+target_head_gpu_project(head<their<TargetHead> const>, normalized<their<Vec<Float> const>>, rows<Int>)<Int> -> {
+    if (head.gpu == 0 || rows < 1 || rows > 4 || normalized.len() != rows * 4096) { return 1 }
+    if (bulk_htod(head.gpu + 640, normalized) != 0) { return 1 }
+    if (launch_kernel(head.project, (head.count + 7) / 8, head.gpu + (rows - 1) * 128) != 0) { return 1 }
+    return launch_kernel(head.pick, rows, head.gpu + 512)
+}
+
 target_head_gpu_candidates(head<their<TargetHead> const>, streams<their<Vec<Float> const>>, row<Int>, rows<Int>)<Int> -> {
     if (head.gpu == 0 || head.norm.len() != 4096) { return 1 }
     state<Vec<Float>> = Vec()
@@ -9111,9 +9118,7 @@ target_head_gpu_candidates(head<their<TargetHead> const>, streams<their<Vec<Floa
         }
         r = r + 1
     }
-    if (bulk_htod(head.gpu + 640, borrow(state)) != 0) { return 1 }
-    if (launch_kernel(head.project, (head.count + 7) / 8, head.gpu + (rows - 1) * 128) != 0) { return 1 }
-    return launch_kernel(head.pick, rows, head.gpu + 512)
+    return target_head_gpu_project(head, borrow(state), rows)
 }
 
 share(all)
@@ -9143,8 +9148,13 @@ target_head_batch_greedy(head<their<TargetHead> const>, streams<their<Vec<Float>
     if (rows < 1 || rows > 4 || head.gpu == 0 || head.exchange == 0 || (head.world > 1 && comm == 0)) {
         return Vec<Int>()
     }
+    project_rc<Int> = target_head_gpu_candidates(head, streams, row, rows)
+    return target_head_collect_gpu(head, rows, comm, project_rc)
+}
+
+target_head_collect_gpu(head<their<TargetHead> const>, rows<Int>, comm<Int>, project_rc<Int>)<Vec<Int>> -> {
     x<Int> = head.exchange
-    if (target_head_gpu_candidates(head, streams, row, rows) != 0) {
+    if (project_rc != 0) {
         failed<Vec<Float>> = Vec()
         i<Int> = 0
         while (i < rows) { failed.push(-1.0); failed.push(0.0); i = i + 1 }
@@ -9160,6 +9170,17 @@ target_head_batch_greedy(head<their<TargetHead> const>, streams<their<Vec<Float>
     if (rc != 0) { return Vec<Int>() }
     gathered<Vec<Float>> = bulk_dtoh(recv, rows * 2 * head.world)
     return target_head_pick_batch(borrow(gathered), head.world, rows)
+}
+
+// The draft layer supplies its own normalized hidden row, then uses
+// the same vocabulary shards and deterministic rank reduction.
+share(all)
+target_head_normalized_greedy(head<their<TargetHead> const>, normalized<their<Vec<Float> const>>, comm<Int>)<Int> -> {
+    if (head.gpu == 0 || head.exchange == 0 || (head.world > 1 && comm == 0)) { return -1 }
+    rc<Int> = target_head_gpu_project(head, normalized, 1)
+    tokens<Vec<Int>> = target_head_collect_gpu(head, 1, comm, rc)
+    if (tokens.len() != 1) { return -1 }
+    return tokens.get(0)
 }
 
 share(all)
