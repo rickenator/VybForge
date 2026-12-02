@@ -2349,9 +2349,11 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 if (ukmOn == 1) { dsaUK.set(n, d_ukm) ; dsaUV.set(n, d_uvm) }
                                 }
 
-                                println("SEC p2dsa ph=mix ms=" + (now_ms() - secM).to_string() +
-                                        " mx1=" + (secB1 - secM).to_string() + " mx2=" + (secB2 - secB1).to_string() +
-                                        " mx3=" + (now_ms() - secB2).to_string())
+                                if (profile_layers) {
+                                    println("SEC p2dsa ph=mix ms=" + (now_ms() - secM).to_string() +
+                                            " mx1=" + (secB1 - secM).to_string() + " mx2=" + (secB2 - secB1).to_string() +
+                                            " mx3=" + (now_ms() - secB2).to_string())
+                                }
                                 secM = now_ms()
                                 # ---- hc_attn mix -> input_layernorm -> h_a
                                 flat<Vec<Float>> = rms_rows(borrow(streams), sv_R, sv_HC * sv_H, Vec())
@@ -2389,7 +2391,9 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 while (i < sv_R * sv_HC * sv_HC) { combA.push(res.get(sv_R * sv_H + sv_R * sv_HC + i)); i = i + 1 }
                                 h_a<Vec<Float>> = rms_rows(borrow(collapsed), sv_R, sv_H, in_ln)
 
-                                println("SEC p2dsa ph=lat ms=" + (now_ms() - secM).to_string())
+                                if (profile_layers) {
+                                    println("SEC p2dsa ph=lat ms=" + (now_ms() - secM).to_string())
+                                }
                                 secM = now_ms()
                                 # ---- latent projections; append the new cache rows
                                 # ---- STAGE B: the latent projection chain runs ON THE DEVICE ----
@@ -2498,7 +2502,9 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     i = i + 1
                                 }
 
-                                println("SEC p2dsa ph=idx ms=" + (now_ms() - secM).to_string())
+                                if (profile_layers) {
+                                    println("SEC p2dsa ph=idx ms=" + (now_ms() - secM).to_string())
+                                }
                                 secM = now_ms()
                                 # ---- indexer: pool + topk over the cache with causal visibility
                                 nckv = nckv + sv_R                  # the cache now holds nckv rows
@@ -2625,7 +2631,9 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     }
                                 }
 
-                                println("SEC p2dsa ph=mla ms=" + (now_ms() - secM).to_string())
+                                if (profile_layers) {
+                                    println("SEC p2dsa ph=mla ms=" + (now_ms() - secM).to_string())
+                                }
                                 secM = now_ms()
                                 # ---- masked MLA over the selected cache rows
                                 ao<Vec<Float>> = Vec()
@@ -2779,7 +2787,9 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 free_dev(d_gatei)
 
                                 streams1 = hc_apply(streams, attn, postA, combA)
-                                println("SEC p2attn n=" + n.to_string() + " dsa=" + (now_ms() - secM).to_string())
+                                if (profile_layers) {
+                                    println("SEC p2attn n=" + n.to_string() + " dsa=" + (now_ms() - secM).to_string())
+                                }
                                 secFF = now_ms()
                                 }
                                 # STEP 102: hand the post-attention state to the rank that did not compute it.
@@ -2790,7 +2800,12 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     # per-layer window that contains a collective, so it is where a late peer
                                     # should show up; ncclAllReduce blocks and spins, which inflates the calling
                                     # thread's CPU time rather than appearing as host "wait".
-                                    println("SEC attnshare n=" + n.to_string() + " mine=" + attnMineS.to_string() + " rc=" + aRc.to_string() + " ms=" + (now_ms() - shT).to_string())
+                                    if (aRc != 0) {
+                                        println("TP_FAIL attention exchange layer=" + n.to_string() + " rc=" + aRc.to_string()); return 8
+                                    }
+                                    if (profile_layers) {
+                                        println("SEC attnshare n=" + n.to_string() + " mine=" + attnMineS.to_string() + " rc=" + aRc.to_string() + " ms=" + (now_ms() - shT).to_string())
+                                    }
                                 }
                                 if (attnMineS == 0) { secFF = now_ms() }
                                 if (rssPhaseOn == 1) {
@@ -2879,14 +2894,18 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 j = 0
                                 while (j < 3) { scale.push(f32_at(raw_scale, j)); j = j + 1 }
                                 secD2 = now_ms()
-                                println("SEC PREL d_fnA=" + (secD1 - secD0).to_string() +
-                                        " slices=" + (secD2 - secD1).to_string() +
-                                        " vfnA=" + (vfnA != 0 as Int).to_string() +
-                                        " n=" + n.to_string())
+                                if (profile_layers) {
+                                    println("SEC PREL d_fnA=" + (secD1 - secD0).to_string() +
+                                            " slices=" + (secD2 - secD1).to_string() +
+                                            " vfnA=" + (vfnA != 0 as Int).to_string() +
+                                            " n=" + n.to_string())
+                                }
 
-                                println("SEC preS " + (now_ms() - secT).to_string() +
-                                        " preA=" + (secK1 - secT).to_string() +
-                                        " preB=" + (secK2 - secK1).to_string())
+                                if (profile_layers) {
+                                    println("SEC preS " + (now_ms() - secT).to_string() +
+                                            " preA=" + (secK1 - secT).to_string() +
+                                            " preB=" + (secK2 - secK1).to_string())
+                                }
                                 secT = now_ms()
                                 # M1: prefer the resident bf16 weights; fall back to deq when the
                                 # budget does not cover this layer (bf16_dev returns 0).
@@ -3147,10 +3166,12 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 if (rssPhaseOn == 1) {
                                     println("RSSPH n=" + n.to_string() + " at=stageS mb=" + rss_mb().to_string())
                                 }
-                                println("SEC stageS " + (now_ms() - secT).to_string() +
-                                        " sA=" + (secS1 - secT).to_string() + " sB=" + (secS2 - secS1).to_string() +
-                                        " sC=" + (now_ms() - secS2).to_string() + " bfres=" + sres.to_string() +
-                                        " w1=" + (secS0 - secT).to_string() + " w2=" + (secS1 - secS0).to_string())
+                                if (profile_layers) {
+                                    println("SEC stageS " + (now_ms() - secT).to_string() +
+                                            " sA=" + (secS1 - secT).to_string() + " sB=" + (secS2 - secS1).to_string() +
+                                            " sC=" + (now_ms() - secS2).to_string() + " bfres=" + sres.to_string() +
+                                            " w1=" + (secS0 - secT).to_string() + " w2=" + (secS1 - secS0).to_string())
+                                }
                                 secT = now_ms()
                                 dt<Vec<Float>> = Vec()
                                 alog<Vec<Float>> = Vec()
@@ -3172,9 +3193,13 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 # attribution probe: p2kda (layer start -> here) minus preS+stageS+dtal is
                                 # the d_fnA deq + base/scale slices. These two are the only unexplained
                                 # ~150 ms/layer left in a KDA layer at 45 layers.
-                                println("SEC dtal " + (now_ms() - secT).to_string())
+                                if (profile_layers) {
+                                    println("SEC dtal " + (now_ms() - secT).to_string())
+                                }
 
-                                println("SEC p2kda ph=pre ms=" + (now_ms() - secT2).to_string())
+                                if (profile_layers) {
+                                    println("SEC p2kda ph=pre ms=" + (now_ms() - secT2).to_string())
+                                }
                                 secM = now_ms()
                                 # ---- attn site: hc mix -> input_layernorm -> KDA -> o_proj -> hc apply
                                 flat<Vec<Float>> = rms_rows(borrow(streams), sv_R, sv_HC * sv_H, Vec())
@@ -3239,7 +3264,9 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 h_a<Vec<Float>> = rms_rows(borrow(collapsed), sv_R, sv_H, in_ln)
                                 secP1 = now_ms()
 
-                                println("SEC parseA " + (now_ms() - secT).to_string())
+                                if (profile_layers) {
+                                    println("SEC parseA " + (now_ms() - secT).to_string())
+                                }
                                 secT = now_ms()
                                 kda_projected<Bool> = kda_proj_enabled && use_gpu_kda && sv_R <= 2 &&
                                     vq != 0 && vk != 0 && vv != 0
@@ -3438,7 +3465,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 # STEP 167: R>1 invariants, printed once per layer when sv_R > 1. The batched-decode path
                                 # dies with rc=700 (a broken CUDA context) right after this block, and neither memcheck
                                 # nor launch blocking names the site, so the bounds are checked here instead of guessed.
-                                if (sv_R > 1) {
+                                if (profile_layers && sv_R > 1) {
                                     println("RCHK n=" + n.to_string() +
                                             " att0=" + att0.len().to_string() + " want=" + (sv_R * sv_HEADS * sv_KD).to_string() +
                                             " qn=" + qn.len().to_string() + " kn2=" + kn2.len().to_string() +
@@ -3452,8 +3479,10 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 gnorm<Vec<Float>> = Vec()
                                 if (!kda_out_device) { gnorm = gated_norm(att0, zraw, onorm) }
                                 secA2 = now_ms()
-                                println("SEC qkvB " + (now_ms() - secT).to_string() +
-                                        " conv=" + (secC1 - secC0).to_string() + " copy=" + (secC2 - secC1).to_string())
+                                if (profile_layers) {
+                                    println("SEC qkvB " + (now_ms() - secT).to_string() +
+                                            " conv=" + (secC1 - secC0).to_string() + " copy=" + (secC2 - secC1).to_string())
+                                }
                                 secT = now_ms()
                                 attn<Vec<Float>> = Vec()
                                 if (kda_out_device) {
@@ -3492,18 +3521,22 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 free_dev(d_gb)
 
                                 streams1 = hc_apply(streams, attn, postA, combA)
-                                println("SEC p2attn n=" + n.to_string() + " kda=" + (now_ms() - secM).to_string())
+                                if (profile_layers) {
+                                    println("SEC p2attn n=" + n.to_string() + " kda=" + (now_ms() - secM).to_string())
+                                }
                                 secFF = now_ms()
-                                println("SEC ATTN2 kda=1 proj=" + (secA1 - secT2).to_string() +
-                                        " rec=" + (secA2 - secA1).to_string() +
-                                        " out=" + (secFF - secA2).to_string() +
-                                        " mix=" + (secP1 - secT2).to_string() +
-                                        " qkv=" + (secP2 - secP1).to_string() +
-                                        " tail=" + (secA1 - secP2).to_string() +
-                                        " mixRms=" + (secM1 - secT2).to_string() +
-                                        " mixGemm=" + (secM2 - secM1).to_string() +
-                                        " mixGlue=" + (secM3 - secM2).to_string() +
-                                        " mixNorm=" + (secP1 - secM3).to_string())
+                                if (profile_layers) {
+                                    println("SEC ATTN2 kda=1 proj=" + (secA1 - secT2).to_string() +
+                                            " rec=" + (secA2 - secA1).to_string() +
+                                            " out=" + (secFF - secA2).to_string() +
+                                            " mix=" + (secP1 - secT2).to_string() +
+                                            " qkv=" + (secP2 - secP1).to_string() +
+                                            " tail=" + (secA1 - secP2).to_string() +
+                                            " mixRms=" + (secM1 - secT2).to_string() +
+                                            " mixGemm=" + (secM2 - secM1).to_string() +
+                                            " mixGlue=" + (secM3 - secM2).to_string() +
+                                            " mixNorm=" + (secP1 - secM3).to_string())
+                                }
                                 }
                                 # STEP 102: same exchange as the DSA branch -- the peer's post-attention state.
                                 if (aOnNow == 1) {
@@ -3513,14 +3546,21 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     # per-layer window that contains a collective, so it is where a late peer
                                     # should show up; ncclAllReduce blocks and spins, which inflates the calling
                                     # thread's CPU time rather than appearing as host "wait".
-                                    println("SEC attnshare n=" + n.to_string() + " mine=" + attnMineS.to_string() + " rc=" + aRc.to_string() + " ms=" + (now_ms() - shT).to_string())
+                                    if (aRc != 0) {
+                                        println("TP_FAIL attention exchange layer=" + n.to_string() + " rc=" + aRc.to_string()); return 8
+                                    }
+                                    if (profile_layers) {
+                                        println("SEC attnshare n=" + n.to_string() + " mine=" + attnMineS.to_string() + " rc=" + aRc.to_string() + " ms=" + (now_ms() - shT).to_string())
+                                    }
                                 }
                                 if (attnMineS == 0) { secFF = now_ms() }
                                 if (rssPhaseOn == 1) {
                                     println("RSSPH n=" + n.to_string() + " at=attn mb=" + rss_mb().to_string())
                                 }
 
-                                println("SEC attnC n=" + n.to_string() + " " + (now_ms() - secT).to_string())
+                                if (profile_layers) {
+                                    println("SEC attnC n=" + n.to_string() + " " + (now_ms() - secT).to_string())
+                                }
                                 secT = now_ms()
                                 if (n < 3) {
                                     # ---- dense SwiGLU MLP tail (glm_decode_step.vyb's step body)

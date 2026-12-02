@@ -1611,3 +1611,18 @@ VYB_STDLIB="$tool/stdlib" "$tool/build/vyb" --module-path native/kernels \
   --module-path native/tensor --module-path "$tool/bindings/cuda" native/host/test_kda_decode_gpu.vyb
 # Then rerun the pinned one-row device command above with stamp live-device-seq-02.
 ```
+
+### Keep streaming attention probes behind the profiling flag
+
+The earlier profile guard skipped allocator and residual probes. The
+KDA and DSA branches still formatted and wrote layer timing strings
+on every emitted token. They now use the same `P6_LAYER_PROFILE`
+setting. Teacher-forced runs and profile-enabled streaming retain
+layer attribution. The default streaming path still records token
+step timings, dispatch evidence, and error messages. A nonzero
+post-attention exchange return now stops the request before the
+next collective or token emission.
+
+The pinned Vyb server built to an optimized object on Godzilla.
+After the current gate, measure with identical serving settings and
+`P6_LAYER_PROFILE=0` and `1` on the pair before attributing a speedup.
