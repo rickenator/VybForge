@@ -39,6 +39,7 @@ extern "C" {
     ncclAllGather(sbuf<Int>, rbuf<Int>, count<Int>, dt<Int>, comm<Int>, stream<Int>)<CInt>
 }
 import vmath::{vexp, vsqrt}
+import glm_embedding::{glm_embedding_bf16_scales, glm_embedding_bf16}
 import glm_mtp_layout::{MtpTensorLayout, glm_mtp_layout, glm_mtp_f32_slot, glm_mtp_layout_check}
 import cuda_graph::{cuda_graph_begin, cuda_graph_kernel, cuda_graph_end, cuda_graph_enqueue, cuda_graph_replay, cuda_graph_release,
     cuda_stream_nonblocking, cuda_stream_wait_event, cuda_stream_sync, cuda_stream_destroy}
@@ -267,6 +268,10 @@ ln_rows(x<Vec<Float>>, rows<Int>, D<Int>, w<Vec<Float>>, b<Vec<Float>>)<Vec<Floa
 
 share(all)
 f32_at(raw<String>, idx<Int>)<Float> -> {
+    return f32_at_borrowed(borrow(raw), idx)
+}
+
+f32_at_borrowed(raw<their<String> const>, idx<Int>)<Float> -> {
     w<Int> = 0
     b<Int> = 0
     while (b < 4) {
@@ -294,6 +299,23 @@ f32_at(raw<String>, idx<Int>)<Float> -> {
         v = sign * den * p2
     }
     return v
+}
+
+// Read the serialized offsets in the dtype recorded by the checkpoint.
+share(all)
+dsa_pool_offsets(raw<their<String> const>, dtype<String>, elements<Int>)<Vec<Float>> -> {
+    if (dtype == "BF16") {
+        scales<Vec<Float>> = glm_embedding_bf16_scales()
+        return glm_embedding_bf16(raw, elements, borrow(scales))
+    }
+    offsets<Vec<Float>> = Vec()
+    if (dtype != "F32" || elements <= 0 || raw.len() != elements * 4) { return offsets }
+    i<Int> = 0
+    while (i < elements) {
+        offsets.push(f32_at_borrowed(raw, i))
+        i = i + 1
+    }
+    return offsets
 }
 
 # ---------------------------------------------------------------- device plumbing
@@ -3042,13 +3064,9 @@ attn_site_c(h_a<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>, ck
 
     t5<Int> = now_ms()
     # ---- indexer: gpool pooling + per-query pool scores (dsa_ref.indexer_topk) ----
-    ape<Vec<Float>> = Vec()
-    raw_ape = gx_read(g, 12)
-    i = 0
-    while (i < KPOOL * IDIM) {
-        ape.push(f32_at(raw_ape, i))
-        i = i + 1
-    }
+    raw_ape = gx_read_borrowed(borrow(g), 12)
+    ape<Vec<Float>> = dsa_pool_offsets(borrow(raw_ape), g.dts.get(12), KPOOL * IDIM)
+    if (ape.len() != KPOOL * IDIM) { println("DSA_POOL_OFFSETS_FAIL prefill"); return nonev }
     npools = R / KPOOL                    # complete pools (a partial tail pool is dropped)
     poolk<Vec<Float>> = Vec()                  # [npools, IDIM]
     d2 = 0

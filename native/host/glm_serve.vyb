@@ -639,6 +639,7 @@ main()<Int> -> {
     sv_dcKv<Vec<Float>> = Vec()    # 45*KV_LORA    kv_a_layernorm
     sv_dcKnw<Vec<Float>> = Vec()   # 45*IDIM       indexer k norm weight
     sv_dcKnb<Vec<Float>> = Vec()   # 45*IDIM       indexer k norm bias
+    sv_dcApe<Vec<Float>> = Vec()   # immutable indexer pool offsets
     d_x = 0
     lg = GxLoc { found = Vec(), shard = Vec(), tix = Vec(), off = Vec(), nbytes = Vec(),
                         dts = Vec(), paths = Vec() }
@@ -1763,6 +1764,8 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     while (sv_hci < sv_NLAY * sv_KV_LORA) { sv_dcKv.push(0.0); sv_hci = sv_hci + 1 }
                     sv_hci = 0
                     while (sv_hci < sv_NLAY * sv_IDIM) { sv_dcKnw.push(0.0); sv_dcKnb.push(0.0); sv_hci = sv_hci + 1 }
+                    sv_hci = 0
+                    while (sv_hci < sv_NLAY * sv_KPOOL * sv_IDIM) { sv_dcApe.push(0.0); sv_hci = sv_hci + 1 }
                     println("HCACHE sized=" + sv_hcOK.len().to_string() + " ln=" + sv_hcLn.len().to_string() +
                             " conv=" + sv_hcCq.len().to_string() + " on=" + sv_hcOn.len().to_string() +
                             " dt=" + sv_hcDt.len().to_string() + " dsa=" + sv_dcOK.len().to_string() +
@@ -2231,7 +2234,18 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 }
                                 # Cache the DSA-specific normalization weights by layer.
                                 # The FFN tail loads its own post-attention normalization.
+                                ape_width<Int> = sv_KPOOL * sv_IDIM
                                 if (sv_dcOK.get(n) == 0) {
+                                    raw_ape<String> = res_get_host_borrowed(borrow(hch), borrow(hst), n * 48 + 16, borrow(lg), 16)
+                                    pool_offsets<Vec<Float>> = dsa_pool_offsets(borrow(raw_ape), lg.dts.get(16), ape_width)
+                                    if (pool_offsets.len() != ape_width) {
+                                        println("DSA_POOL_OFFSETS_FAIL layer=" + n.to_string()); return 13
+                                    }
+                                    i = 0
+                                    while (i < ape_width) {
+                                        sv_dcApe.set(n * ape_width + i, pool_offsets.get(i))
+                                        i = i + 1
+                                    }
                                     g_lg_3 = res_get_host_borrowed(borrow(hch), borrow(hst), n * 48 + 3, borrow(lg), 3)
                                     d_lnA = deq_bf16(fbf, g_lg_3, sv_H, 0)
                                     g_lg_5 = res_get_host_borrowed(borrow(hch), borrow(hst), n * 48 + 5, borrow(lg), 5)
@@ -2289,11 +2303,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 i = 0
                                 while (i < sv_IDIM) { knb.push(sv_dcKnb.get(n * sv_IDIM + i)); i = i + 1 }
 
-                                ape<Vec<Float>> = Vec()
-                                g_lg_16 = res_get_host_borrowed(borrow(hch), borrow(hst), n * 48 + 16, borrow(lg), 16)
-                                raw_ape<String> = g_lg_16
-                                i = 0
-                                while (i < sv_KPOOL * sv_IDIM) { ape.push(f32_at(raw_ape, i)); i = i + 1 }
+                                ape<Vec<Float>> = sv_dcApe.slice(n * ape_width, ape_width)
 
                                 if (absorbed_ready) {
                                     d_ukm = dsaUK.get(n)
