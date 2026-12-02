@@ -1324,11 +1324,14 @@ DSA_PROJECTION_OUTPUT<Int> = 0
 share(all)
 dsa_project_input(hidden<their<Vec<Float> const>>, rows<Int>, qa<Int>, kva<Int>, wk<Int>, gate<Int>, wp<Int>,
                   cast_fn<Int>, project<Int>, reduce_fn<Int>)<Vec<Float>> -> {
-    columns<Int> = Q_LORA + KV_LORA + 2 * IDIM + IHEADS
+    indexing<Bool> = wk != 0 || gate != 0 || wp != 0
+    all_columns<Int> = Q_LORA + KV_LORA + 2 * IDIM + IHEADS
+    columns<Int> = Q_LORA + KV_LORA
+    if (indexing) { columns = all_columns }
     if (rows > 4 || hidden.len() != rows * H || !bf16_device_fits(rows, H, Q_LORA) ||
-        qa == 0 || kva == 0 || wk == 0 || gate == 0 || wp == 0) { return Vec<Float>() }
+        qa == 0 || kva == 0 || (indexing && (wk == 0 || gate == 0 || wp == 0))) { return Vec<Float>() }
     if (DSA_PROJECTION_OUTPUT == 0) {
-        DSA_PROJECTION_OUTPUT = dev_alloc(4 * columns * 8)
+        DSA_PROJECTION_OUTPUT = dev_alloc(4 * all_columns * 8)
         if (DSA_PROJECTION_OUTPUT == 0) { return Vec<Float>() }
     }
     if (bulk_htod(gbA64, hidden) != 0 || !bf16_cast_device(gbA64, rows * H, cast_fn)) { return Vec<Float>() }
@@ -1336,13 +1339,16 @@ dsa_project_input(hidden<their<Vec<Float> const>>, rows<Int>, qa<Int>, kva<Int>,
     if (!bf16_project_cast(rows, H, qa, Q_LORA, project, reduce_fn, dst)) { return Vec<Float>() }
     dst = dst + rows * Q_LORA * 8
     if (!bf16_project_cast(rows, H, kva, KV_LORA, project, reduce_fn, dst)) { return Vec<Float>() }
-    dst = dst + rows * KV_LORA * 8
-    if (!bf16_project_cast(rows, H, wk, IDIM, project, reduce_fn, dst)) { return Vec<Float>() }
-    dst = dst + rows * IDIM * 8
-    if (!bf16_project_cast(rows, H, gate, IDIM, project, reduce_fn, dst)) { return Vec<Float>() }
-    dst = dst + rows * IDIM * 8
-    if (!bf16_project_cast(rows, H, wp, IHEADS, project, reduce_fn, dst)) { return Vec<Float>() }
-    BF16CALLS = BF16CALLS + 5
+    BF16CALLS = BF16CALLS + 2
+    if (indexing) {
+        dst = dst + rows * KV_LORA * 8
+        if (!bf16_project_cast(rows, H, wk, IDIM, project, reduce_fn, dst)) { return Vec<Float>() }
+        dst = dst + rows * IDIM * 8
+        if (!bf16_project_cast(rows, H, gate, IDIM, project, reduce_fn, dst)) { return Vec<Float>() }
+        dst = dst + rows * IDIM * 8
+        if (!bf16_project_cast(rows, H, wp, IHEADS, project, reduce_fn, dst)) { return Vec<Float>() }
+        BF16CALLS = BF16CALLS + 3
+    }
     BF16FLOP = BF16FLOP + 2.0 * ((rows * H * columns) as Float)
     return bulk_dtoh(DSA_PROJECTION_OUTPUT, rows * columns)
 }
@@ -5737,12 +5743,23 @@ struct DsaMlaDevice {
     mask_fn<Int>, absorb_fn<Int>, mix_fn<Int>, value_fn<Int>
 }
 
+DSA_FULL_CONTEXT<Bool> = false
+DSA_FULL_CONTEXT_LOGGED<Bool> = false
+
+// The fixed checkpoint includes the current tail and selects all complete
+// pools when the causal prefix fits its index limit.
+share(all)
+dsa_mla_full_context(rows<Int>)<Bool> -> {
+    return DSA_FULL_CONTEXT && rows > 0 && rows <= TOPK
+}
+
 share(all)
 dsa_mla_device_init(capacity<Int>, ckv<their<Vec<Float> const>>,
                     keys<their<Vec<Float> const>>, gates<their<Vec<Float> const>>)<DsaMlaDevice> -> {
     empty<DsaMlaDevice> = DsaMlaDevice { scratch = 0, caches = 0, capacity = 0, slots = 0,
         mask_fn = 0, absorb_fn = 0, mix_fn = 0, value_fn = 0 }
     if (capacity < 1 || capacity > 512 || capacity > TOPK) { return empty }
+    DSA_FULL_CONTEXT = (env_get("P6_DSA_FULL_CONTEXT") else "0") == "1"
     latent_span<Int> = capacity * KV_LORA
     slots<Int> = ckv.len() / latent_span
     index_count<Int> = slots * capacity * IDIM
@@ -5785,10 +5802,12 @@ dsa_mla_device_step_at(device<their<DsaMlaDevice> const>, slot<Int>, rows<Int>,
     pool_ape<their<Vec<Float> const>>, weights<their<Vec<Float> const>>,
     uk<Int>, uv<Int>, index_scale<Float>, scale<Float>,
     width<Int>, source_row<Int>, destination<Int>)<Int> -> {
+    full<Bool> = dsa_mla_full_context(rows)
     if (device.scratch == 0 || slot < 0 || slot >= device.slots || rows < 1 || rows > device.capacity ||
         latent_row.len() != width * KV_LORA || query.len() != width * HEADS * NOPE ||
-        key_row.len() != width * IDIM || gate_row.len() != width * IDIM ||
-        index_query.len() != width * IHEADS * IDIM || pool_ape.len() != KPOOL * IDIM || weights.len() != width * IHEADS || uk == 0 || uv == 0) {
+        (!full && (key_row.len() != width * IDIM || gate_row.len() != width * IDIM ||
+            index_query.len() != width * IHEADS * IDIM || pool_ape.len() != KPOOL * IDIM ||
+            weights.len() != width * IHEADS)) || uk == 0 || uv == 0) {
         return 0
     }
     cap<Int> = device.capacity
@@ -5807,26 +5826,31 @@ dsa_mla_device_step_at(device<their<DsaMlaDevice> const>, slot<Int>, rows<Int>,
     iw<Int> = iq + IHEADS * IDIM * 8
     if (destination != 0) { out = destination }
     if (upload_f64_row(q, query, source_row, HEADS * NOPE) != 0 ||
-        upload_f64_row(ck + pos * KV_LORA * 8, latent_row, source_row, KV_LORA) != 0 ||
-        upload_f64_row(ik + pos * IDIM * 8, key_row, source_row, IDIM) != 0 ||
-        upload_f64_row(gsc + pos * IDIM * 8, gate_row, source_row, IDIM) != 0 ||
-        (source_row == 0 && bulk_htod(ape, pool_ape) != 0) ||
-        upload_f64_row(iq, index_query, source_row, IHEADS * IDIM) != 0 ||
-        upload_f64_row(iw, weights, source_row, IHEADS) != 0) {
-        return 0
+        upload_f64_row(ck + pos * KV_LORA * 8, latent_row, source_row, KV_LORA) != 0) { return 0 }
+    if (full) { m = 0 }
+    else {
+        if (upload_f64_row(ik + pos * IDIM * 8, key_row, source_row, IDIM) != 0 ||
+            upload_f64_row(gsc + pos * IDIM * 8, gate_row, source_row, IDIM) != 0 ||
+            (source_row == 0 && bulk_htod(ape, pool_ape) != 0) ||
+            upload_f64_row(iq, index_query, source_row, IHEADS * IDIM) != 0 ||
+            upload_f64_row(iw, weights, source_row, IHEADS) != 0 ||
+            wr_pblock9(p + 384, ik, gsc, ape, iq, iw, m, rows, 0, 0) != 0 ||
+            wr_pfdev(p + 384, 56, index_scale) != 0 ||
+            launch_kernel(device.mask_fn, (rows + KPOOL - 1) / KPOOL, p + 384) != 0) { return 0 }
     }
     if (wr_pblock9(p, q, uk, q_abs, HEADS, NOPE, KV_LORA, 0, 0, 0) != 0 ||
         wr_pblock9(p + 128, q_abs, ck, m, mix, rows, KV_LORA, 0, 0, 0) != 0 ||
         wr_pfdev(p + 128, 48, scale) != 0 ||
-        wr_pblock9(p + 256, mix, uv, out, HEADS, VDIM, KV_LORA, 0, 0, 0) != 0 ||
-        wr_pblock9(p + 384, ik, gsc, ape, iq, iw, m, rows, 0, 0) != 0 ||
-        wr_pfdev(p + 384, 56, index_scale) != 0) {
+        wr_pblock9(p + 256, mix, uv, out, HEADS, VDIM, KV_LORA, 0, 0, 0) != 0) {
         return 0
     }
-    if (launch_kernel(device.mask_fn, (rows + KPOOL - 1) / KPOOL, p + 384) != 0 ||
-        launch_kernel(device.absorb_fn, (HEADS * KV_LORA + 7) / 8, p) != 0 ||
+    if (launch_kernel(device.absorb_fn, (HEADS * KV_LORA + 7) / 8, p) != 0 ||
         launch_kernel(device.mix_fn, HEADS, p + 128) != 0 ||
         launch_kernel(device.value_fn, HEADS, p + 256) != 0) { return 0 }
+    if (full && !DSA_FULL_CONTEXT_LOGGED) {
+        DSA_FULL_CONTEXT_LOGGED = true
+        println("DSA_FULL_CONTEXT_OK")
+    }
     return out
 }
 
