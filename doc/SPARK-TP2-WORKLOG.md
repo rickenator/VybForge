@@ -3001,6 +3001,13 @@ The single-stream caller suite started after the capture gate.
 The batched vocabulary head in `codex/spark-batched-projections` at
 70cda5f normalizes four rows in parallel, shares each packed vocabulary
 read across the rows, and gathers four top candidates in one rank
-exchange. The checkpoint probe is queued with four real layer-44
-residuals. It checks 309,760 head logits and four global greedy token
-choices per rank against independent single-row replay.
+exchange. The paired checkpoint probe used four real layer-44
+residuals. All 309,760 logits and four global greedy token choices
+per rank were bit-identical to independent single-row replay.
+
+The first complete four-row FFN probe returned a comparison failure
+on both Sparks. The batch producer wrote split-K partials for all rows,
+but the reduction grid covered only the first row. Commit 3e1a7e6 in
+`codex/spark-batched-projections` fixes the launch extent and adds the
+first differing coordinate to the probe. The corrected paired replay
+is queued under `device-ffn-batch-v2`.
