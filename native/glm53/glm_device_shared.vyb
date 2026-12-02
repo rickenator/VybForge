@@ -3,35 +3,35 @@
 import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
 
-import device_bf16::{device_parameter_block, device_bf16_params, device_bf16_enqueue}
+import device_bf16::{device_parameter_block, device_bf16_params_rows, device_bf16_enqueue}
 
 share(all)
 struct GlmDeviceShared {
-    graph<Int>, stream<Int>, params<Int>, residual<Int>, reduced<Int>
+    graph<Int>, stream<Int>, params<Int>, residual<Int>, reduced<Int>, rows<Int>
 }
 
 share(all)
 glm_device_shared_workspace_bytes()<Int> -> {
     // Four padded input rows for GEMM, eight partials per output,
     // and three intermediate vectors for gate, up and activation.
-    return ffn_workspace_bytes(2048)
+    return ffn_workspace_bytes(2048, 1)
 }
 
-ffn_workspace_bytes(intermediate<Int>)<Int> -> {
+ffn_workspace_bytes(intermediate<Int>, rows<Int>)<Int> -> {
     widest<Int> = 4096
     if (intermediate > widest) { widest = intermediate }
-    return 4 * widest * 4 + 8 * widest * 4 + 3 * intermediate * 8
+    return 4 * widest * 4 + rows * (8 * widest * 4 + 3 * intermediate * 8)
 }
 
 share(all)
-glm_device_dense_workspace_bytes()<Int> -> { return ffn_workspace_bytes(12288) }
+glm_device_dense_workspace_bytes()<Int> -> { return ffn_workspace_bytes(12288, 1) }
 
 share(all)
 glm_device_shared_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared_module<Int>, scratch<Int>,
                          hidden<Int>, gate_weight<Int>, up_weight<Int>, down_weight<Int>, shared_out<Int>,
                          reduced<Int>, streams<Int>, coefficients<Int>, output<Int>)<GlmDeviceShared> -> {
     return device_ffn_create(stream, bf16_module, layer_module, shared_module, scratch, hidden, gate_weight,
-        up_weight, down_weight, shared_out, reduced, streams, coefficients, output, 2048, 10.0)
+        up_weight, down_weight, shared_out, reduced, streams, coefficients, output, 2048, 10.0, 1)
 }
 
 share(all)
@@ -39,18 +39,41 @@ glm_device_dense_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared
                         hidden<Int>, gate_weight<Int>, up_weight<Int>, down_weight<Int>, dense_out<Int>,
                         streams<Int>, coefficients<Int>, output<Int>)<GlmDeviceShared> -> {
     return device_ffn_create(stream, bf16_module, layer_module, shared_module, scratch, hidden, gate_weight,
-        up_weight, down_weight, dense_out, 0, streams, coefficients, output, 12288, 0.0)
+        up_weight, down_weight, dense_out, 0, streams, coefficients, output, 12288, 0.0, 1)
+}
+
+// The batch consumes row-major activations and residuals. Post coefficients
+// occupy one contiguous plane, followed by the row-major combine matrices.
+share(all)
+glm_device_ffn_batch_workspace_bytes(rows<Int>, dense<Bool>)<Int> -> {
+    if (rows < 2 || rows > 4) { return 0 }
+    intermediate<Int> = 2048
+    if (dense) { intermediate = 12288 }
+    return ffn_workspace_bytes(intermediate, rows)
+}
+
+share(all)
+glm_device_ffn_batch_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared_module<Int>, scratch<Int>,
+                            hidden<Int>, gate_weight<Int>, up_weight<Int>, down_weight<Int>, ffn_out<Int>,
+                            reduced<Int>, streams<Int>, coefficients<Int>, output<Int>, rows<Int>)<GlmDeviceShared> -> {
+    intermediate<Int> = 2048
+    bound<Float> = 10.0
+    if (reduced == 0) { intermediate = 12288; bound = 0.0 }
+    return device_ffn_create(stream, bf16_module, layer_module, shared_module, scratch, hidden, gate_weight,
+        up_weight, down_weight, ffn_out, reduced, streams, coefficients, output, intermediate, bound, rows)
 }
 
 device_ffn_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared_module<Int>, scratch<Int>,
                   hidden<Int>, gate_weight<Int>, up_weight<Int>, down_weight<Int>, ffn_out<Int>,
-                  reduced<Int>, streams<Int>, coefficients<Int>, output<Int>, intermediate<Int>, bound<Float>)<GlmDeviceShared> -> {
-    empty<GlmDeviceShared> = GlmDeviceShared { graph = 0, stream = 0, params = 0, residual = 0, reduced = 0 }
+                  reduced<Int>, streams<Int>, coefficients<Int>, output<Int>, intermediate<Int>, bound<Float>, rows<Int>)<GlmDeviceShared> -> {
+    empty<GlmDeviceShared> = GlmDeviceShared { graph = 0, stream = 0, params = 0, residual = 0, reduced = 0, rows = 0 }
     if (stream == 0 || bf16_module == 0 || layer_module == 0 || shared_module == 0 || scratch == 0 ||
         hidden == 0 || gate_weight == 0 || up_weight == 0 || down_weight == 0 || ffn_out == 0 ||
-        streams == 0 || coefficients == 0 || output == 0) { return empty }
+        streams == 0 || coefficients == 0 || output == 0 || rows < 1 || rows > 4) { return empty }
     cast<Int> = module_func(layer_module, "cast32")
-    project<Int> = module_func(bf16_module, "bfgemm_p")
+    project_name<String> = "bfgemm_p"
+    if (rows > 1) { project_name = "glm_bf16_batch_p" }
+    project<Int> = module_func(bf16_module, project_name)
     reduce<Int> = module_func(layer_module, "gemm32_r")
     swiglu<Int> = module_func(shared_module, "glm_shared_swiglu")
     residual<Int> = module_func(shared_module, "glm_shared_hc_apply")
@@ -64,33 +87,33 @@ device_ffn_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared_modul
     widest<Int> = 4096
     if (intermediate > widest) { widest = intermediate }
     partials<Int> = cast_input + 4 * widest * 4
-    gate<Int> = partials + 8 * widest * 4
-    up<Int> = gate + intermediate * 8
-    activated<Int> = up + intermediate * 8
-    device_parameter_block(host, [hidden, cast_input, 4096, 0, 0, 0, 0, 0, 0])
-    device_bf16_params(host + 80, cast_input, gate_weight, partials, gate, 4096, intermediate)
-    device_bf16_params(host + 240, cast_input, up_weight, partials, up, 4096, intermediate)
-    device_parameter_block(host + 400, [gate, up, activated, intermediate, 0, 0, 0, 0, 0])
+    gate<Int> = partials + rows * 8 * widest * 4
+    up<Int> = gate + rows * intermediate * 8
+    activated<Int> = up + rows * intermediate * 8
+    device_parameter_block(host, [hidden, cast_input, rows * 4096, 0, 0, 0, 0, 0, 0])
+    device_bf16_params_rows(host + 80, cast_input, gate_weight, partials, gate, 4096, intermediate, rows)
+    device_bf16_params_rows(host + 240, cast_input, up_weight, partials, up, 4096, intermediate, rows)
+    device_parameter_block(host + 400, [gate, up, activated, rows * intermediate, 0, 0, 0, 0, 0])
     freedom { at(from<loc<Float>>(host + 432)) = bound }
-    device_parameter_block(host + 480, [activated, cast_input, intermediate, 0, 0, 0, 0, 0, 0])
-    device_bf16_params(host + 560, cast_input, down_weight, partials, ffn_out, intermediate, 4096)
+    device_parameter_block(host + 480, [activated, cast_input, rows * intermediate, 0, 0, 0, 0, 0, 0])
+    device_bf16_params_rows(host + 560, cast_input, down_weight, partials, ffn_out, intermediate, 4096, rows)
     first<Int> = reduced
     second<Int> = ffn_out
     if (reduced == 0) { first = ffn_out; second = 0 }
-    device_parameter_block(host + 720, [first, second, streams, coefficients, output, 1, 0, 0, 0])
+    device_parameter_block(host + 720, [first, second, streams, coefficients, output, rows, 0, 0, 0])
     rc<Int> = tensor_upload_on(stream, params, host, bytes)
     ready<Int> = cuda_stream_sync(stream)
     pinned_free(host)
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
-    rc = launch1_on(stream, cast, 16, 256, params) as Int
+    rc = launch1_on(stream, cast, rows * 16, 256, params) as Int
     if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 80, intermediate) }
     if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 240, intermediate) }
-    if (rc == 0) { rc = launch1_on(stream, swiglu, intermediate / 256, 256, params + 400) as Int }
-    if (rc == 0) { rc = launch1_on(stream, cast, intermediate / 256, 256, params + 480) as Int }
+    if (rc == 0) { rc = launch1_on(stream, swiglu, rows * intermediate / 256, 256, params + 400) as Int }
+    if (rc == 0) { rc = launch1_on(stream, cast, rows * intermediate / 256, 256, params + 480) as Int }
     if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 560, 4096) }
     graph<Int> = cuda_graph_end(stream, rc)
     if (graph == 0) { dev_free(params); return empty }
-    return GlmDeviceShared { graph = graph, stream = stream, params = params, residual = residual, reduced = reduced }
+    return GlmDeviceShared { graph = graph, stream = stream, params = params, residual = residual, reduced = reduced, rows = rows }
 }
 
 share(all)
@@ -103,7 +126,7 @@ glm_device_shared_enqueue(shared<their<GlmDeviceShared> const>)<Int> -> {
 share(all)
 glm_device_residual_enqueue(shared<their<GlmDeviceShared> const>)<Int> -> {
     if (shared.residual == 0 || shared.params == 0) { return -1 }
-    return launch1_on(shared.stream, shared.residual, 64, 256, shared.params + 720) as Int
+    return launch1_on(shared.stream, shared.residual, shared.rows * 64, 256, shared.params + 720) as Int
 }
 
 share(all)

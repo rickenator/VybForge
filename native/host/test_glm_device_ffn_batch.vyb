@@ -1,0 +1,125 @@
+// Check and time four consecutive BF16 FFN rows against four decode replays.
+import env::{env_get}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime}
+import tensor::{tensor_init, module_load_path, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create}
+import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
+import glm_device_ffn_load::{GlmFfnLayerImage, glm_ffn_layer_scratch_bytes, glm_ffn_layer_load_from}
+import glm_device_shared::{GlmDeviceShared, glm_device_dense_create, glm_device_ffn_batch_create,
+    glm_device_ffn_batch_workspace_bytes, glm_device_shared_enqueue, glm_device_residual_enqueue}
+
+submit(ffn<their<GlmDeviceShared> const>)<Bool> -> {
+    return glm_device_shared_enqueue(ffn) == 0 && glm_device_residual_enqueue(ffn) == 0
+}
+
+measure(graphs<their<Vec<GlmDeviceShared> const>>, stream<Int>, first<Int>, last<Int>)<Float> -> {
+    freedom { if (cuEventRecord(first, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    for (repeat in 1..40) {
+        for (i in 0..graphs.len() - 1) {
+            graph<GlmDeviceShared> = graphs.get(i)
+            if (!submit(borrow(graph))) { return -1.0 }
+        }
+    }
+    freedom { if (cuEventRecord(last, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    if (cuda_stream_sync(stream) != 0) { return -1.0 }
+    freedom {
+        ms<Float32> = 0.0 as Float32
+        if (cuEventElapsedTime(loc(ms), first, last) != 0) { return -1.0 }
+        return (ms as Float) / 40.0
+    }
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    if (tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    bf16<Int> = module_load_path("native/build/glm_bf16_row.ptx")
+    layer_module<Int> = module_load_path("native/build/layer.ptx")
+    shared_module<Int> = module_load_path("native/build/glm_shared_ffn.ptx")
+    host_bytes<Int> = glm_ffn_layer_scratch_bytes()
+    host<Int> = pinned_alloc(host_bytes + 72)
+    if (stream == 0 || bf16 == 0 || layer_module == 0 || shared_module == 0 || host == 0) { return 2 }
+    layout<GlmBf16Layout> = device_bf16_layout_create(bf16, 12288 * 4096 * 2, host + host_bytes)
+    if (layout.transpose == 0) { return 2 }
+    catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
+    weights<GlmFfnLayerImage> = glm_ffn_layer_load_from(borrow(catalog), checkpoint, 83, 0, stream, host, layout)
+    if (weights.arena == 0) { return 3 }
+    rows<Int> = 4
+    hidden_bytes<Int> = rows * 4096 * 8
+    stream_bytes<Int> = rows * 16384 * 8
+    coefficient_bytes<Int> = rows * 20 * 8
+    input_bytes<Int> = hidden_bytes + stream_bytes + 2 * coefficient_bytes
+    data<Int> = dev_alloc(input_bytes + 2 * stream_bytes + hidden_bytes)
+    scratch<Int> = dev_alloc(glm_device_ffn_batch_workspace_bytes(rows, true))
+    if (data == 0 || scratch == 0) { return 4 }
+    residual<Int> = data + hidden_bytes
+    coeff<Int> = residual + stream_bytes
+    single_coeff<Int> = coeff + coefficient_bytes
+    checked<Int> = single_coeff + coefficient_bytes
+    batch<Int> = checked + stream_bytes
+    mlp<Int> = batch + stream_bytes
+    freedom {
+        for (i in 0..(hidden_bytes + stream_bytes) / 8 - 1) {
+            x<Float> = (((i * 53) % 997) as Float - 497.0) * 0.00024
+            at(from<loc<Float>>(host + i * 8)) = x
+        }
+        hcoeff<Int> = host + hidden_bytes + stream_bytes
+        hsingle<Int> = hcoeff + coefficient_bytes
+        for (row in 0..rows - 1) {
+            for (i in 0..3) {
+                post<Float> = 0.1 + (row as Float) * 0.06 + (i as Float) * 0.07
+                at(from<loc<Float>>(hcoeff + (row * 4 + i) * 8)) = post
+                at(from<loc<Float>>(hsingle + (row * 20 + i) * 8)) = post
+            }
+            for (i in 0..15) {
+                mix<Float> = 0.05 + (((i * 7 + row) % 15) as Float) * 0.02
+                at(from<loc<Float>>(hcoeff + (rows * 4 + row * 16 + i) * 8)) = mix
+                at(from<loc<Float>>(hsingle + (row * 20 + 4 + i) * 8)) = mix
+            }
+        }
+    }
+    if (tensor_upload_on(stream, data, host, input_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 5 }
+    singles<Vec<GlmDeviceShared>> = Vec()
+    for (row in 0..rows - 1) {
+        ffn<GlmDeviceShared> = glm_device_dense_create(stream, bf16, layer_module, shared_module, scratch,
+            data + row * 4096 * 8, weights.gate, weights.up, weights.down, mlp, residual + row * 16384 * 8,
+            single_coeff + row * 20 * 8, checked + row * 16384 * 8)
+        if (!submit(borrow(ffn))) { return 6 }
+        singles.push(ffn)
+    }
+    ffn<GlmDeviceShared> = glm_device_ffn_batch_create(stream, bf16, layer_module, shared_module, scratch,
+        data, weights.gate, weights.up, weights.down, mlp, 0, residual, coeff, batch, rows)
+    if (!submit(borrow(ffn)) || tensor_download_on(stream, host, checked, stream_bytes) != 0 ||
+        tensor_download_on(stream, host + stream_bytes, batch, stream_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 7 }
+    nonzero<Int> = 0
+    freedom {
+        for (i in 0..stream_bytes / 8 - 1) {
+            a<Int> = at(from<loc<Int>>(host + i * 8))
+            b<Int> = at(from<loc<Int>>(host + stream_bytes + i * 8))
+            if (a != b) { return 8 }
+            if (a != 0) { nonzero = nonzero + 1 }
+        }
+    }
+    if (nonzero == 0) { return 8 }
+    println("GLM_DEVICE_FFN_BATCH_EXACT rows=4 outputs=65536")
+    first<Int> = 0
+    last<Int> = 0
+    freedom {
+        if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 9 }
+    }
+    batched<Vec<GlmDeviceShared>> = Vec()
+    batched.push(ffn)
+    for (i in 0..3) {
+        ms<Float> = 0.0
+        if (i == 0 || i == 3) {
+            ms = measure(borrow(singles), stream, first, last)
+            println("GLM_DEVICE_FFN_TIME mode=serial rows=4 gpu_ms=" + ms.to_string_precise())
+        } else {
+            ms = measure(borrow(batched), stream, first, last)
+            println("GLM_DEVICE_FFN_TIME mode=batch rows=4 gpu_ms=" + ms.to_string_precise())
+        }
+        if (ms <= 0.0) { return 10 }
+    }
+    return 0
+}
