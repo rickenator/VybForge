@@ -2932,3 +2932,23 @@ matched all 45 layer rows for both steps and both ranks. Real captures
 from the legacy prefill path were queued under `resident-reference-prefill21-v1`
 and `resident-reference-prefill22-v1`. This check covers all layer
 residuals and leaves the separate logits and generation gates in place.
+
+### Routed EXL3 layout A/B
+
+Four runs on the paired checkpoint layer-3 fixture used ABBA ordering.
+Both ranks passed the carried-state and full-layer checks in every
+arm. The 64-row packed kernel was slower in both warmed comparisons
+and stays on the experimental branch, `codex/spark-device-compact` at
+5455f45. The resident engine keeps the 8-row routed kernel.
+
+| Run | Rows per tile | Lefty warmed step (ms) | Righty warmed step (ms) |
+| --- | ---: | ---: | ---: |
+| 1 | 8 | 19 | 18 |
+| 2 | 64 | 24 | 24 |
+| 3 | 64 | 30 | 29 |
+| 4 | 8 | 18 | 17 |
+
+The first attempt at this A/B stopped at rank startup. A bounded
+rendezvous retry on Righty and a fresh port range allowed the four
+arms above to run. Per-rank logs and the staged bundle hash are in
+the diagnostic receipts.
