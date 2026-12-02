@@ -25,7 +25,7 @@ set -u
 # Serialize benchmark jobs launched from this host. Each job owns its own ranks.
 LOCK=/tmp/vybforge_tppair.lock
 exec 8>"$LOCK"
-if ! flock -w "0" 8; then
+if ! flock -w "${TP_PAIR_LOCK_WAIT:-0}" 8; then
   echo "ABORT: another tp_pair.sh job holds $LOCK (one pair job at a time)"
   exit 3
 fi
