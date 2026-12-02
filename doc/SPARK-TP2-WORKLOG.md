@@ -1654,3 +1654,33 @@ P6_GPU_ROUTE=0 P6_GPU_SHARED=1 bash scripts/tp_pair.sh pair 4 2 live-moe-split-s
 Compare `l3s0attn` and `l3s0 s2` in both rank chains. Where the router
 and shared paths agree, isolate the routed FFN and graph with host
 routes and `P6_DEVFFN_LAYER=shadow:3` before enabling the combined path.
+
+### Restore the reference router inputs on device
+
+The short probes showed identical attention and shared-expert output.
+GPU routing alone replaced three of the first MoE layer's eight
+selected experts. A temporary Vyb diagnostic compared the new direct
+BF16-weight FP64 accumulation with the existing unpacked FP64 GEMM.
+All 288 logits were identical on both ranks. The correction bias was
+corrupted when the device router parsed a borrowed String. Its first
+value changed between ranks, and most entries read as zero. The host
+reference read the same checkpoint entry correctly at its owner.
+
+Parse the bias where the checkpoint read is owned, then pass the
+numeric vector to the device uploader. Keep the packed router
+weights on the GPU and preserve the reference's left-to-right FP64
+projection. The optional shared-expert path casts the same resident
+activation when the router used FP64. The split-K FP32 experiment
+remains opt-in through the existing `VYBFORGE_MMBF16` setting.
+
+Both Sparks passed `native/host/test_glm_route_gpu.vyb` with
+`--module-path native/kernels`, `--module-path native/tensor`, and
+pinned CUDA bindings. The new fixture covers FP32 cancellation, the
+BF16 checkpoint layout, and both rows. In the same four-layer setup
+as above, `live-moe-bias-route-01` matched the reference's layer 3
+attention and residual digests across both decode steps on both
+ranks. `live-moe-bias-graph-01` did as well with `P6_GPU_ROUTE=1`,
+`P6_GPU_SHARED=1`, `P6_GPU_ROUTE_FFN=1`, `P6_DEVFFN_LAYER=3`,
+`P6_TP_ASYNC=1`, `P6_DFFN_GRAPH=1`, and `P6_DFFN_GRAPH_ASYNC=1`.
+Repeat the full one-row command above as `live-device-seq-03` to
+verify all model layers and the activation reuse option.

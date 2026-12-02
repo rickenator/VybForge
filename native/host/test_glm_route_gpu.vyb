@@ -1,5 +1,5 @@
 import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod,
-                bulk_dtoh, upload_bytes_ptr, launch1, htod, htod_i}
+                bulk_dtoh, upload_bytes, upload_bytes_ptr, launch1, htod, htod_i}
 import cuda_binding::{cuMemcpyDtoH_v2}
 import vmath::{vexp}
 
@@ -40,6 +40,64 @@ check_rank_pack(cuda_module<Int>, pairs<Int>)<Int> -> {
     failed<Vec<Float>> = bulk_dtoh(status, 1)
     if (failed.len() != 1 || failed.get(0) == failed.get(0)) { return 10 }
     println("GLM_ROUTE_PACK_GPU_OK rank ordering, padding and invalid route sentinel")
+    return 0
+}
+
+check_projection(cuda_module<Int>)<Int> -> {
+    project<Int> = module_func(cuda_module, "glm_route_project")
+    rows<Int> = 2
+    width<Int> = 4096
+    experts<Int> = 288
+    hidden<Vec<Float>> = Vec()
+    // FP32 accumulation loses the middle term between these cancelling terms.
+    for (row in 0..rows - 1) {
+        for (k in 0..width - 1) {
+            x<Float> = 0.0
+            if (k == 0) { x = 33554432.0 }
+            if (k == 1) {
+                x = 1.0
+                if (row == 1) { x = -3.0 }
+            }
+            if (k == 2) { x = -33554432.0 }
+            hidden.push(x)
+        }
+    }
+    weights<Vec<UInt8>> = Vec()
+    for (expert in 0..experts - 1) {
+        for (k in 0..width - 1) {
+            low<Int> = 0
+            high<Int> = 0
+            if (k < 3) {
+                if (expert % 2 == 0) { low = 128; high = 63 }
+                else { high = 64 }
+            }
+            weights.push(low as UInt8)
+            weights.push(high as UInt8)
+        }
+    }
+    xdev<Int> = dev_alloc(hidden.len() * 8)
+    wdev<Int> = dev_alloc(weights.len())
+    ydev<Int> = dev_alloc(rows * experts * 8)
+    params<Int> = dev_alloc(32)
+    if (project == 0 || xdev == 0 || wdev == 0 || ydev == 0 || params == 0) { return 11 }
+    args<[Int;4]> = [xdev, wdev, ydev, rows]
+    address<Int> = 0
+    freedom { address = addr(args) }
+    if (upload_bytes_ptr(params, address, 32) != 0 || bulk_htod(xdev, borrow(hidden)) != 0 ||
+        upload_bytes(wdev, borrow(weights)) != 0 || launch1(project, (rows * experts + 255) / 256, 256, params) != 0) { return 12 }
+    logits<Vec<Float>> = bulk_dtoh(ydev, rows * experts)
+    if (logits.len() != rows * experts) { return 13 }
+    for (row in 0..rows - 1) {
+        for (expert in 0..experts - 1) {
+            expected<Float> = (1 + expert % 2) as Float
+            if (row == 1) { expected = expected * -3.0 }
+            if (logits.get(row * experts + expert) != expected) {
+                println("GLM_ROUTE_PROJECT_GPU_FAIL row=" + row.to_string() + " expert=" + expert.to_string())
+                return 14
+            }
+        }
+    }
+    println("GLM_ROUTE_PROJECT_GPU_OK BF16 layout, two rows and FP64 accumulation")
     return 0
 }
 
@@ -110,5 +168,7 @@ main()<Int> -> {
         }
     }
     println("GLM_ROUTE_GPU_OK four rows, cross-warp ties, expert 287, and normalized weights")
-    return check_rank_pack(cuda_module, out)
+    pack_rc<Int> = check_rank_pack(cuda_module, out)
+    if (pack_rc != 0) { return pack_rc }
+    return check_projection(cuda_module)
 }

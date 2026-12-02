@@ -2,6 +2,28 @@
 // 288 experts and select eight with the reference's lower-ID tie break.
 import vmath::{vexp}
 
+// Project checkpoint BF16 weights with the reference GEMM's f64
+// activation, multiply, and left-to-right accumulation.
+glm_route_project(p<Int>) -> {
+    hidden<Int> = ld_i64(p)
+    weights<Int> = ld_i64(p + 8)
+    logits<Int> = ld_i64(p + 16)
+    rows<Int> = ld_i64(p + 24)
+    output<Int> = blk_x() * dim_x() + tid_x()
+    if (output >= rows * 288) { return }
+    row<Int> = output / 288
+    expert<Int> = output % 288
+    x<Int> = hidden + row * 4096 * 8
+    w<Int> = weights + expert * 4096 * 2
+    acc<Float> = 0.0
+    k<Int> = 0
+    while (k < 4096) {
+        acc = acc + ld_f64(x + k * 8) * ld_bf16(w + k * 2)
+        k = k + 1
+    }
+    st_f64(logits + output * 8, acc)
+}
+
 route_score(x<Float>)<Float> -> { return 1.0 / (1.0 + vexp(0.0 - x)) }
 
 route_better(score<Float>, id<Int>, best<Float>, best_id<Int>)<Bool> -> {

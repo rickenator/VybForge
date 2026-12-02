@@ -6897,6 +6897,7 @@ dffn_diff(label<String>, expert<Int>, ptrDev<Int>, expected<their<Vec<Float> con
 
 ROUTE_ARENA<Int> = 0
 ROUTE_SELECT<Int> = 0
+ROUTE_PROJECT<Int> = 0
 ROUTE_BIASES<Int> = 0
 ROUTE_DEVICE_LOGGED<Int> = 0
 MOE_RESIDENT_META_LOGGED<Bool> = false
@@ -6906,14 +6907,17 @@ moe_resident_weight(cache<their<Vec<Int> const>>, state<their<Vec<Int> const>>, 
     return cache.get(2 + key)
 }
 
-moe_route_gpu(layer<Int>, raw_bias<their<String> const>, hidden<their<Vec<Float> const>>, packed_gate<Int>, decoded_gate<Int>,
+moe_route_gpu(layer<Int>, bias_values<their<Vec<Float> const>>, hidden<their<Vec<Float> const>>, packed_gate<Int>, decoded_gate<Int>,
               fgemm<Int>, fcast32<Int>, fbpp<Int>, fgr<Int>)<Int> -> {
     if (R < 1 || R > 4 || layer < 0 || layer >= NLAY || hidden.len() != R * H || NE != 288) {
         return 0
     }
     if (ROUTE_ARENA == 0) {
-        ROUTE_SELECT = load_fn("native/build/glm_route_select.ptx", "glm_route_select")
-        if (ROUTE_SELECT == 0) { return 0 }
+        module_addr<Int> = module_load_path("native/build/glm_route_select.ptx")
+        if (module_addr == 0) { return 0 }
+        ROUTE_SELECT = module_func(module_addr, "glm_route_select")
+        ROUTE_PROJECT = module_func(module_addr, "glm_route_project")
+        if (ROUTE_SELECT == 0 || ROUTE_PROJECT == 0) { return 0 }
         ROUTE_ARENA = dev_alloc(128 + (4 * (H + NE + 2 * ROUTE_TOPK) + NLAY * NE) * 8)
         if (ROUTE_ARENA == 0) { return 0 }
     }
@@ -6923,17 +6927,19 @@ moe_route_gpu(layer<Int>, raw_bias<their<String> const>, hidden<their<Vec<Float>
     bias<Int> = pairs + (4 * 2 * ROUTE_TOPK + layer * NE) * 8
     bit<Int> = 1 << layer
     if ((ROUTE_BIASES & bit) == 0) {
-        if (raw_bias.len() != NE * 4) { return 0 }
-        values<Vec<Float>> = Vec()
-        i<Int> = 0
-        while (i < NE) { values.push(f32_at(raw_bias, i)); i = i + 1 }
-        if (bulk_htod(bias, borrow(values)) != 0) { return 0 }
+        if (bias_values.len() != NE || bulk_htod(bias, bias_values) != 0) { return 0 }
         ROUTE_BIASES = ROUTE_BIASES | bit
     }
     if (packed_gate != 0) {
-        if (bulk_htod(device_hidden, hidden) != 0 ||
-            mm_bf16_d(device_hidden, R, H, packed_gate, NE, fcast32, fbpp, fgr, device_logits) != 1) {
-            return 0
+        if (bulk_htod(device_hidden, hidden) != 0) { return 0 }
+        if (MMBF == 1) {
+            if (mm_bf16_d(device_hidden, R, H, packed_gate, NE, fcast32, fbpp, fgr, device_logits) != 1) { return 0 }
+        } else {
+            if (H != 4096 ||
+                wr_pblock9(ROUTE_ARENA, device_hidden, packed_gate, device_logits, R, 0, 0, 0, 0, 0) != 0 ||
+                launch_kernel(ROUTE_PROJECT, (R * NE + 255) / 256, ROUTE_ARENA) != 0) { return 0 }
+            F64CALLS = F64CALLS + 1
+            F64FLOP = F64FLOP + 2.0 * ((R * NE * H) as Float)
         }
     } else {
         if (decoded_gate == 0) { return 0 }
@@ -7340,7 +7346,15 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     reuse_router_cast<Bool> = false
     target<String> = env_get("P6_DEVFFN_LAYER") else ""
     if (use_gpu_route) {
-        route_pairs<Int> = moe_route_gpu(lkey, view(raw_bias), view(h2), vgw, d_gw, fgemm, fcast32, fbpp, fgr)
+        if (!bias_resident) {
+            if (raw_bias.len() != NE * 4) { return nonev }
+            i = 0
+            while (i < NE) {
+                bias.push(f32_at(raw_bias, i))
+                i = i + 1
+            }
+        }
+        route_pairs<Int> = moe_route_gpu(lkey, view(bias), view(h2), vgw, d_gw, fgemm, fcast32, fbpp, fgr)
         free_dev(d_gw)
         if (route_pairs == 0) { println("GPU_ROUTE_FAIL layer=" + lkey.to_string()); return nonev }
         if (fdecOn == 1 && vramB > 0 && vgw != 0 &&
@@ -7958,6 +7972,11 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     shared<Vec<Float>> = Vec()
     smine<Int> = 1
     if (device_shared) {
+        // The exact router consumes f64. Cast its retained activation here
+        // when the shared projections request the same device input.
+        if (reuse_router_cast && MMBF == 0 && !bf16_cast_device(ROUTE_ARENA + 128, R * H, fcast32)) {
+            println("GPU_SHARED_FAIL cast router input"); return nonev
+        }
         shared_ptr = shared_device_launch(view(h2), reuse_router_cast, vshg, vshu, vshd, fcast32, fbpp, fgr)
         if (shared_ptr == 0) { println("GPU_SHARED_FAIL dispatch"); return nonev }
         bit<Int> = 1 << R
