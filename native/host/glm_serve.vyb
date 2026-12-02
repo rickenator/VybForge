@@ -1798,6 +1798,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     attn_hc_apply_gpu_enabled<Bool> = (env_get("P6_ATTN_HC_APPLY_GPU") else "0") == "1"
                     kda_hc_gpu_enabled<Bool> = (env_get("P6_KDA_HC_DEVICE_PREP") else "0") == "1"
                     kda_hc_gpu_logged<Bool> = false
+                    kda_hc_resident_logged<Bool> = false
                     attn_hc_apply_logged<Bool> = false
                     dsa_proj_enabled<Bool> = (env_get("P6_DSA_PROJ_BUNDLE") else "0") == "1"
                     dsa_proj_logged<Int> = 0
@@ -3216,18 +3217,43 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 }
                                 secM = now_ms()
                                 # ---- attn site: hc mix -> input_layernorm -> KDA -> o_proj -> hc apply
+                                kda_projected<Bool> = kda_proj_enabled && use_gpu_kda && sv_R <= 2 &&
+                                    vq != 0 && vk != 0 && vv != 0
+                                beta_weight<Int> = 0
+                                if (kda_beta_enabled && kda_projected) { beta_weight = d_b }
+                                kda_decay_device<Bool> = kda_decay_enabled && kda_projected && bfChk != 1 &&
+                                    vfa != 0 && vfb != 0
+                                kda_out_device<Bool> = kda_out_enabled && kda_projected && vo != 0
+                                kda_gate_device<Bool> = kda_gate_enabled && kda_out_device && bfChk != 1 && vga != 0 && vgb != 0
                                 postA<Vec<Float>> = Vec()
                                 combA<Vec<Float>> = Vec()
                                 h_a<Vec<Float>> = Vec()
+                                h_a_device<Int> = 0
                                 if (kda_hc_gpu_enabled && vfnA != 0 && bfChk == 0) {
-                                    prepared<Vec<Float>> = kda_hc_prepare(n, borrow(streams), vfnA,
+                                    prepared_device<Int> = kda_hc_prepare(n, borrow(streams), vfnA,
                                         borrow(base), borrow(scale), borrow(in_ln))
-                                    if (prepared.len() != sv_R * (sv_H + sv_HC + sv_HC * sv_HC)) {
+                                    if (prepared_device == 0) {
                                         println("KDA_HC_PREP_FAIL layer=" + n.to_string()); return 8
                                     }
-                                    h_a = prepared.slice(0, sv_R * sv_H)
-                                    postA = prepared.slice(sv_R * sv_H, sv_R * sv_HC)
-                                    combA = prepared.slice(sv_R * (sv_H + sv_HC), sv_R * sv_HC * sv_HC)
+                                    prepare_count<Int> = sv_R * (sv_H + sv_HC + sv_HC * sv_HC)
+                                    input_count<Int> = sv_R * sv_H
+                                    offset<Int> = 0
+                                    // Projected Q/K/V, beta, decay, and output gate can all consume device input.
+                                    if (kda_projected && beta_weight != 0 && kda_decay_device && kda_gate_device) {
+                                        h_a_device = prepared_device
+                                        offset = input_count
+                                        if (!kda_hc_resident_logged) {
+                                            kda_hc_resident_logged = true
+                                            println("KDA_HC_RESIDENT_OK")
+                                        }
+                                    }
+                                    prepared<Vec<Float>> = bulk_dtoh(prepared_device + offset * 8, prepare_count - offset)
+                                    if (prepared.len() != prepare_count - offset) {
+                                        println("KDA_HC_PREP_READ_FAIL layer=" + n.to_string()); return 8
+                                    }
+                                    if (h_a_device == 0) { h_a = prepared.slice(0, input_count) }
+                                    postA = prepared.slice(input_count - offset, sv_R * sv_HC)
+                                    combA = prepared.slice(input_count - offset + sv_R * sv_HC, sv_R * sv_HC * sv_HC)
                                     secM1 = now_ms()
                                     secM2 = secM1
                                     secM3 = secM1
@@ -3301,8 +3327,6 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     println("SEC parseA " + (now_ms() - secT).to_string())
                                 }
                                 secT = now_ms()
-                                kda_projected<Bool> = kda_proj_enabled && use_gpu_kda && sv_R <= 2 &&
-                                    vq != 0 && vk != 0 && vv != 0
                                 qp<Vec<Float>> = Vec()
                                 kp<Vec<Float>> = Vec()
                                 vp<Vec<Float>> = Vec()
@@ -3362,12 +3386,8 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                         i = i + 1
                                     }
                                 }
-                                beta_weight<Int> = 0
-                                if (kda_beta_enabled && kda_projected) { beta_weight = d_b }
                                 bet<Vec<Float>> = Vec()
                                 if (beta_weight == 0) { bet = mm_host(h_a, sv_R, sv_H, d_b, sv_HEADS, fgemm) }
-                                kda_decay_device<Bool> = kda_decay_enabled && kda_projected && bfChk != 1 &&
-                                    vfa != 0 && vfb != 0
                                 fa<Vec<Float>> = Vec()
                                 fraw<Vec<Float>> = Vec()
                                 if (!kda_decay_device) {
@@ -3376,8 +3396,6 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     if (vfb != 0) { fraw = mm_bf16(fa, sv_R, 128, vfb, sv_HEADS * sv_KD, fcast32, fbpp, fgr) }
                                     if (fraw.len() == 0) { fraw = mm_host(fa, sv_R, 128, d_fb, sv_HEADS * sv_KD, fgemm) }
                                 }
-                                kda_out_device<Bool> = kda_out_enabled && kda_projected && vo != 0
-                                kda_gate_device<Bool> = kda_gate_enabled && kda_out_device && bfChk != 1 && vga != 0 && vgb != 0
                                 ga<Vec<Float>> = Vec()
                                 zraw<Vec<Float>> = Vec()
                                 if (!kda_gate_device) {
@@ -3435,7 +3453,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                         decay_a<Int> = 0
                                         decay_b<Int> = 0
                                         if (kda_decay_device) { decay_a = vfa; decay_b = vfb }
-                                        recur_device = kda_decode_projected_device(borrow(kda_device), kslot, sv_R, borrow(h_a),
+                                        recur_device = kda_decode_projected_device(borrow(kda_device), kslot, sv_R, borrow(h_a), h_a_device,
                                             borrow(fraw), borrow(bet), vq, vk, vv, fcast32, fbpp, fgr,
                                             decay_a, decay_b, beta_weight, kda_pair_enabled, sv_R == 2 && (batch_gate || speculative))
                                         if (recur_device == 0) {
