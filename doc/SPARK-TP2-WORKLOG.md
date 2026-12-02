@@ -1926,3 +1926,23 @@ input RMS into a second Vyb kernel. It compiled on Godzilla and
 assembled without spills on both Sparks. The benchmark still
 uses the host prepare path at `be90fdd`. The new kernel will enter
 the full numerical gate after the repaired eager reference.
+
+### Keep Vyb vector reclamation enabled by default
+
+The pinned compiler at `d78b0f69` checks the presence of
+`VYB_NORECLAIM` when compiling cleanup for owned vectors bound
+inside match arms. The rank launcher passed an empty value, which
+disabled that cleanup. The launcher now unsets an empty value and
+preserves explicit overrides. The shell fixture reached the
+pinned-compiler invocation with the variable absent for both the
+unset and empty inputs, and with value `1` for the explicit input.
+Use another run on both ranks to measure memory behavior.
+
+The compact EXL3 experiment at `d4a912a` in the isolated Godzilla
+worktree `/tmp/vybforge-routed-exl3-compact` stages a matrix tile
+once and accumulates 64 input rows per block, compared with eight
+in the current routed kernel. It writes one eighth as many split
+partials and changes only the grouping of the FP32 sum. The
+server compiled on Godzilla and both Sparks assembled the Vyb
+kernel for SM 12.1 with 39 registers and no spills. The full
+numerical comparison and serving timings are pending.

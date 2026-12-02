@@ -113,9 +113,10 @@ echo "TP_RANK_ENV rank=$RANK world=$WORLD nlay=$NLAY skip_mtp=${VYBFORGE_SKIP_MT
 #   4 projections x 64 MB = 8.7 GB plus ~0.2 GB, so 12 GB covers every KDA layer with headroom.
 #   Set P6_BF16_ATTN=0 to get the f64 dequant path back.
 #   VYBFORGE_BF16_CHECK=1 is the ref-vs-A-vs-B mode for f_a/g_a/f_b/g_b (verification only).
-# An empty environment value still enables these runtime probes.
+# The Vyb compiler and runtime treat these variables as enabled when present.
 [[ -n "${VYB_STR_STATS:-}" ]] || unset VYB_STR_STATS
 [[ -n "${VYB_STR_DUMP:-}" ]] || unset VYB_STR_DUMP
+[[ -n "${VYB_NORECLAIM:-}" ]] || unset VYB_NORECLAIM
 exec env \
   VYB_STDLIB="$STD" \
   VYBFORGE_GX_DIR="$GX" \
@@ -178,7 +179,6 @@ exec env \
   VYBFORGE_RSSPH="${VYBFORGE_RSSPH:-0}" \
   VYBFORGE_SLICE="${VYBFORGE_SLICE:-0}" \
   VYB_ALLOC_TRACE="${VYB_ALLOC_TRACE:-}" \
-  VYB_NORECLAIM="${VYB_NORECLAIM:-}" \
   MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-}" \
   MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-}" \
   P6_HCACHE_GB="${P6_HCACHE_GB:-1}" \
