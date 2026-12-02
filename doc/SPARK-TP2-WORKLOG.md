@@ -2994,5 +2994,13 @@ CTAs and keeps each expert's left-to-right FP64 sum. Both Sparks
 matched all 288 logits and all rank-pack output bytes in the
 dense probe. Median GPU time for the route graph moved from
 0.7513 to 0.4205 ms on Lefty and 0.7743 to 0.4329 ms on Righty.
-The combined layout is opt-in and a new 45-layer byte comparison
-is running before the caller benchmark.
+The combined layout is opt-in. All 138 tensors on each rank in the
+45-layer fixture matched the previous resident capture byte for byte.
+The single-stream caller suite started after the capture gate.
+
+The batched vocabulary head in `codex/spark-batched-projections` at
+70cda5f normalizes four rows in parallel, shares each packed vocabulary
+read across the rows, and gathers four top candidates in one rank
+exchange. The checkpoint probe is queued with four real layer-44
+residuals. It checks 309,760 head logits and four global greedy token
+choices per rank against independent single-row replay.
