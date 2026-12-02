@@ -2791,3 +2791,25 @@ and the per-rank process memory samples. The run was staged from
 c1651e6 with the HTTP changes. The generator in the staged archive
 is byte-identical to the HTTP entry point committed in 902fa70.
 The input manifest preserves the staged archive and PTX digests.
+
+### Resident 45-layer numerical capture
+
+The resident diagnostic writes the original f64 fixture format with 45
+prefill layer tensors, one rank-local head, and two decode rows with all
+45 layer tensors and their heads. It copies post-layer rows into distinct
+pinned offsets on the compute stream and joins once per phase. The
+serving path uses its existing executable graphs without those copies.
+
+From Godzilla, with the standard PTX build in place:
+
+```bash
+bash scripts/device_gate_pair.sh numerical-v1 "$artifact_root/device-numeric-v1"
+VYBFORGE_GATE_REFERENCE="$artifact_root/live-metadata-borrow-gate-01" \
+VYBFORGE_GATE_CANDIDATE="$artifact_root/device-numeric-v1" \
+VYB_STDLIB="$vyb_root/stdlib" "$vyb_root/build/vyb" \
+  --module-path native/glm53 native/host/glm_numerical_gate.vyb
+```
+
+The capture entry point compiled on Godzilla. The paired capture and
+comparison are pending. Keep the existing fixed relative L2-squared
+tolerance of 1e-6 alongside the separate greedy token comparison.

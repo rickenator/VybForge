@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Capture the frozen 45-layer numerical fixture on the resident execution path.
+set -euo pipefail
+
+if [[ $# != 2 || ! $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+    printf 'Usage: %s RUN_NAME ARTIFACT_DIRECTORY\n' "$0" >&2
+    exit 2
+fi
+
+run=$1
+artifacts=$(realpath -m "$2")
+cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+mkdir -p "$(dirname "$artifacts")"
+mkdir "$artifacts"
+git rev-parse HEAD >"$artifacts/commit"
+git status --short >"$artifacts/source-status"
+
+stage="/tmp/vybforge-device-gate-$run"
+toolchain=${TP_VYB_DIR:-/srv/models/vybforge/toolchains/vyb-d78b0f69}
+toolchain_hash=${TP_VYB_SHA256:-6784618e01b581af52cbcdbc42a6569e564ba500b96be542fc6510747f12d99f}
+nodes=("${TP_LEFTY:-lefty.tail62b3b3.ts.net}" "${TP_RIGHTY:-righty.tail62b3b3.ts.net}")
+peer=${TP_LEFTY_PEER_IP:-192.168.192.1}
+port=${TP_DEVICE_PORT:-18446}
+ptx=(native/build/{kda_decode,dsa_mla,bfgemm,layer,glm_shared_ffn,glm_route_select,exl3,exl3mv,lm_head}.ptx)
+bundle=$(mktemp "/tmp/vybforge-device-gate-$run.XXXXXXXX.tar")
+tar -cf "$bundle" native/{tensor,glm53,torchload,json}/*.vyb native/host/test_glm_device_gate.vyb native/exl3/map.bin "${ptx[@]}"
+sha256sum "$bundle" "${ptx[@]}" >"$artifacts/input.sha256"
+
+exec 8>/tmp/vybforge_tppair.lock
+flock -w "${TP_DEVICE_LOCK_WAIT:-3600}" 8
+for node in "${nodes[@]}"; do
+    actual=$(ssh -o ConnectTimeout=5 "$node" "sha256sum $toolchain/build/vyb")
+    if [[ ${actual%% *} != "$toolchain_hash" ]]; then
+        printf 'Compiler digest mismatch on %s\n' "$node" >&2
+        exit 3
+    fi
+    ssh -o ConnectTimeout=5 "$node" "mkdir $stage"
+    scp -q "$bundle" "$node:$stage/input.tar"
+    ssh -o ConnectTimeout=5 "$node" "cd $stage && tar -xf input.tar"
+done
+
+pids=()
+for rank in 0 1; do
+    ssh -o ConnectTimeout=5 "${nodes[rank]}" \
+        "cd $stage && timeout -k 30s 1800s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_GATE_CAPTURE=$stage/rank$rank.numeric RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda native/host/test_glm_device_gate.vyb" \
+        >"$artifacts/rank$rank.log" 2>&1 &
+    pids+=("$!")
+    if [[ $rank == 0 ]]; then sleep 4; fi
+done
+
+rc=0
+for rank in 0 1; do
+    if ! wait "${pids[rank]}"; then rc=1; fi
+    if ! grep -q "^GLM_DEVICE_GATE_CAPTURE_OK rank=$rank tensors=138$" "$artifacts/rank$rank.log"; then rc=1; fi
+    scp -q "${nodes[rank]}:$stage/rank$rank.numeric" "$artifacts/rank$rank.numeric" || rc=1
+done
+exit "$rc"

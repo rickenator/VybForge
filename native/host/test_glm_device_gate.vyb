@@ -1,0 +1,64 @@
+// Produce the original 45-layer prefill-20/decode-2 capture on the new path.
+import env::{env_get}
+import tensor::{tensor_init, module_load_path, pinned_alloc, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import glm_numerical_trace::{glm_gate_begin, glm_gate_write_ptr}
+import glm_device_rank::{glm_device_comm_create}
+import glm_device_collective::{GlmDeviceCollective, glm_device_collective_create}
+import glm_device_stack::{GlmDeviceStack, glm_device_stack_load, glm_device_stack_reset, glm_device_stack_gate_enqueue}
+import glm_device_token::{GlmDeviceToken, glm_device_token_create_capture, glm_device_embed_enqueue, glm_device_logits_enqueue}
+
+gate_rows(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> const>,
+          collective<their<GlmDeviceCollective> const>, ids<Int>, output<Int>, n<Int>)<Bool> -> {
+    bytes<Int> = 4 * 4096 * 8
+    for (row in 0..n - 1) {
+        if (tensor_upload_on(stack.stream, token.token, ids + row * 8, 8) != 0 ||
+            glm_device_embed_enqueue(token) != 0 ||
+            glm_device_stack_gate_enqueue(stack, collective, output, n, row) != 0) { return false }
+    }
+    return glm_device_logits_enqueue(token) == 0 &&
+        tensor_download_on(stack.stream, output + 45 * n * bytes, token.logits, 77440 * 8) == 0 &&
+        cuda_stream_sync(stack.stream) == 0
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    path<String> = env_get("VYBFORGE_DEVICE_GATE_CAPTURE") else ""
+    rank<Int> = 0
+    if ((env_get("RANK") else "0") == "1") { rank = 1 }
+    peer<String> = env_get("PEER_IP") else "192.168.192.1"
+    port_text<String> = env_get("PORT") else "18446"
+    if (path.len() == 0 || tensor_init() != 0) { return 1 }
+    compute<Int> = cuda_stream_nonblocking()
+    transfer<Int> = cuda_stream_nonblocking()
+    communication<Int> = cuda_stream_nonblocking()
+    comm<Int> = glm_device_comm_create(rank, peer, port_text.to_int())
+    collective<GlmDeviceCollective> = glm_device_collective_create(compute, communication, comm)
+    if (collective.comm == 0 || transfer == 0) { return 2 }
+    stack<GlmDeviceStack> = glm_device_stack_load(checkpoint, 83, 45, rank, 32, compute, transfer)
+    if (stack.input == 0 || stack.layers.len() != 45) { return 3 }
+    lm<Int> = module_load_path("native/build/lm_head.ptx")
+    token<GlmDeviceToken> = glm_device_token_create_capture(checkpoint, 83, rank, compute, transfer, lm,
+        stack.input, stack.output, stack.row_count, true)
+    span<Int> = 45 * 4 * 4096 * 8
+    prefill_bytes<Int> = 20 * span + 77440 * 8
+    decode_bytes<Int> = span + 77440 * 8
+    host<Int> = pinned_alloc(prefill_bytes + 22 * 8)
+    if (token.logits == 0 || host == 0 || glm_device_stack_reset(borrow(stack)) != 0 ||
+        !glm_gate_begin(path, rank)) { return 4 }
+    ids<Int> = host + prefill_bytes
+    fixture<[Int;22]> = [785, 1234, 4321, 111, 222, 333, 444, 555, 666, 777, 888, 999,
+        1010, 1111, 1212, 1313, 1414, 1515, 1616, 1717, 1818, 1919]
+    freedom {
+        i<Int> = 0
+        while (i < 22) { at(from<loc<Int>>(ids + i * 8)) = fixture[i]; i = i + 1 }
+    }
+    if (!gate_rows(borrow(stack), borrow(token), borrow(collective), ids, host, 20) ||
+        !glm_gate_write_ptr(path, host, prefill_bytes)) { return 5 }
+    for (i in 20..21) {
+        if (!gate_rows(borrow(stack), borrow(token), borrow(collective), ids + i * 8, host, 1) ||
+            !glm_gate_write_ptr(path, host, decode_bytes)) { return 6 }
+    }
+    println("GLM_DEVICE_GATE_CAPTURE_OK rank=" + rank.to_string() + " tensors=138")
+    return 0
+}

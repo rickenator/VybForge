@@ -1,7 +1,7 @@
 // Resident GLM decode stack. A pair shares expert ownership and keeps
 // attention, history and stable launch parameters local to each rank.
 import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
-import tensor::{module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import tensor::{module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on, launch1_on}
 import cuda_graph::{cuda_graph_release, cuda_stream_sync}
 import glm_device_hc::{GlmDeviceHc, glm_device_hc_create}
 import glm_device_kda::{GlmDeviceKda, GlmKdaState, glm_device_kda_workspace_bytes, glm_device_kda_create}
@@ -288,4 +288,21 @@ glm_device_stack_enqueue_profiled(stack<their<GlmDeviceStack> const>, collective
         if (rc != 0) { return rc }
     }
     return glm_device_profile_mark(profile, stack.stream, stack.layers.len())
+}
+
+// A diagnostic copy of each post-layer row is queued after its producer.
+// Different pinned offsets retain each record until the final stream join.
+share(all)
+glm_device_stack_gate_enqueue(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
+                              host<Int>, rows<Int>, row<Int>)<Int> -> {
+    if (stack.input == 0 || host == 0 || rows <= 0 || row < 0 || row >= rows ||
+        stack.stream != collective.compute) { return -1 }
+    bytes<Int> = 4 * 4096 * 8
+    for (i in 0..stack.layers.len() - 1) {
+        rc<Int> = stack_submit(stack, collective, i)
+        if (rc != 0) { return rc }
+        value<Int> = stack.input + (1 - i % 2) * bytes
+        if (tensor_download_on(stack.stream, host + (i * rows + row) * bytes, value, bytes) != 0) { return -1 }
+    }
+    return 0
 }
