@@ -36,12 +36,11 @@ dsa_mla_absorb(p<Int>) -> {
 // absorbed[head, latent], ckv[rows, latent], mask[rows],
 // mix[head, latent], rows, latent width, scale (f64).
 // One CTA per head, using scores in shared memory (up to 512 rows).
-dsa_mla_mix(p<Int>) -> {
+dsa_mla_mix_rows(p<Int>, rows<Int>) -> {
     q<Int> = ld_i64(p)
     ckv<Int> = ld_i64(p + 8)
     mask<Int> = ld_i64(p + 16)
     out<Int> = ld_i64(p + 24)
-    rows<Int> = ld_i64(p + 32)
     latent<Int> = ld_i64(p + 40)
     scale<Float> = ld_f64(p + 48)
     tid<Int> = tid_x()
@@ -147,14 +146,13 @@ dsa_mla_value(p<Int>) -> {
 // admits every four-row pool in this range, so only score eligibility
 // matters. Incomplete tail rows are visible independently of pool scores.
 // APE, index keys and gates have 128 channels; queries have 32 heads.
-dsa_mla_index_mask(p<Int>) -> {
+dsa_mla_mask_rows(p<Int>, rows<Int>) -> {
     keys<Int> = ld_i64(p)
     gates<Int> = ld_i64(p + 8)
     ape<Int> = ld_i64(p + 16)
     query<Int> = ld_i64(p + 24)
     weights<Int> = ld_i64(p + 32)
     mask<Int> = ld_i64(p + 40)
-    rows<Int> = ld_i64(p + 48)
     scale<Float> = ld_f64(p + 56)
     start<Int> = blk_x() * 4
     tid<Int> = tid_x()
@@ -220,4 +218,40 @@ dsa_mla_index_mask(p<Int>) -> {
         j = 0
         while (j < 4) { st_f64(mask + (start + j) * 8, include); j = j + 1 }
     }
+}
+
+// The reference path supplies a fixed row count in the parameter image.
+dsa_mla_mix(p<Int>) -> { dsa_mla_mix_rows(p, ld_i64(p + 32)) }
+dsa_mla_index_mask(p<Int>) -> { dsa_mla_mask_rows(p, ld_i64(p + 48)) }
+
+// The resident path loads a request-wide row count. Each replay appends
+// exactly one latent, key and gate row before scoring. The three source
+// rows are contiguous and come from resident projections and normalization.
+dsa_mla_append(p<Int>) -> {
+    source<Int> = ld_i64(p)
+    ckv<Int> = ld_i64(p + 8)
+    key<Int> = ld_i64(p + 16)
+    gate<Int> = ld_i64(p + 24)
+    count<Int> = ld_i64(ld_i64(p + 32))
+    capacity<Int> = ld_i64(p + 40)
+    if (count < 1 || count > capacity) { return }
+    row<Int> = count - 1
+    i<Int> = blk_x() * dim_x() + tid_x()
+    if (i < 512) {
+        st_f64(ckv + (row * 512 + i) * 8, ld_f64(source + i * 8))
+    } else if (i < 640) {
+        st_f64(key + (row * 128 + i - 512) * 8, ld_f64(source + i * 8))
+    } else if (i < 768) {
+        st_f64(gate + (row * 128 + i - 640) * 8, ld_f64(source + i * 8))
+    }
+}
+
+dsa_mla_mix_live(p<Int>) -> {
+    rows<Int> = ld_i64(ld_i64(p + 32))
+    if (rows >= 1 && rows <= ld_i64(p + 56)) { dsa_mla_mix_rows(p, rows) }
+}
+
+dsa_mla_mask_live(p<Int>) -> {
+    rows<Int> = ld_i64(ld_i64(p + 48))
+    if (rows >= 1 && rows <= ld_i64(p + 64)) { dsa_mla_mask_rows(p, rows) }
 }

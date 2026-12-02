@@ -2583,3 +2583,29 @@ Pack the same fixture as above, including `layer0.bin` and
 `native/host/test_glm_device_dense.vyb` as its entry point.
 The raw logs and hashes are stored in
 `native-diagnostics-20261201/device-dense-v1`.
+
+### Live DSA cache cursors
+
+The resident DSA graph appends device-produced latent, index key
+and gate rows using a request-owned device cursor. It then runs
+the short-context index mask, absorbed query, latent attention
+and value expansion using its fixed buffers. It can replay for
+row counts up to 512 without rewriting kernel parameters.
+
+Lefty and Righty both passed five consecutive replays with a
+growing cache. The checked output crosses the first complete
+four-row index pool and its first incomplete tail. The existing
+DSA mask and MLA expanded-K/V comparisons also passed on both
+ranks using the rebuilt PTX. The fixture feeds prepared synthetic
+query and cache rows. Native checkpoint projection and the
+complete DSA layer numerical gate remain open.
+
+After building PTX, run on each Spark:
+
+```bash
+VYB_STDLIB="$vyb_root/stdlib" "$vyb_root/build/vyb" \
+    --module-path native/glm53 --module-path native/tensor \
+    --module-path "$vyb_root/bindings/cuda" native/host/test_glm_device_dsa.vyb
+```
+
+The raw logs and hashes are in `native-diagnostics-20261201/device-dsa-v1`.

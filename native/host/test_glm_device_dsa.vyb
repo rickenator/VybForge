@@ -1,0 +1,72 @@
+// The nonzero value column returns the mean of the visible latent rows.
+// Replay crosses a complete four-row pool and its first incomplete tail.
+import tensor::{tensor_init, module_load_path, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import glm_device_dsa::{GlmDsaCache, GlmDsaInputs, GlmDsaWeights, GlmDeviceDsa, glm_device_dsa_workspace_bytes,
+    glm_device_dsa_create, glm_device_dsa_enqueue}
+
+extern "C" {
+    cuMemsetD8Async(dst<Int>, value<UInt8>, bytes<Int>, stream<Int>)<CInt>
+}
+
+zero_on(stream<Int>, bytes<Int>)<Int> -> {
+    device<Int> = dev_alloc(bytes)
+    if (device == 0) { return 0 }
+    freedom { if (cuMemsetD8Async(device, 0 as UInt8, bytes, stream) != 0) { return 0 } }
+    return device
+}
+
+check(host<Int>, count<Int>)<Bool> -> {
+    freedom {
+        mean<Float> = ((count + 1) as Float) / 2.0
+        error<Float> = at(from<loc<Float>>(host)) - mean
+        if (error != error || error < -1e-12 || error > 1e-12) { return false }
+        i<Int> = 1
+        while (i < 64 * 256) {
+            if (at(from<loc<Float>>(host + i * 8)) != 0.0) { return false }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+main()<Int> -> {
+    if (tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    if (stream == 0) { return 2 }
+    capacity<Int> = 8
+    zeros<Int> = zero_on(stream, 512 * 64 * 256 * 8)
+    values<Int> = zero_on(stream, 512 * 64 * 256 * 8)
+    rows<Int> = zero_on(stream, capacity * (512 + 128 + 128) * 8)
+    row_count<Int> = dev_alloc(8)
+    new_row<Int> = zero_on(stream, (512 + 128 + 128) * 8)
+    output<Int> = dev_alloc(64 * 256 * 8)
+    scratch<Int> = dev_alloc(glm_device_dsa_workspace_bytes(capacity))
+    host<Int> = pinned_alloc((64 * 256 + 2) * 8)
+    if (zeros == 0 || values == 0 || rows == 0 || row_count == 0 || new_row == 0 ||
+        output == 0 || scratch == 0 || host == 0) { return 3 }
+    freedom { at(from<loc<Float>>(host)) = 1.0 }
+    if (tensor_upload_on(stream, values, host, 8) != 0 || cuda_stream_sync(stream) != 0) { return 4 }
+    dsa_module<Int> = module_load_path("native/build/dsa_mla.ptx")
+    inputs<GlmDsaInputs> = GlmDsaInputs { new_cache_row = new_row, query = zeros, index_query = zeros, index_weights = zeros }
+    weights<GlmDsaWeights> = GlmDsaWeights { key_absorb = zeros, value_expand = values, pool_ape = zeros,
+        attention_scale = 0.0625, index_scale = 1.0 }
+    cache<GlmDsaCache> = GlmDsaCache { latent = rows, keys = rows + capacity * 512 * 8,
+        gates = rows + capacity * (512 + 128) * 8, row_count = row_count, capacity = capacity }
+    graph<GlmDeviceDsa> = glm_device_dsa_create(stream, dsa_module, scratch, output, borrow(inputs), borrow(weights), borrow(cache))
+    if (graph.graph == 0) { return 5 }
+    for (count in 1..5) {
+        freedom {
+            at(from<loc<Int>>(host)) = count
+            at(from<loc<Float>>(host + 8)) = count as Float
+        }
+        if (tensor_upload_on(stream, row_count, host, 8) != 0 ||
+            tensor_upload_on(stream, new_row, host + 8, 8) != 0 ||
+            glm_device_dsa_enqueue(borrow(graph)) != 0 ||
+            tensor_download_on(stream, host + 16, output, 64 * 256 * 8) != 0 ||
+            cuda_stream_sync(stream) != 0) { return 6 }
+        if (!check(host + 16, count)) { println("GLM_DEVICE_DSA_FAIL rows=" + count.to_string()); return 7 }
+    }
+    println("GLM_DEVICE_DSA_OK rows=1..5 recovered_complete_pool_and_tail")
+    return 0
+}

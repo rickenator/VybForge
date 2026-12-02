@@ -1,0 +1,98 @@
+// Resident DSA/MLA core for short contexts. The projections supply one
+// contiguous latent/key/gate row, full attention query and index inputs.
+import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
+import device_bf16::{device_parameter_block}
+
+share(all)
+struct GlmDsaInputs {
+    new_cache_row<Int>, query<Int>, index_query<Int>, index_weights<Int>
+}
+
+share(all)
+struct GlmDsaWeights {
+    key_absorb<Int>, value_expand<Int>, pool_ape<Int>, attention_scale<Float>, index_scale<Float>
+}
+
+share(all)
+struct GlmDsaCache {
+    latent<Int>, keys<Int>, gates<Int>, row_count<Int>, capacity<Int>
+}
+
+share(all)
+struct GlmDeviceDsa {
+    graph<Int>, stream<Int>, params<Int>, output<Int>
+}
+
+share(all)
+glm_device_dsa_workspace_bytes(capacity<Int>)<Int> -> {
+    if (capacity < 1 || capacity > 512) { return 0 }
+    return (2 * 64 * 512 + capacity) * 8
+}
+
+// row_count belongs to the request and includes the token about to be
+// appended. The caller supplies a count in [1, capacity] before replay.
+share(all)
+glm_device_dsa_create(stream<Int>, dsa_module<Int>, scratch<Int>, output<Int>,
+                      inputs<their<GlmDsaInputs> const>, weights<their<GlmDsaWeights> const>,
+                      cache<their<GlmDsaCache> const>)<GlmDeviceDsa> -> {
+    empty<GlmDeviceDsa> = GlmDeviceDsa { graph = 0, stream = 0, params = 0, output = 0 }
+    if (stream == 0 || dsa_module == 0 || scratch == 0 || output == 0 || cache.capacity < 1 || cache.capacity > 512 ||
+        cache.latent == 0 || cache.keys == 0 || cache.gates == 0 || cache.row_count == 0 ||
+        inputs.new_cache_row == 0 || inputs.query == 0 || inputs.index_query == 0 || inputs.index_weights == 0 ||
+        weights.key_absorb == 0 || weights.value_expand == 0 || weights.pool_ape == 0) { return empty }
+    append<Int> = module_func(dsa_module, "dsa_mla_append")
+    rank_mask<Int> = module_func(dsa_module, "dsa_mla_mask_live")
+    absorb<Int> = module_func(dsa_module, "dsa_mla_absorb")
+    mix<Int> = module_func(dsa_module, "dsa_mla_mix_live")
+    value<Int> = module_func(dsa_module, "dsa_mla_value")
+    if (append == 0 || rank_mask == 0 || absorb == 0 || mix == 0 || value == 0) { return empty }
+    bytes<Int> = 400
+    params<Int> = dev_alloc(bytes)
+    if (params == 0) { return empty }
+    host<Int> = pinned_alloc(bytes)
+    if (host == 0) { dev_free(params); return empty }
+
+    q_abs<Int> = scratch
+    mixed<Int> = scratch + 64 * 512 * 8
+    mask<Int> = mixed + 64 * 512 * 8
+    device_parameter_block(host, [inputs.new_cache_row, cache.latent, cache.keys, cache.gates,
+        cache.row_count, cache.capacity, 0, 0, 0])
+    device_parameter_block(host + 80, [cache.keys, cache.gates, weights.pool_ape, inputs.index_query,
+        inputs.index_weights, mask, cache.row_count, 0, cache.capacity])
+    device_parameter_block(host + 160, [inputs.query, weights.key_absorb, q_abs, 64, 256, 512, 0, 0, 0])
+    device_parameter_block(host + 240, [q_abs, cache.latent, mask, mixed, cache.row_count, 512, 0, cache.capacity, 0])
+    device_parameter_block(host + 320, [mixed, weights.value_expand, output, 64, 256, 512, 0, 0, 0])
+    freedom {
+        at(from<loc<Float>>(host + 136)) = weights.index_scale
+        at(from<loc<Float>>(host + 288)) = weights.attention_scale
+    }
+    rc<Int> = tensor_upload_on(stream, params, host, bytes)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
+    rc = launch1_on(stream, append, 3, 256, params) as Int
+    if (rc == 0) { rc = launch1_on(stream, rank_mask, (cache.capacity + 3) / 4, 256, params + 80) as Int }
+    if (rc == 0) { rc = launch1_on(stream, absorb, 4096, 256, params + 160) as Int }
+    if (rc == 0) { rc = launch1_on(stream, mix, 64, 256, params + 240) as Int }
+    if (rc == 0) { rc = launch1_on(stream, value, 64, 256, params + 320) as Int }
+    graph<Int> = cuda_graph_end(stream, rc)
+    if (graph == 0) { dev_free(params); return empty }
+    return GlmDeviceDsa { graph = graph, stream = stream, params = params, output = output }
+}
+
+share(all)
+glm_device_dsa_enqueue(attention<their<GlmDeviceDsa> const>)<Int> -> {
+    if (attention.graph == 0) { return -1 }
+    return cuda_graph_enqueue(attention.graph, attention.stream)
+}
+
+share(all)
+glm_device_dsa_destroy(attention<their<GlmDeviceDsa>>) -> {
+    if (attention.params == 0) { return }
+    cuda_stream_sync(attention.stream)
+    cuda_graph_release(attention.graph, 0)
+    dev_free(attention.params)
+    attention.params = 0
+    attention.graph = 0
+}
