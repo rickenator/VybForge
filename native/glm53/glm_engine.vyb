@@ -6809,6 +6809,54 @@ dffn_full_residency(layer<Int>, slab<their<Vec<Int>>>, owner<their<Vec<Int>>>,
     return true
 }
 
+ROUTE_TRAFFIC_STEP<Int> = -1
+
+share(all)
+set_route_traffic_step(step<Int>) -> { ROUTE_TRAFFIC_STEP = step }
+
+dffn_trace_active_bytes(pairs<Int>, layer<Int>, slab<their<Vec<Int> const>>, rank<Int>)<Bool> -> {
+    routed<Vec<Float>> = bulk_dtoh(pairs, R * ROUTE_TOPK * 2)
+    if (routed.len() != R * ROUTE_TOPK * 2) { return false }
+    seen<Vec<Int>> = Vec()
+    visits<Int> = 0
+    trellis<Int> = 0
+    scales<Int> = 0
+    unique_bytes<Int> = 0
+    pick<Int> = 0
+    while (pick < R * ROUTE_TOPK) {
+        raw<Float> = routed.get(2 * pick)
+        if (raw - raw != 0.0 || raw < 0.0 || raw >= NE as Float) { return false }
+        expert<Int> = raw as Int
+        base<Int> = 4 + (layer * NE + expert) * 18
+        if (slab.get(base) != 0) {
+            visits = visits + 1
+            group_size<Int> = 0
+            field<Int> = 0
+            while (field < 9) {
+                size<Int> = slab.get(base + 2 * field + 1)
+                if (size <= 0) { return false }
+                if (field % 3 == 0) { trellis = trellis + size }
+                else { scales = scales + size }
+                group_size = group_size + size
+                field = field + 1
+            }
+            duplicate<Bool> = false
+            i<Int> = 0
+            while (i < seen.len()) {
+                if (seen.get(i) == expert) { duplicate = true; break }
+                i = i + 1
+            }
+            if (!duplicate) { seen.push(expert); unique_bytes = unique_bytes + group_size }
+        }
+        pick = pick + 1
+    }
+    println("ROUTE_TRAFFIC step=" + ROUTE_TRAFFIC_STEP.to_string() + " rank=" + rank.to_string() +
+        " layer=" + layer.to_string() + " rows=" + R.to_string() + " visits=" + visits.to_string() +
+        " unique_experts=" + seen.len().to_string() + " trellis_bytes=" + trellis.to_string() +
+        " scale_bytes=" + scales.to_string() + " unique_bytes=" + unique_bytes.to_string())
+    return true
+}
+
 dffn_run_device_routes(pairs<Int>, hidden<Int>, rows<Int>)<Int> -> {
     a<Int> = DFFN_ARENA
     if (a == 0 || pairs == 0 || hidden == 0 || rows < 1 || rows > 4) { return -1 }
@@ -7443,6 +7491,9 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             (env_get("VYBFORGE_VRAM_OD") else "0") == "0" &&
             dffn_full_residency(lkey, vram, own, ownOn, myr, expLo, expHi, stp) &&
             dffn_setup(ekey, vram, hdg32, mapdev, invbase) == 1) {
+            if (ROUTE_TRAFFIC_STEP >= 0 && !dffn_trace_active_bytes(route_pairs, lkey, vram, myr)) {
+                println("ROUTE_TRAFFIC_FAIL layer=" + lkey.to_string()); return nonev
+            }
             devAccr = dffn_run_device_routes(route_pairs, ROUTE_ARENA + 128, R)
             if (devAccr < 0) { println("GPU_ROUTE_FAIL device dispatch"); return nonev }
             reuse_router_cast = devAccr != 0 && (env_get("P6_GPU_MOE_REUSE") else "0") == "1"
