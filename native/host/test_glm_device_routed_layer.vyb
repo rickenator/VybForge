@@ -1,5 +1,8 @@
 // Complete checkpoint layer 3 with all resident experts split across two ranks.
 import env::{env_get}
+import io::{open_write, close}
+import glm_numerical_trace::{glm_gate_write_ptr}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime, cuEventDestroy_v2}
 import time::{time_mono_millis}
 import gx::{gx_read_index}
 import tensor::{tensor_init, module_load_path, module_func, dev_alloc, pinned_alloc,
@@ -175,22 +178,39 @@ main()<Int> -> {
     fixture_bytes<Int> = 3 * row_bytes + attn_bytes
     actual<Int> = host + fixture_bytes
     row_count_host<Int> = actual + row_bytes + attn_bytes
+    exact<String> = env_get("VYBFORGE_ROUTED_EXACT_OUTPUT") else ""
+    if (exact.len() > 0) {
+        match (open_write(exact)) {
+            f -> { close(f) }
+            ? -> { return 9 }
+        }
+    }
+    t0<Int> = 0
+    t1<Int> = 0
+    freedom { if (cuEventCreate(loc(t0), 0) != 0 || cuEventCreate(loc(t1), 0) != 0) { return 9 } }
     for (step in 0..1) {
         if (!glm_device_read_slice(fixture + "/layer3.bin", fixture_bytes * step, host, fixture_bytes)) { return 6 }
         freedom { at(from<loc<Int>>(row_count_host)) = 23 + step }
         started<Int> = time_mono_millis()
+        freedom { if (cuEventRecord(t0, from<loc<CVoid>>(stream)) != 0) { return 9 } }
         if (tensor_upload_on(stream, rows, host, row_bytes) != 0 ||
             tensor_upload_on(stream, count, row_count_host, 8) != 0 ||
             glm_device_dsa_layer_enqueue(borrow(before_attn), borrow(projection), borrow(core), borrow(before_ffn),
                 borrow(route), borrow(experts), borrow(shared), borrow(collective)) != 0 ||
             tensor_download_on(stream, actual, output, row_bytes) != 0 ||
-            tensor_download_on(stream, actual + row_bytes, attention_out, attn_bytes) != 0 ||
-            cuda_stream_sync(stream) != 0) { return 7 }
+            tensor_download_on(stream, actual + row_bytes, attention_out, attn_bytes) != 0) { return 7 }
+        freedom { if (cuEventRecord(t1, from<loc<CVoid>>(stream)) != 0) { return 9 } }
+        if (cuda_stream_sync(stream) != 0) { return 7 }
+        ms<Float32> = 0.0 as Float32
+        freedom { if (cuEventElapsedTime(loc(ms), t0, t1) != 0) { return 9 } }
+        println("GLM_DEVICE_ROUTED_PROFILE step=" + step.to_string() + " gpu_ms=" + (ms as Float).to_string_precise())
+        if (exact.len() > 0 && !glm_gate_write_ptr(exact, actual, row_bytes + attn_bytes)) { return 9 }
         println("GLM_DEVICE_ROUTED_TIME step=" + step.to_string() + " wall_ms=" + (time_mono_millis() - started).to_string())
         if (!compare(host + 2 * row_bytes, actual + row_bytes, 4096, "attention", step) ||
             !compare(host + row_bytes, actual, 16384, "independent-residual", step) ||
             !compare(host + 2 * row_bytes + attn_bytes, actual, 16384, "legacy-residual", step)) { return 8 }
     }
+    freedom { cuEventDestroy_v2(t0); cuEventDestroy_v2(t1) }
     println("GLM_DEVICE_ROUTED_LAYER_OK rank=" + rank.to_string() + " layer=3 consecutive_rows=2")
     return 0
 }

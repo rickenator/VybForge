@@ -1,6 +1,7 @@
 // Rank-local routed FFN. Layer descriptors are immutable after construction.
 // Layers submitted to the same stream can share one scratch arena.
-import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import env::{env_get}
+import tensor::{module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
 import glm_device_route::{GlmDeviceRoute}
 
@@ -20,8 +21,15 @@ glm_expert_workspace_bytes()<Int> -> { return 36000000 }
 
 share(all)
 glm_expert_workspace(cuda_module<Int>, stream<Int>, scratch<Int>, h<Int>, map<Int>, inverse<Int>)<GlmExpertWorkspace> -> {
+    stage_module<Int> = cuda_module
+    layout<String> = env_get("VYBFORGE_DEVICE_EXL3_STAGE") else "default"
+    if (layout == "dedicated") { stage_module = module_load_path("native/build/glm_exl3_stage.ptx") }
+    matvec<Int> = 0
+    if (stage_module != 0 && (layout == "default" || layout == "dedicated")) {
+        matvec = module_func(stage_module, "mvnodB_det_dyn_stage")
+    }
     return GlmExpertWorkspace { stream = stream, scratch = scratch, h = h, map = map, inverse = inverse,
-        xhat = module_func(cuda_module, "exl3xhat_dyn"), matvec = module_func(cuda_module, "mvnodB_det_dyn_stage"),
+        xhat = module_func(cuda_module, "exl3xhat_dyn"), matvec = matvec,
         reduce = module_func(cuda_module, "mvnodR_dyn"), yhat = module_func(cuda_module, "exl3yhat_dyn"),
         activate = module_func(cuda_module, "exl3_swiglu32"), combine = module_func(cuda_module, "exl3_combine_ordered_checked"),
         convert = module_func(cuda_module, "exl3_route_input") }
