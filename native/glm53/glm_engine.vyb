@@ -5991,11 +5991,16 @@ KDA_OUTPUT_WEIGHTS<Int> = 0
 
 share(all)
 kda_project_device_output(recur<Int>, rows<Int>, slot<Int>, gate<their<Vec<Float> const>>,
-    weight<their<Vec<Float> const>>, output_weight<Int>, cast_fn<Int>, project<Int>, reduce_fn<Int>)<Vec<Float>> -> {
+    weight<their<Vec<Float> const>>, output_weight<Int>, gate_a<Int>, gate_b<Int>,
+    cast_fn<Int>, project<Int>, reduce_fn<Int>)<Vec<Float>> -> {
     lane<Int> = HEADS * KD
+    project_gate<Bool> = gate_a != 0 && gate_b != 0
+    if ((gate_a == 0) != (gate_b == 0)) { return Vec<Float>() }
+    if (!project_gate && gate.len() != rows * lane) { return Vec<Float>() }
     if (recur == 0 || KD != 128 || rows > 2 || slot < 0 || slot >= NLAY ||
-        gate.len() != rows * lane || weight.len() != KD || output_weight == 0 ||
+        weight.len() != KD || output_weight == 0 ||
         !bf16_device_fits(rows, lane, H)) { return Vec<Float>() }
+    if (project_gate && !bf16_device_fits(rows, H, lane)) { return Vec<Float>() }
     if (KDA_OUTPUT_ARENA == 0) {
         KDA_OUTPUT_NORM = load_fn("native/build/kda_decode.ptx", "kda_gated_rms")
         if (KDA_OUTPUT_NORM == 0) { return Vec<Float>() }
@@ -6012,8 +6017,19 @@ kda_project_device_output(recur<Int>, rows<Int>, slot<Int>, gate<their<Vec<Float
         if (bulk_htod(weight_dev, weight) != 0) { return Vec<Float>() }
         KDA_OUTPUT_WEIGHTS = KDA_OUTPUT_WEIGHTS | bit
     }
-    if (bulk_htod(gate_dev, gate) != 0 ||
-        wr_pblock9(p, recur, gate_dev, weight_dev, normalized, 0, 0, 0, 0, 0) != 0 ||
+    if (project_gate) {
+        // Project from the input retained by kda_decode_projected_device.
+        // The intermediate only occupies the norm workspace until g_b reads it.
+        if (!bf16_cast_device(gbA64, rows * H, cast_fn) ||
+            !bf16_project_cast(rows, H, gate_a, 128, project, reduce_fn, normalized) ||
+            !bf16_cast_device(normalized, rows * 128, cast_fn) ||
+            !bf16_project_cast(rows, 128, gate_b, lane, project, reduce_fn, gate_dev)) { return Vec<Float>() }
+        BF16CALLS = BF16CALLS + 2
+        BF16FLOP = BF16FLOP + 2.0 * ((rows * 128 * (H + lane)) as Float)
+    } else if (bulk_htod(gate_dev, gate) != 0) {
+        return Vec<Float>()
+    }
+    if (wr_pblock9(p, recur, gate_dev, weight_dev, normalized, 0, 0, 0, 0, 0) != 0 ||
         wr_pfdev(p, 32, EPS) != 0 || launch1(KDA_OUTPUT_NORM, rows * HEADS, 128, p) != 0 ||
         !bf16_cast_device(normalized, rows * lane, cast_fn) ||
         !bf16_project_cast(rows, lane, output_weight, H, project, reduce_fn, output)) { return Vec<Float>() }

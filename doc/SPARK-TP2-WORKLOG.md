@@ -1328,3 +1328,38 @@ for rows in 1 2; do
   done
 done
 ```
+
+### Keep both KDA gate projections on the device
+
+- With `P6_KDA_GATE_DEVICE=1`, an eligible KDA output reads the
+  normalized input retained by the Q/K/V device recurrence path.
+  The two existing BF16 gate GEMMs stage their intermediate in
+  the gated RMS scratch, then feed the full gate directly to the
+  device norm. This removes the gate intermediate and full gate
+  readbacks and their return uploads. The existing KDA output
+  workspace is sufficient.
+- The serving path still uses the existing gate when either
+  packed weight is unavailable or when BF16 differential checking
+  is requested. Both pair logs must show device gate execution
+  at the requested decode width.
+- A CPU dispatch fixture passed with the pinned Vyb compiler on
+  Godzilla and Righty. It checked one and two rows, the retained
+  input and scratch offsets, no host gate upload in device mode,
+  the original host-fed gate, mismatched weights, and insufficient
+  BF16 workspace. TensorFold still occupied both GPUs.
+
+```sh
+for rows in 1 2; do
+  for enabled in 0 1; do
+    GATE_FULL=1 DECODE_R="$rows" P6_KDA_GATE_DEVICE="$enabled" \
+      P6_KDA_PROJ_DEVICE=1 P6_KDA_OUTPUT_DEVICE=1 P6_GPU_KDA=1 \
+      P6_GPU_DSA_MLA=1 P6_GPU_TARGET_HEAD=1 \
+      GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+      SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 "gate-kda-gate-$rows-$enabled"
+  done
+done
+```
+
+The complete server compiled on Godzilla to
+`/tmp/vybforge-kda-gate-device-final.o`. Speed and numerical
+acceptance are measured on Lefty and Righty together in TP=2.

@@ -1741,6 +1741,8 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     kda_proj_logged<Int> = 0
                     kda_out_enabled<Bool> = (env_get("P6_KDA_OUTPUT_DEVICE") else "0") == "1"
                     kda_out_logged<Int> = 0
+                    kda_gate_enabled<Bool> = (env_get("P6_KDA_GATE_DEVICE") else "0") == "1"
+                    kda_gate_logged<Int> = 0
                     deferred_trace<Vec<Float>> = Vec()
                     decode_pos<Int> = prefill_rows
                     draft_attempts<Int> = 0
@@ -3260,12 +3262,16 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 fraw<Vec<Float>> = Vec()
                                 if (vfb != 0) { fraw = mm_bf16(fa, sv_R, 128, vfb, sv_HEADS * sv_KD, fcast32, fbpp, fgr) }
                                 if (fraw.len() == 0) { fraw = mm_host(fa, sv_R, 128, d_fb, sv_HEADS * sv_KD, fgemm) }
+                                kda_out_device<Bool> = kda_out_enabled && kda_projected && vo != 0
+                                kda_gate_device<Bool> = kda_gate_enabled && kda_out_device && bfChk != 1 && vga != 0 && vgb != 0
                                 ga<Vec<Float>> = Vec()
-                                if (vga != 0) { ga = mm_bf16(h_a, sv_R, sv_H, vga, 128, fcast32, fbpp, fgr) }
-                                if (ga.len() == 0) { ga = mm_host(h_a, sv_R, sv_H, d_ga, 128, fgemm) }
                                 zraw<Vec<Float>> = Vec()
-                                if (vgb != 0) { zraw = mm_bf16(ga, sv_R, 128, vgb, sv_HEADS * sv_KD, fcast32, fbpp, fgr) }
-                                if (zraw.len() == 0) { zraw = mm_host(ga, sv_R, 128, d_gb, sv_HEADS * sv_KD, fgemm) }
+                                if (!kda_gate_device) {
+                                    if (vga != 0) { ga = mm_bf16(h_a, sv_R, sv_H, vga, 128, fcast32, fbpp, fgr) }
+                                    if (ga.len() == 0) { ga = mm_host(h_a, sv_R, sv_H, d_ga, 128, fgemm) }
+                                    if (vgb != 0) { zraw = mm_bf16(ga, sv_R, 128, vgb, sv_HEADS * sv_KD, fcast32, fbpp, fgr) }
+                                    if (zraw.len() == 0) { zraw = mm_host(ga, sv_R, 128, d_gb, sv_HEADS * sv_KD, fgemm) }
+                                }
                                 # ref vs A vs B (the deq-bf16 trap): in check mode the f64 reference is
                                 # computed from the same h_a and the bf16 result is what the step uses.
                                 if (bfChk == 1 && vfa != 0) {
@@ -3309,7 +3315,6 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 # per step measured by the allocation tally (glm_serve:2970 + glm_engine:4988 + :5046).
                                 secA1 = now_ms()
                                 att0<Vec<Float>> = Vec()
-                                kda_out_device<Bool> = kda_out_enabled && kda_projected && vo != 0
                                 recur_device<Int> = 0
                                 if (use_gpu_kda) {
                                     if (kda_projected) {
@@ -3383,8 +3388,11 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 secT = now_ms()
                                 attn<Vec<Float>> = Vec()
                                 if (kda_out_device) {
+                                    gate_a<Int> = 0
+                                    gate_b<Int> = 0
+                                    if (kda_gate_device) { gate_a = vga; gate_b = vgb }
                                     attn = kda_project_device_output(recur_device, sv_R, kslot, borrow(zraw), borrow(onorm),
-                                        vo, fcast32, fbpp, fgr)
+                                        vo, gate_a, gate_b, fcast32, fbpp, fgr)
                                     if (attn.len() != sv_R * sv_H) {
                                         println("KDA_OUTPUT_DEVICE_FAIL layer=" + n.to_string()); return 8
                                     }
@@ -3392,6 +3400,10 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     if ((kda_out_logged & bit) == 0) {
                                         kda_out_logged = kda_out_logged | bit
                                         println("KDA_OUTPUT_DEVICE_OK rows=" + sv_R.to_string())
+                                    }
+                                    if (kda_gate_device && (kda_gate_logged & bit) == 0) {
+                                        kda_gate_logged = kda_gate_logged | bit
+                                        println("KDA_GATE_DEVICE_OK rows=" + sv_R.to_string())
                                     }
                                 } else {
                                     if (vo != 0) { attn = mm_bf16(gnorm, sv_R, sv_HEADS * sv_KD, vo, sv_H, fcast32, fbpp, fgr) }
