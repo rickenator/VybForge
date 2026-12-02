@@ -7035,6 +7035,7 @@ moe_hc_packed_project(hidden<their<Vec<Float> const>>, weight<Int>)<Vec<Float>> 
     }
     if (bulk_htod(gbA64, hidden) != 0 ||
         wr_pblock9(gbPB, gbA64, weight, gbO, 0, 0, 0, 0, 0, 0) != 0 ||
+        wr_pfdev(gbPB, 24, EPS) != 0 ||
         launch1(MOE_HC_PACKED_PROJECT, R * 24, 32, gbPB) != 0) { return Vec<Float>() }
     F64CALLS = F64CALLS + 1
     F64FLOP = F64FLOP + 2.0 * ((R * 24 * HC * H) as Float)
@@ -7254,29 +7255,29 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     # p2 = flat rms + the 24-row GEMM, p3 = hc_glue + the post-LN rms, p4 = the router (already in SEC_MOE2).
     msP1<Int> = time_mono_millis()
 
-    flat<Vec<Float>> = rms_rows(borrow(streams1), R, HC * H, vecf())
     mv2<Vec<Float>> = vecf()
     if (vfnF != 0 && hc_packed) {
-        mv2 = moe_hc_packed_project(borrow(flat), vfnF)
+        mv2 = moe_hc_packed_project(borrow(streams1), vfnF)
         if (mv2.len() != R * 24) {
             println("MOE_HC_PACKED_FAIL layer=" + lkey.to_string()); return nonev
         }
         if (!MOE_HC_PACKED_LOGGED) { MOE_HC_PACKED_LOGGED = true; println("MOE_HC_PACKED_OK") }
-    } else if (vfnF != 0) {
-        mv2 = mm_bf16(flat, R, HC * H, vfnF, 24, fcast32, fbpp, fgr)
-    }
-    if (mv2.len() == 0) {
-        d_flat2 = alloc_dev(R * HC * H * 8)
-        d_mv2 = alloc_dev(R * 24 * 8)
-        d_scr2 = alloc_dev(64)
-        if (d_flat2 == 0 || d_mv2 == 0 || d_scr2 == 0) { return nonev }
-        bulk_htod(d_flat2, view(flat))
-        if (gemm(fgemm, d_scr2, d_flat2, d_fnF, d_mv2, R, 24, HC * H, 1.0, 0.0) != 0) { return nonev }
-        sync()
-        mv2 = bulk_dtoh(d_mv2, R * 24)
-        free_dev(d_flat2)
-        free_dev(d_mv2)
-        free_dev(d_scr2)
+    } else {
+        flat<Vec<Float>> = rms_rows(borrow(streams1), R, HC * H, vecf())
+        if (vfnF != 0) { mv2 = mm_bf16(flat, R, HC * H, vfnF, 24, fcast32, fbpp, fgr) }
+        if (mv2.len() == 0) {
+            d_flat2 = alloc_dev(R * HC * H * 8)
+            d_mv2 = alloc_dev(R * 24 * 8)
+            d_scr2 = alloc_dev(64)
+            if (d_flat2 == 0 || d_mv2 == 0 || d_scr2 == 0) { return nonev }
+            bulk_htod(d_flat2, view(flat))
+            if (gemm(fgemm, d_scr2, d_flat2, d_fnF, d_mv2, R, 24, HC * H, 1.0, 0.0) != 0) { return nonev }
+            sync()
+            mv2 = bulk_dtoh(d_mv2, R * 24)
+            free_dev(d_flat2)
+            free_dev(d_mv2)
+            free_dev(d_scr2)
+        }
     }
     free_dev(d_fnF)
     msP2<Int> = time_mono_millis()
