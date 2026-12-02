@@ -6199,28 +6199,43 @@ kda_decode_device_accept(device<their<KdaDecodeDevice>>)<Bool> -> {
 
 share(all)
 struct TpRoutedStream {
-    stream<Int>, ready_event<Int>
+    stream<Int>, ready_event<Int>, done_event<Int>
+}
+
+tp_routed_event()<Int> -> {
+    freedom {
+        handle<Int> = 0
+        if (cuEventCreate(loc(handle), 2) == 0) { return handle }
+    }
+    return 0
 }
 
 share(all)
 tp_routed_stream_open()<TpRoutedStream> -> {
     stream<Int> = cuda_stream_nonblocking()
-    event<Int> = 0
+    ready<Int> = 0
+    done<Int> = 0
     if (stream != 0) {
-        freedom {
-            created<Int> = 0
-            if (cuEventCreate(loc(created), 2) == 0) { event = created }
+        ready = tp_routed_event()
+        device_join<Bool> = (env_get("P6_TP_DEVICE_JOIN") else "0") == "1"
+        if (ready != 0 && device_join) { done = tp_routed_event() }
+        if (ready == 0 || (device_join && done == 0)) {
+            if (ready != 0) { freedom { cuEventDestroy_v2(ready) } }
+            cuda_stream_destroy(stream)
+            return TpRoutedStream { stream = 0, ready_event = 0, done_event = 0 }
         }
-        if (event == 0) { cuda_stream_destroy(stream); stream = 0 }
     }
-    return TpRoutedStream { stream = stream, ready_event = event }
+    return TpRoutedStream { stream = stream, ready_event = ready, done_event = done }
 }
 
 share(all)
 tp_routed_stream_close(handle<TpRoutedStream>) -> {
     if (handle.stream != 0) {
         cuda_stream_sync(handle.stream)
-        freedom { cuEventDestroy_v2(handle.ready_event) }
+        freedom {
+            cuEventDestroy_v2(handle.ready_event)
+            if (handle.done_event != 0) { cuEventDestroy_v2(handle.done_event) }
+        }
         cuda_stream_destroy(handle.stream)
     }
 }
@@ -7043,14 +7058,15 @@ shared_hc_apply(routed<Int>, shared_y<Int>, streams<their<Vec<Float> const>>,
     if (bulk_htod(input, streams) != 0) { return Vec<Float>() }
     if (bulk_htod(coeffs, post) != 0) { return Vec<Float>() }
     if (bulk_htod(coeffs + R * HC * 8, comb) != 0) { return Vec<Float>() }
-    return shared_hc_apply_buffers(routed, shared_y, input, coeffs)
+    return shared_hc_apply_buffers(routed, shared_y, input, coeffs, 0)
 }
 
-shared_hc_apply_buffers(routed<Int>, shared_y<Int>, input<Int>, coeffs<Int>)<Vec<Float>> -> {
+shared_hc_apply_buffers(routed<Int>, shared_y<Int>, input<Int>, coeffs<Int>, wait_event<Int>)<Vec<Float>> -> {
     count<Int> = R * HC * H
     p<Int> = SHARED_HC_ARENA
     output<Int> = p + 128 + 4 * HC * H * 8
     if (wr_pblock9(p, routed, shared_y, input, coeffs, output, R, 0, 0, 0) != 0 ||
+        (wait_event != 0 && cuda_stream_wait_event(0, wait_event) != 0) ||
         launch_kernel(SHARED_HC_FN, (count + 255) / 256, p) != 0) { return Vec<Float>() }
     return bulk_dtoh(output, count)
 }
@@ -7082,6 +7098,7 @@ struct MoeHcConstants {
 MOE_HC_PREPARE<Int> = 0
 MOE_HC_PREP_STREAMS<Int> = 0
 MOE_STAY_DEVICE_LOGGED<Bool> = false
+MOE_DEVICE_JOIN_LOGGED<Bool> = false
 MOE_HC_PREP_CONSTANTS<Int> = 0
 MOE_HC_PREP_RESULT<Int> = 0
 MOE_HC_PREP_READY<Int> = 0
@@ -8059,6 +8076,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     tdb<Int> = 0
     reduce_stream<Int> = 0
     ready_event<Int> = 0
+    done_event<Int> = 0
     reduce_waited<Bool> = false
     tR0<Int> = time_mono_millis()
     tR1<Int> = tR0
@@ -8069,6 +8087,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         tc = tpc.get(0)
         tdb = tpc.get(2)
         if (tpc.len() >= 7) { reduce_stream = tpc.get(5); ready_event = tpc.get(6) }
+        if (tpc.len() >= 8) { done_event = tpc.get(7) }
         src<Int> = tdb
         if (devAccr != 0 && reduce_stream != 0) {
             src = devAccr
@@ -8169,13 +8188,25 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     if (tw > 1) {
         wait_start<Int> = time_mono_millis()
         wait_rc<Int> = 0
-        if (reduce_stream == 0) { wait_rc = sync() as Int }
-        else if (!reduce_waited) { wait_rc = cuda_stream_sync(reduce_stream) }
+        dependency<Int> = 0
+        if (stay_on_device && fuse_hc && reduce_stream != 0 && done_event != 0 && !reduce_waited && shadowAccr == 0) {
+            // The consumer waits after its parameter upload, directly on the legacy stream.
+            freedom { wait_rc = cuEventRecord(done_event, from<loc<CVoid>>(reduce_stream)) as Int }
+            if (wait_rc == 0) { dependency = done_event }
+        } else if (reduce_stream == 0) {
+            wait_rc = sync() as Int
+        } else if (!reduce_waited) {
+            wait_rc = cuda_stream_sync(reduce_stream)
+        }
         if (wait_rc != 0) { println("TPRED_FAIL wait rc=" + wait_rc.to_string()); return nonev }
         tR2<Int> = time_mono_millis()
         if (fuse_hc) {
             if (stay_on_device) {
-                streams2 = shared_hc_apply_buffers(tdb, shared_ptr, MOE_HC_PREP_STREAMS, device_h2 + R * H * 8)
+                streams2 = shared_hc_apply_buffers(tdb, shared_ptr, MOE_HC_PREP_STREAMS, device_h2 + R * H * 8, dependency)
+                if (streams2.len() == R * HC * H && dependency != 0 && !MOE_DEVICE_JOIN_LOGGED) {
+                    MOE_DEVICE_JOIN_LOGGED = true
+                    println("TP_DEVICE_JOIN_OK")
+                }
                 if (streams2.len() == R * HC * H && !MOE_STAY_DEVICE_LOGGED) {
                     MOE_STAY_DEVICE_LOGGED = true
                     println("MOE_STAY_DEVICE_OK")
@@ -8194,6 +8225,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         tR3<Int> = time_mono_millis()
         stream_mode<String> = "legacy"
         if (reduce_stream != 0) { stream_mode = "explicit" }
+        if (dependency != 0) { stream_mode = "device_join" }
         println("SEC_TPRED htod=" + (tR1 - tR0).to_string() + " ar=" + (tR2 - tR1).to_string() +
                 " dtoh=" + (tR3 - tR2).to_string() + " tot=" + (tR3 - tR0).to_string() +
                 " n=" + accr.len().to_string() + " stream=" + stream_mode + " tail_ms=" + (tR2 - wait_start).to_string())
