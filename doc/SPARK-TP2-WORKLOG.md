@@ -1122,3 +1122,27 @@ for rows in 1 2; do
   done
 done
 ```
+
+### Skip immutable MoE checkpoint metadata on warm layers
+
+- With `P6_MOE_RESIDENT_META=1`, a packed router with a resident
+  correction bias bypasses the route weight and bias lookup. The
+  shared expert bypasses its lookup when all three packed weights
+  are resident. Both use the existing BF16 allocation and keys.
+  Partial residency and host routing still resolve the needed
+  metadata. No GPU memory is added. Both ranks must report a warm
+  layer that bypassed both lookups when this option is enabled.
+- A CPU-only Vyb mock ran the production metadata blocks and
+  verified warm reuse, cold bias, one missing shared tensor,
+  refused residency, the disabled mode, and host routing.
+  Godzilla compiled the full optimized server.
+- A separate optimized Vyb microbenchmark ran the exact
+  `gx_resolve_tab` helper and tensor names on the existing Godzilla
+  `~/Projects/VybForge/native/out/gx_tabs.cache`. It resolved 5,040
+  groups in 3,219 ms, about 53.7 ms for two lookups across 42 MoE
+  layers. This measures CPU metadata work on Godzilla. No live
+  Spark throughput measurement was taken.
+- TensorFold still occupies both GPUs. Use the existing pinned
+  full numerical gate and compare `P6_MOE_RESIDENT_META=0` and
+  `1` with `P6_GPU_ROUTE=1 P6_GPU_SHARED=1` and the same residency
+  budget. Compare serving only after both ranks pass the gate.

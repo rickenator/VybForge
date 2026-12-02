@@ -6578,8 +6578,14 @@ ROUTE_ARENA<Int> = 0
 ROUTE_SELECT<Int> = 0
 ROUTE_BIASES<Int> = 0
 ROUTE_DEVICE_LOGGED<Int> = 0
+MOE_RESIDENT_META_LOGGED<Bool> = false
 
-moe_route_gpu(layer<Int>, geometry<GxLoc>, hidden<their<Vec<Float> const>>, packed_gate<Int>, decoded_gate<Int>,
+moe_resident_weight(cache<their<Vec<Int> const>>, state<their<Vec<Int> const>>, key<Int>)<Int> -> {
+    if (cache.len() < 3 || state.len() < 2 || key < 0 || key >= cache.len() - 2) { return 0 }
+    return cache.get(2 + key)
+}
+
+moe_route_gpu(layer<Int>, raw_bias<their<String> const>, hidden<their<Vec<Float> const>>, packed_gate<Int>, decoded_gate<Int>,
               fgemm<Int>, fcast32<Int>, fbpp<Int>, fgr<Int>)<Int> -> {
     if (R < 1 || R > 4 || layer < 0 || layer >= NLAY || hidden.len() != R * H || NE != 288) {
         return 0
@@ -6596,11 +6602,10 @@ moe_route_gpu(layer<Int>, geometry<GxLoc>, hidden<their<Vec<Float> const>>, pack
     bias<Int> = pairs + (4 * 2 * ROUTE_TOPK + layer * NE) * 8
     bit<Int> = 1 << layer
     if ((ROUTE_BIASES & bit) == 0) {
-        raw<String> = gx_read(geometry, 1)
-        if (raw.len() != NE * 4) { return 0 }
+        if (raw_bias.len() != NE * 4) { return 0 }
         values<Vec<Float>> = Vec()
         i<Int> = 0
-        while (i < NE) { values.push(f32_at(raw, i)); i = i + 1 }
+        while (i < NE) { values.push(f32_at(raw_bias, i)); i = i + 1 }
         if (bulk_htod(bias, borrow(values)) != 0) { return 0 }
         ROUTE_BIASES = ROUTE_BIASES | bit
     }
@@ -6927,22 +6932,29 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     ownOn<Int> = 0
     if (own.len() >= (lkey + 1) * NE && NE > 0) { ownOn = 1 }
     if (ownOn == 1) { stp = 1 }
-    # ---- router (same code path as L3_MOE_ROUTE_VYB) ----
-    want<Vec<String>> = Vec()
-    want.push(lpre + "mlp.gate.weight")
-    want.push(lpre + "mlp.gate.e_score_correction_bias")
-    g<GxLoc> = gx_resolve_tab(tab, dir, total, want)
-    # The router is 288 x 4096 bf16-native (2.36 MB packed). Same treatment as the shared expert:
-    # keep the packed bytes resident (key lkey*48+47) and consume them as bf16, so the f64 matrix
-    # (9.4 MB per layer per token) is never formed. mm_bf16 refuses a shape past its capacity and
-    # this falls back to the f64 path, so the knob can never over-commit.
+    # Packed weights and the GPU correction bias are immutable after upload.
     use_gpu_route<Bool> = (env_get("P6_GPU_ROUTE") else "0") == "1"
+    resident_meta<Bool> = (env_get("P6_MOE_RESIDENT_META") else "0") == "1"
+    packed_router<Bool> = bfOn == 1 && (MMBF == 1 || use_gpu_route)
+    router_key<Int> = lkey * 48 + 47
     vgw<Int> = 0
-    if (bfOn == 1 && (MMBF == 1 || use_gpu_route)) { vgw = bf16_map_dev(bfch, bfst, lkey * 48 + 47, g, 0) }
+    if (resident_meta && use_gpu_route && packed_router) {
+        vgw = moe_resident_weight(bfch, bfst, router_key)
+    }
+    bias_resident<Bool> = use_gpu_route && (ROUTE_BIASES & (1 << lkey)) != 0
+    router_meta_hit<Bool> = vgw != 0 && bias_resident
     d_gw<Int> = 0
-    if (vgw == 0) {
-        d_gw = deq_cached(fbf, bfOn, bfch, bfst, lkey * 48 + 47, g, 0, NE * H, H)
-        if (d_gw == 0) { return nonev }
+    if (!router_meta_hit) {
+        want<Vec<String>> = Vec()
+        want.push(lpre + "mlp.gate.weight")
+        want.push(lpre + "mlp.gate.e_score_correction_bias")
+        g<GxLoc> = gx_resolve_tab(tab, dir, total, want)
+        if (vgw == 0 && packed_router) { vgw = bf16_map_dev(bfch, bfst, router_key, g, 0) }
+        if (vgw == 0) {
+            d_gw = deq_cached(fbf, bfOn, bfch, bfst, router_key, g, 0, NE * H, H)
+            if (d_gw == 0) { return nonev }
+        }
+        if (!bias_resident) { raw_bias = gx_read(g, 1) }
     }
     logits<Vec<Float>> = Vec()
     scores<Vec<Float>> = Vec()
@@ -6953,7 +6965,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     reuse_router_cast<Bool> = false
     target<String> = env_get("P6_DEVFFN_LAYER") else ""
     if (use_gpu_route) {
-        route_pairs<Int> = moe_route_gpu(lkey, g, view(h2), vgw, d_gw, fgemm, fcast32, fbpp, fgr)
+        route_pairs<Int> = moe_route_gpu(lkey, view(raw_bias), view(h2), vgw, d_gw, fgemm, fcast32, fbpp, fgr)
         free_dev(d_gw)
         if (route_pairs == 0) { println("GPU_ROUTE_FAIL layer=" + lkey.to_string()); return nonev }
         if (fdecOn == 1 && vramB > 0 && vgw != 0 &&
@@ -6989,7 +7001,6 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     } else {
         if (vgw != 0) { logits = mm_bf16(h2, R, H, vgw, NE, fcast32, fbpp, fgr) }
         if (logits.len() == 0) { logits = mm_host(h2, R, H, d_gw, NE, fgemm) }
-        raw_bias = gx_read(g, 1)
         if (raw_bias.len() != NE * 4 || logits.len() != R * NE) { return nonev }
         i = 0
         while (i < NE) {
@@ -7474,40 +7485,43 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
 
     if (shadowAccr != 0) { dffn_diff("sum", -1, shadowAccr, view(accr)) }
     mE2<Int> = time_mono_millis()      # end of the expert loop
-    # ---- shared expert ----
-    w3<Vec<String>> = Vec()
-    w3.push(lpre + "mlp.shared_experts.gate_proj.weight")
-    w3.push(lpre + "mlp.shared_experts.up_proj.weight")
-    w3.push(lpre + "mlp.shared_experts.down_proj.weight")
-    # SHARED EXPERT RESIDENCY: these three are bf16-native here (only the ROUTED experts are 4bpw), so
-    # bf16_dev keeps them in their native form and mm_bf16 replaces the f64 mm_host. Measured before the
-    # change, pair with the expert slab full: `SEC_MOE2 shared=3882` of a 7417 ms FFN over 42 layers --
-    # the largest single term left in layerbody, because the slab fill evicts the page cache these
-    # gx_reads had been relying on.
-    # THE LOOKUP GOES THROUGH THE SHARED EXPERT'S OWN GxLoc, NOT THROUGH gt.
-    # The KDA layer want-list has 23 entries, so `gt` holds no slots 24-26 and bf16_map_dev(..., gt, 24)
-    # read an empty String on every KDA layer -- 93 of the step's 276 deqs. The 11 DSA layers (27
-    # entries) hit through gt and already ran the mm_bf16 consumer. One key space for both types:
-    # lkey*48+40/41/42 with gx slots 0/1/2 of the shared expert's own table.
-    gs<GxLoc> = gx_resolve_tab(tab, dir, total, w3)
+    # The MoE shared weights have their own checkpoint locations and
+    # share the existing packed-device cache across decode steps.
+    shared_key<Int> = lkey * 48 + 40
+    packed_shared<Bool> = bfOn == 1 && SHBF == 1
     vshg<Int> = 0
     vshu<Int> = 0
     vshd<Int> = 0
-    if (bfOn == 1 && SHBF == 1) {
-        vshg = bf16_map_dev(bfch, bfst, lkey * 48 + 40, gs, 0)
-        vshu = bf16_map_dev(bfch, bfst, lkey * 48 + 41, gs, 1)
-        vshd = bf16_map_dev(bfch, bfst, lkey * 48 + 42, gs, 2)
+    if (resident_meta && packed_shared) {
+        vshg = moe_resident_weight(bfch, bfst, shared_key)
+        vshu = moe_resident_weight(bfch, bfst, shared_key + 1)
+        vshd = moe_resident_weight(bfch, bfst, shared_key + 2)
     }
+    shared_meta_hit<Bool> = vshg != 0 && vshu != 0 && vshd != 0
     d_sg<Int> = 0
     d_su<Int> = 0
     d_sd<Int> = 0
-    if (vshg == 0 || vshu == 0 || vshd == 0) {
-        # Fallback only: budget refusal, bfOn=0 or the A/B arm. Plain read path -- residency here
-        # would consume the ~2.1 GB the bf16 consumers need for a path that only runs when they refuse.
-        d_sg = deq_bf16(fbf, gx_read(gs, 0), EINTER * H, H)
-        d_su = deq_bf16(fbf, gx_read(gs, 1), EINTER * H, H)
-        d_sd = deq_bf16(fbf, gx_read(gs, 2), H * EINTER, EINTER)
-        if (d_sg == 0 || d_su == 0 || d_sd == 0) { return nonev }
+    if (!shared_meta_hit) {
+        w3<Vec<String>> = Vec()
+        w3.push(lpre + "mlp.shared_experts.gate_proj.weight")
+        w3.push(lpre + "mlp.shared_experts.up_proj.weight")
+        w3.push(lpre + "mlp.shared_experts.down_proj.weight")
+        gs<GxLoc> = gx_resolve_tab(tab, dir, total, w3)
+        if (packed_shared) {
+            if (vshg == 0) { vshg = bf16_map_dev(bfch, bfst, shared_key, gs, 0) }
+            if (vshu == 0) { vshu = bf16_map_dev(bfch, bfst, shared_key + 1, gs, 1) }
+            if (vshd == 0) { vshd = bf16_map_dev(bfch, bfst, shared_key + 2, gs, 2) }
+        }
+        if (vshg == 0 || vshu == 0 || vshd == 0) {
+            d_sg = deq_bf16(fbf, gx_read(gs, 0), EINTER * H, H)
+            d_su = deq_bf16(fbf, gx_read(gs, 1), EINTER * H, H)
+            d_sd = deq_bf16(fbf, gx_read(gs, 2), H * EINTER, EINTER)
+            if (d_sg == 0 || d_su == 0 || d_sd == 0) { return nonev }
+        }
+    }
+    if (router_meta_hit && shared_meta_hit && !MOE_RESIDENT_META_LOGGED) {
+        MOE_RESIDENT_META_LOGGED = true
+        println("MOE_RESIDENT_META_OK")
     }
     device_shared<Bool> = (env_get("P6_GPU_SHARED") else "0") == "1" && SH_SPLIT == 0 &&
         shadowAccr == 0 && vshg != 0 && vshu != 0 && vshd != 0
