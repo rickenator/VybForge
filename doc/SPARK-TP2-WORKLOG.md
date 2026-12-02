@@ -2337,3 +2337,80 @@ dependency. The candidate compiled and is queued behind the
 resident-MoE gate. It moves an ordering dependency onto the
 device, while the current residual readback continues to wait for
 completion. A matched live comparison is needed for any speed claim.
+
+### Paired physical probes and speculative acceptance
+
+Both Sparks sustained 226.051 GB/s on the Vyb streaming-read
+probe and copied 110.127 GB/s of device-to-device payload. The
+pinned host-device copy rate was 58.435 GB/s on Lefty and
+58.835 GB/s on Righty. Batched launches averaged 2.15 and 2.05 µs.
+Launch plus synchronization took 4.95 µs on both. The direct
+RoCE host-buffer controls measured 1.49 µs median for a 64-byte
+send and 109.26 Gbit/s median for 1 MiB one-way writes.
+
+The Vyb NCCL controls ran in lockstep on both ranks for all nine
+trials. Median per-call means for 32 KiB were 42.5 µs on Lefty and
+45 µs on Righty. The means for 1 MiB and 16 MiB were 641.7 and
+950 µs on both. These are isolated host-observed controls.
+The initial synthetic EXL3 comparison exited before timing
+because its module path omitted the Vyb kernel directory.
+The retry adds that path.
+
+With the current replicated tensors and an even routed split,
+reading 18.060 GB once per rank at 226.051 GB/s takes 79.891 ms.
+This scenario yields 12.52 passes/s and requires about eight
+accepted outputs per pass for 100 tokens/s before compute and
+communication. Cache reuse, the actual routed split and rank
+sharding can change this estimate.
+
+For the short math prompt, the paired native two-row suffix
+speculator emitted the same 160 IDs as its paired greedy control.
+It accepted 49 of 54 drafts, used 110 target passes for the 159
+post-prefill outputs and measured 0.417018 accepted tokens/s over
+144 outputs. TTFT was 299077 ms. Median and p95 decode latency
+were 3206 and 4287 ms. Peak RSS was 22604380 and 21571192 KiB
+on Lefty and Righty. The short code result on the metadata-borrow
+engine remains 0.601609 tokens/s from one greedy run. The two
+receipts use different commits and experimental modes.
+
+The native Vyb trace replayer uses each greedy prefix available at
+draft time. It reads target IDs only as far as the first mismatch
+in a verification window. Width two reproduced the live counts
+of 15 issued and 8 accepted on code and 54 issued and 49 accepted
+on math. Outputs per pass across both frozen 160-ID receipts:
+
+| Maximum target rows | Code | Math |
+| --- | ---: | ---: |
+| 1 | 1.000 | 1.000 |
+| 2 | 1.053 | 1.445 |
+| 4 | 1.082 | 1.828 |
+| 8 | 1.097 | 2.065 |
+| 12 | 1.097 | 2.208 |
+
+This test measures acceptance from fixed full-run traces. The GPU
+serving window still supports two rows. Prioritize measuring the
+native MTP drafter and reducing replicated target reads before
+widening suffix lookup in production.
+
+From the feature checkout on Godzilla, replay the archived code
+and math receipts with the pinned compiler:
+
+```bash
+v=/tmp/vyb-multiline-borrow/build/vyb-short-circuit
+base=$HOME/Projects/VybForge/artifacts/tp2/native-diagnostics-20261201
+for workload in code math; do
+    receipt=$base/live-metadata-borrow-code-01/bench.json
+    if [[ $workload == math ]]; then
+        receipt=$base/live-math-routed-reclaim-01/bench.json
+    fi
+    VYBFORGE_REPLAY_WORKLOAD=$workload VYBFORGE_REPLAY_GREEDY=$receipt \
+        "$v" --module-path native/glm53 --module-path native/tokenizer \
+        --module-path native/json native/host/glm_spec_replay.vyb
+done
+"$v" --module-path native/glm53 native/host/test_glm_speculative.vyb
+```
+
+Probe commands and raw logs are under
+`native-diagnostics-20261201/home-run-envelope`. The paired math
+receipt, memory samples and parity proof are under
+`native-diagnostics-20261201/live-math-routed-spec-01`.

@@ -1,11 +1,10 @@
-// One-token draft and greedy verification for a two-row target window.
+// Suffix lookup and greedy verification for speculative target windows.
 share(all)
 glm_eos(token<Int>)<Bool> -> {
     return token == 154820 || token == 154827 || token == 154829
 }
 
-share(all)
-glm_lookup_draft(ids<their<Vec<Int> const>>)<Int> -> {
+glm_lookup_continuation(ids<their<Vec<Int> const>>)<Int> -> {
     end<Int> = ids.len()
     // Longest suffix wins. On ties use the most recent occurrence with
     // an observed continuation. Search only tokens already in the stream.
@@ -19,13 +18,20 @@ glm_lookup_draft(ids<their<Vec<Int> const>>)<Int> -> {
             while (i < n && ids.get(previous + i) == ids.get(suffix + i)) { i = i + 1 }
             if (i == n) {
                 choice<Int> = ids.get(previous + n)
-                if (choice >= 0 && choice < 154880 && !glm_eos(choice)) { return choice }
+                if (choice >= 0 && choice < 154880 && !glm_eos(choice)) { return previous + n }
             }
             previous = previous - 1
         }
         n = n - 1
     }
     return -1
+}
+
+share(all)
+glm_lookup_draft(ids<their<Vec<Int> const>>)<Int> -> {
+    continuation<Int> = glm_lookup_continuation(ids)
+    if (continuation < 0) { return -1 }
+    return ids.get(continuation)
 }
 
 share(all)
@@ -53,6 +59,44 @@ glm_verify_window(draft<Int>, predicted<their<Vec<Int> const>>, remaining<Int>)<
         } else {
             result.emitted.push(bonus)
         }
+    }
+    return result
+}
+
+// Continue a matched suffix with a run of already observed tokens.
+share(all)
+glm_lookup_drafts(ids<their<Vec<Int> const>>, limit<Int>)<Vec<Int>> -> {
+    drafts<Vec<Int>> = Vec()
+    if (limit <= 0) { return drafts }
+    next<Int> = glm_lookup_continuation(ids)
+    if (next < 0) { return drafts }
+    while (next < ids.len() && drafts.len() < limit) {
+        token<Int> = ids.get(next)
+        if (token < 0 || token >= 154880 || glm_eos(token)) { break }
+        drafts.push(token)
+        next = next + 1
+    }
+    return drafts
+}
+
+// Row 0 consumes the known token. Each additional row consumes one proposal.
+// The first mismatch commits only its input row and produces the target token.
+share(all)
+glm_verify_drafts(drafts<their<Vec<Int> const>>, predicted<their<Vec<Int> const>>,
+                  remaining<Int>)<GlmVerifiedTokens> -> {
+    bad<GlmVerifiedTokens> = GlmVerifiedTokens { emitted = Vec(), committed_rows = 0, stopped = true }
+    rows<Int> = drafts.len() + 1
+    if (rows > remaining || predicted.len() != rows) { return bad }
+    result<GlmVerifiedTokens> = GlmVerifiedTokens { emitted = Vec(), committed_rows = 0, stopped = false }
+    row<Int> = 0
+    while (row < rows) {
+        token<Int> = predicted.get(row)
+        if (token < 0 || token >= 154880) { return bad }
+        result.committed_rows = row + 1
+        if (glm_eos(token)) { result.stopped = true; return result }
+        result.emitted.push(token)
+        if (row == drafts.len() || token != drafts.get(row)) { return result }
+        row = row + 1
     }
     return result
 }

@@ -1,0 +1,106 @@
+// Replay speculative policies against a complete greedy trace.
+// Target rows beyond the first mismatch are intentionally unavailable.
+import env::{env_get}
+import io::{open_read, read_all, close}
+import json_parse
+import glm53_benchmark_fixture::{glm53_benchmark_ids}
+import glm_speculative::{glm_lookup_drafts, glm_verify_drafts, GlmVerifiedTokens}
+
+trace_tokens(path<String>, workload<String>)<Vec<Int>> -> {
+    raw<String> = ""
+    match (open_read(path)) {
+        f -> { raw = read_all(f) else ""; close(f) }
+        ? -> { return Vec<Int>() }
+    }
+    match (json_parse_strict(raw)) {
+        doc -> {
+            root<Int> = doc.root
+            if (doc.kind(doc.get(root, "complete")) != "true" || doc.sval(doc.get(root, "mode")) != "greedy" ||
+                doc.sval(doc.get(root, "workload")) != workload) { return Vec<Int>() }
+            list<Int> = doc.get(root, "token_ids")
+            if (doc.kind(list) != "array" || doc.len(list) != 160) { return Vec<Int>() }
+            tokens<Vec<Int>> = Vec()
+            for (i in 0..159) {
+                item<Int> = doc.elem(list, i)
+                id<Int> = doc.int(item)
+                if (doc.kind(item) != "number" || doc.num(item) != id as Float || id < 0 || id >= 154880) {
+                    return Vec<Int>()
+                }
+                tokens.push(id)
+            }
+            return tokens
+        }
+        ? -> { return Vec<Int>() }
+    }
+    return Vec<Int>()
+}
+
+replay(label<String>, fixture<String>, output<their<Vec<Int> const>>, width<Int>)<Bool> -> {
+    observed<Vec<Int>> = Vec()
+    count<Int> = 0
+    for (i in 0..fixture.len()-1) {
+        digit<Int> = fixture.char_at(i) as Int
+        if (digit == 32) {
+            observed.push(count)
+            count = 0
+        } else {
+            count = count * 10 + digit - 48
+        }
+    }
+    observed.push(count)
+    observed.push(output.get(0))
+    cursor<Int> = 1
+    steps<Int> = 0
+    issued<Int> = 0
+    accepted<Int> = 0
+    largest<Int> = 0
+    while (cursor < output.len()) {
+        remaining<Int> = output.len() - cursor
+        limit<Int> = width - 1
+        if (limit > remaining - 1) { limit = remaining - 1 }
+        draft<Vec<Int>> = glm_lookup_drafts(borrow(observed), limit)
+        predicted<Vec<Int>> = Vec()
+        row<Int> = 0
+        diverged<Bool> = false
+        while (row <= draft.len()) {
+            if (diverged) { predicted.push(-1) }
+            else {
+                token<Int> = output.get(cursor + row)
+                predicted.push(token)
+                if (row < draft.len() && token != draft.get(row)) { diverged = true }
+            }
+            row = row + 1
+        }
+        window<GlmVerifiedTokens> = glm_verify_drafts(borrow(draft), borrow(predicted), remaining)
+        if (window.committed_rows == 0 || window.stopped ||
+            window.committed_rows != window.emitted.len()) { return false }
+        for (i in 0..window.emitted.len()-1) {
+            if (window.emitted.get(i) != output.get(cursor + i)) { return false }
+            observed.push(window.emitted.get(i))
+        }
+        cursor = cursor + window.emitted.len()
+        steps = steps + 1
+        issued = issued + draft.len()
+        accepted = accepted + window.committed_rows - 1
+        if (window.emitted.len() > largest) { largest = window.emitted.len() }
+    }
+    println("SPEC_REPLAY workload=" + label + " width=" + width.to_string() + " passes=" +
+        steps.to_string() + " drafts=" + issued.to_string() + " accepted=" + accepted.to_string() +
+        " max_emitted_per_pass=" + largest.to_string() + " emitted_per_pass=" +
+        (((output.len() - 1) as Float) / (steps as Float)).to_string())
+    return true
+}
+
+main()<Int> -> {
+    label<String> = env_get("VYBFORGE_REPLAY_WORKLOAD") else ""
+    path<String> = env_get("VYBFORGE_REPLAY_GREEDY") else ""
+    fixture<String> = glm53_benchmark_ids(label)
+    if (fixture.len() == 0 || path.len() == 0) { return 2 }
+    tokens<Vec<Int>> = trace_tokens(path, label)
+    if (tokens.len() != 160) { return 3 }
+    widths<[Int;5]> = [1, 2, 4, 8, 12]
+    for (i in 0..4) {
+        if (!replay(label, fixture, borrow(tokens), widths[i])) { return 4 }
+    }
+    return 0
+}
