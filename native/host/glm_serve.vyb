@@ -1739,6 +1739,8 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     dsa_proj_logged<Int> = 0
                     dsa_pair_enabled<Bool> = (env_get("P6_DSA_PAIR_MLA") else "0") == "1"
                     dsa_pair_logged<Bool> = false
+                    dsa_out_enabled<Bool> = (env_get("P6_DSA_OUTPUT_DEVICE") else "0") == "1"
+                    dsa_out_logged<Int> = 0
                     kda_proj_enabled<Bool> = (env_get("P6_KDA_PROJ_DEVICE") else "0") == "1"
                     kda_proj_logged<Int> = 0
                     kda_out_enabled<Bool> = (env_get("P6_KDA_OUTPUT_DEVICE") else "0") == "1"
@@ -2619,8 +2621,20 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 secM = now_ms()
                                 # ---- masked MLA over the selected cache rows
                                 ao<Vec<Float>> = Vec()
+                                dsa_out_device<Bool> = dsa_out_enabled && use_gpu_dsa_mla && vdo != 0 &&
+                                    (sv_R == 1 || (sv_R == 2 && dsa_pair_enabled))
+                                mla_result<Int> = 0
                                 if (use_gpu_dsa_mla) {
-                                    if (dsa_pair_enabled && sv_R == 2) {
+                                    if (dsa_out_device) {
+                                        mla_result = dsa_mla_device_result(borrow(dsa_device), dslot, nckv, borrow(qfull), borrow(ckv_new),
+                                            borrow(k_new), borrow(gsc_new), borrow(qidx), borrow(ape), borrow(wproj),
+                                            d_ukm, d_uvm, scale_iq, sc_scale, sv_R)
+                                        if (mla_result == 0) { println("GPU_DSA_MLA_FAIL device result"); return 8 }
+                                        if (sv_R == 2 && !dsa_pair_logged) {
+                                            dsa_pair_logged = true
+                                            println("DSA_PAIR_MLA_OK rows=2")
+                                        }
+                                    } else if (dsa_pair_enabled && sv_R == 2) {
                                         ao = dsa_mla_device_pair(borrow(dsa_device), dslot, nckv, borrow(qfull), borrow(ckv_new),
                                             borrow(k_new), borrow(gsc_new), borrow(qidx), borrow(ape), borrow(wproj),
                                             d_ukm, d_uvm, scale_iq, sc_scale)
@@ -2655,7 +2669,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                             batch_row = batch_row + 1
                                         }
                                     }
-                                    if (ao.len() != sv_R * sv_HEADS * sv_VDIM) {
+                                    if (!dsa_out_device && ao.len() != sv_R * sv_HEADS * sv_VDIM) {
                                         println("GPU_DSA_MLA_FAIL decode layer " + n.to_string()); return 8
                                     }
                                 } else {
@@ -2732,8 +2746,20 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     }
                                 }
                                 attn = vecf()
-                                if (vdo != 0) { attn = mm_bf16(ao, sv_R, sv_HEADS * sv_VDIM, vdo, sv_H, fcast32, fbpp, fgr) }
-                                if (attn.len() == 0) { attn = mm_host(ao, sv_R, sv_HEADS * sv_VDIM, d_o, sv_H, fgemm) }
+                                if (dsa_out_device) {
+                                    attn = dsa_mla_project_output(mla_result, sv_R, vdo, fcast32, fbpp, fgr)
+                                    if (attn.len() != sv_R * sv_H) {
+                                        println("DSA_OUTPUT_DEVICE_FAIL layer=" + n.to_string()); return 8
+                                    }
+                                    bit<Int> = 1 << sv_R
+                                    if ((dsa_out_logged & bit) == 0) {
+                                        dsa_out_logged = dsa_out_logged | bit
+                                        println("DSA_OUTPUT_DEVICE_OK rows=" + sv_R.to_string())
+                                    }
+                                } else {
+                                    if (vdo != 0) { attn = mm_bf16(ao, sv_R, sv_HEADS * sv_VDIM, vdo, sv_H, fcast32, fbpp, fgr) }
+                                    if (attn.len() == 0) { attn = mm_host(ao, sv_R, sv_HEADS * sv_VDIM, d_o, sv_H, fgemm) }
+                                }
                                 if (ukmOn == 0) { free_dev(d_ukm) ; free_dev(d_uvm) }
                                 free_dev(d_qa)
                                 free_dev(d_qb)

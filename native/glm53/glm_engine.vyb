@@ -5842,22 +5842,54 @@ dsa_mla_device_step(device<their<DsaMlaDevice> const>, slot<Int>, rows<Int>,
 DSA_PAIR_MLA_OUTPUT<Int> = 0
 
 share(all)
+dsa_mla_device_result(device<their<DsaMlaDevice> const>, slot<Int>, rows<Int>,
+    query<their<Vec<Float> const>>, latent_row<their<Vec<Float> const>>, key_row<their<Vec<Float> const>>,
+    gate_row<their<Vec<Float> const>>, index_query<their<Vec<Float> const>>,
+    pool_ape<their<Vec<Float> const>>, weights<their<Vec<Float> const>>,
+    uk<Int>, uv<Int>, index_scale<Float>, scale<Float>, width<Int>)<Int> -> {
+    if (width == 1) {
+        return dsa_mla_device_step_at(device, slot, rows, query, latent_row, key_row, gate_row, index_query, pool_ape, weights, uk, uv, index_scale, scale, 1, 0, 0)
+    }
+    if (width != 2) { return 0 }
+    if (rows < 2 || rows > device.capacity) { return 0 }
+    span<Int> = HEADS * VDIM * 8
+    if (DSA_PAIR_MLA_OUTPUT == 0) {
+        DSA_PAIR_MLA_OUTPUT = dev_alloc(2 * span)
+        if (DSA_PAIR_MLA_OUTPUT == 0) { return 0 }
+    }
+    if (dsa_mla_device_step_at(device, slot, rows - 1, query, latent_row, key_row, gate_row, index_query, pool_ape, weights, uk, uv, index_scale, scale,
+        2, 0, DSA_PAIR_MLA_OUTPUT) == 0) { return 0 }
+    if (dsa_mla_device_step_at(device, slot, rows, query, latent_row, key_row, gate_row, index_query, pool_ape, weights, uk, uv, index_scale, scale,
+        2, 1, DSA_PAIR_MLA_OUTPUT + span) == 0) { return 0 }
+    return DSA_PAIR_MLA_OUTPUT
+}
+
+share(all)
 dsa_mla_device_pair(device<their<DsaMlaDevice> const>, slot<Int>, rows<Int>,
     query<their<Vec<Float> const>>, latent_row<their<Vec<Float> const>>, key_row<their<Vec<Float> const>>,
     gate_row<their<Vec<Float> const>>, index_query<their<Vec<Float> const>>,
     pool_ape<their<Vec<Float> const>>, weights<their<Vec<Float> const>>,
     uk<Int>, uv<Int>, index_scale<Float>, scale<Float>)<Vec<Float>> -> {
-    if (rows < 2 || rows > device.capacity) { return Vec<Float>() }
-    span<Int> = HEADS * VDIM * 8
-    if (DSA_PAIR_MLA_OUTPUT == 0) {
-        DSA_PAIR_MLA_OUTPUT = dev_alloc(2 * span)
-        if (DSA_PAIR_MLA_OUTPUT == 0) { return Vec<Float>() }
+    out<Int> = dsa_mla_device_result(device, slot, rows, query, latent_row, key_row, gate_row, index_query, pool_ape, weights, uk, uv, index_scale, scale, 2)
+    if (out == 0) { return Vec<Float>() }
+    return bulk_dtoh(out, 2 * HEADS * VDIM)
+}
+
+DSA_PROJECTED_OUTPUT<Int> = 0
+
+share(all)
+dsa_mla_project_output(input<Int>, rows<Int>, weight<Int>, cast_fn<Int>, project<Int>, reduce_fn<Int>)<Vec<Float>> -> {
+    lane<Int> = HEADS * VDIM
+    if (input == 0 || weight == 0 || rows > 2 || !bf16_device_fits(rows, lane, H)) { return Vec<Float>() }
+    if (DSA_PROJECTED_OUTPUT == 0) {
+        DSA_PROJECTED_OUTPUT = dev_alloc(2 * H * 8)
+        if (DSA_PROJECTED_OUTPUT == 0) { return Vec<Float>() }
     }
-    if (dsa_mla_device_step_at(device, slot, rows - 1, query, latent_row, key_row, gate_row, index_query, pool_ape, weights, uk, uv, index_scale, scale,
-        2, 0, DSA_PAIR_MLA_OUTPUT) == 0) { return Vec<Float>() }
-    if (dsa_mla_device_step_at(device, slot, rows, query, latent_row, key_row, gate_row, index_query, pool_ape, weights, uk, uv, index_scale, scale,
-        2, 1, DSA_PAIR_MLA_OUTPUT + span) == 0) { return Vec<Float>() }
-    return bulk_dtoh(DSA_PAIR_MLA_OUTPUT, 2 * HEADS * VDIM)
+    if (!bf16_cast_device(input, rows * lane, cast_fn) ||
+        !bf16_project_cast(rows, lane, weight, H, project, reduce_fn, DSA_PROJECTED_OUTPUT)) { return Vec<Float>() }
+    BF16CALLS = BF16CALLS + 1
+    BF16FLOP = BF16FLOP + 2.0 * ((rows * lane * H) as Float)
+    return bulk_dtoh(DSA_PROJECTED_OUTPUT, rows * H)
 }
 
 // The prefill initializes the state and convolution histories. Both stay

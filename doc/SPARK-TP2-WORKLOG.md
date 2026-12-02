@@ -1482,3 +1482,31 @@ done
 
 Repeat for the rollback fixture and speculative serving while
 checking both rank logs for the two-row execution marker.
+
+### Keep DSA attention output on the device through projection
+
+- With `P6_DSA_OUTPUT_DEVICE=1`, a device MLA result with a resident
+  BF16 output matrix feeds the existing Vyb BF16 cast and projection
+  on the same stream. The server downloads the projected hidden
+  vector for the next stage. It avoids downloading and re-uploading
+  the 128 KiB attention result per row. The projected output workspace
+  is 64 KiB per rank. Two-row mode uses the paired MLA output slots.
+- The CPU fixture passed on Godzilla and Righty with the pinned Vyb.
+  It verified one- and two-row result addresses, causal cache appends,
+  no readback before the projection, a single projected readback,
+  failed cast behavior and the original host-fed output. The full
+  server compiled on Godzilla. TensorFold still occupied both GPUs.
+
+```sh
+for rows in 1 2; do
+  for output in 0 1; do
+    GATE_FULL=1 DECODE_R="$rows" P6_DSA_PAIR_MLA="$((rows - 1))" P6_DSA_OUTPUT_DEVICE="$output" \
+      P6_GPU_KDA=1 P6_GPU_DSA_MLA=1 P6_GPU_TARGET_HEAD=1 \
+      GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+      SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 "gate-dsa-output-$rows-$output"
+  done
+done
+```
+
+Run the pinned parity and serving benchmarks on Lefty and Righty
+before attributing any speed gain to this path.
