@@ -94,16 +94,17 @@ bench_print(label<String>, m<their<GlmBenchMetrics> const>) -> {
 bench_run(label<String>, mode<String>, ip<String>, port<Int>, path<String>)<Int> -> {
     input<String> = glm53_benchmark_ids(label)
     if (input.len() == 0 || port < 1 || port > 65535 || path.len() == 0) {
-        println("Supply a code or math workload, a TCP port, and a trace path")
+        println("Supply a supported benchmark workload, a TCP port, and a trace path")
         return 2
     }
     if (!bench_write(path, "{\"complete\":false}\n")) { println("Cannot create trace"); return 2 }
 
     ids<String> = ""
+    context_tokens<Int> = 1
     pos<Int> = 0
     while (pos < input.len()) {
         ch<String> = input.substring(pos, pos + 1)
-        if (ch == " ") { ids = ids + "," } else { ids = ids + ch }
+        if (ch == " ") { ids = ids + ","; context_tokens = context_tokens + 1 } else { ids = ids + ch }
         pos = pos + 1
     }
     request<String> = "POST /v1/generate?generate=" + mode + "&ids=" + ids + "&nsteps=160 HTTP/1.1\r\nHost: " +
@@ -164,6 +165,7 @@ bench_run(label<String>, mode<String>, ip<String>, port<Int>, path<String>)<Int>
     completed<String> = "false"
     if (valid) { completed = "true" }
     trace<String> = "{\"complete\":" + completed + ",\"workload\":\"" + label + "\",\"mode\":\"" + mode + "\"" +
+        ",\"context_tokens\":" + context_tokens.to_string() +
         ",\"started_ms\":" + started.to_string() + ",\"token_ids\":" + bench_numbers(borrow(tokens)) +
         ",\"arrival_ms\":" + bench_numbers(borrow(arrivals)) + "}\n"
     if (!bench_write(path, trace)) { println("Cannot save trace"); return 2 }
@@ -298,11 +300,16 @@ main()<Int> -> {
     greedy_path<String> = env_get("VYBFORGE_BENCH_PARITY_GREEDY") else ""
     spec_path<String> = env_get("VYBFORGE_BENCH_PARITY_SPECULATIVE") else ""
     if (greedy_path != "" || spec_path != "") {
-        if ((label != "code" && label != "math") || greedy_path == "" || spec_path == "") { return 2 }
+        if (glm53_benchmark_ids(label).len() == 0 || greedy_path == "" || spec_path == "") { return 2 }
         return bench_parity(label, greedy_path, spec_path)
     }
     report<String> = env_get("VYBFORGE_BENCH_REPORT_DIR") else ""
     if (report != "") {
+        report_label<String> = env_get("VYBFORGE_BENCH_REPORT_WORKLOAD") else ""
+        if (report_label != "") {
+            if (glm53_benchmark_ids(report_label).len() == 0) { return 2 }
+            return bench_report(report, report_label, mode)
+        }
         code<Int> = bench_report(report, "code", mode)
         math<Int> = bench_report(report, "math", mode)
         return code + math

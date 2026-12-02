@@ -322,8 +322,8 @@ do_pair() {
     return 1
   fi
   if [ -n "$workload" ]; then
-    if [[ "$workload" != code && "$workload" != math ]] || [ "$NLAY" != 45 ]; then
-      echo "BENCH_WORKLOAD requires code or math and all 45 layers" >&2
+    if [[ "$workload" != code && "$workload" != math && "$workload" != code-context && "$workload" != math-context ]] || [ "$NLAY" != 45 ]; then
+      echo "BENCH_WORKLOAD requires a frozen code or math fixture and all 45 layers" >&2
       return 1
     fi
     printf -v quoted_client '%q' "$client"
