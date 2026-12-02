@@ -5,6 +5,7 @@ import time::{time_mono_millis}
 import env::{env_get}
 
 extern "C" {
+    cuMemcpyHtoD_v2(dst<Int>, src<loc<CVoid>>, bytes<Int>)<CInt>
     cuMemAllocHost_v2(address<loc<Int>>, bytes<Int>)<CInt>
     cuMemFreeHost(address<Int>)<CInt>
     cuMemsetD8_v2(address<Int>, value<CUInt>, bytes<Int>)<CInt>
@@ -57,6 +58,25 @@ launch_trial(label<String>, mode<Int>, fn_handle<Int>, output<Int>, reps<Int>)<B
     return elapsed > 0
 }
 
+stream_read_trial(fn_handle<Int>, params<Int>, input<Int>, output<Int>, bytes<Int>, reps<Int>)<Bool> -> {
+    args<[Int;2]> = [0, 0]
+    args[0] = input
+    args[1] = output
+    rc<Int> = -1
+    freedom { rc = cuMemcpyHtoD_v2(params, from<loc<CVoid>>(addr(args)), 16) as Int }
+    blocks<Int> = bytes / 65536
+    if (rc != 0 || launch1(fn_handle, blocks, 256, params) != 0 || gpu_sync() != 0) { return false }
+    began<Int> = time_mono_millis()
+    for (i in 1..reps) { if (launch1(fn_handle, blocks, 256, params) != 0) { return false } }
+    if (gpu_sync() != 0) { return false }
+    elapsed<Int> = time_mono_millis() - began
+    if (elapsed < 1) { return false }
+    println("SPARK_STREAM_READ bytes=" + bytes.to_string() + " reps=" + reps.to_string() +
+        " ms=" + elapsed.to_string() + " read_gb_s=" +
+        ((bytes * reps) as Float / (elapsed as Float) / 1000000.0).to_string())
+    return true
+}
+
 main()<Int> -> {
     if (tensor_init() != 0) { return 1 }
     module_path<String> = env_get("VYBFORGE_ENVELOPE_PTX") else ""
@@ -64,14 +84,16 @@ main()<Int> -> {
     module_handle<Int> = module_load_path(module_path)
     if (module_handle == 0) { return 3 }
     fn_handle<Int> = module_func(module_handle, "spark_launch_probe")
-    if (fn_handle == 0) { return 3 }
+    stream_fn<Int> = module_func(module_handle, "spark_stream_read")
+    if (fn_handle == 0 || stream_fn == 0) { return 3 }
     bytes<Int> = 268435456
     a<Int> = dev_alloc(bytes)
     b<Int> = dev_alloc(bytes)
+    params<Int> = dev_alloc(16)
     host<Int> = 0
     rc<Int> = -1
     freedom { rc = cuMemAllocHost_v2(loc(host), bytes) as Int }
-    if (a == 0 || b == 0 || host == 0 || rc != 0) { return 4 }
+    if (a == 0 || b == 0 || params == 0 || host == 0 || rc != 0) { return 4 }
     freedom { rc = cuMemsetD8_v2(a, 165, bytes) as Int }
     if (rc != 0 || gpu_sync() != 0) { return 5 }
     for (trial in 1..3) {
@@ -79,6 +101,7 @@ main()<Int> -> {
         if (!copy_trial("dtoh_pinned", 2, a, b, host, bytes, 32) ||
             !copy_trial("htod_pinned", 1, a, b, host, bytes, 32) ||
             !copy_trial("dtod", 0, a, b, host, bytes, 32) ||
+            !stream_read_trial(stream_fn, params, a, b, bytes, 32) ||
             !launch_trial("launch_batch", 0, fn_handle, b, 20000) ||
             !launch_trial("empty_sync", 1, fn_handle, b, 20000) ||
             !launch_trial("launch_sync", 2, fn_handle, b, 20000)) { return 6 }
@@ -86,6 +109,7 @@ main()<Int> -> {
     freedom { cuMemFreeHost(host) }
     dev_free(a)
     dev_free(b)
+    dev_free(params)
     println("SPARK_ENVELOPE_OK")
     return 0
 }
