@@ -2,6 +2,7 @@
 import io::{open_read, close}
 import gx::{GxLoc}
 import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty, glm_device_lookup}
+import device_bf16::{GlmBf16Layout, device_bf16_checkpoint_layout, device_bf16_stage}
 import tensor::{dev_alloc, dev_free, tensor_upload_on}
 import cuda_graph::{cuda_stream_sync}
 import glm_device_kda::{GlmKdaWeights}
@@ -54,11 +55,11 @@ glm_device_unpack_weight(input<Int>, output<Int>, count<Int>, bf16<Bool>, transp
 share(all)
 glm_kda_load_weights(dir<String>, shards<Int>, layer<Int>, transfer<Int>, pinned<Int>)<GlmKdaWeightImage> -> {
     catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
-    return glm_kda_load_weights_from(borrow(catalog), dir, shards, layer, transfer, pinned)
+    return glm_kda_load_weights_from(borrow(catalog), dir, shards, layer, transfer, pinned, device_bf16_checkpoint_layout())
 }
 
 share(all)
-glm_kda_load_weights_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>, transfer<Int>, pinned<Int>)<GlmKdaWeightImage> -> {
+glm_kda_load_weights_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>, transfer<Int>, pinned<Int>, layout<GlmBf16Layout>)<GlmKdaWeightImage> -> {
     missing<GlmKdaWeights> = GlmKdaWeights { query = 0, key = 0, value = 0, decay_a = 0, decay_b = 0, beta = 0,
         gate_a = 0, gate_b = 0, norm = 0, output = 0, conv_decay = 0 }
     empty<GlmKdaWeightImage> = GlmKdaWeightImage { arena = 0, weights = missing }
@@ -92,6 +93,7 @@ glm_kda_load_weights_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, s
     arena<Int> = dev_alloc(bytes)
     if (arena == 0) { return empty }
     expanded<Int> = pinned + 4096 * 8192 * 2
+    widths<[Int;8]> = [4096, 4096, 4096, 4096, 128, 4096, 128, 8192]
     for (i in 0..14) {
         raw_bytes<Int> = tensors.nbytes.get(i)
         if (!glm_device_read_slice(tensors.paths.get(i), tensors.off.get(i), pinned, raw_bytes)) {
@@ -105,7 +107,12 @@ glm_kda_load_weights_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, s
             src = expanded
             transfer_bytes = counts[i] * 8
         }
-        if (tensor_upload_on(transfer, arena + offsets.get(i), src, transfer_bytes) != 0 ||
+        target<Int> = arena + offsets.get(i)
+        if (i < 8) {
+            if (device_bf16_stage(layout, transfer, target, src, widths[i], counts[i] / widths[i]) != 0) {
+                dev_free(arena); return empty
+            }
+        } else if (tensor_upload_on(transfer, target, src, transfer_bytes) != 0 ||
             cuda_stream_sync(transfer) != 0) { dev_free(arena); return empty }
     }
     weights<GlmKdaWeights> = GlmKdaWeights {

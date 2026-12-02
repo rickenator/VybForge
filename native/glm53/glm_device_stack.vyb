@@ -1,5 +1,7 @@
 // Resident GLM decode stack. A pair shares expert ownership and keeps
 // attention, history and stable launch parameters local to each rank.
+import env::{env_get}
+import device_bf16::{GlmBf16Layout, device_bf16_checkpoint_layout, device_bf16_layout_create}
 import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
 import tensor::{module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on, launch1_on}
 import cuda_graph::{cuda_graph_release, cuda_stream_sync}
@@ -103,7 +105,7 @@ stack_exl3(stream<Int>, setup<Int>, map<Int>, had<Int>, params<Int>, host<Int>)<
         cuda_stream_sync(stream) == 0
 }
 
-stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, rank<Int>, load<Int>, pinned<Int>)<Bool> -> {
+stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, rank<Int>, load<Int>, pinned<Int>, bf16_module<Int>, bf16_layout<GlmBf16Layout>)<Bool> -> {
     stream<Int> = stack.stream
     cap<Int> = stack.capacity
     empty_catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
@@ -117,7 +119,6 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     base<String> = "native/build/"
     kda_module<Int> = module_load_path(base + "kda_decode.ptx")
     dsa_module<Int> = module_load_path(base + "dsa_mla.ptx")
-    bf16_module<Int> = module_load_path(base + "bfgemm.ptx")
     layer_module<Int> = module_load_path(base + "layer.ptx")
     hc_module<Int> = module_load_path(base + "glm_shared_ffn.ptx")
     router_module<Int> = module_load_path(base + "glm_route_select.ptx")
@@ -167,7 +168,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     source<Int> = rows
     destination<Int> = partner
     for (layer in 0..depth - 1) {
-        ffn_weights<GlmFfnLayerImage> = glm_ffn_layer_load_from(borrow(plan.small), dir, shards, layer, load, pinned)
+        ffn_weights<GlmFfnLayerImage> = glm_ffn_layer_load_from(borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout)
         if (!stack_track(stack, ffn_weights.arena)) { return false }
         before_attn<GlmDeviceHc> = glm_device_hc_create(stream, hc_module, source, ffn_weights.attn_hc,
             ffn_weights.attn_constants, preps, attn_input, attention_out, middle)
@@ -180,7 +181,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         dsa<GlmDeviceDsa> = GlmDeviceDsa { graph = 0, stream = 0, params = 0, output = 0 }
         projection<GlmDeviceDsaProjection> = GlmDeviceDsaProjection { prepare_graph = 0, output_graph = 0, stream = 0, params = 0 }
         if (layer % 4 == 3) {
-            weights<GlmDsaLayerImage> = glm_dsa_load_weights_from(borrow(plan.small), dir, shards, layer, load, pinned)
+            weights<GlmDsaLayerImage> = glm_dsa_load_weights_from(borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout)
             if (!stack_track(stack, weights.arena)) { return false }
             cache<GlmDsaCache> = GlmDsaCache { latent = state_ptr, keys = state_ptr + cap * 512 * 8,
                 gates = state_ptr + cap * 640 * 8, row_count = stack.row_count, capacity = cap }
@@ -192,7 +193,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
             if (!stack_graph(stack, projection.prepare_graph, projection.params)) { return false }
             stack.graphs.push(projection.output_graph)
         } else {
-            weights2<GlmKdaWeightImage> = glm_kda_load_weights_from(borrow(plan.small), dir, shards, layer, load, pinned)
+            weights2<GlmKdaWeightImage> = glm_kda_load_weights_from(borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout)
             if (!stack_track(stack, weights2.arena)) { return false }
             ring<Int> = state_ptr + 64 * 128 * 128 * 8
             state<GlmKdaState> = GlmKdaState { state = state_ptr, history_q = ring, history_k = ring + 3 * 8192 * 8,
@@ -240,10 +241,24 @@ glm_device_stack_load(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<
         state_base = 0, state_bytes = 0, layers = Vec(), memory = Vec(), graphs = Vec() }
     if (compute == 0 || transfer == 0 || depth < 1 || depth > 45 || rank < 0 || rank > 1 ||
         shards <= 0 || capacity < 1 || capacity > 512) { return stack }
-    host<Int> = pinned_alloc(glm_dsa_load_scratch_bytes())
+    scratch_bytes<Int> = glm_dsa_load_scratch_bytes()
+    host<Int> = pinned_alloc(scratch_bytes + 72)
     if (host == 0) { return stack }
-    ready<Bool> = stack_build(borrow(stack), dir, shards, depth, rank, transfer, host)
+    layout_name<String> = env_get("VYBFORGE_DEVICE_BF16_LAYOUT") else "checkpoint"
+    bf16_path<String> = "native/build/bfgemm.ptx"
+    if (layout_name == "coalesced") { bf16_path = "native/build/glm_bf16_row.ptx" }
+    bf16_module<Int> = module_load_path(bf16_path)
+    layout<GlmBf16Layout> = device_bf16_checkpoint_layout()
+    ready<Bool> = false
+    if (layout_name == "coalesced" && bf16_module != 0) {
+        layout = device_bf16_layout_create(bf16_module, 4096 * 16384 * 2, host + scratch_bytes)
+    }
+    if (bf16_module != 0 && (layout_name == "checkpoint" || layout.transpose != 0)) {
+        println("GLM_DEVICE_BF16_LAYOUT rank=" + rank.to_string() + " layout=" + layout_name)
+        ready = stack_build(borrow(stack), dir, shards, depth, rank, transfer, host, bf16_module, layout)
+    }
     cuda_stream_sync(transfer)
+    if (layout.scratch != 0) { dev_free(layout.scratch) }
     pinned_free(host)
     if (!ready) { glm_device_stack_destroy(borrow(stack)) }
     return stack

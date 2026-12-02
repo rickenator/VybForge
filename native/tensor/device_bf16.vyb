@@ -1,5 +1,6 @@
 // Fixed-address BF16 split-K projection used in captured decode graphs.
-import tensor::{launch1_on}
+import tensor::{launch1_on, module_func, dev_alloc, tensor_upload_on}
+import cuda_graph::{cuda_stream_sync}
 
 share(all)
 device_parameter_block(p<Int>, words<[Int;9]>) -> {
@@ -25,4 +26,46 @@ device_bf16_enqueue(stream<Int>, project<Int>, reduce<Int>, p<Int>, columns<Int>
     rc<Int> = launch1_on(stream, project, blocks * 8, 256, p) as Int
     if (rc != 0) { return rc }
     return launch1_on(stream, reduce, blocks, 256, p + 80) as Int
+}
+
+share(all)
+struct GlmBf16Layout {
+    transpose<Int>, scratch<Int>, bytes<Int>, host_args<Int>
+}
+
+share(all)
+device_bf16_checkpoint_layout()<GlmBf16Layout> -> {
+    return GlmBf16Layout { transpose = 0, scratch = 0, bytes = 0, host_args = 0 }
+}
+
+share(all)
+device_bf16_layout_create(module_handle<Int>, bytes<Int>, host_args<Int>)<GlmBf16Layout> -> {
+    transpose<Int> = module_func(module_handle, "glm_bf16_transpose")
+    if (transpose == 0 || bytes <= 0 || host_args == 0) { return device_bf16_checkpoint_layout() }
+    scratch<Int> = dev_alloc(bytes + 72)
+    if (scratch == 0) { return device_bf16_checkpoint_layout() }
+    return GlmBf16Layout { transpose = transpose, scratch = scratch, bytes = bytes, host_args = host_args }
+}
+
+// Reuse one transfer buffer across all resident matrices. The checkpoint
+// BF16 words move unchanged, and only while loading the model.
+share(all)
+device_bf16_stage(layout<GlmBf16Layout>, stream<Int>, target<Int>, host<Int>, width<Int>, columns<Int>)<Int> -> {
+    bytes<Int> = width * columns * 2
+    if (layout.transpose == 0) {
+        rc<Int> = tensor_upload_on(stream, target, host, bytes)
+        if (rc != 0) { return rc }
+        return cuda_stream_sync(stream)
+    }
+    if (bytes > layout.bytes || width % 32 != 0 || columns % 32 != 0) { return -1 }
+    args<Int> = layout.scratch + layout.bytes
+    device_parameter_block(layout.host_args, [layout.scratch, target, width, columns, 0, 0, 0, 0, 0])
+    rc<Int> = tensor_upload_on(stream, args, layout.host_args, 72)
+    if (rc != 0) { return rc }
+    rc = tensor_upload_on(stream, layout.scratch, host, bytes)
+    if (rc != 0) { cuda_stream_sync(stream); return rc }
+    rc = launch1_on(stream, layout.transpose, (width / 32) * (columns / 32), 256, args) as Int
+    ready<Int> = cuda_stream_sync(stream)
+    if (rc != 0) { return rc }
+    return ready
 }

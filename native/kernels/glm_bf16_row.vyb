@@ -1,0 +1,55 @@
+// Exact BF16 layout conversion for decode projections. Each block moves
+// a 32 x 32 tile as pairs of BF16 words, with shared-memory padding.
+glm_bf16_transpose(p<Int>) -> {
+    source<Int> = ld_i64(p)
+    target<Int> = ld_i64(p + 8)
+    width<Int> = ld_i64(p + 16)
+    columns<Int> = ld_i64(p + 24)
+    tile_count<Int> = width / 32
+    k_tile<Int> = blk_x() % tile_count * 32
+    n_tile<Int> = blk_x() / tile_count * 32
+    x<Int> = tid_x() % 16
+    y<Int> = tid_x() / 16
+    in_offset<Int> = ((n_tile + y * 2) * width + k_tile + x * 2) * 2
+    a<UInt32> = ld_u32(source + in_offset)
+    b<UInt32> = ld_u32(source + in_offset + width * 2)
+    shared<Int> = (y * 17 + x) * 8
+    st_shared_u32(shared, (a & 65535) | ((b & 65535) << 16))
+    st_shared_u32(shared + 4, (a >> 16) | (b & 4294901760))
+    kernel_barrier()
+    swapped<Int> = (x * 17 + y) * 8
+    out_offset<Int> = ((k_tile + y * 2) * columns + n_tile + x * 2) * 2
+    st_u32(target + out_offset, ld_shared_u32(swapped))
+    st_u32(target + out_offset + columns * 2, ld_shared_u32(swapped + 4))
+}
+
+// One activation row. The split boundaries, MAC order and output format
+// match bfgemm_p so gemm32_r can consume the original partials.
+bfgemm_p(p<Int>) -> {
+    activations<Int> = ld_i64(p)
+    weight<Int> = ld_i64(p + 8)
+    partial<Int> = ld_i64(p + 16)
+    columns<Int> = ld_i64(p + 32)
+    width<Int> = ld_i64(p + 40)
+    splits<Int> = ld_i64(p + 56)
+    blocks<Int> = (columns + 255) / 256
+    split<Int> = blk_x() / blocks
+    column<Int> = blk_x() % blocks * 256 + tid_x()
+    if (column < columns) {
+        span<Int> = (width + splits - 1) / splits
+        begin<Int> = split * span
+        end<Int> = begin + span
+        if (end > width) { end = width }
+        input_ptr<Int> = activations + begin * 4
+        weight_ptr<Int> = weight + (begin * columns + column) * 2
+        sum<Float32> = 0.0
+        for (k in begin..end - 1) {
+            value<Float32> = ld_f32(input_ptr)
+            coef<Float32> = ld_bf16(weight_ptr) as Float32
+            sum = sum + value * coef
+            input_ptr = input_ptr + 4
+            weight_ptr = weight_ptr + columns * 2
+        }
+        st_f32(partial + (split * columns + column) * 4, sum)
+    }
+}

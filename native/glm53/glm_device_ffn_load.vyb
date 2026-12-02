@@ -1,6 +1,7 @@
 // Stage resident hyperconnections, router and dense or shared FFN weights.
 import gx::{GxLoc}
 import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty, glm_device_lookup}
+import device_bf16::{GlmBf16Layout, device_bf16_checkpoint_layout, device_bf16_stage}
 import tensor::{dev_alloc, dev_free, tensor_upload_on}
 import cuda_graph::{cuda_stream_sync}
 import glm_device_kda_load::{glm_device_read_slice, glm_device_unpack_weight}
@@ -17,11 +18,11 @@ glm_ffn_layer_scratch_bytes()<Int> -> { return 12288 * 4096 * 2 + 4096 * 8 }
 share(all)
 glm_ffn_layer_load(dir<String>, shards<Int>, layer<Int>, stream<Int>, pinned<Int>)<GlmFfnLayerImage> -> {
     catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
-    return glm_ffn_layer_load_from(borrow(catalog), dir, shards, layer, stream, pinned)
+    return glm_ffn_layer_load_from(borrow(catalog), dir, shards, layer, stream, pinned, device_bf16_checkpoint_layout())
 }
 
 share(all)
-glm_ffn_layer_load_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>, stream<Int>, pinned<Int>)<GlmFfnLayerImage> -> {
+glm_ffn_layer_load_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>, stream<Int>, pinned<Int>, layout<GlmBf16Layout>)<GlmFfnLayerImage> -> {
     empty<GlmFfnLayerImage> = GlmFfnLayerImage {
         arena = 0, attn_hc = 0, attn_constants = 0, ffn_hc = 0, ffn_constants = 0, gate = 0, up = 0, down = 0, router = 0, router_bias = 0
     }
@@ -78,7 +79,14 @@ glm_ffn_layer_load_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, sha
             input = expanded
             copy_bytes = counts[i] * 8
         }
-        if (tensor_upload_on(stream, arena + offsets.get(i), input, copy_bytes) != 0 ||
+        target<Int> = arena + offsets.get(i)
+        if (i >= 8 && i <= 10) {
+            width<Int> = 4096
+            if (i == 10) { width = intermediate }
+            if (device_bf16_stage(layout, stream, target, input, width, counts[i] / width) != 0) {
+                dev_free(arena); return empty
+            }
+        } else if (tensor_upload_on(stream, target, input, copy_bytes) != 0 ||
             cuda_stream_sync(stream) != 0) { dev_free(arena); return empty }
     }
     router<Int> = 0

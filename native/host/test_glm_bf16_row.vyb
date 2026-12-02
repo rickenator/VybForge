@@ -1,0 +1,114 @@
+// Compare resident decode's original split-K partials with coalesced BF16.
+import env::{env_get}
+import gx::{GxLoc}
+import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty, glm_device_lookup}
+import glm_device_kda_load::{glm_device_read_slice}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on, launch1_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime}
+import device_bf16::{device_parameter_block, device_bf16_params}
+
+measure(graph<Int>, stream<Int>, start<Int>, stop<Int>, times<Int>)<Float> -> {
+    if (cuda_graph_enqueue(graph, stream) != 0 || cuda_stream_sync(stream) != 0) { return -1.0 }
+    freedom {
+        if (cuEventRecord(start, from<loc<CVoid>>(stream)) != 0) { return -1.0 }
+    }
+    for (i in 1..times) {
+        if (cuda_graph_enqueue(graph, stream) != 0) { return -1.0 }
+    }
+    freedom {
+        if (cuEventRecord(stop, from<loc<CVoid>>(stream)) != 0) { return -1.0 }
+    }
+    if (cuda_stream_sync(stream) != 0) { return -1.0 }
+    freedom {
+        ms<Float32> = 0.0 as Float32
+        if (cuEventElapsedTime(loc(ms), start, stop) != 0) { return -1.0 }
+        return (ms as Float) / (times as Float)
+    }
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    if (tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    baseline<Int> = module_func(module_load_path("native/build/bfgemm.ptx"), "bfgemm_p")
+    candidate<Int> = module_load_path("native/build/glm_bf16_row.ptx")
+    row_fn<Int> = module_func(candidate, "bfgemm_p")
+    transpose<Int> = module_func(candidate, "glm_bf16_transpose")
+    if (stream == 0 || baseline == 0 || row_fn == 0 || transpose == 0) { return 2 }
+    k<Int> = 4096
+    n<Int> = 8192
+    split<Int> = 8
+    weight_bytes<Int> = n * k * 2
+    activation_bytes<Int> = k * 4 * 4
+    result_bytes<Int> = n * split * 4
+    cpu<Int> = pinned_alloc(weight_bytes)
+    old_weight<Int> = dev_alloc(weight_bytes)
+    new_weight<Int> = dev_alloc(weight_bytes)
+    x<Int> = dev_alloc(activation_bytes)
+    old_partial<Int> = dev_alloc(result_bytes)
+    new_partial<Int> = dev_alloc(result_bytes)
+    args<Int> = dev_alloc(384)
+    if (cpu == 0 || old_weight == 0 || new_weight == 0 || x == 0 ||
+        old_partial == 0 || new_partial == 0 || args == 0) { return 3 }
+    fields<Vec<String>> = Vec()
+    fields.push("model.language_model.layers.0.self_attn.q_proj.weight")
+    catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
+    info<GxLoc> = glm_device_lookup(borrow(catalog), checkpoint, 83, fields)
+    if (info.found.get(0) != 1 || info.dts.get(0) != "BF16" || info.nbytes.get(0) != weight_bytes ||
+        !glm_device_read_slice(info.paths.get(0), info.off.get(0), cpu, weight_bytes)) { return 4 }
+    if (tensor_upload_on(stream, old_weight, cpu, weight_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 5 }
+
+    device_parameter_block(cpu, [old_weight, new_weight, k, n, 0, 0, 0, 0, 0])
+    device_bf16_params(cpu + 80, x, old_weight, old_partial, old_partial, k, n)
+    device_bf16_params(cpu + 240, x, new_weight, new_partial, new_partial, k, n)
+    freedom {
+        for (i in 0..k * 4 - 1) {
+            value<Float32> = (((i * 7151) % 16381) as Float32) / 8192.0 - 1.0
+            at(from<loc<Float32>>(cpu + 400 + i * 4)) = value
+        }
+    }
+    if (tensor_upload_on(stream, args, cpu, 384) != 0 ||
+        tensor_upload_on(stream, x, cpu + 400, activation_bytes) != 0 ||
+        launch1_on(stream, transpose, (n / 32) * (k / 32), 256, args) != 0 ||
+        cuda_stream_sync(stream) != 0) { return 6 }
+
+    blocks<Int> = n / 256 * split
+    if (cuda_graph_begin_on(stream) != 0) { return 7 }
+    old_graph<Int> = cuda_graph_end(stream, launch1_on(stream, baseline, blocks, 256, args + 80) as Int)
+    if (old_graph == 0 || cuda_graph_begin_on(stream) != 0) { return 7 }
+    new_graph<Int> = cuda_graph_end(stream, launch1_on(stream, row_fn, blocks, 256, args + 240) as Int)
+    if (new_graph == 0 || cuda_graph_enqueue(old_graph, stream) != 0 ||
+        cuda_graph_enqueue(new_graph, stream) != 0 ||
+        tensor_download_on(stream, cpu, old_partial, result_bytes) != 0 ||
+        tensor_download_on(stream, cpu + result_bytes, new_partial, result_bytes) != 0 ||
+        cuda_stream_sync(stream) != 0) { return 8 }
+    mismatches<Int> = 0
+    nonzero<Int> = 0
+    freedom {
+        for (i in 0..n * split - 1) {
+            a<UInt32> = at(from<loc<UInt32>>(cpu + i * 4))
+            b<UInt32> = at(from<loc<UInt32>>(cpu + result_bytes + i * 4))
+            if (a != b) { mismatches = mismatches + 1 }
+            if (a != 0) { nonzero = nonzero + 1 }
+        }
+    }
+    println("GLM_BF16_ROW_PARITY partials=" + (n * split).to_string() + " mismatches=" + mismatches.to_string() +
+        " nonzero=" + nonzero.to_string())
+    if (mismatches != 0 || nonzero == 0) { return 9 }
+    start<Int> = 0
+    stop<Int> = 0
+    freedom {
+        if (cuEventCreate(loc(start), 0) != 0 || cuEventCreate(loc(stop), 0) != 0) { return 10 }
+    }
+    for (repeat in 0..7) {
+        graph<Int> = old_graph
+        layout<String> = "checkpoint"
+        if (repeat % 4 == 1 || repeat % 4 == 2) { graph = new_graph; layout = "coalesced" }
+        ms<Float> = measure(graph, stream, start, stop, 30)
+        if (ms <= 0.0) { return 11 }
+        println("GLM_BF16_ROW_TIME try=" + repeat.to_string() + " layout=" + layout +
+            " mean_gpu_ms=" + ms.to_string_precise() + " gbps=" + ((weight_bytes as Float) / (ms * 1000000.0)).to_string_precise())
+    }
+    return 0
+}

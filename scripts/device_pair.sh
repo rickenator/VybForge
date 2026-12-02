@@ -34,6 +34,9 @@ if [[ $http == 1 && $limit != 160 ]]; then
     printf 'Paired HTTP benchmark requires TOKEN_LIMIT=160\n' >&2
     exit 2
 fi
+layout=${VYBFORGE_DEVICE_BF16_LAYOUT:-checkpoint}
+case "$layout" in checkpoint|coalesced) ;; *) printf 'Invalid BF16 layout: %s\n' "$layout" >&2; exit 2 ;; esac
+
 stage="/tmp/vybforge-device-$run"
 artifacts=${VYBFORGE_DEVICE_ARTIFACTS:-"$root/artifacts/tp2/$run"}
 mkdir -p "$(dirname "$artifacts")"
@@ -41,7 +44,7 @@ mkdir "$artifacts"
 git rev-parse HEAD >"$artifacts/commit"
 git status --short >"$artifacts/source-status"
 
-kernels=(kda_decode dsa_mla bfgemm layer glm_shared_ffn glm_route_select exl3 exl3mv lm_head)
+kernels=(kda_decode dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv lm_head)
 ptx=()
 for kernel in "${kernels[@]}"; do ptx+=("native/build/$kernel.ptx"); done
 bundle=$(mktemp "/tmp/vybforge-device-$run.XXXXXXXX.tar")
@@ -68,7 +71,7 @@ for node in "$rank0" "$rank1"; do
     if [[ $trace == 1 ]]; then
         profile_cmd="nsys profile --trace=cuda --sample=none --cpuctxsw=none --cuda-graph-trace=node --capture-range=cudaProfilerApi --capture-range-end=stop --output=$stage/rank$rank"
     fi
-    ssh -o ConnectTimeout=5 "$node"         "cd $stage && timeout -k 30s 2400s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_PROFILE=${VYBFORGE_DEVICE_PROFILE:-0} VYBFORGE_DEVICE_NSYS=$trace VYBFORGE_DEVICE_HTTP=$http VYBFORGE_DEVICE_HTTP_REQUESTS=$request_budget VYBFORGE_DEVICE_HTTP_PORT=$http_port VYBFORGE_DEVICE_PEER_PORT=$peer_port VYBFORGE_DEVICE_RIGHT_ADDRESS=$right_address VYBFORGE_DEVICE_WORKLOAD=$workload VYBFORGE_DEVICE_GENERATE_TOKENS=$limit RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $profile_cmd $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path native/tokenizer --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda native/host/glm_device_generate.vyb"         >"$artifacts/rank$rank.log" 2>&1 &
+    ssh -o ConnectTimeout=5 "$node"         "cd $stage && timeout -k 30s 2400s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_BF16_LAYOUT=$layout VYBFORGE_DEVICE_PROFILE=${VYBFORGE_DEVICE_PROFILE:-0} VYBFORGE_DEVICE_NSYS=$trace VYBFORGE_DEVICE_HTTP=$http VYBFORGE_DEVICE_HTTP_REQUESTS=$request_budget VYBFORGE_DEVICE_HTTP_PORT=$http_port VYBFORGE_DEVICE_PEER_PORT=$peer_port VYBFORGE_DEVICE_RIGHT_ADDRESS=$right_address VYBFORGE_DEVICE_WORKLOAD=$workload VYBFORGE_DEVICE_GENERATE_TOKENS=$limit RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $profile_cmd $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path native/tokenizer --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda native/host/glm_device_generate.vyb"         >"$artifacts/rank$rank.log" 2>&1 &
     pids+=("$!")
     if [[ $rank == 0 ]]; then sleep 4; fi
     rank=$((rank + 1))

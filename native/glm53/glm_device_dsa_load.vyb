@@ -2,6 +2,7 @@
 // pool constants expand to f64 once during startup.
 import gx::{GxLoc}
 import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty, glm_device_lookup}
+import device_bf16::{GlmBf16Layout, device_bf16_checkpoint_layout, device_bf16_stage}
 import tensor::{dev_alloc, dev_free, tensor_upload_on}
 import cuda_graph::{cuda_stream_sync}
 import glm_device_kda_load::{glm_device_read_slice, glm_device_unpack_weight}
@@ -19,11 +20,11 @@ glm_dsa_load_scratch_bytes()<Int> -> { return 4096 * 16384 * 2 + 1536 * 8 }
 share(all)
 glm_dsa_load_weights(dir<String>, shards<Int>, layer<Int>, stream<Int>, pinned<Int>)<GlmDsaLayerImage> -> {
     catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
-    return glm_dsa_load_weights_from(borrow(catalog), dir, shards, layer, stream, pinned)
+    return glm_dsa_load_weights_from(borrow(catalog), dir, shards, layer, stream, pinned, device_bf16_checkpoint_layout())
 }
 
 share(all)
-glm_dsa_load_weights_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>, stream<Int>, pinned<Int>)<GlmDsaLayerImage> -> {
+glm_dsa_load_weights_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>, stream<Int>, pinned<Int>, layout<GlmBf16Layout>)<GlmDsaLayerImage> -> {
     missing_proj<GlmDsaProjectionWeights> = GlmDsaProjectionWeights {
         q_a = 0, q_b = 0, kv_a = 0, index_key = 0, index_gate = 0, index_weight = 0, index_query = 0,
         q_norm = 0, kv_norm = 0, key_norm = 0, key_bias = 0, output = 0
@@ -60,6 +61,7 @@ glm_dsa_load_weights_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, s
     arena<Int> = dev_alloc(size)
     if (arena == 0) { return empty }
     expanded<Int> = pinned + 4096 * 16384 * 2
+    widths<[Int;8]> = [4096, 1536, 4096, 4096, 4096, 4096, 1536, 16384]
     for (i in 0..13) {
         bytes<Int> = 2 * counts[i]
         if (!glm_device_read_slice(tensors.paths.get(i), tensors.off.get(i), pinned, bytes)) {
@@ -72,7 +74,12 @@ glm_dsa_load_weights_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, s
             input = expanded
             bytes = counts[i] * 8
         }
-        if (tensor_upload_on(stream, arena + offsets.get(i), input, bytes) != 0 ||
+        target<Int> = arena + offsets.get(i)
+        if (i < 8) {
+            if (device_bf16_stage(layout, stream, target, input, widths[i], counts[i] / widths[i]) != 0) {
+                dev_free(arena); return empty
+            }
+        } else if (tensor_upload_on(stream, target, input, bytes) != 0 ||
             cuda_stream_sync(stream) != 0) { dev_free(arena); return empty }
     }
     proj<GlmDsaProjectionWeights> = GlmDsaProjectionWeights {
