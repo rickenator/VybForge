@@ -2156,3 +2156,23 @@ gate and a conditional matched serving run are queued after phase
 timing. They require the metadata borrow gate to pass first. Exact
 commands and compiler output are in
 `native-diagnostics-20261201/moe-resident-combined`.
+
+### Metadata borrowing throughput
+
+Clean candidate `17db591` completed the matched greedy code trial.
+All 160 emitted IDs matched the combined baseline at `51c2e0b`.
+The Vyb client measured 0.601609 tokens/s across 144 tokens, up from
+0.296022 tokens/s with those settings. TTFT was 261,105 ms, p50 was
+1,671 ms and p95 was 1,712 ms. Each configuration has one trial.
+
+Median wall time on Lefty was 1,660 ms for steps 20–78 and 1,663 ms
+for steps 79–158. Righty measured 1,661 ms and 1,663.5 ms. The step
+79 slowdown in the prior trial did not recur. Peak reported
+device-wide samples were 129,638,895,616 bytes on Lefty and
+129,518,161,920 on Righty. Host RSS high-water marks were 21,821,852
+and 22,336,716 KiB. The receipt, rank logs and exact launcher are in
+`native-diagnostics-20261201/live-metadata-borrow-code-01`.
+
+The borrowing fixes are now on the feature branch. The timed source
+is `17db591`. The feature branch also contains periodic memory
+sampling, which was outside this matched timing comparison.
