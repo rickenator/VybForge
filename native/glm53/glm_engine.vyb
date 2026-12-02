@@ -6918,9 +6918,9 @@ moe_resident_weight(cache<their<Vec<Int> const>>, state<their<Vec<Int> const>>, 
     return cache.get(2 + key)
 }
 
-moe_route_gpu(layer<Int>, bias_values<their<Vec<Float> const>>, hidden<their<Vec<Float> const>>, packed_gate<Int>, decoded_gate<Int>,
+moe_route_gpu(layer<Int>, bias_values<their<Vec<Float> const>>, hidden<their<Vec<Float> const>>, input_device<Int>, packed_gate<Int>, decoded_gate<Int>,
               fgemm<Int>, fcast32<Int>, fbpp<Int>, fgr<Int>)<Int> -> {
-    if (R < 1 || R > 4 || layer < 0 || layer >= NLAY || hidden.len() != R * H || NE != 288) {
+    if (R < 1 || R > 4 || layer < 0 || layer >= NLAY || (input_device == 0 && hidden.len() != R * H) || NE != 288) {
         return 0
     }
     if (ROUTE_ARENA == 0) {
@@ -6942,7 +6942,8 @@ moe_route_gpu(layer<Int>, bias_values<their<Vec<Float> const>>, hidden<their<Vec
         ROUTE_BIASES = ROUTE_BIASES | bit
     }
     if (packed_gate != 0) {
-        if (bulk_htod(device_hidden, hidden) != 0) { return 0 }
+        if (input_device != 0) { device_hidden = input_device }
+        else if (bulk_htod(device_hidden, hidden) != 0) { return 0 }
         if (MMBF == 1) {
             if (mm_bf16_d(device_hidden, R, H, packed_gate, NE, fcast32, fbpp, fgr, device_logits) != 1) { return 0 }
         } else {
@@ -6953,7 +6954,7 @@ moe_route_gpu(layer<Int>, bias_values<their<Vec<Float> const>>, hidden<their<Vec
             F64FLOP = F64FLOP + 2.0 * ((R * NE * H) as Float)
         }
     } else {
-        if (decoded_gate == 0) { return 0 }
+        if (decoded_gate == 0 || input_device != 0) { return 0 }
         host_logits<Vec<Float>> = mm_host(hidden, R, H, decoded_gate, NE, fgemm)
         if (host_logits.len() != R * NE || bulk_htod(device_logits, borrow(host_logits)) != 0) { return 0 }
     }
@@ -6997,7 +6998,7 @@ shared_device_launch(hidden<their<Vec<Float> const>>, reuse_router_cast<Bool>, g
     output<Int> = gated + 4 * EINTER * 8
     count<Int> = R * EINTER
     // Each CUDA operation depends on the previous one succeeding.
-    if (hidden.len() != R * H) { return 0 }
+    if (!reuse_router_cast && hidden.len() != R * H) { return 0 }
     // Direct routed FFN uses its own workspace. The router's cast
     // remains in gbA until the shared gate and up projections read it.
     if (!reuse_router_cast) {
@@ -7042,23 +7043,30 @@ shared_hc_apply(routed<Int>, shared_y<Int>, streams<their<Vec<Float> const>>,
     if (bulk_htod(input, streams) != 0) { return Vec<Float>() }
     if (bulk_htod(coeffs, post) != 0) { return Vec<Float>() }
     if (bulk_htod(coeffs + R * HC * 8, comb) != 0) { return Vec<Float>() }
-    if (wr_pblock9(p, routed, shared_y, input, coeffs, output, R, 0, 0, 0) != 0) { return Vec<Float>() }
-    if (launch_kernel(SHARED_HC_FN, (count + 255) / 256, p) != 0) { return Vec<Float>() }
+    return shared_hc_apply_buffers(routed, shared_y, input, coeffs)
+}
+
+shared_hc_apply_buffers(routed<Int>, shared_y<Int>, input<Int>, coeffs<Int>)<Vec<Float>> -> {
+    count<Int> = R * HC * H
+    p<Int> = SHARED_HC_ARENA
+    output<Int> = p + 128 + 4 * HC * H * 8
+    if (wr_pblock9(p, routed, shared_y, input, coeffs, output, R, 0, 0, 0) != 0 ||
+        launch_kernel(SHARED_HC_FN, (count + 255) / 256, p) != 0) { return Vec<Float>() }
     return bulk_dtoh(output, count)
 }
 
 MOE_HC_PACKED_PROJECT<Int> = 0
 MOE_HC_PACKED_LOGGED<Bool> = false
 
-moe_hc_packed_project(hidden<their<Vec<Float> const>>, weight<Int>)<Bool> -> {
+moe_hc_packed_project(hidden<their<Vec<Float> const>>, weight<Int>, device_input<Int>)<Bool> -> {
     if (HC != 4 || H != 4096 || weight == 0 || gbO == 0 ||
         hidden.len() != R * HC * H || !bf16_device_fits(R, HC * H, 24)) { return false }
     if (MOE_HC_PACKED_PROJECT == 0) {
         MOE_HC_PACKED_PROJECT = load_fn("native/build/glm_shared_ffn.ptx", "glm_hc_packed_project")
         if (MOE_HC_PACKED_PROJECT == 0) { return false }
     }
-    if (bulk_htod(gbA64, hidden) != 0 ||
-        wr_pblock9(gbPB, gbA64, weight, gbO, 0, 0, 0, 0, 0, 0) != 0 ||
+    if (bulk_htod(device_input, hidden) != 0 ||
+        wr_pblock9(gbPB, device_input, weight, gbO, 0, 0, 0, 0, 0, 0) != 0 ||
         wr_pfdev(gbPB, 24, EPS) != 0 ||
         launch1(MOE_HC_PACKED_PROJECT, R * 24, 32, gbPB) != 0) { return false }
     F64CALLS = F64CALLS + 1
@@ -7072,6 +7080,8 @@ struct MoeHcConstants {
 }
 
 MOE_HC_PREPARE<Int> = 0
+MOE_HC_PREP_STREAMS<Int> = 0
+MOE_STAY_DEVICE_LOGGED<Bool> = false
 MOE_HC_PREP_CONSTANTS<Int> = 0
 MOE_HC_PREP_RESULT<Int> = 0
 MOE_HC_PREP_READY<Int> = 0
@@ -7079,30 +7089,29 @@ MOE_HC_PREP_LOGGED<Bool> = false
 
 // Packed projection keeps the original streams in gbA64 and its coefficients
 // in gbO. Prepare the normalized FFN input and residual coefficients together.
-moe_hc_prepare(layer<Int>, constants<their<MoeHcConstants> const>)<Vec<Float>> -> {
+moe_hc_prepare(layer<Int>, constants<their<MoeHcConstants> const>, device_input<Int>)<Int> -> {
     if (layer < 0 || layer >= NLAY || R < 1 || R > 4 ||
         constants.base.len() != 24 || constants.scale.len() != 3 ||
-        constants.post_norm.len() != H) { return Vec<Float>() }
+        constants.post_norm.len() != H) { return 0 }
     stride<Int> = (27 + H) * 8
-    count<Int> = R * (H + HC + HC * HC)
     if (MOE_HC_PREPARE == 0) {
         MOE_HC_PREPARE = load_fn("native/build/glm_shared_ffn.ptx", "glm_hc_prepare")
     }
     if (MOE_HC_PREP_CONSTANTS == 0) { MOE_HC_PREP_CONSTANTS = dev_alloc(NLAY * stride) }
     if (MOE_HC_PREP_RESULT == 0) { MOE_HC_PREP_RESULT = dev_alloc(4 * (H + HC + HC * HC) * 8) }
-    if (MOE_HC_PREPARE == 0 || MOE_HC_PREP_CONSTANTS == 0 || MOE_HC_PREP_RESULT == 0) { return Vec<Float>() }
+    if (MOE_HC_PREPARE == 0 || MOE_HC_PREP_CONSTANTS == 0 || MOE_HC_PREP_RESULT == 0) { return 0 }
     device<Int> = MOE_HC_PREP_CONSTANTS + layer * stride
     bit<Int> = 1 << layer
     if ((MOE_HC_PREP_READY & bit) == 0) {
         if (bulk_htod(device, view(constants.base)) != 0 ||
             bulk_htod(device + 24 * 8, view(constants.scale)) != 0 ||
-            bulk_htod(device + 27 * 8, view(constants.post_norm)) != 0) { return Vec<Float>() }
+            bulk_htod(device + 27 * 8, view(constants.post_norm)) != 0) { return 0 }
         MOE_HC_PREP_READY = MOE_HC_PREP_READY | bit
     }
-    if (wr_pblock9(gbPB, gbA64, gbO, device, MOE_HC_PREP_RESULT, R, 0, 0, 0, 0) != 0 ||
+    if (wr_pblock9(gbPB, device_input, gbO, device, MOE_HC_PREP_RESULT, R, 0, 0, 0, 0) != 0 ||
         wr_pfdev(gbPB, 40, HC_EPS) != 0 || wr_pfdev(gbPB, 48, EPS) != 0 ||
-        launch1(MOE_HC_PREPARE, R, 256, gbPB) != 0) { return Vec<Float>() }
-    return bulk_dtoh(MOE_HC_PREP_RESULT, count)
+        launch1(MOE_HC_PREPARE, R, 256, gbPB) != 0) { return 0 }
+    return MOE_HC_PREP_RESULT
 }
 
 MOE_HC_CACHE_LOGGED<Bool> = false
@@ -7315,14 +7324,31 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
 
     mv2<Vec<Float>> = vecf()
     prepared<Vec<Float>> = vecf()
+    stay_on_device<Bool> = (env_get("P6_MOE_STAY_DEVICE") else "0") == "1"
+    device_prepare<Bool> = (env_get("P6_MOE_HC_DEVICE_PREP") else "0") == "1"
+    device_h2<Int> = 0
+    if (stay_on_device && (vfnF == 0 || !hc_packed || !device_prepare)) {
+        println("MOE_STAY_DEVICE_FAIL preparation layer=" + lkey.to_string()); return nonev
+    }
     if (vfnF != 0 && hc_packed) {
-        if (!moe_hc_packed_project(borrow(streams1), vfnF)) {
+        device_input<Int> = gbA64
+        if (stay_on_device) {
+            if (MOE_HC_PREP_STREAMS == 0) { MOE_HC_PREP_STREAMS = dev_alloc(4 * HC * H * 8) }
+            if (MOE_HC_PREP_STREAMS == 0) { return nonev }
+            device_input = MOE_HC_PREP_STREAMS
+        }
+        if (!moe_hc_packed_project(borrow(streams1), vfnF, device_input)) {
             println("MOE_HC_PACKED_FAIL layer=" + lkey.to_string()); return nonev
         }
-        if ((env_get("P6_MOE_HC_DEVICE_PREP") else "0") == "1") {
-            prepared = moe_hc_prepare(lkey, borrow(constants))
-            if (prepared.len() != R * (H + HC + HC * HC)) {
+        if (device_prepare) {
+            prepared_device<Int> = moe_hc_prepare(lkey, borrow(constants), device_input)
+            if (prepared_device == 0) {
                 println("MOE_HC_PREP_FAIL layer=" + lkey.to_string()); return nonev
+            }
+            if (stay_on_device) { device_h2 = prepared_device }
+            else {
+                prepared = bulk_dtoh(prepared_device, R * (H + HC + HC * HC))
+                if (prepared.len() != R * (H + HC + HC * HC)) { return nonev }
             }
             if (!MOE_HC_PREP_LOGGED) { MOE_HC_PREP_LOGGED = true; println("MOE_HC_PREP_OK") }
         } else {
@@ -7356,7 +7382,9 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     comb2<Vec<Float>> = vecf()
     h2<Vec<Float>> = vecf()
     collapsed2<Vec<Float>> = vecf()
-    if (prepared.len() > 0) {
+    if (device_h2 != 0) {
+        // The resident router and shared expert consume the prepared row in place.
+    } else if (prepared.len() > 0) {
         h2 = prepared.slice(0, R * H)
         post2 = prepared.slice(R * H, R * HC)
         comb2 = prepared.slice(R * (H + HC), R * HC * HC)
@@ -7372,7 +7400,11 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     # DSA layer-steps), so a divergence must come from an INPUT. This digests the one activation input,
     # keyed by layer, so the next occurrence localises without another hunt.
     mdenv<String> = env_get("P6_MOEDET") else ""
-    if (mdenv == "1") { println("MID n=" + QNLAY.to_string() + " h2=" + digest("h2", h2)) }
+    if (mdenv == "1") {
+        debug_input<Vec<Float>> = h2
+        if (device_h2 != 0) { debug_input = bulk_dtoh(device_h2, R * H) }
+        println("MID n=" + QNLAY.to_string() + " h2=" + digest("h2", debug_input))
+    }
 
     # STRIDED OWNERSHIP (round 231): a CONTIGUOUS half is the worst partition for this model -- the
     # routed tokens skew toward the high expert indices, so rank 1 measured 274 ms for its 144 experts
@@ -7425,6 +7457,9 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     devAccr<Int> = 0
     reuse_router_cast<Bool> = false
     target<String> = env_get("P6_DEVFFN_LAYER") else ""
+    if (stay_on_device && (!use_gpu_route || vgw == 0)) {
+        println("MOE_STAY_DEVICE_FAIL router layer=" + lkey.to_string()); return nonev
+    }
     if (use_gpu_route) {
         if (!bias_resident) {
             if (raw_bias.len() != NE * 4) { return nonev }
@@ -7434,7 +7469,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
                 i = i + 1
             }
         }
-        route_pairs<Int> = moe_route_gpu(lkey, view(bias), view(h2), vgw, d_gw, fgemm, fcast32, fbpp, fgr)
+        route_pairs<Int> = moe_route_gpu(lkey, view(bias), view(h2), device_h2, vgw, d_gw, fgemm, fcast32, fbpp, fgr)
         free_dev(d_gw)
         if (route_pairs == 0) { println("GPU_ROUTE_FAIL layer=" + lkey.to_string()); return nonev }
         if (fdecOn == 1 && vramB > 0 && vgw != 0 &&
@@ -7443,9 +7478,14 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
             (env_get("VYBFORGE_VRAM_OD") else "0") == "0" &&
             dffn_full_residency(lkey, vram, own, ownOn, myr, expLo, expHi, stp) &&
             dffn_setup(ekey, vram, hdg32, mapdev, invbase) == 1) {
-            devAccr = dffn_run_device_routes(route_pairs, ROUTE_ARENA + 128, R)
+            source_device<Int> = ROUTE_ARENA + 128
+            if (device_h2 != 0) { source_device = device_h2 }
+            devAccr = dffn_run_device_routes(route_pairs, source_device, R)
             if (devAccr < 0) { println("GPU_ROUTE_FAIL device dispatch"); return nonev }
             reuse_router_cast = devAccr != 0 && (env_get("P6_GPU_MOE_REUSE") else "0") == "1"
+        }
+        if (stay_on_device && (devAccr == 0 || !reuse_router_cast)) {
+            println("MOE_STAY_DEVICE_FAIL routed FFN layer=" + lkey.to_string()); return nonev
         }
         if (devAccr == 0) {
             routed<Vec<Float>> = bulk_dtoh(route_pairs, R * ROUTE_TOPK * 2)
@@ -8011,6 +8051,9 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     tw<Int> = 1
     if (tpc.len() >= 2) { tw = tpc.get(1) }
     fuse_hc<Bool> = tw > 1 && devAccr != 0 && device_shared && (env_get("P6_GPU_MOE_HC") else "0") == "1"
+    if (stay_on_device && !fuse_hc) {
+        println("MOE_STAY_DEVICE_FAIL shared FFN layer=" + lkey.to_string()); return nonev
+    }
     if (fuse_hc && !shared_hc_prepare()) { println("GPU_MOE_HC_FAIL setup"); return nonev }
     tc<Int> = 0
     tdb<Int> = 0
@@ -8054,7 +8097,9 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     if (device_shared) {
         // The exact router consumes f64. Cast its retained activation here
         // when the shared projections request the same device input.
-        if (reuse_router_cast && MMBF == 0 && !bf16_cast_device(ROUTE_ARENA + 128, R * H, fcast32)) {
+        source_device<Int> = ROUTE_ARENA + 128
+        if (device_h2 != 0) { source_device = device_h2 }
+        if (reuse_router_cast && MMBF == 0 && !bf16_cast_device(source_device, R * H, fcast32)) {
             println("GPU_SHARED_FAIL cast router input"); return nonev
         }
         shared_ptr = shared_device_launch(view(h2), reuse_router_cast, vshg, vshu, vshd, fcast32, fbpp, fgr)
@@ -8129,7 +8174,15 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         if (wait_rc != 0) { println("TPRED_FAIL wait rc=" + wait_rc.to_string()); return nonev }
         tR2<Int> = time_mono_millis()
         if (fuse_hc) {
-            streams2 = shared_hc_apply(tdb, shared_ptr, view(streams1), view(post2), view(comb2))
+            if (stay_on_device) {
+                streams2 = shared_hc_apply_buffers(tdb, shared_ptr, MOE_HC_PREP_STREAMS, device_h2 + R * H * 8)
+                if (streams2.len() == R * HC * H && !MOE_STAY_DEVICE_LOGGED) {
+                    MOE_STAY_DEVICE_LOGGED = true
+                    println("MOE_STAY_DEVICE_OK")
+                }
+            } else {
+                streams2 = shared_hc_apply(tdb, shared_ptr, view(streams1), view(post2), view(comb2))
+            }
             if (streams2.len() != R * HC * H) { println("GPU_MOE_HC_FAIL dispatch"); return nonev }
         } else if (shared_ptr != 0) {
             mlp = shared_device_combine(tdb, shared_ptr, R * H)
