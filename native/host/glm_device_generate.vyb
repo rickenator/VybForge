@@ -1,16 +1,33 @@
 // Standalone native generator for the frozen caller prompts. Runs one request
 // at a time. Rank 0 emits IDs while rank 1 participates in the same graph work.
 import env::{env_get}
+import http::{http_read_head, http_request_path, http_response, http_send_all}
+import network::{socket_open, socket_bind, socket_listen, socket_accept, socket_connect, socket_set_timeout, socket_close}
+import glm_tp_wire::{glm_tp_completion_response, glm_tp_expect_completion}
+import glm_memory_trace::{glm_host_memory_fields}
+
+share(all)
+cuMemGetInfo_v2(free_bytes<loc<Int>>, total_bytes<loc<Int>>)<CInt>
 import time::{time_mono_millis}
 import tensor::{tensor_init, module_load_path, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on}
 import cuda_graph::{cuda_stream_nonblocking, cuda_stream_destroy, cuda_stream_sync}
 import glm53_benchmark_fixture::{glm53_benchmark_ids}
 import glm_speculative::{glm_eos}
 import glm_device_rank::{glm_device_comm_create, glm_device_comm_destroy}
-import glm_device_collective::{GlmDeviceCollective, glm_device_collective_create, glm_device_collective_destroy}
+import glm_device_collective::{GlmDeviceCollective, glm_device_collective_create, glm_device_collective_destroy, glm_device_reduce_enqueue, glm_device_reduce_join}
 import glm_device_stack::{GlmDeviceStack, glm_device_stack_load, glm_device_stack_enqueue, glm_device_stack_reset, glm_device_stack_destroy, glm_device_stack_enqueue_profiled}
 import glm_device_profile::{GlmDeviceLayerProfile, glm_device_profile_open, glm_device_profile_close, glm_device_profile_report}
 import glm_device_token::{GlmDeviceToken, glm_device_token_create, glm_device_embed_enqueue, glm_device_token_enqueue, glm_device_token_destroy}
+
+device_memory(rank<Int>, phase<String>) -> {
+    free_bytes<Int> = 0
+    total_bytes<Int> = 0
+    rc<Int> = -1
+    freedom { rc = cuMemGetInfo_v2(loc(free_bytes), loc(total_bytes)) as Int }
+    println("GLM_DEVICE_MEMORY rank=" + rank.to_string() + " phase=" + phase +
+        glm_host_memory_fields() + " device_used_bytes=" + (total_bytes - free_bytes).to_string() +
+        " device_total_bytes=" + total_bytes.to_string() + " cuda_rc=" + rc.to_string())
+}
 
 prompt_ids(fixture<String>)<Vec<Int>> -> {
     ids<Vec<Int>> = Vec()
@@ -34,7 +51,7 @@ queue_row(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> const>
 
 generate(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> const>,
          collective<their<GlmDeviceCollective> const>, ids<their<Vec<Int> const>>,
-         host<Int>, limit<Int>, rank<Int>, profile<their<GlmDeviceLayerProfile> const>)<Int> -> {
+         host<Int>, limit<Int>, rank<Int>, client<Int>, profile<their<GlmDeviceLayerProfile> const>)<Int> -> {
     if (ids.len() == 0 || limit < 1 || ids.len() + limit > stack.capacity ||
         glm_device_stack_reset(stack) != 0) { return -1 }
     i<Int> = 0
@@ -44,6 +61,7 @@ generate(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> const>,
         freedom { at(from<loc<Int>>(host + i * 8)) = id }
         i = i + 1
     }
+    device_memory(rank, "request_start")
     started<Int> = time_mono_millis()
     if (rank == 0) { println("GLM_DEVICE_CALL started_ms=" + started.to_string() + " prompt_tokens=" + ids.len().to_string()) }
     for (row in 0..ids.len() - 1) {
@@ -52,6 +70,7 @@ generate(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> const>,
     }
     output<Int> = host + ids.len() * 8
     count<Int> = 0
+    socket<Int> = client
     while (count < limit) {
         sampled<Bool> = count == 4 && profile.events.len() > 0
         if (sampled) {
@@ -68,12 +87,149 @@ generate(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> const>,
             break
         }
         if (rank == 0) {
-            println("GLM_DEVICE_EMIT id=" + next.to_string() + " arrival_ms=" + time_mono_millis().to_string())
+            if (socket < 0) {
+                if (client < 0) {
+                    println("GLM_DEVICE_EMIT id=" + next.to_string() + " arrival_ms=" + time_mono_millis().to_string())
+                }
+            } else {
+                frame<String> = "{\"token_id\":" + next.to_string() + "}\n"
+                if (http_send_all(socket, frame) != frame.len()) { socket = -1 }
+            }
         }
         if (sampled && !glm_device_profile_report(profile, rank)) { return -1 }
         count = count + 1
+        if (count % 32 == 0) { device_memory(rank, "emitted_" + count.to_string()) }
     }
+    device_memory(rank, "request_done")
     return count
+}
+
+struct DeviceHttpRequest {
+    ids<Vec<Int>>, count<Int>
+}
+
+query_field(path<String>, key<String>)<String> -> {
+    start<Int> = path.index_of("?" + key + "=")
+    if (start < 0) { start = path.index_of("&" + key + "=") }
+    if (start < 0) { return "" }
+    start = start + key.len() + 2
+    end<Int> = start
+    while (end < path.len() && (path.char_at(end) as Int) != 38) { end = end + 1 }
+    return path.substring(start, end)
+}
+
+parse_ids(raw<String>, separator<Int>, max_count<Int>, max_value<Int>)<Vec<Int>> -> {
+    invalid<Vec<Int>> = Vec()
+    ids<Vec<Int>> = Vec()
+    n<Int> = raw.len()
+    if (n == 0 || n > max_count * 7) { return invalid }
+    value<Int> = 0
+    digits<Int> = 0
+    for (i in 0..n - 1) {
+        c<Int> = raw.char_at(i) as Int
+        if (c == separator) {
+            if (digits == 0 || ids.len() >= max_count - 1) { return invalid }
+            ids.push(value)
+            value = 0
+            digits = 0
+        } else {
+            if (c < 48 || c > 57 || digits >= 6) { return invalid }
+            value = value * 10 + c - 48
+            digits = digits + 1
+            if (value > max_value) { return invalid }
+        }
+    }
+    if (digits == 0) { return invalid }
+    ids.push(value)
+    return ids
+}
+
+parse_request(head<String>, capacity<Int>)<DeviceHttpRequest> -> {
+    bad<DeviceHttpRequest> = DeviceHttpRequest { ids = Vec(), count = 0 }
+    path<String> = http_request_path(head)
+    if (head.index_of("POST ") != 0 || path.index_of("/v1/generate?") != 0 ||
+        query_field(path, "generate") != "greedy") { return bad }
+    steps<Vec<Int>> = parse_ids(query_field(path, "nsteps"), 44, 1, 160)
+    ids<Vec<Int>> = parse_ids(query_field(path, "ids"), 44, capacity, 154879)
+    if (steps.len() != 1 || steps.get(0) == 0 || ids.len() == 0 || ids.len() + steps.get(0) > capacity) { return bad }
+    return DeviceHttpRequest { ids = ids, count = steps.get(0) }
+}
+
+device_open_peer(peer<String>, port<Int>, request<String>)<Int> -> {
+    fd<Int> = socket_open(2, 1, 0) else -1
+    if (fd < 0) { return -1 }
+    if (!(socket_set_timeout(fd, 600000) else false) || !(socket_connect(fd, peer, port) else false)) {
+        socket_close(fd)
+        return -1
+    }
+    if (http_send_all(fd, request) != request.len()) { socket_close(fd); return -1 }
+    return fd
+}
+
+serve_device(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> const>,
+             collective<their<GlmDeviceCollective> const>, host<Int>, rank<Int>, port<Int>,
+             peer_address<String>, peer_port<Int>, budget<Int>)<Int> -> {
+    if (port < 1 || port > 65535 || peer_port < 1 || peer_port > 65535 || budget < 0) { return 7 }
+    address<String> = "127.0.0.1"
+    if (rank == 1) { address = peer_address; port = peer_port }
+    listener<Int> = socket_open(2, 1, 0) else -1
+    if (listener < 0) { return 7 }
+    if (!(socket_bind(listener, address, port) else false) || !(socket_listen(listener, 8) else false)) {
+        socket_close(listener)
+        return 7
+    }
+    // All ranks create their listeners before advertising ready.
+    if (glm_device_stack_reset(stack) != 0 ||
+        glm_device_reduce_enqueue(collective, stack.row_count, stack.row_count, 1) != 0 ||
+        glm_device_reduce_join(collective) != 0 || cuda_stream_sync(stack.stream) != 0) {
+        socket_close(listener)
+        return 7
+    }
+    println("GLM_DEVICE_SERVER_READY rank=" + rank.to_string() + " port=" + port.to_string())
+    profile<GlmDeviceLayerProfile> = GlmDeviceLayerProfile { events = Vec() }
+    completed<Int> = 0
+    while (budget == 0 || completed < budget) {
+        fd<Int> = socket_accept(listener) else -1
+        if (fd < 0) { socket_close(listener); return 7 }
+        socket_set_timeout(fd, 600000)
+        head<String> = http_read_head(fd, 8192)
+        request<DeviceHttpRequest> = parse_request(head, stack.capacity)
+        if (request.count <= 0) {
+            http_send_all(fd, http_response(400, "{\"error\":\"unsupported generation request\"}"))
+            socket_close(fd)
+            continue
+        }
+        partner<Int> = -1
+        if (rank == 0) {
+            path<String> = http_request_path(head)
+            forward<String> = "POST " + path + " HTTP/1.1\r\nHost: " + peer_address +
+                "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            partner = device_open_peer(peer_address, peer_port, forward)
+            if (partner < 0) {
+                http_send_all(fd, http_response(503, "{\"error\":\"device rank unavailable\"}"))
+                socket_close(fd)
+                continue
+            }
+            http_send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n")
+        }
+        delivered<Int> = generate(stack, token, collective, borrow(request.ids), host,
+            request.count, rank, fd, borrow(profile))
+        complete<Bool> = delivered >= 0
+        if (rank == 0) {
+            if (complete) { complete = glm_tp_expect_completion(partner) }
+            socket_close(partner)
+            if (complete) { http_send_all(fd, "{\"done\":true}\n") }
+        } else if (complete) {
+            http_send_all(fd, glm_tp_completion_response())
+        }
+        socket_close(fd)
+        if (!complete) { socket_close(listener); return 8 }
+        completed = completed + 1
+        println("GLM_DEVICE_SERVER_DONE rank=" + rank.to_string() + " request=" + completed.to_string() +
+            " emitted=" + delivered.to_string())
+    }
+    socket_close(listener)
+    return 0
 }
 
 main()<Int> -> {
@@ -99,14 +255,27 @@ main()<Int> -> {
     lm<Int> = module_load_path("native/build/lm_head.ptx")
     token<GlmDeviceToken> = glm_device_token_create(checkpoint, 83, rank, compute, transfer, lm,
         stack.input, stack.output, stack.row_count)
-    host<Int> = pinned_alloc((ids.len() + 1) * 8)
+    server<Bool> = (env_get("VYBFORGE_DEVICE_HTTP") else "0") == "1"
+    host<Int> = pinned_alloc((capacity + 1) * 8)
     if (token.arena == 0 || host == 0) { return 4 }
+    device_memory(rank, "ready")
     println("GLM_DEVICE_GENERATE_READY rank=" + rank.to_string() + " workload=" + workload + " layers=45")
-    profile<GlmDeviceLayerProfile> = GlmDeviceLayerProfile { events = Vec() }
-    if ((env_get("VYBFORGE_DEVICE_PROFILE") else "0") == "1") { profile = glm_device_profile_open(stack.layers.len()) }
-    emitted<Int> = generate(borrow(stack), borrow(token), borrow(collective), borrow(ids), host, limit, rank, borrow(profile))
-    glm_device_profile_close(borrow(profile))
-    if (emitted < 0) { return 5 }
+    emitted<Int> = 0
+    server_rc<Int> = 0
+    if (server) {
+        port_cfg<String> = env_get("VYBFORGE_DEVICE_HTTP_PORT") else "18670"
+        right_cfg<String> = env_get("VYBFORGE_DEVICE_RIGHT_ADDRESS") else "192.168.192.2"
+        peer_cfg<String> = env_get("VYBFORGE_DEVICE_PEER_PORT") else "18671"
+        budget_cfg<String> = env_get("VYBFORGE_DEVICE_HTTP_REQUESTS") else "0"
+        server_rc = serve_device(borrow(stack), borrow(token), borrow(collective), host, rank, port_cfg.to_int(),
+            right_cfg, peer_cfg.to_int(), budget_cfg.to_int())
+    } else {
+        profile<GlmDeviceLayerProfile> = GlmDeviceLayerProfile { events = Vec() }
+        if ((env_get("VYBFORGE_DEVICE_PROFILE") else "0") == "1") { profile = glm_device_profile_open(stack.layers.len()) }
+        emitted = generate(borrow(stack), borrow(token), borrow(collective), borrow(ids), host, limit, rank, -1, borrow(profile))
+        glm_device_profile_close(borrow(profile))
+        if (emitted < 0) { return 5 }
+    }
     glm_device_token_destroy(borrow(token))
     glm_device_stack_destroy(borrow(stack))
     glm_device_collective_destroy(borrow(collective))
@@ -115,6 +284,7 @@ main()<Int> -> {
     cuda_stream_destroy(compute)
     pinned_free(host)
     if (glm_device_comm_destroy(comm) != 0) { return 6 }
+    if (server) { return server_rc }
     println("GLM_DEVICE_GENERATE_DONE rank=" + rank.to_string() + " emitted=" + emitted.to_string())
     return 0
 }

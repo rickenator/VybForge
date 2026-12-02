@@ -18,6 +18,17 @@ rank0=${TP_LEFTY:-lefty.tail62b3b3.ts.net}
 rank1=${TP_RIGHTY:-righty.tail62b3b3.ts.net}
 peer=${TP_LEFTY_PEER_IP:-192.168.192.1}
 port=${TP_DEVICE_PORT:-18445}
+http=${VYBFORGE_DEVICE_HTTP:-0}
+http_port=${VYBFORGE_DEVICE_HTTP_PORT:-18670}
+peer_port=${VYBFORGE_DEVICE_PEER_PORT:-18671}
+right_address=${VYBFORGE_DEVICE_RIGHT_ADDRESS:-192.168.192.2}
+case "$http" in 0|1) ;; *) usage; exit 2 ;; esac
+workloads=(code math code-context math-context)
+request_budget=8
+if [[ $http == 1 && $limit != 160 ]]; then
+    printf 'Paired HTTP benchmark requires TOKEN_LIMIT=160\n' >&2
+    exit 2
+fi
 stage="/tmp/vybforge-device-$run"
 artifacts=${VYBFORGE_DEVICE_ARTIFACTS:-"$root/artifacts/tp2/$run"}
 mkdir -p "$(dirname "$artifacts")"
@@ -29,7 +40,7 @@ kernels=(kda_decode dsa_mla bfgemm layer glm_shared_ffn glm_route_select exl3 ex
 ptx=()
 for kernel in "${kernels[@]}"; do ptx+=("native/build/$kernel.ptx"); done
 bundle=$(mktemp "/tmp/vybforge-device-$run.XXXXXXXX.tar")
-tar -cf "$bundle" native/{tensor,glm53,torchload,json,tokenizer}/*.vyb     native/host/glm_device_generate.vyb native/exl3/map.bin "${ptx[@]}"
+tar -cf "$bundle" native/{tensor,glm53,torchload,json,tokenizer}/*.vyb     native/host/{glm_device_generate,glm_bench,glm_bench_metrics}.vyb native/exl3/map.bin "${ptx[@]}"
 sha256sum "$bundle" "${ptx[@]}" >"$artifacts/input.sha256"
 
 exec 8>/tmp/vybforge_tppair.lock
@@ -48,15 +59,40 @@ done
 rank=0
 pids=()
 for node in "$rank0" "$rank1"; do
-    ssh -o ConnectTimeout=5 "$node"         "cd $stage && timeout -k 30s 1800s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_PROFILE=${VYBFORGE_DEVICE_PROFILE:-0} VYBFORGE_DEVICE_WORKLOAD=$workload VYBFORGE_DEVICE_GENERATE_TOKENS=$limit RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path native/tokenizer --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda native/host/glm_device_generate.vyb"         >"$artifacts/rank$rank.log" 2>&1 &
+    ssh -o ConnectTimeout=5 "$node"         "cd $stage && timeout -k 30s 2400s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_PROFILE=${VYBFORGE_DEVICE_PROFILE:-0} VYBFORGE_DEVICE_HTTP=$http VYBFORGE_DEVICE_HTTP_REQUESTS=$request_budget VYBFORGE_DEVICE_HTTP_PORT=$http_port VYBFORGE_DEVICE_PEER_PORT=$peer_port VYBFORGE_DEVICE_RIGHT_ADDRESS=$right_address VYBFORGE_DEVICE_WORKLOAD=$workload VYBFORGE_DEVICE_GENERATE_TOKENS=$limit RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path native/tokenizer --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda native/host/glm_device_generate.vyb"         >"$artifacts/rank$rank.log" 2>&1 &
     pids+=("$!")
     if [[ $rank == 0 ]]; then sleep 4; fi
     rank=$((rank + 1))
 done
 rc=0
+if [[ $http == 1 ]]; then
+    deadline=$((SECONDS + 1500))
+    until grep -q '^GLM_DEVICE_SERVER_READY rank=0 ' "$artifacts/rank0.log" &&
+          grep -q '^GLM_DEVICE_SERVER_READY rank=1 ' "$artifacts/rank1.log"; do
+        if (( SECONDS >= deadline )) || ! kill -0 "${pids[0]}" || ! kill -0 "${pids[1]}"; then
+            tail -n 12 "$artifacts"/rank{0,1}.log
+            exit 4
+        fi
+        sleep 6
+    done
+    for case in "${workloads[@]}"; do
+        trials=3
+        if [[ $case == *-context ]]; then trials=1; fi
+        for ((trial = 1; trial <= trials; trial++)); do
+            trace="$case-$trial.json"
+            if ! ssh -o ConnectTimeout=5 "$rank0"                 "cd $stage && env VYB_STDLIB=$toolchain/stdlib VYBFORGE_BENCH_WORKLOAD=$case VYBFORGE_BENCH_PORT=$http_port VYBFORGE_BENCH_TRACE=$stage/$trace $toolchain/build/vyb --module-path native/json --module-path native/tokenizer --module-path $toolchain/stdlib/network native/host/glm_bench.vyb"\
+                | tee "$artifacts/$case-$trial.client.log"; then rc=1; fi
+            scp -q "$rank0:$stage/$trace" "$artifacts/$trace" || rc=1
+        done
+    done
+fi
 for pid in "${pids[@]}"; do wait "$pid" || rc=1; done
 tail -n 12 "$artifacts"/rank{0,1}.log
 for rank in 0 1; do
-    grep -q "^GLM_DEVICE_GENERATE_DONE rank=$rank " "$artifacts/rank$rank.log" || rc=1
+    if [[ $http == 1 ]]; then
+        grep -q "^GLM_DEVICE_SERVER_DONE rank=$rank request=$request_budget " "$artifacts/rank$rank.log" || rc=1
+    else
+        grep -q "^GLM_DEVICE_GENERATE_DONE rank=$rank " "$artifacts/rank$rank.log" || rc=1
+    fi
 done
 exit "$rc"

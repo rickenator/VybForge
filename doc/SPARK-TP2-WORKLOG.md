@@ -2735,3 +2735,44 @@ Raw rank and parity logs, the exact staged source archive hash,
 PTX hashes and sampled layer timings are stored in
 `native-diagnostics-20261201/device-greedy-code-16-v2`. The
 earlier startup and I/O samples are in `device-stack-45-v1`.
+
+### Caller-side paired HTTP baseline
+
+The resident server accepts one interactive stream at a time on
+Lefty's loopback endpoint. It forwards the validated request over
+the private link to Righty and emits the completion marker after
+both ranks finish. The benchmark records caller arrivals and leaves
+the model loaded for all eight requests. Three runs each use the
+frozen code and math prompts. One request each uses the longer
+code and math contexts.
+
+The first code request emitted all 160 tokens, with 144 measured
+after warmup. The caller measured 1.51396 tokens/s, TTFT 38,511 ms,
+p50 660 ms and p95 684 ms. Both ranks returned a completion marker.
+The CUDA per-process sample during decode was 90,409 MiB on each
+rank. The first passage's Linux RSS high-water marks were
+2,311,340 KiB on Lefty and 2,308,148 KiB on Righty. CUDA's device-wide
+used samples also include coherent-memory activity from the host.
+
+The exact comparison against the archived legacy greedy code
+started to differ at index 22, where the legacy engine selected
+2884 and the resident engine selected 1128. Re-tokenizing the
+independent archived TensorFold reasoning with the pinned tokenizer
+matched the resident stream through 74 tokens and the legacy
+stream through 22. The new stream still needs the full numerical
+gate. The caller receipt is a performance baseline and does not
+satisfy the release fidelity predicate.
+
+From Godzilla, build PTX and run the paired caller benchmark:
+
+```bash
+VYB_STDLIB="$vyb_root/stdlib" make -f native/Makefile VYB="$vyb_root/build/vyb" glm53-ptx
+VYBFORGE_DEVICE_HTTP=1 bash scripts/device_pair.sh code 160 resident-http-baseline
+```
+
+The first run is in
+`native-diagnostics-20261201/device-http-baseline-v1`.
+It includes caller receipts, server logs, GPU memory samples and
+the SHA-256 of the exact staged source archive. The greedy
+comparison uses the native verifier with
+`VYBFORGE_BENCH_PARITY_CANDIDATE_MODE=greedy`.
