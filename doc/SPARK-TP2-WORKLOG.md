@@ -1987,3 +1987,42 @@ code speculative parity run. The separate attention experiment at
 `575e9d9` applies residuals on the GPU using the Vyb MoE residual
 kernel. It compiled and assembled on both Sparks. Its live gate
 is pending.
+
+### Corrected math streaming baseline
+
+The clean `7268042` checkout ran `live-math-routed-reclaim-01`
+with vector reclamation enabled and the packed routed prefill fix.
+Both ranks finished all 160 tokens. The Vyb client measured
+0.272130 emitted tokens/s across 144 tokens, with 298,457 ms to
+first token, 4,187 ms p50 and 4,246 ms p95 decode latency.
+The first five IDs match the tokenized TensorFold reasoning prefix.
+Both engines reason about the pinned lattice-path prompt.
+
+The highest sampled device-wide memory was 129,694,285,824 bytes
+on Lefty and 129,722,920,960 on Righty during prefill. RSS high-water
+marks were 22,550,732 and 22,348,800 KiB. In a 30-second sample of
+early decode, median GPU utilization was 27% and 38%, respectively.
+The code and math trials use different prompts. These observations
+do not isolate the effect of the allocator change.
+
+Godzilla retains the raw receipt, rank logs, and GPU samples in
+`artifacts/tp2/native-diagnostics-20261201/live-math-routed-reclaim-01`.
+The archived launch script selects the clean worktree explicitly.
+The current queue uses that checkout for native prompt-lookup
+speculation on code, then verifies the two combined GPU changes
+from clean `51c2e0b` before attempting the combined streaming run.
+
+### Further Vyb experiments compiled on Godzilla
+
+- `6a9327c` reuses the packed expert slab in prefill and retains the
+  existing cold fallback for a missing tensor.
+- `c41a3a5` computes router dots with coalesced warp reads and a fixed
+  FP64 reduction. The Vyb regression driver compiled and the revised
+  kernel assembled on both Sparks.
+- `b57a263` skips DSA index scoring when the prefix fits entirely
+  within the frozen index limit. The revised MLA kernel assembled
+  on both Sparks.
+- `157166a` borrows resolved tensor locations in hot decode lookups
+  while preserving the owned lookup entry points.
+
+These isolated changes still require live comparisons.
