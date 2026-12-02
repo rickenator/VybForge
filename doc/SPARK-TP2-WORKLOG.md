@@ -2236,3 +2236,34 @@ projection results on the GPU through causal MLA. The BF16 candidates
 checkpoint weight rows across warps. Native host builds passed.
 The warp and DSA PTX assembled on both Sparks. Preserve the
 separate correctness and timing comparisons for those variants.
+
+The safetensors header inventory fixes the active top-eight routed
+expert payload at 4,240,248,768 bytes per target row across both
+ranks when each expert is loaded once. All 288 experts in each
+routed layer have equal payload size. Additional logical checkpoint
+bytes are 9,366,356,992 for KDA, 2,583,736,320 for DSA projections,
+164,381,184 for DSA indexers, 2,113,929,216 for shared experts,
+and 1,268,776,960 for the sharded output head. These figures
+describe tensors. Cache hits, layout transforms and rereads change
+memory controller traffic. The 34 KDA states occupy 285,212,672
+bytes on each rank and the unique DSA latent payload adds 45,056
+bytes per cached context row per rank.
+
+The rank probes captured the same ConnectX firmware `28.45.4028`
+and different BIOS versions. Lefty reports `GX10DGX.0105` and
+Righty `GX10DGX.0106`. Preserve these labels in the run logs when
+comparing either rank. No stack change has been made.
+
+Enable `P6_ROUTE_TRAFFIC=1` to sample target passes 16–23. The
+Vyb engine reads the selected IDs on the diagnostic path and counts
+owned trellis and scale bytes, unique experts, issued target rows,
+and committed rows. This accounts for repeated choices within a
+verification window. Use ordinary benchmark flags for throughput.
+Archive the trace alongside the header inventory and hardware
+tests, then combine measured time, weight reuse and acceptance
+into the decode roofline.
+
+The native report verifier now requires 100 accepted tokens/s on
+each workload. Synthetic receipts at exactly 100 passed for both
+workloads and receipts at 90.9091 failed for both. These fixtures
+exercise the release predicate. They are not hardware results.
