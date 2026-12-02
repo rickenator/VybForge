@@ -4313,6 +4313,11 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
         accr.push(0.0)
         i = i + 1
     }
+    pref_run_fused<Bool> = (env_get("P6_FUSED_GATE") else "1") == "1"
+    pref_use_fused<Bool> = (env_get("P6_FUSED_USE") else "1") == "1"
+    pref_fused_only<Bool> = pref_run_fused && pref_use_fused &&
+        (env_get("P6_FUSED_ONLY") else "1") == "1"
+
     # per expert: which (token, lane) pairs chose it
     done<Vec<Int>> = Vec()
     i = 0
@@ -4473,22 +4478,8 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
             g_ge_2 = res_get_host(ech, est, ekey + e * 9 + 2, ge, 2)
             g_ge_1 = res_get_host(ech, est, ekey + e * 9 + 1, ge, 1)
             g_ge_0 = res_get_host(ech, est, ekey + e * 9 + 0, ge, 0)
-            # P6_FUSED_ONLY skips the f32 dequantisation entirely: the fused chain reads the packed
-            # weights directly, so dWg (and its ~4 ms deq) is not needed at all. DEFAULT 1: the fast
-            # path is the production path.
-            #
-            # Set P6_FUSED_ONLY=0 to run the verification mode instead -- the deq runs ALONGSIDE the
-            # fused chain and every projection is compared against it (<=3.3e-06, 339 comparisons).
-            # That mode is ~2x slower by construction, so it belongs in the regression sweep
-            # (scripts/regression_sweep.sh) rather than in production.
-            #
-            # Why this default is safe: the fast path is correct (339/339 <= 3.3e-06), deterministic
-            # (45/45 bit-identical across fresh processes, exact baseline in
-            # native/baselines/digest_fused_only45.txt) and equivalent at the decision boundary
-            # (20/20 argmax, max delta-top1 1.34e-05 against a 0.16 minimum margin => 11,985x safety).
-            fOnlyG<String> = env_get("P6_FUSED_ONLY") else "1"
             var<Int> dWg = 0
-            if (fOnlyG == "0") {
+            if (!pref_fused_only) {
                 dWg = exl3_deq32f(fdeq32, fdqs, fdqs4, fhad132, fhad232, g_ge_0, g_ge_1,
                                   g_ge_2, body, EINTER, 32768, hdg32, arA, arB, arC, arD, arG, arH, arI, mapdev, invbase)
             }
@@ -4496,7 +4487,7 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
             g_ge_4 = res_get_host(ech, est, ekey + e * 9 + 4, ge, 4)
             g_ge_3 = res_get_host(ech, est, ekey + e * 9 + 3, ge, 3)
             var<Int> dWu = 0
-            if (fOnlyG == "0") {
+            if (!pref_fused_only) {
                 dWu = exl3_deq32f(fdeq32, fdqs, fdqs4, fhad132, fhad232, g_ge_3, g_ge_4,
                                   g_ge_5, body, EINTER, 32768, hdg32, arA, arB, arC, arD, arG, arH, arI, mapdev, invbase)
             }
@@ -4504,13 +4495,13 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
             g_ge_7 = res_get_host(ech, est, ekey + e * 9 + 7, ge, 7)
             g_ge_6 = res_get_host(ech, est, ekey + e * 9 + 6, ge, 6)
             var<Int> dWd = 0
-            if (fOnlyG == "0") {
+            if (!pref_fused_only) {
                 dWd = exl3_deq32f(fdeq32, fdqs, fdqs4, fhad132, fhad232, g_ge_6, g_ge_7,
                                   g_ge_8, body, H, 32768, hdg32, arA, arB, arC, arD, arG, arH, arI, mapdev, invbase)
             }
             acc_deq = acc_deq + (time_mono_millis() - tA)
             # in fused-only mode the deq is skipped on purpose, so zero handles are expected
-            if (fOnlyG == "0" && (dWg == 0 || dWu == 0 || dWd == 0)) {
+            if (!pref_fused_only && (dWg == 0 || dWu == 0 || dWd == 0)) {
                 println("ALL_FAIL deq expert " + e.to_string())
                 return nonev
             }
@@ -4533,31 +4524,12 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
             }
             tA = time_mono_millis()
             var<Vec<Float>> gv = Vec()
-            if (fOnlyG == "0") { gv = mm_host32(sub, nt, H, dWg, EINTER, fcast32, fgp, fgr, pb32) }
+            if (!pref_fused_only) { gv = mm_host32(sub, nt, H, dWg, EINTER, fcast32, fgp, fgr, pb32) }
             var<Vec<Float>> uv = Vec()
-            if (fOnlyG == "0") { uv = mm_host32(sub, nt, H, dWu, EINTER, fcast32, fgp, fgr, pb32) }
-            # ---- FUSED-GATE VERIFICATION (flag-gated; the deq path stays authoritative) ----
-            # P6_FUSED_GATE=1 computes the gate projection a second way -- straight from the
-            # packed weights (xhatB -> mvnodB -> yhatB), never materialising f32 -- and prints
-            # the difference against the deq+gemm result above. Nothing downstream uses FV.
-            # Verified equal at the production shape in p6r10 (nt=4, 8192 outputs, 1.01e-06).
-            fgate<String> = env_get("P6_FUSED_GATE") else "1"
-            # Tolerance set from the FULL-DEPTH distribution of 9810 comparisons (45 layers, real
-            # routing): median 8.9e-07, p99.9 4.3e-06, max 1.34e-05 (that tail is the DOWN
-            # projection, which cancels over K=2048; its median is only 1.9e-07). 3e-05 gives 2.2x
-            # headroom over the observed max, is 33x the median agreement, and is still 3.3x tighter
-            # than the original 1e-4. The previous 1e-05 came from a shallow probe and sat BELOW the
-            # real maximum, so it cried wolf on 2 of 9810 projections.
+            if (!pref_fused_only) { uv = mm_host32(sub, nt, H, dWu, EINTER, fcast32, fgp, fgr, pb32) }
             fTolS<String> = env_get("P6_FUSED_TOL") else "3e-05"
             fTol<Float> = fTolS.to_float()
-            # DO NOT gate this on fOnlyG == "0". In PRODUCTION (P6_FUSED_ONLY=1) gv is never computed
-            # and this block IS the projection: it computes FV and the adopt below (`gv = FV`) is what
-            # fills the value the layers downstream consume. Disabling it in production leaves gv empty
-            # and silently produces garbage -- measured as 1/20 argmax agreement and a max logit delta
-            # of 8.17. In VERIFICATION mode the same block is the second (fused) pass compared against
-            # the deq; `nb2` is 0 there for the fused-only case because there is nothing to compare
-            # against, which is why the adopt still fires.
-            if (fgate == "1" && nt > 0) {
+            if (pref_run_fused) {
                 if (fxb != 0 && fyb != 0 && fmb != 0 && flt != 0) {
                     dLUT<Int> = dev_alloc(262144)
                     dsu<Int> = dev_alloc(g_ge_1.len())
@@ -4617,23 +4589,17 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
                         FV<Vec<Float>> = bulk_dtoh(dyp, nt * EINTER)
                         acc_yh = acc_yh + (time_mono_millis() - tYh2)
                         var<Int> nb2 = 0
-                        if (fOnlyG == "1") { nb2 = 0 }   # nothing to compare against
                         var<Float> mx2 = 0.0
                         var<Int> zz = 0
-                        while (fOnlyG == "0" && zz < nt * EINTER) {
+                        while (!pref_fused_only && zz < nt * EINTER) {
                             dvv<Float> = FV.get(zz) - gv.get(zz)
                             if (dvv < 0.0) { dvv = 0.0 - dvv }
                             if (dvv > fTol) { nb2 = nb2 + 1 }
                             if (dvv > mx2) { mx2 = dvv }
                             zz = zz + 1
                         }
-                        println("FGATE expert=" + e.to_string() + " nt=" + nt.to_string() + " count_over_1e-4=" + nb2.to_string() + " max_abs=" + mx2.to_string_precise() + " of " + (nt * EINTER).to_string())
-                        # ---- STEP 2: adopt the fused projection as the real result.
-                        # The comparison above must pass first; FGATEFIXED=0 keeps deq authoritative.
-                        ffixed<String> = env_get("P6_FUSED_USE") else "1"
-                        if (ffixed == "1" && nb2 == 0) { gv = FV }
-                        println("FGATEDBG h=" + hdg32.to_string() + " lut=" + dLUT.to_string() + " su=" + dsu.to_string() + " sv=" + dsv.to_string() + " su_len=" + g_ge_1.len().to_string() + " sv_len=" + g_ge_2.len().to_string())
-                        println("FGATEDBG fused0=" + FV.get(0).to_string_precise() + " ref0=" + gv.get(0).to_string_precise() + " sub0=" + sub.get(0).to_string_precise())
+                        if (PREFILL_DETAIL || !pref_fused_only) { println("FGATE expert=" + e.to_string() + " nt=" + nt.to_string() + " count_over_1e-4=" + nb2.to_string() + " max_abs=" + mx2.to_string_precise() + " of " + (nt * EINTER).to_string()) }
+                        if (pref_use_fused && nb2 == 0) { gv = FV }
 
                         # ---- DISCRIMINATOR: same chain, SYNTHETIC input (p6r10's pattern).
                         # It answered its question (round 114) and costs a whole extra fused pass
@@ -4724,15 +4690,15 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
                             var<Int> nbu = 0
                             var<Float> mxu = 0.0
                             var<Int> zzu = 0
-                            while (fOnlyG == "0" && zzu < nt * EINTER) {
+                            while (!pref_fused_only && zzu < nt * EINTER) {
                                 dvu<Float> = FU2.get(zzu) - uv.get(zzu)
                                 if (dvu < 0.0) { dvu = 0.0 - dvu }
                                 if (dvu > fTol) { nbu = nbu + 1 }
                                 if (dvu > mxu) { mxu = dvu }
                                 zzu = zzu + 1
                             }
-                            println("FGATEUP expert=" + e.to_string() + " nt=" + nt.to_string() + " count_over_1e-4=" + nbu.to_string() + " max_abs=" + mxu.to_string_precise() + " of " + (nt * EINTER).to_string())
-                            if (nbu == 0) { uv = FU2 }
+                            if (PREFILL_DETAIL || !pref_fused_only) { println("FGATEUP expert=" + e.to_string() + " nt=" + nt.to_string() + " count_over_1e-4=" + nbu.to_string() + " max_abs=" + mxu.to_string_precise() + " of " + (nt * EINTER).to_string()) }
+                            if (pref_use_fused && nbu == 0) { uv = FU2 }
                         }
                         free_dev(dQu)
                         free_dev(dsuU)
@@ -4754,6 +4720,9 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
                     println("FGATE handles fxb=" + fxb.to_string() + " fyb=" + fyb.to_string() + " fmb=" + fmb.to_string() + " flt=" + flt.to_string())
                 }
             }
+            if (gv.len() != nt * EINTER || uv.len() != nt * EINTER) {
+                println("PREFILL_MOE_FAIL gate/up " + epre); free_dev(pP); return nonev
+            }
             act<Vec<Float>> = Vec()
             j = 0
             while (j < gv.len()) {
@@ -4766,14 +4735,13 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
                 j = j + 1
             }
             var<Vec<Float>> yv = Vec()
-            if (fOnlyG == "0") { yv = mm_host32(act, nt, EINTER, dWd, H, fcast32, fgp, fgr, pb32) }
+            if (!pref_fused_only) { yv = mm_host32(act, nt, EINTER, dWd, H, fcast32, fgp, fgr, pb32) }
 
             # ---- DOWN PROJECTION: reversed shape (nin=EINTER, cw=H) ----
             # Same fused chain, its own buffers and its own trellis (g_ge_6/7/8).
-            fgateD<String> = env_get("P6_FUSED_GATE") else "1"
             fTolDS<String> = env_get("P6_FUSED_TOL") else "3e-05"   # see the gate-projection note
             fTolD<Float> = fTolDS.to_float()
-            if (fgateD == "1" && nt > 0) {   # load-bearing in production -- see the gate note above
+            if (pref_run_fused) {
                 if (fxb != 0 && fyb != 0 && fmb != 0 && flt != 0) {
                     dLUTD<Int> = dev_alloc(262144)
                     dQD<Int> = dev_alloc(g_ge_6.len())
@@ -4820,15 +4788,15 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
                         var<Int> nbd = 0
                         var<Float> mxd = 0.0
                         var<Int> zzd = 0
-                        while (fOnlyG == "0" && zzd < nt * H) {
+                        while (!pref_fused_only && zzd < nt * H) {
                             dvd<Float> = FD.get(zzd) - yv.get(zzd)
                             if (dvd < 0.0) { dvd = 0.0 - dvd }
                             if (dvd > fTolD) { nbd = nbd + 1 }
                             if (dvd > mxd) { mxd = dvd }
                             zzd = zzd + 1
                         }
-                        println("FGATEDN expert=" + e.to_string() + " nt=" + nt.to_string() + " count_over_1e-4=" + nbd.to_string() + " max_abs=" + mxd.to_string_precise() + " of " + (nt * H).to_string())
-                        if (nbd == 0) { yv = FD }
+                        if (PREFILL_DETAIL || !pref_fused_only) { println("FGATEDN expert=" + e.to_string() + " nt=" + nt.to_string() + " count_over_1e-4=" + nbd.to_string() + " max_abs=" + mxd.to_string_precise() + " of " + (nt * H).to_string()) }
+                        if (pref_use_fused && nbd == 0) { yv = FD }
                     }
                     free_dev(dLUTD)
                     free_dev(dQD)
@@ -4842,6 +4810,9 @@ tail_site(streams1<Vec<Float>>, tab<String>, lpre<String>, fgemm<Int>, fbf<Int>,
                 }
             }
             acc_mm = acc_mm + (time_mono_millis() - tA)
+            if (yv.len() != nt * H) {
+                println("PREFILL_MOE_FAIL down " + epre); free_dev(pP); return nonev
+            }
             # scatter w*y back
             j = 0
             while (j < nt) {

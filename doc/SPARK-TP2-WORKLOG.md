@@ -41,6 +41,9 @@ or unexplained memory growth is a failed trial.
 
 ## Correctness
 
+The legacy digest below predates the routed-prefill repair. Recapture the
+eager and optimized references with routed experts enabled before release.
+
 Replay the existing 45-layer, two-step TP=2 teacher-forced gate. The
 arithmetic-preserving reference digest is
 `9b68b010ba055641bc5af083c1086196` on both ranks. Require finite outputs
@@ -1850,3 +1853,32 @@ the same trial, both ranks reported about 132 ms while the MoE
 prelude itself consumed more time. These spans include peer waits.
 Gate the packed FP64 MoE projection separately before using it in
 a serving comparison.
+
+### Restore routed experts to native prefill
+
+The independent EXL3 calculation completed layer 3. At the last
+prompt token, both ranks had a relative L2 error of 0.752928 after
+the layer's FFN. All earlier captured layer boundaries were within
+1.705e-6 and the layer 3 attention checksum agreed. The ranks'
+46 captured matrices were bit-identical. Applying the checkpoint's
+final norm and vocabulary weights to the native layer 44 matrix
+on the CPU also selected token 154842 (`</think>`), with a logit of
+12.302. The leading text token from the TensorFold reasoning was
+785 (`The`), whose logit on the native residual was 9.254.
+
+The old rank launcher set `P6_FUSED_GATE=0` while the prefill engine
+defaulted to `P6_FUSED_ONLY=1`. As a result neither packed projection
+nor dequantized fallback filled the gate, up or down vectors. The
+expert iteration, shared expert and cross-rank combine still ran.
+The first native code and math samples and the existing numerical
+fixtures used that combination. They diagnose the old path but
+cannot qualify a corrected engine.
+
+The launch now selects the packed projection by default. Turning it
+off selects the dequantized fallback. Explicit comparison mode
+retains the fallback and runs both projections. Prefill checks every
+expert output length before activation and scatter, and the rank
+runner forwards the effective prefill options. Compare the repaired
+code trace with the CPU layer 3 oracle, then recapture the full eager
+and optimized gates with routed prefill enabled before timing either
+workload for release.

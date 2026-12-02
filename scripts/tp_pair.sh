@@ -203,6 +203,7 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   # M0 experiment passthrough: 1 = drop the five blocking syncs inside one fused projection
   # (default stream is already ordered). Measured A/B; arithmetic unchanged.
   local NS="P6_SLAB_DONTNEED=${P6_SLAB_DONTNEED:-0} P6_HOST_EMBED=${P6_HOST_EMBED:-0} P6_LAYER_PROFILE=${P6_LAYER_PROFILE:-0} P6_GPU_SHARED=${P6_GPU_SHARED:-0} P6_GPU_MOE_REUSE=${P6_GPU_MOE_REUSE:-0} P6_MOE_RESIDENT_META=${P6_MOE_RESIDENT_META:-0} P6_MOE_HC_CACHE=${P6_MOE_HC_CACHE:-0} P6_GPU_MOE_HC=${P6_GPU_MOE_HC:-0} P6_GPU_ROUTE_FFN=${P6_GPU_ROUTE_FFN:-0} P6_GPU_ROUTE=${P6_GPU_ROUTE:-0} P6_TP_ASYNC=${P6_TP_ASYNC:-0} P6_GPU_DSA_MLA=${P6_GPU_DSA_MLA:-0} P6_DSA_PROJ_BUNDLE=${P6_DSA_PROJ_BUNDLE:-0} P6_DSA_PAIR_MLA=${P6_DSA_PAIR_MLA:-0} P6_DSA_OUTPUT_DEVICE=${P6_DSA_OUTPUT_DEVICE:-0} P6_GPU_KDA=${P6_GPU_KDA:-0} P6_KDA_PROJ_DEVICE=${P6_KDA_PROJ_DEVICE:-0} P6_KDA_OUTPUT_DEVICE=${P6_KDA_OUTPUT_DEVICE:-0} P6_KDA_GATE_DEVICE=${P6_KDA_GATE_DEVICE:-0} P6_KDA_DECAY_DEVICE=${P6_KDA_DECAY_DEVICE:-0} P6_KDA_BETA_DEVICE=${P6_KDA_BETA_DEVICE:-0} P6_KDA_PAIR_PROJ=${P6_KDA_PAIR_PROJ:-0} P6_GPU_TARGET_HEAD=${P6_GPU_TARGET_HEAD:-0} P6_DEVFFN_LAYER=${P6_DEVFFN_LAYER:-} P6_DFFN_GRAPH=${P6_DFFN_GRAPH:-0} P6_DFFN_GRAPH_ASYNC=${P6_DFFN_GRAPH_ASYNC:-0} P6_DFFN_TABLE_CACHE=${P6_DFFN_TABLE_CACHE:-0} P6_FPROJ_NOSYNC=${P6_FPROJ_NOSYNC:-1} P6_MOE_BATCH=${P6_MOE_BATCH:-0} P6_EVT=${P6_EVT:-0} P6_FFNSYNC=${P6_FFNSYNC:-0}"
+  local FG="P6_FUSED_GATE=${P6_FUSED_GATE:-1} P6_FUSED_ONLY=${P6_FUSED_ONLY:-1} P6_FUSED_USE=${P6_FUSED_USE:-1}"
   local BF="P6_BF16_ATTN=${P6_BF16_ATTN:-0} P6_BFCACHE_GB=${P6_BFCACHE_GB:-0}"
   # Ref-vs-A-vs-B mode for the four small KDA GEMM inputs (VYBFORGE_BF16_CHECK=1). Verification only:
   # it pays the f64 deq calls the flat cache removes, so its timings are NOT serving timings.
@@ -230,7 +231,7 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   runner='set -e; printf "%s\n" "$$" > "$1"; exec ./scripts/tp_rank.sh'
   printf -v quoted_runner '%q' "$runner"
   OWNED_HOSTS[$R]=$H
-  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge || exit 1; RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/$RUN_OWNER.rank$R.chain VYBFORGE_PAIR_OWNER=$RUN_OWNER $PUSH $EC $CT $VR $NS $BF $BC $DO $OD $GD $CAPTURE $toolchain nohup setsid bash -c $quoted_runner bash /tmp/$RUN_OWNER.rank$R.pid > '$LOG' 2>&1 < /dev/null &" || return 1
+  timeout 25 ssh -n -o ConnectTimeout=8 "$H" "cd /srv/models/vybforge || exit 1; RANK=$R WORLD=$W NLAY=$NLAY VYBFORGE_SERVE_PORT=$P VYBFORGE_TP_PORT=$TPPORT VYBFORGE_CHAIN_OUT=/tmp/$RUN_OWNER.rank$R.chain VYBFORGE_PAIR_OWNER=$RUN_OWNER $PUSH $EC $CT $VR $NS $FG $BF $BC $DO $OD $GD $CAPTURE $toolchain nohup setsid bash -c $quoted_runner bash /tmp/$RUN_OWNER.rank$R.pid > '$LOG' 2>&1 < /dev/null &" || return 1
   echo "   rank $R ($H) launched, log $LOG"
 }
 
