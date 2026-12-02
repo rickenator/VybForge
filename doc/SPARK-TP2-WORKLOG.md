@@ -3085,3 +3085,37 @@ each run. Math and longer-context measurements are still running.
 | 1 | 1.68749 | 34,958 | 592 | 613 |
 | 2 | 1.68228 | 35,070 | 594 | 611 |
 | 3 | 1.6776 | 35,269 | 597 | 613 |
+
+### Grouped routed-expert execution
+
+The coalesced math median was 1.66786 caller tokens/s over three
+160-token trials, up from 1.51747. All 480 emitted math IDs matched
+the prior resident receipts. The two longer-context runs are still in
+progress.
+
+| Math run | Tokens/s | TTFT (ms) | Decode p50 (ms) | Decode p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 1.66786 | 48,178 | 599 | 616 |
+| 2 | 1.66489 | 48,203 | 601 | 618 |
+| 3 | 1.66947 | 48,650 | 600 | 614 |
+
+On `codex/spark-batched-experts` at 652333e, a resident routing graph
+builds contiguous groups of rows assigned to the same expert.
+The EXL3 stage reads and decodes one packed tile for a group and
+uses it for every assigned row. The split results are compact
+over active expert-row assignments. Each row combines its
+rank-local contributions in the original ascending expert order.
+The distributed MoE sublayer reduces the full row batch in one
+NCCL call before applying the shared expert and residual.
+
+The new checkpoint layer-3 probe compares all 65,536 MoE residuals
+per rank with four independent single-row runs, reports the number
+of groups and assignments, and includes an ABBA latency comparison.
+The fixture deliberately includes repeated activations. A CPU
+router check found 16 assignments per rank across eight unique
+experts on Lefty and seven on Righty. Those counts characterize
+the fixture's reuse. The paired end-to-end sublayer timing and
+exactness checks are queued in `device-moe-group-v1`.
+Both standalone entry points compiled and the new Vyb kernels
+passed `ptxas`. Full-stack batched attention and state commit
+still need to be wired through speculative serving.
