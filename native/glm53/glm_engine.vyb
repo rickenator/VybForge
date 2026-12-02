@@ -5953,13 +5953,41 @@ kda_upload_row(dst<Int>, src<their<Vec<Float> const>>, row<Int>, width<Int>)<Int
     return upload_bytes_ptr(dst, address + row * width * 8, width * 8)
 }
 
+KDA_PAIR_INPUT_ARENA<Int> = 0
+KDA_PAIR_STAGE_FN<Int> = 0
+
+kda_prepare_projected_pair(q_weight<Int>, k_weight<Int>, v_weight<Int>, decay_a<Int>, decay_b<Int>,
+                           cast_fn<Int>, project<Int>, reduce_fn<Int>)<Bool> -> {
+    lane<Int> = HEADS * KD
+    if (lane != 8192 || !bf16_device_fits(2, H, lane)) { return false }
+    if (KDA_PAIR_INPUT_ARENA == 0) {
+        KDA_PAIR_STAGE_FN = load_fn("native/build/kda_decode.ptx", "kda_stage_projected_row")
+        if (KDA_PAIR_STAGE_FN == 0) { return false }
+        KDA_PAIR_INPUT_ARENA = dev_alloc(128 + (8 * lane + 2 * 128) * 8)
+        if (KDA_PAIR_INPUT_ARENA == 0) { return false }
+    }
+    q<Int> = KDA_PAIR_INPUT_ARENA + 128
+    pair_span<Int> = 2 * lane * 8
+    if (!bf16_cast_device(gbA64, 2 * H, cast_fn) ||
+        !bf16_project_cast(2, H, q_weight, lane, project, reduce_fn, q) ||
+        !bf16_project_cast(2, H, k_weight, lane, project, reduce_fn, q + pair_span) ||
+        !bf16_project_cast(2, H, v_weight, lane, project, reduce_fn, q + 2 * pair_span)) { return false }
+    if (decay_a != 0) {
+        hidden_decay<Int> = q + 4 * pair_span
+        if (!bf16_project_cast(2, H, decay_a, 128, project, reduce_fn, hidden_decay) ||
+            !bf16_cast_device(hidden_decay, 2 * 128, cast_fn) ||
+            !bf16_project_cast(2, 128, decay_b, lane, project, reduce_fn, q + 3 * pair_span)) { return false }
+    }
+    return true
+}
+
 // q/k/v go straight from the BF16 projections to the recurrent scratch.
 // Decode rows are submitted in causal order on the same legacy stream.
 share(all)
 kda_decode_projected_device(device<their<KdaDecodeDevice> const>, slot<Int>, rows<Int>,
     hidden<their<Vec<Float> const>>, decay<their<Vec<Float> const>>, beta<their<Vec<Float> const>>,
     q_weight<Int>, k_weight<Int>, v_weight<Int>, cast_fn<Int>, project<Int>, reduce_fn<Int>,
-    decay_a<Int>, decay_b<Int>, beta_weight<Int>, tentative_second<Bool>)<Int> -> {
+    decay_a<Int>, decay_b<Int>, beta_weight<Int>, batch_inputs<Bool>, tentative_second<Bool>)<Int> -> {
     lane<Int> = HEADS * KD
     project_decay<Bool> = decay_a != 0 && decay_b != 0
     if ((decay_a == 0) != (decay_b == 0)) { return 0 }
@@ -5980,21 +6008,31 @@ kda_decode_projected_device(device<their<KdaDecodeDevice> const>, slot<Int>, row
         }
     }
     if (bulk_htod(gbA64, hidden) != 0) { return 0 }
+    use_pair<Bool> = batch_inputs && rows == 2
+    fields<Int> = 3
+    if (project_decay) { fields = 4 }
+    if (use_pair && !kda_prepare_projected_pair(q_weight, k_weight, v_weight, decay_a, decay_b,
+        cast_fn, project, reduce_fn)) { return 0 }
     row<Int> = 0
     while (row < rows) {
-        if (!bf16_cast_device(gbA64 + row * H * 8, H, cast_fn)) { return 0 }
-        if (!bf16_project_cast(1, H, q_weight, lane, project, reduce_fn, start)) { return 0 }
-        if (!bf16_project_cast(1, H, k_weight, lane, project, reduce_fn, start + span)) { return 0 }
-        if (!bf16_project_cast(1, H, v_weight, lane, project, reduce_fn, start + 2 * span)) { return 0 }
-        if (project_decay) {
-            // Reuse the Q/K/V activation cast. The recurrence output buffer
-            // is unused until the step launches, so it can hold the f_a row.
-            if (!bf16_project_cast(1, H, decay_a, 128, project, reduce_fn, output) ||
-                !bf16_cast_device(output, 128, cast_fn) ||
-                !bf16_project_cast(1, 128, decay_b, lane, project, reduce_fn, start + 3 * span)) { return 0 }
-        } else if (kda_upload_row(start + 3 * span, decay, row, lane) != 0) {
-            return 0
+        if (use_pair) {
+            p<Int> = KDA_PAIR_INPUT_ARENA
+            if (wr_pblock9(p, p + 128, start, row, fields, 0, 0, 0, 0, 0) != 0 ||
+                launch_kernel(KDA_PAIR_STAGE_FN, 32, p) != 0) { return 0 }
+        } else {
+            if (!bf16_cast_device(gbA64 + row * H * 8, H, cast_fn)) { return 0 }
+            if (!bf16_project_cast(1, H, q_weight, lane, project, reduce_fn, start)) { return 0 }
+            if (!bf16_project_cast(1, H, k_weight, lane, project, reduce_fn, start + span)) { return 0 }
+            if (!bf16_project_cast(1, H, v_weight, lane, project, reduce_fn, start + 2 * span)) { return 0 }
+            if (project_decay) {
+                // Reuse the Q/K/V activation cast. The recurrence output buffer
+                // is unused until the step launches, so it can hold the f_a row.
+                if (!bf16_project_cast(1, H, decay_a, 128, project, reduce_fn, output) ||
+                    !bf16_cast_device(output, 128, cast_fn) ||
+                    !bf16_project_cast(1, 128, decay_b, lane, project, reduce_fn, start + 3 * span)) { return 0 }
+            }
         }
+        if (!project_decay && kda_upload_row(start + 3 * span, decay, row, lane) != 0) { return 0 }
         if (beta_weight != 0) {
             if (wr_pblock9(KDA_BETA_PARAMS, gbA64 + row * H * 8, beta_weight, start + 5 * span,
                 0, 0, 0, 0, 0, 0) != 0 || launch1(KDA_BETA_FN, 1, 64, KDA_BETA_PARAMS) != 0) { return 0 }

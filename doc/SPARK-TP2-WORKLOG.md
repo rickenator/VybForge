@@ -1422,3 +1422,34 @@ for rows in 1 2; do
   done
 done
 ```
+
+### Project both KDA rows together before recurrence
+
+- With `P6_KDA_PAIR_PROJ=1`, a two-row device KDA window submits
+  each resident BF16 Q/K/V matrix once for both tokens. If device
+  decay is enabled, its two matrices are batched as well. A Vyb
+  staging kernel copies the selected row into recurrence scratch
+  before each causal update. The temporary allocation is 526,464
+  device bytes per rank. Single-row decode keeps its direct path.
+- The production dispatch mock verified one projection per weight,
+  one input upload, both staging operations, the expected tentative
+  bank, and no recurrence on projection failure. The exact staging
+  kernel body passed a CPU memory test for both rows, three and four
+  fields, and bounds. The optimized server compiled, and both Sparks
+  assembled the staging kernel with 40 registers and no spills.
+- Both installed GPUs were occupied by TensorFold. Measure the two
+  added staging launches and device copies against the reduction in
+  weight reads. Positive evidence requires the numerical gate,
+  rejection and replay parity, and actual two-row serving on each rank.
+
+```sh
+make -f native/Makefile VYB="$VYB" VYBDIR="$VYB_DIR" glm53-ptx
+for paired in 0 1; do
+  GATE_FULL=1 DECODE_R=2 P6_KDA_PAIR_PROJ="$paired" \
+    P6_KDA_PROJ_DEVICE=1 P6_KDA_OUTPUT_DEVICE=1 P6_KDA_GATE_DEVICE=1 \
+    P6_KDA_DECAY_DEVICE=1 P6_KDA_BETA_DEVICE=1 P6_GPU_KDA=1 \
+    P6_GPU_DSA_MLA=1 P6_GPU_TARGET_HEAD=1 \
+    GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+    SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 "gate-kda-pair-proj-$paired"
+done
+```
