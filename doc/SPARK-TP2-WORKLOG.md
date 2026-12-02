@@ -2879,8 +2879,11 @@ partials exactly on both ranks. Median effective weight bandwidth:
 | Lefty | 92.39 | 200.23 |
 | Righty | 105.38 | 222.22 |
 
-This measures one projection. Full-stack parity and timing started
-separately from the checked-in coalesced loader:
+This measures one projection. The full 45-layer coalesced capture
+from a4a6190 produced 138 byte-identical tensors on each rank versus
+the checkpoint-layout resident capture. Both files match the
+checkpoint-layout SHA-256, including the two decode phases. The
+coalesced path remains opt-in for the paired timing comparison:
 
 ```bash
 VYB_STDLIB="$vyb_root/stdlib" make -f native/Makefile VYB="$vyb_root/build/vyb" glm53-ptx
@@ -2915,3 +2918,17 @@ OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 \
   "$artifact_root/live-metadata-borrow-gate-01" \
   "$artifact_root/live-routed-eager-gate-01"
 ```
+
+The batched projection experiment is on the `codex/spark-batched-projections`
+branch at 788aba4. Its two- to four-row Vyb kernel reuses packed BF16 reads
+across target rows and preserves FP32 operation order within each row.
+Host compilation and `ptxas` validation passed. The paired kernel trial
+will measure the shared reads and compare all split-K partials.
+
+The prefill replay verifier uses the last layer row from independently
+scored 21- and 22-token prefixes. The fixtures extend the frozen
+20-token prefill by one and two input tokens. Synthetic record replay
+matched all 45 layer rows for both steps and both ranks. Real captures
+from the legacy prefill path were queued under `resident-reference-prefill21-v1`
+and `resident-reference-prefill22-v1`. This check covers all layer
+residuals and leaves the separate logits and generation gates in place.
