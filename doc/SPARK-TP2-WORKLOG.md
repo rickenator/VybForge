@@ -1702,3 +1702,31 @@ Godzilla emitted the optimized Vyb object. Live verification will
 compare full two-row and rollback captures against the sequential
 reference. These changes do not by themselves establish memory
 stability during streaming.
+
+### Optimized one-row decode passes on Lefty and Righty
+
+`artifacts/tp2/live-device-seq-03` ran the one-row recipe above from
+`b4ee4ed8b92181304b61198e1d6d9c6f0681435d`. It passed the native
+verifier against `live-73470ee-ref-01` for all 138 tensors on each
+rank. The maximum squared relative L2 error was
+`1.3444203532100376e-13` on Lefty and `2.0990585794965451e-13` on
+Righty. The rank logs show device attention and vocabulary projection,
+resident routed experts, shared-activation reuse, and FFN graph replay.
+The second teacher-forced decode pass took 26,288 ms and 26,379 ms.
+The Lefty log attributes most of its wall time to legacy diagnostics
+in the decode prologue. Use caller-timed streaming for throughput.
+
+The two-row and rollback runs use the same one-row settings except
+for the flags below. They stage the duplicate-FFN memory fix
+`5db9790` and disable the high-volume digest diagnostics. Full numeric
+captures and dispatch gates remain enabled.
+
+```sh
+export DIGEST=0 DECODE_R=2 P6_KDA_PAIR_PROJ=1 P6_DSA_PAIR_MLA=1
+GATE_FULL=1 bash scripts/tp_pair.sh pair 45 2 live-device-batch-01
+GATE_FULL=1 GATE_ROLLBACK=1 bash scripts/tp_pair.sh pair 45 2 live-device-rollback-01
+for stamp in live-device-batch-01 live-device-rollback-01; do
+  VYBFORGE_GATE_REFERENCE="$PWD/artifacts/tp2/live-73470ee-ref-01" \
+    VYBFORGE_GATE_CANDIDATE="$PWD/artifacts/tp2/$stamp" /tmp/vybforge-73470ee-glm-gate
+done
+```
