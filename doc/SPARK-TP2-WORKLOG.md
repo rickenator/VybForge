@@ -2294,3 +2294,46 @@ launch probes, host-buffer RoCE controls, NCCL collectives and
 the existing EXL3 harness before resuming the KDA queue. The
 launchers and the MTP failure snapshots are in
 `native-diagnostics-20261201/home-run-envelope`.
+
+### Longer contexts, DSA checkpoint dtype and collective join
+
+The warmed metadata-borrow teacher-forced pass attributed roughly
+0.54 s per rank to 11 DSA layers. Its early mix window spent about
+38 ms per layer before the absorbed-weight reuse. This diagnostic
+run enables the gate instrumentation and gives phase priorities.
+Serving timings remain sourced from the actual benchmark receipts.
+
+The pinned EXL3 checkpoint stores every indexer pool compression
+offset tensor as BF16 with shape [4, 128]. The main prefill and
+decode paths previously read those raw bytes with the FP32 reader.
+Commit `a87d24a` selects the decoder from the checkpoint dtype and
+caches decoded offsets per layer. An independent bitwise decode
+matched all 5,632 values from all 11 checkpoint DSA layers exactly.
+The Vyb probe also rejected the wrong dtype and mismatched length.
+The server compiled. Full paired numerical and output checks are
+queued. This is a correctness repair for index selection, and the
+pinned short workloads fit within the configured DSA selection limit.
+
+The frozen benchmark now supports `code-context` at 185 input
+tokens and `math-context` at 202. Both were encoded with the pinned
+checkpoint tokenizer and independently matched by the native Vyb
+encoder. The benchmark client records input length in each new
+receipt. A loopback fixture verified the request and receipt at
+185 input tokens and 160 output events. The default report still
+checks the original code and math suites. Set
+`VYBFORGE_BENCH_REPORT_WORKLOAD` to report a single frozen workload.
+The extended-context live launchers are archived under
+`native-diagnostics-20261201/home-run-contexts`.
+
+Use `P6_SPEC_PROFILE=1` to record issued rows, committed rows,
+emitted tokens and phase times per speculative target pass. This
+is the acceptance-distribution diagnostic. The caller-side benchmark
+remains the source of end-to-end accepted throughput.
+
+The new MoE candidate `664fe1d` uses a CUDA completion event to
+order the residual combine after routed NCCL reduction. The host
+stages the combine parameters before enqueuing the stream
+dependency. The candidate compiled and is queued behind the
+resident-MoE gate. It moves an ordering dependency onto the
+device, while the current residual readback continues to wait for
+completion. A matched live comparison is needed for any speed claim.
