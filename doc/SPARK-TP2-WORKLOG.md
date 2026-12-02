@@ -1584,3 +1584,30 @@ GATE_FULL=1 bash scripts/tp_pair.sh pair 45 2 live-device-seq-01
 VYBFORGE_GATE_REFERENCE="$PWD/artifacts/tp2/live-73470ee-ref-01" \
   VYBFORGE_GATE_CANDIDATE="$PWD/artifacts/tp2/live-device-seq-01" /tmp/vybforge-73470ee-glm-gate
 ```
+
+### Repair KDA gated RMS and remove unused attention staging
+
+`artifacts/tp2/live-device-seq-01` reached the KDA decode recurrence
+on both ranks and stopped at layer 0 with `KDA_OUTPUT_DEVICE_FAIL`.
+The old PTX emitted an eight-byte scale for each shared f64 index.
+The kernel multiplied by eight again, so a 128-thread block addressed
+up to 8,128 bytes into a 4,096-byte allocation. The corrected kernel
+uses element indices. Rebuilt all required PTX modules and ran the
+existing Vyb GPU regression with the pinned toolchain on both Sparks.
+Each passed recurrence, tentative-bank isolation, rejection replay,
+convolution preparation, and the two-row gated RMS comparison.
+
+Warm DSA layers now reuse the absorbed matrices without unpacking a
+new temporary f64 kv_b. The optional f64 cache retains only pointers
+it owns and no longer reuses freed q_b, kv_b, or output allocations.
+The server checks the absorbed-weight readback and both CUDA uploads.
+KDA reads only the base and scale slots selected by that layer's
+checkpoint layout. The arithmetic and projection shapes are unchanged.
+
+```sh
+# On each Spark, from /srv/models/vybforge after staging the rebuilt PTX.
+tool=/srv/models/vybforge/toolchains/vyb-d78b0f69
+VYB_STDLIB="$tool/stdlib" "$tool/build/vyb" --module-path native/kernels \
+  --module-path native/tensor --module-path "$tool/bindings/cuda" native/host/test_kda_decode_gpu.vyb
+# Then rerun the pinned one-row device command above with stamp live-device-seq-02.
+```
