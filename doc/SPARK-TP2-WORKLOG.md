@@ -2813,3 +2813,19 @@ VYB_STDLIB="$vyb_root/stdlib" "$vyb_root/build/vyb" \
 The capture entry point compiled on Godzilla. The paired capture and
 comparison are pending. Keep the existing fixed relative L2-squared
 tolerance of 1e-6 alongside the separate greedy token comparison.
+
+### Warmed GPU trace
+
+Capture the fifth generated-token step on both ranks with:
+
+```bash
+VYBFORGE_DEVICE_NSYS=1 bash scripts/device_pair.sh code 8 resident-nsys
+```
+
+The launcher uses Nsight Systems CUDA graph node tracing and returns the
+per-rank reports. Use `nsys stats --report cuda_gpu_kern_sum,cuda_api_sum`
+to identify expensive kernels and CPU calls, then inspect the CUDA
+timeline to account for overlap and idle time. Node tracing changes
+timing and is suitable for diagnosis. Use the uninstrumented HTTP
+receipts for throughput claims. The trace entry point compiled on
+Godzilla and the paired trace is queued behind the caller benchmark.

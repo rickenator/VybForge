@@ -19,10 +19,15 @@ rank1=${TP_RIGHTY:-righty.tail62b3b3.ts.net}
 peer=${TP_LEFTY_PEER_IP:-192.168.192.1}
 port=${TP_DEVICE_PORT:-18445}
 http=${VYBFORGE_DEVICE_HTTP:-0}
+trace=${VYBFORGE_DEVICE_NSYS:-0}
 http_port=${VYBFORGE_DEVICE_HTTP_PORT:-18670}
 peer_port=${VYBFORGE_DEVICE_PEER_PORT:-18671}
 right_address=${VYBFORGE_DEVICE_RIGHT_ADDRESS:-192.168.192.2}
-case "$http" in 0|1) ;; *) usage; exit 2 ;; esac
+case "$http:$trace" in 0:0|0:1|1:0) ;; *) usage; exit 2 ;; esac
+if [[ $trace == 1 && $limit -lt 5 ]]; then
+    printf 'A warmed CUDA trace requires at least five generated tokens\n' >&2
+    exit 2
+fi
 workloads=(code math code-context math-context)
 request_budget=8
 if [[ $http == 1 && $limit != 160 ]]; then
@@ -59,7 +64,11 @@ done
 rank=0
 pids=()
 for node in "$rank0" "$rank1"; do
-    ssh -o ConnectTimeout=5 "$node"         "cd $stage && timeout -k 30s 2400s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_PROFILE=${VYBFORGE_DEVICE_PROFILE:-0} VYBFORGE_DEVICE_HTTP=$http VYBFORGE_DEVICE_HTTP_REQUESTS=$request_budget VYBFORGE_DEVICE_HTTP_PORT=$http_port VYBFORGE_DEVICE_PEER_PORT=$peer_port VYBFORGE_DEVICE_RIGHT_ADDRESS=$right_address VYBFORGE_DEVICE_WORKLOAD=$workload VYBFORGE_DEVICE_GENERATE_TOKENS=$limit RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path native/tokenizer --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda native/host/glm_device_generate.vyb"         >"$artifacts/rank$rank.log" 2>&1 &
+    profile_cmd=
+    if [[ $trace == 1 ]]; then
+        profile_cmd="nsys profile --trace=cuda --sample=none --cpuctxsw=none --cuda-graph-trace=node --capture-range=cudaProfilerApi --capture-range-end=stop --output=$stage/rank$rank"
+    fi
+    ssh -o ConnectTimeout=5 "$node"         "cd $stage && timeout -k 30s 2400s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_PROFILE=${VYBFORGE_DEVICE_PROFILE:-0} VYBFORGE_DEVICE_NSYS=$trace VYBFORGE_DEVICE_HTTP=$http VYBFORGE_DEVICE_HTTP_REQUESTS=$request_budget VYBFORGE_DEVICE_HTTP_PORT=$http_port VYBFORGE_DEVICE_PEER_PORT=$peer_port VYBFORGE_DEVICE_RIGHT_ADDRESS=$right_address VYBFORGE_DEVICE_WORKLOAD=$workload VYBFORGE_DEVICE_GENERATE_TOKENS=$limit RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $profile_cmd $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path native/tokenizer --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda native/host/glm_device_generate.vyb"         >"$artifacts/rank$rank.log" 2>&1 &
     pids+=("$!")
     if [[ $rank == 0 ]]; then sleep 4; fi
     rank=$((rank + 1))
@@ -87,6 +96,10 @@ if [[ $http == 1 ]]; then
     done
 fi
 for pid in "${pids[@]}"; do wait "$pid" || rc=1; done
+if [[ $trace == 1 ]]; then
+    scp -q "$rank0:$stage/rank0.nsys-rep" "$artifacts/rank0.nsys-rep" || rc=1
+    scp -q "$rank1:$stage/rank1.nsys-rep" "$artifacts/rank1.nsys-rep" || rc=1
+fi
 tail -n 12 "$artifacts"/rank{0,1}.log
 for rank in 0 1; do
     if [[ $http == 1 ]]; then
