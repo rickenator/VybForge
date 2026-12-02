@@ -5900,14 +5900,14 @@ dsa_mla_project_output(input<Int>, rows<Int>, weight<Int>, cast_fn<Int>, project
 share(all)
 struct KdaDecodeDevice {
     state<Int>, buffers<Int>, history<Int>, weights<Int>, slots<Int>,
-    prepare_fn<Int>, kernel_fn<Int>, banks<Int>, bank<Int>
+    prepare_fn<Int>, kernel_fn<Int>, banks<Int>, bank<Int>, graphs<Vec<Int>>
 }
 
 share(all)
 kda_decode_device_init(initial<their<Vec<Float> const>>, ringq<their<Vec<Float> const>>,
                        ringk<their<Vec<Float> const>>, ringv<their<Vec<Float> const>>, forkable<Bool>)<KdaDecodeDevice> -> {
     empty<KdaDecodeDevice> = KdaDecodeDevice { state = 0, buffers = 0, history = 0, weights = 0, slots = 0,
-        prepare_fn = 0, kernel_fn = 0, banks = 0, bank = 0 }
+        prepare_fn = 0, kernel_fn = 0, banks = 0, bank = 0, graphs = Vec() }
     lane<Int> = HEADS * KD
     cells<Int> = lane * KD
     slots<Int> = initial.len() / cells
@@ -5964,8 +5964,54 @@ kda_decode_device_init(initial<their<Vec<Float> const>>, ringq<their<Vec<Float> 
         }
         s = s + 1
     }
+    graphs<Vec<Int>> = Vec()
+    if ((env_get("P6_KDA_GRAPH") else "0") == "1") {
+        graphs = kda_decode_graph_build(scratch, slots * transitions, prepare_fn, kernel_fn)
+        if (graphs.len() != slots * transitions) {
+            free_dev(history); free_dev(state); free_dev(scratch)
+            return empty
+        }
+    }
     return KdaDecodeDevice { state = state, buffers = scratch, history = history, weights = weights, slots = slots,
-        prepare_fn = prepare_fn, kernel_fn = kernel_fn, banks = banks, bank = 0 }
+        prepare_fn = prepare_fn, kernel_fn = kernel_fn, banks = banks, bank = 0, graphs = graphs }
+}
+
+kda_decode_graph_build(scratch<Int>, paths<Int>, prepare_fn<Int>, kernel_fn<Int>)<Vec<Int>> -> {
+    graphs<Vec<Int>> = Vec()
+    path<Int> = 0
+    while (path < paths) {
+        recur<Int> = scratch + path * 256
+        stream<Int> = cuda_graph_begin()
+        if (stream == 0) { break }
+        submitted<Int> = cuda_graph_kernel(stream, prepare_fn, HEADS, 256, recur + 128)
+        if (submitted == 0) { submitted = cuda_graph_kernel(stream, kernel_fn, HEADS, 256, recur) }
+        executable<Int> = cuda_graph_end(stream, submitted)
+        cuda_stream_destroy(stream)
+        if (executable == 0) { break }
+        graphs.push(executable)
+        path = path + 1
+    }
+    if (graphs.len() != paths) {
+        kda_decode_graph_release(borrow(graphs))
+        return Vec<Int>()
+    }
+    return graphs
+}
+
+kda_decode_graph_release(graphs<their<Vec<Int> const>>) -> {
+    i<Int> = 0
+    while (i < graphs.len()) {
+        cuda_graph_release(graphs.get(i), 0)
+        i = i + 1
+    }
+}
+
+share(all)
+kda_decode_device_release(device<their<KdaDecodeDevice> const>) -> {
+    kda_decode_graph_release(borrow(device.graphs))
+    free_dev(device.history)
+    free_dev(device.buffers)
+    free_dev(device.state)
 }
 
 share(all)
@@ -5986,12 +6032,21 @@ kda_decode_work(device<their<KdaDecodeDevice> const>)<Int> -> {
     return device.buffers + device.slots * device.banks * device.banks * 256
 }
 
+KDA_GRAPH_LOGGED<Bool> = false
+
 kda_decode_submit(device<their<KdaDecodeDevice> const>, slot<Int>, tentative<Bool>)<Bool> -> {
     dest_bank<Int> = device.bank
     if (tentative) { dest_bank = 1 - device.bank }
     transitions<Int> = device.banks * device.banks
     path<Int> = device.bank * device.banks + dest_bank
-    recur<Int> = device.buffers + (slot * transitions + path) * 256
+    index<Int> = slot * transitions + path
+    if (device.graphs.len() > 0) {
+        if (cuda_graph_enqueue(device.graphs.get(index), 0) != 0) { return false }
+        if (!KDA_GRAPH_LOGGED) { KDA_GRAPH_LOGGED = true; println("KDA_GRAPH_REPLAY_OK") }
+        K_LNCH = K_LNCH + 2
+        return true
+    }
+    recur<Int> = device.buffers + index * 256
     if (launch_kernel(device.prepare_fn, HEADS, recur + 128) != 0) { return false }
     return launch_kernel(device.kernel_fn, HEADS, recur) == 0
 }
