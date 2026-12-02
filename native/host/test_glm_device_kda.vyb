@@ -1,0 +1,79 @@
+// Compare resident KDA to the independent layer-0 decode fixture, with
+// checkpoint weights and convolution/recurrent state from prefill.
+import env::{env_get}
+import tensor::{tensor_init, module_load_path, dev_alloc, dev_free, pinned_alloc, pinned_free,
+    tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_stream_destroy}
+import glm_device_kda::{GlmDeviceKda, GlmKdaState, glm_device_kda_workspace_bytes, glm_device_kda_create,
+    glm_device_kda_enqueue, glm_device_kda_destroy}
+import glm_device_kda_load::{GlmKdaWeightImage, glm_kda_load_scratch_bytes, glm_device_read_slice, glm_kda_load_weights}
+
+check_fixture(expected<Int>, actual<Int>, count<Int>, label<String>)<Bool> -> {
+    freedom {
+        sum<Float> = 0.0
+        norms<Float> = 0.0
+        i<Int> = 0
+        while (i < count) {
+            want<Float> = at(from<loc<Float>>(expected + i * 8))
+            got<Float> = at(from<loc<Float>>(actual + i * 8))
+            diff<Float> = got - want
+            sum = sum + diff * diff
+            norms = norms + want * want
+            i = i + 1
+        }
+        error<Float> = sum / norms
+        println("GLM_DEVICE_KDA_COMPARE " + label + " relative_l2_squared=" + error.to_string_precise())
+        return norms > 0.0 && error <= 1e-9
+    }
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    fixture<String> = env_get("VYBFORGE_KDA_FIXTURE") else ""
+    if (fixture.len() == 0 || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    host<Int> = pinned_alloc(glm_kda_load_scratch_bytes())
+    if (stream == 0 || host == 0) { return 2 }
+    image<GlmKdaWeightImage> = glm_kda_load_weights(checkpoint, 83, 0, stream, host)
+    if (image.arena == 0) { println("GLM_DEVICE_KDA_FAIL load weights"); return 3 }
+    state_bytes<Int> = (64 * 128 * 128 + 9 * 8192) * 8
+    state_device<Int> = dev_alloc(state_bytes)
+    ring<Int> = state_device + 64 * 128 * 128 * 8
+    ring_bytes<Int> = 3 * 8192 * 8
+    state<GlmKdaState> = GlmKdaState {
+        state = state_device, history_q = ring, history_k = ring + ring_bytes, history_v = ring + 2 * ring_bytes
+    }
+    input<Int> = dev_alloc(4096 * 8)
+    output<Int> = dev_alloc(4096 * 8)
+    scratch<Int> = dev_alloc(glm_device_kda_workspace_bytes())
+    if (state_device == 0 || input == 0 || output == 0 || scratch == 0) { return 4 }
+    kda<Int> = module_load_path("native/build/kda_decode.ptx")
+    bf16<Int> = module_load_path("native/build/bfgemm.ptx")
+    layer<Int> = module_load_path("native/build/layer.ptx")
+    attention<GlmDeviceKda> = glm_device_kda_create(stream, kda, bf16, layer, scratch, input, output,
+        borrow(image.weights), borrow(state))
+    if (attention.graph == 0) { println("GLM_DEVICE_KDA_FAIL create graph"); return 5 }
+    if (!glm_device_read_slice(fixture + "/start.bin", 0, host, state_bytes) ||
+        tensor_upload_on(stream, state_device, host, state_bytes) != 0 ||
+        cuda_stream_sync(stream) != 0) { return 6 }
+    for (step in 0..1) {
+        row<String> = fixture + "/row" + step.to_string() + ".bin"
+        if (!glm_device_read_slice(row, 0, host, 2 * 4096 * 8)) { return 7 }
+        actual<Int> = host + 2 * 4096 * 8
+        if (tensor_upload_on(stream, input, host, 4096 * 8) != 0 ||
+            glm_device_kda_enqueue(borrow(attention)) != 0 ||
+            tensor_download_on(stream, actual, output, 4096 * 8) != 0 ||
+            cuda_stream_sync(stream) != 0) { return 8 }
+        if (!check_fixture(host + 4096 * 8, actual, 4096, "attention step=" + step.to_string())) { return 9 }
+    }
+    glm_device_kda_destroy(borrow(attention))
+    dev_free(image.arena)
+    dev_free(state_device)
+    dev_free(input)
+    dev_free(output)
+    dev_free(scratch)
+    pinned_free(host)
+    cuda_stream_destroy(stream)
+    println("GLM_DEVICE_KDA_CHECKPOINT_OK consecutive_rows=2")
+    return 0
+}

@@ -2511,3 +2511,54 @@ VYB_STDLIB="$vyb_root/stdlib" "$vyb_root/build/vyb" \
 
 The raw logs and staged source and PTX checksums are in
 `native-diagnostics-20261201/device-layer-v1`.
+
+### Real KDA state and stream-ordered NCCL
+
+The native Vyb loader resolves and validates all 15 KDA checkpoint
+tensors and stages them into one GPU allocation using pinned memory
+and a caller-owned transfer stream. The graph keeps four BF16
+projection matrices and their BF16 gate weights in checkpoint
+order. It expands the small convolution, beta, normalization and
+decay constants once during loading. Each replay reads its
+previous recurrent state and convolution histories from the GPU.
+
+Both Sparks passed the independent layer-0 KDA fixture on token IDs
+13 and 10788. The steps use the carried state and histories of the
+22-token prefill. Squared relative L2 was 3.5190392129329274e-13 and
+4.8298088812685905e-13 on each Spark. The predeclared limit was 1e-9.
+This comparison covers attention through its output projection.
+
+The NCCL dependency test ran eight FP64 reductions of 4,096
+elements on each rank. Each rank queued an independent transfer
+before joining the communication event. All 65,536 checked values
+matched exactly across the two ranks. This checks dependency
+ordering with changing payloads. It does not measure overlap time.
+
+Pack the existing independent oracle on Godzilla and stage its
+three binary files with the built PTX and Vyb sources:
+
+```bash
+~/venvs/exl3/bin/python native/glm53/prep/pack_device_kda_fixture.py \
+    ~/Projects/VybForge/native/out /mnt/apex/rick/vybforge/glm53-checkpoint \
+    /tmp/vybforge-device-kda-fixture
+export VYB_STDLIB="$vyb_root/stdlib"
+export VYBFORGE_KDA_FIXTURE=/tmp/vybforge-device-kda-fixture
+"$vyb_root/build/vyb" --module-path native/glm53 --module-path native/tensor \
+    --module-path native/torchload --module-path native/json \
+    --module-path "$vyb_root/bindings/cuda" native/host/test_glm_device_kda.vyb
+```
+
+Start the collective test on Lefty with `RANK=0`, followed by
+Righty with `RANK=1`. Run from the staged checkout on each rank:
+
+```bash
+RANK="$rank" PORT=18439 PEER_IP=192.168.192.1 \
+NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
+VYB_STDLIB="$vyb_root/stdlib" "$vyb_root/build/vyb" \
+    --module-path native/glm53 --module-path native/tensor \
+    --module-path "$vyb_root/stdlib/network" --module-path "$vyb_root/bindings/cuda" \
+    native/host/test_glm_device_collective.vyb
+```
+
+Raw logs and hashes are in
+`native-diagnostics-20261201/device-resident-kda-comm-v1`.
