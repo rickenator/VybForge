@@ -5947,10 +5947,13 @@ share(all)
 kda_decode_projected_device(device<their<KdaDecodeDevice> const>, slot<Int>, rows<Int>,
     hidden<their<Vec<Float> const>>, decay<their<Vec<Float> const>>, beta<their<Vec<Float> const>>,
     q_weight<Int>, k_weight<Int>, v_weight<Int>, cast_fn<Int>, project<Int>, reduce_fn<Int>,
-    tentative_second<Bool>)<Int> -> {
+    decay_a<Int>, decay_b<Int>, tentative_second<Bool>)<Int> -> {
     lane<Int> = HEADS * KD
+    project_decay<Bool> = decay_a != 0 && decay_b != 0
+    if ((decay_a == 0) != (decay_b == 0)) { return 0 }
+    if (!project_decay && decay.len() != rows * lane) { return 0 }
     if (device.state == 0 || slot < 0 || slot >= device.slots || rows < 1 || rows > 2 ||
-        hidden.len() != rows * H || decay.len() != rows * lane || beta.len() != rows * HEADS ||
+        hidden.len() != rows * H || beta.len() != rows * HEADS ||
         q_weight == 0 || k_weight == 0 || v_weight == 0 || !bf16_device_fits(1, H, lane) ||
         rows * H > GBK || (tentative_second && (rows != 2 || device.banks != 2))) { return 0 }
     start<Int> = kda_decode_work(device)
@@ -5969,8 +5972,16 @@ kda_decode_projected_device(device<their<KdaDecodeDevice> const>, slot<Int>, row
         if (!bf16_project_cast(1, H, q_weight, lane, project, reduce_fn, start)) { return 0 }
         if (!bf16_project_cast(1, H, k_weight, lane, project, reduce_fn, start + span)) { return 0 }
         if (!bf16_project_cast(1, H, v_weight, lane, project, reduce_fn, start + 2 * span)) { return 0 }
-        if (kda_upload_row(start + 3 * span, decay, row, lane) != 0 ||
-            kda_upload_row(start + 5 * span, beta, row, HEADS) != 0) { return 0 }
+        if (project_decay) {
+            // Reuse the Q/K/V activation cast. The recurrence output buffer
+            // is unused until the step launches, so it can hold the f_a row.
+            if (!bf16_project_cast(1, H, decay_a, 128, project, reduce_fn, output) ||
+                !bf16_cast_device(output, 128, cast_fn) ||
+                !bf16_project_cast(1, 128, decay_b, lane, project, reduce_fn, start + 3 * span)) { return 0 }
+        } else if (kda_upload_row(start + 3 * span, decay, row, lane) != 0) {
+            return 0
+        }
+        if (kda_upload_row(start + 5 * span, beta, row, HEADS) != 0) { return 0 }
         if (!kda_decode_submit(device, slot, tentative_second && row == 1)) { return 0 }
         if (rows == 2) {
             rc<Int> = -1
@@ -5978,6 +5989,10 @@ kda_decode_projected_device(device<their<KdaDecodeDevice> const>, slot<Int>, row
             if (rc != 0) { return 0 }
         }
         row = row + 1
+    }
+    if (project_decay) {
+        BF16CALLS = BF16CALLS + 2
+        BF16FLOP = BF16FLOP + 2.0 * ((rows * 128 * (H + lane)) as Float)
     }
     BF16CALLS = BF16CALLS + 3
     BF16FLOP = BF16FLOP + 6.0 * ((rows * H * lane) as Float)

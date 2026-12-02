@@ -199,7 +199,7 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
   local VR="VYBFORGE_VRAM_GB=${VRAM_GB:-${VYBFORGE_VRAM_GB:-0}}"
   # M0 experiment passthrough: 1 = drop the five blocking syncs inside one fused projection
   # (default stream is already ordered). Measured A/B; arithmetic unchanged.
-  local NS="P6_HOST_EMBED=${P6_HOST_EMBED:-0} P6_LAYER_PROFILE=${P6_LAYER_PROFILE:-0} P6_GPU_SHARED=${P6_GPU_SHARED:-0} P6_GPU_MOE_REUSE=${P6_GPU_MOE_REUSE:-0} P6_MOE_RESIDENT_META=${P6_MOE_RESIDENT_META:-0} P6_MOE_HC_CACHE=${P6_MOE_HC_CACHE:-0} P6_GPU_MOE_HC=${P6_GPU_MOE_HC:-0} P6_GPU_ROUTE_FFN=${P6_GPU_ROUTE_FFN:-0} P6_GPU_ROUTE=${P6_GPU_ROUTE:-0} P6_TP_ASYNC=${P6_TP_ASYNC:-0} P6_GPU_DSA_MLA=${P6_GPU_DSA_MLA:-0} P6_DSA_PROJ_BUNDLE=${P6_DSA_PROJ_BUNDLE:-0} P6_GPU_KDA=${P6_GPU_KDA:-0} P6_KDA_PROJ_DEVICE=${P6_KDA_PROJ_DEVICE:-0} P6_KDA_OUTPUT_DEVICE=${P6_KDA_OUTPUT_DEVICE:-0} P6_KDA_GATE_DEVICE=${P6_KDA_GATE_DEVICE:-0} P6_GPU_TARGET_HEAD=${P6_GPU_TARGET_HEAD:-0} P6_DEVFFN_LAYER=${P6_DEVFFN_LAYER:-} P6_DFFN_GRAPH=${P6_DFFN_GRAPH:-0} P6_DFFN_GRAPH_ASYNC=${P6_DFFN_GRAPH_ASYNC:-0} P6_DFFN_TABLE_CACHE=${P6_DFFN_TABLE_CACHE:-0} P6_FPROJ_NOSYNC=${P6_FPROJ_NOSYNC:-1} P6_MOE_BATCH=${P6_MOE_BATCH:-0} P6_EVT=${P6_EVT:-0} P6_FFNSYNC=${P6_FFNSYNC:-0}"
+  local NS="P6_HOST_EMBED=${P6_HOST_EMBED:-0} P6_LAYER_PROFILE=${P6_LAYER_PROFILE:-0} P6_GPU_SHARED=${P6_GPU_SHARED:-0} P6_GPU_MOE_REUSE=${P6_GPU_MOE_REUSE:-0} P6_MOE_RESIDENT_META=${P6_MOE_RESIDENT_META:-0} P6_MOE_HC_CACHE=${P6_MOE_HC_CACHE:-0} P6_GPU_MOE_HC=${P6_GPU_MOE_HC:-0} P6_GPU_ROUTE_FFN=${P6_GPU_ROUTE_FFN:-0} P6_GPU_ROUTE=${P6_GPU_ROUTE:-0} P6_TP_ASYNC=${P6_TP_ASYNC:-0} P6_GPU_DSA_MLA=${P6_GPU_DSA_MLA:-0} P6_DSA_PROJ_BUNDLE=${P6_DSA_PROJ_BUNDLE:-0} P6_GPU_KDA=${P6_GPU_KDA:-0} P6_KDA_PROJ_DEVICE=${P6_KDA_PROJ_DEVICE:-0} P6_KDA_OUTPUT_DEVICE=${P6_KDA_OUTPUT_DEVICE:-0} P6_KDA_GATE_DEVICE=${P6_KDA_GATE_DEVICE:-0} P6_KDA_DECAY_DEVICE=${P6_KDA_DECAY_DEVICE:-0} P6_GPU_TARGET_HEAD=${P6_GPU_TARGET_HEAD:-0} P6_DEVFFN_LAYER=${P6_DEVFFN_LAYER:-} P6_DFFN_GRAPH=${P6_DFFN_GRAPH:-0} P6_DFFN_GRAPH_ASYNC=${P6_DFFN_GRAPH_ASYNC:-0} P6_DFFN_TABLE_CACHE=${P6_DFFN_TABLE_CACHE:-0} P6_FPROJ_NOSYNC=${P6_FPROJ_NOSYNC:-1} P6_MOE_BATCH=${P6_MOE_BATCH:-0} P6_EVT=${P6_EVT:-0} P6_FFNSYNC=${P6_FFNSYNC:-0}"
   local BF="P6_BF16_ATTN=${P6_BF16_ATTN:-0} P6_BFCACHE_GB=${P6_BFCACHE_GB:-0}"
   # Ref-vs-A-vs-B mode for the four small KDA GEMM inputs (VYBFORGE_BF16_CHECK=1). Verification only:
   # it pays the f64 deq calls the flat cache removes, so its timings are NOT serving timings.
@@ -401,9 +401,13 @@ do_pair() {
       echo "   rank$RK: missing GPU shared-expert execution" >&2
       bad=1
     fi
-    if [[ "${P6_KDA_PROJ_DEVICE:-0}" = 1 || "${P6_KDA_OUTPUT_DEVICE:-0}" = 1 || "${P6_KDA_GATE_DEVICE:-0}" = 1 ]]; then
+    if [[ "${P6_KDA_PROJ_DEVICE:-0}" = 1 || "${P6_KDA_OUTPUT_DEVICE:-0}" = 1 || "${P6_KDA_GATE_DEVICE:-0}" = 1 || "${P6_KDA_DECAY_DEVICE:-0}" = 1 ]]; then
       local kda_rows="${DECODE_R:-1}"
       if [[ -n "$workload" && "$mode" = speculative ]]; then kda_rows='[12]'; fi
+      if [ "${P6_KDA_DECAY_DEVICE:-0}" = 1 ] && ! grep -Eq "^KDA_DECAY_DEVICE_OK rows=$kda_rows$" "$OUT/rank$RK.log"; then
+        echo "   rank$RK: missing device KDA decay for the requested decode shape" >&2
+        bad=1
+      fi
       if [ "${P6_KDA_GATE_DEVICE:-0}" = 1 ] && ! grep -Eq "^KDA_GATE_DEVICE_OK rows=$kda_rows$" "$OUT/rank$RK.log"; then
         echo "   rank$RK: missing device KDA gate for the requested decode shape" >&2
         bad=1

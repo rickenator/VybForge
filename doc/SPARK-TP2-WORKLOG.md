@@ -1363,3 +1363,32 @@ done
 The complete server compiled on Godzilla to
 `/tmp/vybforge-kda-gate-device-final.o`. Speed and numerical
 acceptance are measured on Lefty and Righty together in TP=2.
+
+### Keep KDA decay in recurrence scratch
+
+- With `P6_KDA_DECAY_DEVICE=1` and `P6_KDA_PROJ_DEVICE=1`, resident
+  BF16 decay projections reuse the Q/K/V input cast. The existing
+  output scratch holds the small f_a intermediate until f_b
+  writes decay into the recurrence input. This removes both
+  decay downloads and their return uploads. The beta input
+  still comes from the host. Missing weights and BF16 differential
+  checking retain the host-fed path.
+- Godzilla compiled the full server. The Vyb dispatch fixture
+  passed on Godzilla and Lefty with the pinned compiler. It
+  verified one and two rows, retained input, speculative-bank
+  selection, host fallback, and rejection of a failed decay
+  projection before recurrence starts. The GPUs remained occupied
+  by TensorFold. Measure the two-row tradeoff because the device
+  path projects decay separately for each row.
+
+```sh
+for rows in 1 2; do
+  for decay in 0 1; do
+    GATE_FULL=1 DECODE_R="$rows" P6_KDA_DECAY_DEVICE="$decay" \
+      P6_KDA_PROJ_DEVICE=1 P6_KDA_OUTPUT_DEVICE=1 P6_KDA_GATE_DEVICE=1 \
+      P6_GPU_KDA=1 P6_GPU_DSA_MLA=1 P6_GPU_TARGET_HEAD=1 \
+      GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+      SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 "gate-kda-decay-$rows-$decay"
+  done
+done
+```

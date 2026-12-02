@@ -1743,6 +1743,8 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     kda_out_logged<Int> = 0
                     kda_gate_enabled<Bool> = (env_get("P6_KDA_GATE_DEVICE") else "0") == "1"
                     kda_gate_logged<Int> = 0
+                    kda_decay_enabled<Bool> = (env_get("P6_KDA_DECAY_DEVICE") else "0") == "1"
+                    kda_decay_logged<Int> = 0
                     deferred_trace<Vec<Float>> = Vec()
                     decode_pos<Int> = prefill_rows
                     draft_attempts<Int> = 0
@@ -3256,12 +3258,16 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                     }
                                 }
                                 bet<Vec<Float>> = mm_host(h_a, sv_R, sv_H, d_b, sv_HEADS, fgemm)
+                                kda_decay_device<Bool> = kda_decay_enabled && kda_projected && bfChk != 1 &&
+                                    vfa != 0 && vfb != 0
                                 fa<Vec<Float>> = Vec()
-                                if (vfa != 0) { fa = mm_bf16(h_a, sv_R, sv_H, vfa, 128, fcast32, fbpp, fgr) }
-                                if (fa.len() == 0) { fa = mm_host(h_a, sv_R, sv_H, d_fa, 128, fgemm) }
                                 fraw<Vec<Float>> = Vec()
-                                if (vfb != 0) { fraw = mm_bf16(fa, sv_R, 128, vfb, sv_HEADS * sv_KD, fcast32, fbpp, fgr) }
-                                if (fraw.len() == 0) { fraw = mm_host(fa, sv_R, 128, d_fb, sv_HEADS * sv_KD, fgemm) }
+                                if (!kda_decay_device) {
+                                    if (vfa != 0) { fa = mm_bf16(h_a, sv_R, sv_H, vfa, 128, fcast32, fbpp, fgr) }
+                                    if (fa.len() == 0) { fa = mm_host(h_a, sv_R, sv_H, d_fa, 128, fgemm) }
+                                    if (vfb != 0) { fraw = mm_bf16(fa, sv_R, 128, vfb, sv_HEADS * sv_KD, fcast32, fbpp, fgr) }
+                                    if (fraw.len() == 0) { fraw = mm_host(fa, sv_R, 128, d_fb, sv_HEADS * sv_KD, fgemm) }
+                                }
                                 kda_out_device<Bool> = kda_out_enabled && kda_projected && vo != 0
                                 kda_gate_device<Bool> = kda_gate_enabled && kda_out_device && bfChk != 1 && vga != 0 && vgb != 0
                                 ga<Vec<Float>> = Vec()
@@ -3318,9 +3324,12 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 recur_device<Int> = 0
                                 if (use_gpu_kda) {
                                     if (kda_projected) {
+                                        decay_a<Int> = 0
+                                        decay_b<Int> = 0
+                                        if (kda_decay_device) { decay_a = vfa; decay_b = vfb }
                                         recur_device = kda_decode_projected_device(borrow(kda_device), kslot, sv_R, borrow(h_a),
                                             borrow(fraw), borrow(bet), vq, vk, vv, fcast32, fbpp, fgr,
-                                            sv_R == 2 && (batch_gate || speculative))
+                                            decay_a, decay_b, sv_R == 2 && (batch_gate || speculative))
                                         if (recur_device == 0) {
                                             println("KDA_PROJ_DEVICE_FAIL layer=" + n.to_string()); return 8
                                         }
@@ -3331,6 +3340,10 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                         if ((kda_proj_logged & bit) == 0) {
                                             kda_proj_logged = kda_proj_logged | bit
                                             println("KDA_PROJ_DEVICE_OK rows=" + sv_R.to_string())
+                                        }
+                                        if (kda_decay_device && (kda_decay_logged & bit) == 0) {
+                                            kda_decay_logged = kda_decay_logged | bit
+                                            println("KDA_DECAY_DEVICE_OK rows=" + sv_R.to_string())
                                         }
                                     } else if (sv_R == 1) {
                                         att0 = kda_decode_device_step(borrow(kda_device), kslot, borrow(qp), borrow(kp), borrow(vp),
