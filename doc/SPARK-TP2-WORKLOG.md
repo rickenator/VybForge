@@ -2,7 +2,9 @@
 
 ## Release verifier
 
-Target at least 45 emitted tokens/s on each of code and math, with 50 as a stretch target.
+The Operation Home Run release target is 100 accepted output tokens/s
+on each of code and math in a single interactive stream. The earlier
+45 and 50 tokens/s thresholds are intermediate milestones.
 Run the full 45-layer EXL3 model in Vyb on Lefty and Righty at TP=2.
 Use CUDA and NCCL through Vyb FFI. TensorFold is the external comparison.
 
@@ -2761,6 +2763,21 @@ CUDA per-process sample during the first decode was 90,409 MiB
 on each rank. The first request's Linux RSS high-water marks were
 2,311,340 KiB on Lefty and 2,308,148 KiB on Righty. CUDA's device-wide
 used samples also include coherent-memory activity from the host.
+
+The three math requests used 82 input tokens and had a caller median
+of 1.51747 tokens/s. All three emitted the same token IDs.
+
+| Math run | Prompt tokens | Emitted | Measured | Tokens/s | TTFT (ms) | Decode p50 (ms) | Decode p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 82 | 160 | 144 | 1.51747 | 52,892 | 660 | 684 |
+| 2 | 82 | 160 | 144 | 1.51804 | 52,863 | 659 | 682 |
+| 3 | 82 | 160 | 144 | 1.51684 | 52,863 | 660 | 683 |
+
+The math comparison against archived legacy greedy first differed at
+index 5. The archived TensorFold reasoning response, re-tokenized with
+the frozen checkpoint tokenizer, shares 47 initial IDs with the resident
+engine and five with legacy Vyb. The first mismatch and raw caller traces
+are included with the coding receipts.
 
 The exact comparison against the archived legacy greedy code
 started to differ at index 22, where the legacy engine selected
