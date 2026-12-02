@@ -873,6 +873,8 @@ main()<Int> -> {
                     query_flags<String> = "&" + q + "&"
                     speculative<Bool> = query_flags.index_of("&generate=speculative&") >= 0
                     greedy<Bool> = speculative || query_flags.index_of("&generate=greedy&") >= 0
+                    mtp_draft_enabled<Bool> = speculative && skipM != "1" &&
+                        (env_get("P6_MTP_SPECULATIVE") else "0") == "1"
                     profile_layers<Bool> = !greedy || (env_get("P6_LAYER_PROFILE") else "0") == "1"
                     gate_path<String> = env_get("VYBFORGE_GATE_OUT") else ""
                     gate_capture<Bool> = gate_path.len() != 0
@@ -882,7 +884,7 @@ main()<Int> -> {
                     }
                     prefill_rows<Int> = 20
                     if (greedy) {
-                        if (nlay != sv_NLAY || skipM != "1" || ids.len() > 256 || nsteps > 256) {
+                        if (nlay != sv_NLAY || (skipM != "1" && !mtp_draft_enabled) || ids.len() > 256 || nsteps > 256) {
                             http_send_all(conn.fd, http_response(400, "{\"error\":\"unsupported greedy request geometry\"}"))
                             http_close(conn.fd)
                             return 8
@@ -1236,11 +1238,24 @@ main()<Int> -> {
     client_stream<Bool> = false
     decode_steps<Int> = nsteps
     if (batch_gate && !rollback_gate) { decode_steps = 1 }
-    mtp_shared_head<Bool> = nlay == 45 && skipM != "1" && (env_get("P6_MTP_SHARED_HEAD") else "0") == "1"
+    mtp_shared_head<Bool> = mtp_draft_enabled ||
+        (nlay == 45 && skipM != "1" && (env_get("P6_MTP_SHARED_HEAD") else "0") == "1")
+    mtp_next<Int> = -1
+    if (mtp_draft_enabled) {
+        norms<Vec<String>> = Vec()
+        norms.push(lpre45 + "shared_head.norm.weight")
+        norm_meta<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, norms)
+        norm_dev<Int> = deq_bf16(fbf, gx_read(norm_meta, 0), sv_H, 0)
+        if (norm_dev != 0) {
+            sv_shn_w = bulk_dtoh(norm_dev, sv_H)
+            free_dev(norm_dev)
+        }
+    }
     if (greedy || gate_capture || mtp_shared_head) {
         if (bfOn == 1) { target = target_head_load(dir, total, tpRank, tpWorld, fbf, gate_capture) }
         ready<Vec<Float>> = Vec()
         can_start<Bool> = target.weight != 0 && (!(speculative || mtp_shared_head) || target.gpu != 0)
+        if (mtp_draft_enabled && sv_shn_w.len() != sv_H) { can_start = false }
         if (can_start && gate_capture) { can_start = tpWorld == 2 && glm_gate_begin(gate_path, tpRank) }
         if (can_start) { ready.push(1.0) } else { ready.push(0.0) }
         if (tpWorld > 1 && tp_share_rows(borrow(ready), tpc.get(0), tpc.get(2), 1, 1) != 0) {
@@ -1591,7 +1606,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     # separate speculative layer 45 whose inputs (mdw) only exist if the stage deq
                     # succeeded. The 45 main-layer digests are produced in phase 1, above, so gating
                     # this block does not affect them.
-                    if (nlay == 45 && skipM != "1") {
+                    if (nlay == 45 && skipM != "1" && (!mtp_draft_enabled || decode_steps > 0)) {
                     secT = now_ms()
                         println("CHAIN phase 1b: MTP head over " + sv_R.to_string() + " prompt tokens")
                         # fresh index/map strings: phase 1's 45 layers of String churn corrupt a buffer
@@ -1604,23 +1619,16 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         if (idxOn == 1) { idxtext = gx_read_index(dir) }
                         r = 0
                         while (r < sv_R) {
-                            tvec = vecf()
-                            d2 = 0
-                            while (d2 < sv_H) {
-                                acc = 0.0
-                                hh = 0
-                                while (hh < sv_HC) {
-                                    acc = acc + streams.get(r * sv_HC * sv_H + hh * sv_H + d2)
-                                    hh = hh + 1
-                                }
-                                tvec.push(acc / 4.0)
-                                d2 = d2 + 1
-                            }
-                            lines = lines + dumps("mtptrunk" + r.to_string(), tvec) + "\n"
+                            tvec = mtp_trunk_row(borrow(streams), r)
+                            if (!mtp_draft_enabled) { lines = lines + dumps("mtptrunk" + r.to_string(), tvec) + "\n" }
+                            // MTP pairs the trunk row with the next known token.
+                            emb_row<Int> = r
+                            if (mtp_draft_enabled) { emb_row = emb_row + 1 }
                             raw_e = ""
+
                             match (open_read(emb_path)) {
                                 f -> {
-                                    match (read_at(f, emb_off + ids.get(r) * sv_H * 2, sv_H * 2)) {
+                                    match (read_at(f, emb_off + ids.get(emb_row) * sv_H * 2, sv_H * 2)) {
                                         s -> { raw_e = s }
                                         ? -> { return 9 }
                                     }
@@ -1631,7 +1639,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             secT = now_ms()
                             hin = mtp_build_row(tvec, raw_e, borrow(mdw), fgemm, fbf)
                             if (hin.len() != sv_H) { println("CHAIN_FAIL mtp build row " + r.to_string()); return 40 }
-                            lines = lines + dumps("mtphin" + r.to_string(), hin) + "\n"
+                            if (!mtp_draft_enabled) { lines = lines + dumps("mtphin" + r.to_string(), hin) + "\n" }
                             println("SEC P1bbuild " + (now_ms() - secT).to_string())
                             secT = now_ms()
                             x2 = mtp_layer_step(hin, r, lpre45, tab, dir, total, mapbody, borrow(mckv), borrow(mik), borrow(migsc), borrow(mdw), fgemm, fbf, fdeq32, fdqs, fhad132, fhad232, fcvt32, hdg32, arA, arB, arC, arD, arG, arH, arI, mapdev, invbase, fcast32, fgp, fgr, pb32)
@@ -1647,10 +1655,16 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         rsync<Int> = sync() as Int
                         if (rsync != 0) { println("CHAIN_FAIL phase1b sync " + rsync.to_string()); return 42 }
                             println("SEC P1bstep " + (now_ms() - secT).to_string())
-                            lines = lines + dumps("mtpx" + r.to_string(), x2) + "\n"
+                            if (!mtp_draft_enabled) { lines = lines + dumps("mtpx" + r.to_string(), x2) + "\n" }
                             println("mtp row " + r.to_string() + " done")
-                            i = trim_heap()
+                            if (!mtp_draft_enabled) { i = trim_heap() }
                             r = r + 1
+                        }
+                        if (mtp_draft_enabled) {
+                            finv = rms_rows(borrow(x2), 1, sv_H, sv_shn_w)
+                            mtp_next = target_head_normalized_greedy(borrow(target), borrow(finv), tpc.get(0))
+                            if (mtp_next < 0) { println("MTP_SPECULATIVE_FAIL prefill head"); return 45 }
+                            println("MTP_SPECULATIVE_READY rows=" + r.to_string())
                         }
                     }
                     println("CHAIN phase 1 done: caches built")
@@ -1803,7 +1817,11 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                             }
                             next_rows<Int> = 1
                             if (remaining > 1) {
-                                proposal = glm_lookup_draft(borrow(ids))
+                                if (mtp_draft_enabled) {
+                                    if (!glm_eos(mtp_next)) { proposal = mtp_next }
+                                } else {
+                                    proposal = glm_lookup_draft(borrow(ids))
+                                }
                                 if (proposal >= 0) { next_rows = 2; draft_attempts = draft_attempts + 1 }
                             }
                             if (sv_R != next_rows) { sv_R = next_rows; set_engine_R(next_rows) }
@@ -3772,7 +3790,44 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         }
 
                         # ============================================================ MTP head (layer 45)
-                        if (nlay == 45 && skipM != "1") {  # MTP head (phase 2): gate with the stage it depends on
+                        if (mtp_draft_enabled) {
+                            mtp_next = -1
+                            if (nsteps - (ids.len() - prefill_rows) > 1) {
+                                if (ids.len() != decode_pos + committed_rows + 1) {
+                                    println("MTP_SPECULATIVE_FAIL committed cursor"); return 42
+                                }
+                                // Advance the draft cache through accepted target rows only.
+                                draft_row<Int> = 0
+                                while (draft_row < committed_rows) {
+                                    mrow = decode_pos + draft_row
+                                    tvec = mtp_trunk_row(borrow(streams2), draft_row)
+                                    raw_e = ""
+                                    match (open_read(emb_path)) {
+                                        f -> {
+                                            match (read_at(f, emb_off + ids.get(mrow + 1) * sv_H * 2, sv_H * 2)) {
+                                                s -> { raw_e = s }
+                                                ? -> { return 9 }
+                                            }
+                                            close(f)
+                                        }
+                                        ? -> { return 9 }
+                                    }
+                                    hin = mtp_build_row(tvec, raw_e, borrow(mdw), fgemm, fbf)
+                                    if (hin.len() != sv_H) { println("MTP_SPECULATIVE_FAIL input"); return 42 }
+                                    x2 = mtp_layer_step(hin, mrow, lpre45, tabs.get(44), dir, total, mapbody,
+                                        borrow(mckv), borrow(mik), borrow(migsc), borrow(mdw), fgemm, fbf,
+                                        fdeq32, fdqs, fhad132, fhad232, fcvt32, hdg32, arA, arB, arC, arD,
+                                        arG, arH, arI, mapdev, invbase, fcast32, fgp, fgr, pb32)
+                                    if (x2.len() != sv_H || sync() != 0) {
+                                        println("MTP_SPECULATIVE_FAIL committed row " + mrow.to_string()); return 43
+                                    }
+                                    draft_row = draft_row + 1
+                                }
+                                finv = rms_rows(borrow(x2), 1, sv_H, sv_shn_w)
+                                mtp_next = target_head_normalized_greedy(borrow(target), borrow(finv), tpc.get(0))
+                                if (mtp_next < 0) { println("MTP_SPECULATIVE_FAIL decode head"); return 45 }
+                            }
+                        } else if (nlay == 45 && skipM != "1") {  # Teacher-forced MTP trace
                             # refresh the index/map strings: the 45-layer walk churned Strings (the
                             # same corruption window the per-step refresh above brackets)
                             match (open_read("native/exl3/map.bin")) {
