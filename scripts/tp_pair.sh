@@ -294,7 +294,7 @@ run_pair_bench() {
 do_pair() {
   local workload="${BENCH_WORKLOAD:-}" client="${BENCH_CLIENT:-/srv/models/vybforge/glm_bench}"
   local finish="^CHAIN_OK" client_rc=0 quoted_client mode="${BENCH_MODE:-greedy}"
-  local MEM_TRACE="${MEM_TRACE:-0}"
+  local MEM_TRACE="${MEM_TRACE:-0}" expect_warm_reuse=1
   if [ "${P6_GPU_MOE_REUSE:-0}" = 1 ] &&
     [[ "${P6_GPU_ROUTE:-0}" != 1 || "${P6_GPU_ROUTE_FFN:-0}" != 1 || "${P6_GPU_SHARED:-0}" != 1 ]]; then
     echo "P6_GPU_MOE_REUSE requires GPU routing, the resident routed FFN, and the GPU shared expert" >&2
@@ -340,6 +340,11 @@ do_pair() {
     if [ "${DECODE_R:-1}" = 2 ] && [[ "${P6_GPU_KDA:-0}" != 1 || "${P6_GPU_DSA_MLA:-0}" != 1 ]]; then
       echo "The two-row numerical gate requires P6_GPU_KDA=1 and P6_GPU_DSA_MLA=1" >&2
       return 1
+    fi
+    # A two-row capture on its own enters the stack only once. The
+    # rollback gate enters it again and still has to prove warm reuse.
+    if [[ "${DECODE_R:-1}" = 2 && "${GATE_ROLLBACK:-0}" != 1 ]]; then
+      expect_warm_reuse=0
     fi
     SERVE_DUMP=0
     IDX_REFRESH=0
@@ -389,11 +394,11 @@ do_pair() {
       echo "   rank$RK: missing host embedding execution" >&2
       bad=1
     fi
-    if [ "${P6_MOE_HC_CACHE:-0}" = 1 ] && ! grep -q '^MOE_HC_CACHE_OK$' "$OUT/rank$RK.log"; then
+    if [[ "$expect_warm_reuse" = 1 && "${P6_MOE_HC_CACHE:-0}" = 1 ]] && ! grep -q '^MOE_HC_CACHE_OK$' "$OUT/rank$RK.log"; then
       echo "   rank$RK: missing MoE hyperconnection cache reuse" >&2
       bad=1
     fi
-    if [ "${P6_MOE_RESIDENT_META:-0}" = 1 ] && ! grep -q '^MOE_RESIDENT_META_OK$' "$OUT/rank$RK.log"; then
+    if [[ "$expect_warm_reuse" = 1 && "${P6_MOE_RESIDENT_META:-0}" = 1 ]] && ! grep -q '^MOE_RESIDENT_META_OK$' "$OUT/rank$RK.log"; then
       echo "   rank$RK: missing fully resident MoE metadata bypass" >&2
       bad=1
     fi
@@ -469,7 +474,7 @@ do_pair() {
       echo "   rank$RK: missing explicit-stream routed reduction" >&2
       bad=1
     fi
-    if [ "${P6_DFFN_TABLE_CACHE:-0}" = 1 ] && ! grep -q '^DFFN_TABLE_CACHE_OK$' "$OUT/rank$RK.log"; then
+    if [[ "$expect_warm_reuse" = 1 && "${P6_DFFN_TABLE_CACHE:-0}" = 1 ]] && ! grep -q '^DFFN_TABLE_CACHE_OK$' "$OUT/rank$RK.log"; then
       echo "   rank$RK: missing resident FFN table reuse" >&2
       bad=1
     fi

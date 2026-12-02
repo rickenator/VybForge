@@ -1730,3 +1730,23 @@ for stamp in live-device-batch-01 live-device-rollback-01; do
     VYBFORGE_GATE_CANDIDATE="$PWD/artifacts/tp2/$stamp" /tmp/vybforge-73470ee-glm-gate
 done
 ```
+
+### Full two-row numerical capture passes
+
+`artifacts/tp2/live-device-batch-01` captured both causal output rows
+from `5db979048ae24b18f4c9a1fc8d4546cf8210e0af` on both ranks. The
+standalone Vyb verifier accepted all 138 tensors per rank against the
+sequential reference. The maximum squared relative L2 errors were
+`1.3444203532100376e-13` on Lefty and `2.0990585794965451e-13` on
+Righty. Both ranks executed paired KDA projections and paired DSA MLA.
+
+The launcher returned failure because it required three warm-cache
+reuse markers after the single batched pass. It now requires those
+markers for rollback, sequential, and serving requests. The single-pass
+batch capture still checks numerical artifacts, completion, and the
+requested device dispatches. Replaying both real rank logs against the
+launcher accepted the single-pass case and rejected the rollback case
+with each missing warm-cache marker on both ranks.
+
+`live-device-rollback-01` runs the two-row rejection and one-row replay
+against the same native sequential reference before streaming.
