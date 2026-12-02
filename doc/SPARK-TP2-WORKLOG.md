@@ -2026,3 +2026,36 @@ from clean `51c2e0b` before attempting the combined streaming run.
   while preserving the owned lookup entry points.
 
 These isolated changes still require live comparisons.
+
+### Code speculative parity and decode metadata
+
+The clean `7268042` checkout ran `live-code-routed-spec-01` on Lefty
+and Righty. Both ranks reported 15 draft attempts, eight accepted
+tokens, and 160 emitted tokens. The Vyb receipt verifier reported
+`BENCH_PARITY_OK workload=code tokens=160` against repaired greedy
+code. The speculative run measured 0.265586 emitted tokens/s across
+144 measured tokens, with 276,635 ms to first token, 4,035 ms p50
+and 4,368 ms p95 decode latency. This is one run. Math parity is
+still open. The largest reported device-wide samples were
+129,622,454,272 bytes on Lefty and 129,665,728,512 on Righty.
+Host RSS high-water marks were 22,373,912 and 22,374,640 KiB.
+
+The archived receipt, rank logs, launcher and full verifier output
+are under `native-diagnostics-20261201/live-code-routed-spec-01`.
+From the repository root, the exact launcher and comparison can be
+replayed through the archived `vybforge-live-code-spec-followup.sh`
+on Godzilla. It launches the source pinned above and uses the same
+benchmark client to check the emitted IDs.
+
+Two native Vyb cache-hit trials on Godzilla passed an owned 40-entry
+`GxLoc` to a lookup 50,000 times. They took 35,232 and 38,817 ms.
+The borrowed signature took 15 ms in both runs with identical
+results and no checkpoint reads. This isolates Vyb copy overhead.
+Candidate `157166a` changes hot attention and FFN lookups, and
+`17db591` borrows MoE metadata and retains the owned API wrappers.
+The combined candidate built successfully. The queue first runs the
+combined device preparation and compact EXL3 correctness gate and
+code trial, then repeats the corresponding checks with the borrow
+candidate. The MTP layout smoke is queued after those runs. The native
+microbenchmark, compiler log and candidate launchers are archived
+under `native-diagnostics-20261201/metadata-borrow`.
