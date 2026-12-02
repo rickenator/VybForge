@@ -118,3 +118,32 @@ kda_prepare_step(p<Int>) -> {
         st_f64(q + (channels + index) * 8, ld_shared_f64(width + tid) / ld_shared_f64(2 * width + 1))
     }
 }
+
+// One block of 128 threads normalizes one head, then applies its output gate.
+kda_gated_rms(p<Int>) -> {
+    recur<Int> = ld_i64(p)
+    gate<Int> = ld_i64(p + 8)
+    weight<Int> = ld_i64(p + 16)
+    out<Int> = ld_i64(p + 24)
+    eps<Float> = ld_f64(p + 32)
+    col<Int> = tid_x()
+    index<Int> = (blk_x() * 128 + col) * 8
+    x<Float> = ld_f64(recur + index)
+    st_shared_f64(col * 8, x * x)
+    kernel_barrier()
+    step<Int> = 64
+    while (step > 0) {
+        if (col < step) {
+            st_shared_f64(col * 8, ld_shared_f64(col * 8) + ld_shared_f64((col + step) * 8))
+        }
+        kernel_barrier()
+        step = step / 2
+    }
+    if (col == 0) {
+        st_shared_f64(0, 1.0 / vsqrt(ld_shared_f64(0) / 128.0 + eps, 40))
+    }
+    kernel_barrier()
+    z<Float> = ld_f64(gate + index)
+    sigmoid<Float> = 1.0 / (1.0 + vexp(0.0 - z))
+    st_f64(out + index, x * ld_shared_f64(0) * ld_f64(weight + col * 8) * sigmoid)
+}

@@ -1739,6 +1739,8 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                     dsa_proj_logged<Int> = 0
                     kda_proj_enabled<Bool> = (env_get("P6_KDA_PROJ_DEVICE") else "0") == "1"
                     kda_proj_logged<Int> = 0
+                    kda_out_enabled<Bool> = (env_get("P6_KDA_OUTPUT_DEVICE") else "0") == "1"
+                    kda_out_logged<Int> = 0
                     deferred_trace<Vec<Float>> = Vec()
                     decode_pos<Int> = prefill_rows
                     draft_attempts<Int> = 0
@@ -3307,13 +3309,18 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                 # per step measured by the allocation tally (glm_serve:2970 + glm_engine:4988 + :5046).
                                 secA1 = now_ms()
                                 att0<Vec<Float>> = Vec()
+                                kda_out_device<Bool> = kda_out_enabled && kda_projected && vo != 0
+                                recur_device<Int> = 0
                                 if (use_gpu_kda) {
                                     if (kda_projected) {
-                                        att0 = kda_decode_projected(borrow(kda_device), kslot, sv_R, borrow(h_a),
+                                        recur_device = kda_decode_projected_device(borrow(kda_device), kslot, sv_R, borrow(h_a),
                                             borrow(fraw), borrow(bet), vq, vk, vv, fcast32, fbpp, fgr,
                                             sv_R == 2 && (batch_gate || speculative))
-                                        if (att0.len() != sv_R * sv_HEADS * sv_KD) {
+                                        if (recur_device == 0) {
                                             println("KDA_PROJ_DEVICE_FAIL layer=" + n.to_string()); return 8
+                                        }
+                                        if (!kda_out_device) {
+                                            att0 = bulk_dtoh(recur_device, sv_R * sv_HEADS * sv_KD)
                                         }
                                         bit<Int> = 1 << sv_R
                                         if ((kda_proj_logged & bit) == 0) {
@@ -3343,7 +3350,7 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                             batch_row = batch_row + 1
                                         }
                                     }
-                                    if (att0.len() != sv_R * sv_HEADS * sv_KD) {
+                                    if (!kda_out_device && att0.len() != sv_R * sv_HEADS * sv_KD) {
                                         println("GPU_KDA_FAIL decode layer " + n.to_string()); return 8
                                     }
                                 } else {
@@ -3368,14 +3375,28 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                                             " stneed=" + ((kslot + 1) * sv_HEADS * sv_KD * sv_KD).to_string() +
                                             " qp=" + qp.len().to_string())
                                 }
-                                gnorm<Vec<Float>> = gated_norm(att0, zraw, onorm)
+                                gnorm<Vec<Float>> = Vec()
+                                if (!kda_out_device) { gnorm = gated_norm(att0, zraw, onorm) }
                                 secA2 = now_ms()
                                 println("SEC qkvB " + (now_ms() - secT).to_string() +
                                         " conv=" + (secC1 - secC0).to_string() + " copy=" + (secC2 - secC1).to_string())
                                 secT = now_ms()
                                 attn<Vec<Float>> = Vec()
-                                if (vo != 0) { attn = mm_bf16(gnorm, sv_R, sv_HEADS * sv_KD, vo, sv_H, fcast32, fbpp, fgr) }
-                                if (attn.len() == 0) { attn = mm_host(gnorm, sv_R, sv_HEADS * sv_KD, d_o, sv_H, fgemm) }
+                                if (kda_out_device) {
+                                    attn = kda_project_device_output(recur_device, sv_R, kslot, borrow(zraw), borrow(onorm),
+                                        vo, fcast32, fbpp, fgr)
+                                    if (attn.len() != sv_R * sv_H) {
+                                        println("KDA_OUTPUT_DEVICE_FAIL layer=" + n.to_string()); return 8
+                                    }
+                                    bit<Int> = 1 << sv_R
+                                    if ((kda_out_logged & bit) == 0) {
+                                        kda_out_logged = kda_out_logged | bit
+                                        println("KDA_OUTPUT_DEVICE_OK rows=" + sv_R.to_string())
+                                    }
+                                } else {
+                                    if (vo != 0) { attn = mm_bf16(gnorm, sv_R, sv_HEADS * sv_KD, vo, sv_H, fcast32, fbpp, fgr) }
+                                    if (attn.len() == 0) { attn = mm_host(gnorm, sv_R, sv_HEADS * sv_KD, d_o, sv_H, fgemm) }
+                                }
                                 free_dev(d_q)
                                 free_dev(d_k)
                                 free_dev(d_v)

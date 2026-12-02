@@ -153,6 +153,58 @@ check_prepare(kda_module<Int>)<Int> -> {
     return 0
 }
 
+check_gated_rms(kda_module<Int>)<Int> -> {
+    kernel<Int> = module_func(kda_module, "kda_gated_rms")
+    rows<Int> = 2
+    heads<Int> = 64
+    width<Int> = 128
+    n<Int> = rows * heads * width
+    x<Vec<Float>> = Vec()
+    z<Vec<Float>> = Vec()
+    w<Vec<Float>> = Vec()
+    i<Int> = 0
+    while (i < n) {
+        value<Float> = ((i % 37 - 18) as Float) / 25.0
+        if (i < width) { value = 0.0 }
+        x.push(value)
+        z.push(((i % 97 - 48) as Float) / 11.0)
+        i = i + 1
+    }
+    i = 0
+    while (i < width) { w.push(((i % 17 - 5) as Float) / 13.0); i = i + 1 }
+    expected<Vec<Float>> = Vec()
+    eps<Float> = 0.00001
+    h<Int> = 0
+    while (h < rows * heads) {
+        ss<Float> = 0.0
+        i = 0
+        while (i < width) { v<Float> = x.get(h * width + i); ss = ss + v * v; i = i + 1 }
+        inv<Float> = 1.0 / vsqrt(ss / 128.0 + eps, 40)
+        i = 0
+        while (i < width) {
+            j<Int> = h * width + i
+            expected.push(x.get(j) * inv * w.get(i) * (1.0 / (1.0 + vexp(0.0 - z.get(j)))))
+            i = i + 1
+        }
+        h = h + 1
+    }
+    alloc<Int> = dev_alloc(n * 24 + width * 8 + 128)
+    if (kernel == 0 || alloc == 0) { return 20 }
+    xd<Int> = alloc
+    zd<Int> = xd + n * 8
+    out<Int> = zd + n * 8
+    wd<Int> = out + n * 8
+    pb<Int> = wd + width * 8
+    if (bulk_htod(xd, borrow(x)) != 0 || bulk_htod(zd, borrow(z)) != 0 || bulk_htod(wd, borrow(w)) != 0 ||
+        htod_i(pb, xd) != 0 || htod_i(pb + 8, zd) != 0 || htod_i(pb + 16, wd) != 0 ||
+        htod_i(pb + 24, out) != 0 || htod(pb + 32, eps) != 0) { return 21 }
+    if (launch1(kernel, rows * heads, width, pb) != 0) { return 22 }
+    actual<Vec<Float>> = bulk_dtoh(out, n)
+    if (!same_values(borrow(expected), borrow(actual))) { return 23 }
+    println("KDA_GATED_RMS_GPU_OK two rows and zero head")
+    return 0
+}
+
 main()<Int> -> {
     if (tensor_init() != 0) { println("KDA_GPU_FAIL no CUDA device"); return 1 }
     kda_module<Int> = module_load_path("native/build/kda_decode.ptx")
@@ -232,5 +284,7 @@ main()<Int> -> {
     replay_state<Vec<Float>> = bulk_dtoh(dstate, cells)
     if (!same_values(borrow(state), borrow(replay_state)) || !same_values(borrow(replayed), borrow(replay_output))) { return 17 }
     println("KDA_GPU_OK recurrence, fork isolation, and rejection replay match")
-    return check_prepare(kda_module)
+    rc<Int> = check_prepare(kda_module)
+    if (rc != 0) { return rc }
+    return check_gated_rms(kda_module)
 }

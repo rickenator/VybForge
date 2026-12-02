@@ -30,7 +30,7 @@ import safetensors
 import gx
 import gx::{gx_read_bytes}
 import collections::{HashMap}
-import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod, bulk_htod_str, hpin_report, bulk_dtoh, sync, gemm, upload_bytes, upload_bytes_n, upload_bytes_ptr}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod, bulk_htod_str, hpin_report, bulk_dtoh, sync, gemm, upload_bytes, upload_bytes_n, upload_bytes_ptr, launch1}
 
 # Expert-parallel all-reduce (round 226). ncclFloat64 is 8 -- 4 is ncclInt64, which sums BIT PATTERNS
 # (1.0 + 2.0 as int64 = +inf). Getting that wrong cost a full round of bogus "desync" results.
@@ -5944,45 +5944,82 @@ kda_upload_row(dst<Int>, src<their<Vec<Float> const>>, row<Int>, width<Int>)<Int
 // q/k/v go straight from the BF16 projections to the recurrent scratch.
 // Decode rows are submitted in causal order on the same legacy stream.
 share(all)
-kda_decode_projected(device<their<KdaDecodeDevice> const>, slot<Int>, rows<Int>,
+kda_decode_projected_device(device<their<KdaDecodeDevice> const>, slot<Int>, rows<Int>,
     hidden<their<Vec<Float> const>>, decay<their<Vec<Float> const>>, beta<their<Vec<Float> const>>,
     q_weight<Int>, k_weight<Int>, v_weight<Int>, cast_fn<Int>, project<Int>, reduce_fn<Int>,
-    tentative_second<Bool>)<Vec<Float>> -> {
+    tentative_second<Bool>)<Int> -> {
     lane<Int> = HEADS * KD
     if (device.state == 0 || slot < 0 || slot >= device.slots || rows < 1 || rows > 2 ||
         hidden.len() != rows * H || decay.len() != rows * lane || beta.len() != rows * HEADS ||
         q_weight == 0 || k_weight == 0 || v_weight == 0 || !bf16_device_fits(1, H, lane) ||
-        rows * H > GBK || (tentative_second && (rows != 2 || device.banks != 2))) { return Vec<Float>() }
+        rows * H > GBK || (tentative_second && (rows != 2 || device.banks != 2))) { return 0 }
     start<Int> = kda_decode_work(device)
     span<Int> = lane * 8
     output<Int> = start + 4 * span
     if (rows == 2) {
         if (KDA_PROJECTED_BATCH_OUT == 0) {
             KDA_PROJECTED_BATCH_OUT = dev_alloc(2 * span)
-            if (KDA_PROJECTED_BATCH_OUT == 0) { return Vec<Float>() }
+            if (KDA_PROJECTED_BATCH_OUT == 0) { return 0 }
         }
     }
-    if (bulk_htod(gbA64, hidden) != 0) { return Vec<Float>() }
+    if (bulk_htod(gbA64, hidden) != 0) { return 0 }
     row<Int> = 0
     while (row < rows) {
-        if (!bf16_cast_device(gbA64 + row * H * 8, H, cast_fn)) { return Vec<Float>() }
-        if (!bf16_project_cast(1, H, q_weight, lane, project, reduce_fn, start)) { return Vec<Float>() }
-        if (!bf16_project_cast(1, H, k_weight, lane, project, reduce_fn, start + span)) { return Vec<Float>() }
-        if (!bf16_project_cast(1, H, v_weight, lane, project, reduce_fn, start + 2 * span)) { return Vec<Float>() }
+        if (!bf16_cast_device(gbA64 + row * H * 8, H, cast_fn)) { return 0 }
+        if (!bf16_project_cast(1, H, q_weight, lane, project, reduce_fn, start)) { return 0 }
+        if (!bf16_project_cast(1, H, k_weight, lane, project, reduce_fn, start + span)) { return 0 }
+        if (!bf16_project_cast(1, H, v_weight, lane, project, reduce_fn, start + 2 * span)) { return 0 }
         if (kda_upload_row(start + 3 * span, decay, row, lane) != 0 ||
-            kda_upload_row(start + 5 * span, beta, row, HEADS) != 0) { return Vec<Float>() }
-        if (!kda_decode_submit(device, slot, tentative_second && row == 1)) { return Vec<Float>() }
+            kda_upload_row(start + 5 * span, beta, row, HEADS) != 0) { return 0 }
+        if (!kda_decode_submit(device, slot, tentative_second && row == 1)) { return 0 }
         if (rows == 2) {
             rc<Int> = -1
             freedom { rc = cuMemcpyDtoDAsync_v2(KDA_PROJECTED_BATCH_OUT + row * span, output, span, 0) as Int }
-            if (rc != 0) { return Vec<Float>() }
+            if (rc != 0) { return 0 }
         }
         row = row + 1
     }
     BF16CALLS = BF16CALLS + 3
     BF16FLOP = BF16FLOP + 6.0 * ((rows * H * lane) as Float)
     if (rows == 2) { output = KDA_PROJECTED_BATCH_OUT }
-    return bulk_dtoh(output, rows * lane)
+    return output
+}
+
+KDA_OUTPUT_ARENA<Int> = 0
+KDA_OUTPUT_NORM<Int> = 0
+KDA_OUTPUT_WEIGHTS<Int> = 0
+
+share(all)
+kda_project_device_output(recur<Int>, rows<Int>, slot<Int>, gate<their<Vec<Float> const>>,
+    weight<their<Vec<Float> const>>, output_weight<Int>, cast_fn<Int>, project<Int>, reduce_fn<Int>)<Vec<Float>> -> {
+    lane<Int> = HEADS * KD
+    if (recur == 0 || KD != 128 || rows > 2 || slot < 0 || slot >= NLAY ||
+        gate.len() != rows * lane || weight.len() != KD || output_weight == 0 ||
+        !bf16_device_fits(rows, lane, H)) { return Vec<Float>() }
+    if (KDA_OUTPUT_ARENA == 0) {
+        KDA_OUTPUT_NORM = load_fn("native/build/kda_decode.ptx", "kda_gated_rms")
+        if (KDA_OUTPUT_NORM == 0) { return Vec<Float>() }
+        KDA_OUTPUT_ARENA = dev_alloc(128 + (4 * lane + 2 * H + NLAY * KD) * 8)
+        if (KDA_OUTPUT_ARENA == 0) { return Vec<Float>() }
+    }
+    p<Int> = KDA_OUTPUT_ARENA
+    gate_dev<Int> = p + 128
+    normalized<Int> = gate_dev + 2 * lane * 8
+    output<Int> = normalized + 2 * lane * 8
+    weight_dev<Int> = output + (2 * H + slot * KD) * 8
+    bit<Int> = 1 << slot
+    if ((KDA_OUTPUT_WEIGHTS & bit) == 0) {
+        if (bulk_htod(weight_dev, weight) != 0) { return Vec<Float>() }
+        KDA_OUTPUT_WEIGHTS = KDA_OUTPUT_WEIGHTS | bit
+    }
+    if (bulk_htod(gate_dev, gate) != 0 ||
+        wr_pblock9(p, recur, gate_dev, weight_dev, normalized, 0, 0, 0, 0, 0) != 0 ||
+        wr_pfdev(p, 32, EPS) != 0 || launch1(KDA_OUTPUT_NORM, rows * HEADS, 128, p) != 0 ||
+        !bf16_cast_device(normalized, rows * lane, cast_fn) ||
+        !bf16_project_cast(rows, lane, output_weight, H, project, reduce_fn, output)) { return Vec<Float>() }
+    BF16CALLS = BF16CALLS + 1
+    BF16FLOP = BF16FLOP + 2.0 * ((rows * lane * H) as Float)
+    return bulk_dtoh(output, rows * H)
 }
 
 // A speculative window processes its known first row in place and writes

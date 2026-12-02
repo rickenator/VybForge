@@ -1294,3 +1294,37 @@ serving. TensorFold still occupies both Spark GPUs.
 
 Godzilla compiled the complete server with the pinned compiler to
 `/tmp/vybforge-kda-proj-device-final.o`.
+
+### Keep KDA's gated normalization and output projection on device
+
+- With `P6_KDA_OUTPUT_DEVICE=1` and `P6_KDA_PROJ_DEVICE=1`,
+  eligible layers hand their recurrence output to a Vyb gated RMS
+  kernel and the existing packed BF16 output projection.
+  The result readback is the projected hidden vector. This removes
+  a 64 KiB recurrent-output download per row and the host norm.
+  The output gate still comes from the host. Norm weights are
+  uploaded once per KDA slot. The extra device arena is 373,888 bytes.
+- The f64 RMS reduction is a tree. It changes addition order
+  relative to the scalar reference, so use the numerical tolerance
+  gate and then verify greedy and speculative token streams.
+- A CPU dispatch mock verified one and two rows, tensor offsets,
+  one-time weight loads, a failed gate upload, and readback size.
+  The Vyb GPU regression now includes an independent sequential
+  reference for two rows and an all-zero head. Godzilla compiled
+  the regression and full server. Both Sparks assembled the kernel
+  for SM 12.1 with 40 registers and no spills. Runtime validation
+  remains pending while TensorFold occupies the pair.
+
+```sh
+make -f native/Makefile VYB="$VYB" VYBDIR="$VYB_DIR" glm53-ptx
+"$VYB" --module-path native/tensor --module-path native/kernels \
+  --module-path "$VYB_DIR/bindings/cuda" native/host/test_kda_decode_gpu.vyb
+for rows in 1 2; do
+  for enabled in 0 1; do
+    GATE_FULL=1 DECODE_R="$rows" P6_KDA_OUTPUT_DEVICE="$enabled" \
+      P6_KDA_PROJ_DEVICE=1 P6_GPU_KDA=1 P6_GPU_DSA_MLA=1 P6_GPU_TARGET_HEAD=1 \
+      GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+      SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 "gate-kda-output-$rows-$enabled"
+  done
+done
+```
