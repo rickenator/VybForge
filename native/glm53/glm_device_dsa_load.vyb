@@ -1,6 +1,7 @@
 // Load one DSA layer into a packed BF16 image. The normalization and
 // pool constants expand to f64 once during startup.
-import gx::{GxLoc, gx_resolve}
+import gx::{GxLoc}
+import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty, glm_device_lookup}
 import tensor::{dev_alloc, dev_free, tensor_upload_on}
 import cuda_graph::{cuda_stream_sync}
 import glm_device_kda_load::{glm_device_read_slice, glm_device_unpack_weight}
@@ -17,6 +18,12 @@ glm_dsa_load_scratch_bytes()<Int> -> { return 4096 * 16384 * 2 + 1536 * 8 }
 
 share(all)
 glm_dsa_load_weights(dir<String>, shards<Int>, layer<Int>, stream<Int>, pinned<Int>)<GlmDsaLayerImage> -> {
+    catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
+    return glm_dsa_load_weights_from(borrow(catalog), dir, shards, layer, stream, pinned)
+}
+
+share(all)
+glm_dsa_load_weights_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>, stream<Int>, pinned<Int>)<GlmDsaLayerImage> -> {
     missing_proj<GlmDsaProjectionWeights> = GlmDsaProjectionWeights {
         q_a = 0, q_b = 0, kv_a = 0, index_key = 0, index_gate = 0, index_weight = 0, index_query = 0,
         q_norm = 0, kv_norm = 0, key_norm = 0, key_bias = 0, output = 0
@@ -43,7 +50,7 @@ glm_dsa_load_weights(dir<String>, shards<Int>, layer<Int>, stream<Int>, pinned<I
         if (i >= 9) { width = 8 }
         size = size + width * counts[i]
     }
-    tensors<GxLoc> = gx_resolve(dir, shards, want)
+    tensors<GxLoc> = glm_device_lookup(catalog, dir, shards, want)
     for (i in 0..13) {
         if (tensors.found.get(i) != 1 || tensors.dts.get(i) != "BF16" || tensors.nbytes.get(i) != 2 * counts[i]) {
             println("GLM_DEVICE_DSA_LOAD_FAIL tensor=" + names[i])

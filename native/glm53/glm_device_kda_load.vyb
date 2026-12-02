@@ -1,6 +1,7 @@
 // Load a KDA layer once through caller-owned pinned staging.
 import io::{open_read, close}
-import gx::{GxLoc, gx_resolve}
+import gx::{GxLoc}
+import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty, glm_device_lookup}
 import tensor::{dev_alloc, dev_free, tensor_upload_on}
 import cuda_graph::{cuda_stream_sync}
 import glm_device_kda::{GlmKdaWeights}
@@ -52,6 +53,12 @@ glm_device_unpack_weight(input<Int>, output<Int>, count<Int>, bf16<Bool>, transp
 
 share(all)
 glm_kda_load_weights(dir<String>, shards<Int>, layer<Int>, transfer<Int>, pinned<Int>)<GlmKdaWeightImage> -> {
+    catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
+    return glm_kda_load_weights_from(borrow(catalog), dir, shards, layer, transfer, pinned)
+}
+
+share(all)
+glm_kda_load_weights_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>, transfer<Int>, pinned<Int>)<GlmKdaWeightImage> -> {
     missing<GlmKdaWeights> = GlmKdaWeights { query = 0, key = 0, value = 0, decay_a = 0, decay_b = 0, beta = 0,
         gate_a = 0, gate_b = 0, norm = 0, output = 0, conv_decay = 0 }
     empty<GlmKdaWeightImage> = GlmKdaWeightImage { arena = 0, weights = missing }
@@ -72,7 +79,7 @@ glm_kda_load_weights(dir<String>, shards<Int>, layer<Int>, transfer<Int>, pinned
         if (i >= 8) { item_bytes = 8 }
         bytes = bytes + counts[i] * item_bytes
     }
-    tensors<GxLoc> = gx_resolve(dir, shards, want)
+    tensors<GxLoc> = glm_device_lookup(catalog, dir, shards, want)
     for (i in 0..14) {
         dtype<String> = "BF16"
         raw_bytes<Int> = counts[i] * 2

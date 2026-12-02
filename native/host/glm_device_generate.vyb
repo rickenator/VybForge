@@ -1,0 +1,120 @@
+// Standalone native generator for the frozen caller prompts. Runs one request
+// at a time. Rank 0 emits IDs while rank 1 participates in the same graph work.
+import env::{env_get}
+import time::{time_mono_millis}
+import tensor::{tensor_init, module_load_path, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_destroy, cuda_stream_sync}
+import glm53_benchmark_fixture::{glm53_benchmark_ids}
+import glm_speculative::{glm_eos}
+import glm_device_rank::{glm_device_comm_create, glm_device_comm_destroy}
+import glm_device_collective::{GlmDeviceCollective, glm_device_collective_create, glm_device_collective_destroy}
+import glm_device_stack::{GlmDeviceStack, glm_device_stack_load, glm_device_stack_enqueue, glm_device_stack_reset, glm_device_stack_destroy, glm_device_stack_enqueue_profiled}
+import glm_device_profile::{GlmDeviceLayerProfile, glm_device_profile_open, glm_device_profile_close, glm_device_profile_report}
+import glm_device_token::{GlmDeviceToken, glm_device_token_create, glm_device_embed_enqueue, glm_device_token_enqueue, glm_device_token_destroy}
+
+prompt_ids(fixture<String>)<Vec<Int>> -> {
+    ids<Vec<Int>> = Vec()
+    value<Int> = 0
+    if (fixture.len() == 0) { return ids }
+    for (i in 0..fixture.len() - 1) {
+        ch<Int> = fixture.char_at(i) as Int
+        if (ch == 32) { ids.push(value); value = 0 }
+        else { value = value * 10 + ch - 48 }
+    }
+    ids.push(value)
+    return ids
+}
+
+queue_row(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> const>,
+          collective<their<GlmDeviceCollective> const>)<Int> -> {
+    rc<Int> = glm_device_embed_enqueue(token)
+    if (rc != 0) { return rc }
+    return glm_device_stack_enqueue(stack, collective)
+}
+
+generate(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> const>,
+         collective<their<GlmDeviceCollective> const>, ids<their<Vec<Int> const>>,
+         host<Int>, limit<Int>, rank<Int>, profile<their<GlmDeviceLayerProfile> const>)<Int> -> {
+    if (ids.len() == 0 || limit < 1 || ids.len() + limit > stack.capacity ||
+        glm_device_stack_reset(stack) != 0) { return -1 }
+    i<Int> = 0
+    while (i < ids.len()) {
+        id<Int> = ids.get(i)
+        if (id < 0 || id >= 154880) { return -1 }
+        freedom { at(from<loc<Int>>(host + i * 8)) = id }
+        i = i + 1
+    }
+    started<Int> = time_mono_millis()
+    if (rank == 0) { println("GLM_DEVICE_CALL started_ms=" + started.to_string() + " prompt_tokens=" + ids.len().to_string()) }
+    for (row in 0..ids.len() - 1) {
+        if (tensor_upload_on(stack.stream, token.token, host + row * 8, 8) != 0 ||
+            queue_row(stack, token, collective) != 0) { return -1 }
+    }
+    output<Int> = host + ids.len() * 8
+    count<Int> = 0
+    while (count < limit) {
+        sampled<Bool> = count == 4 && profile.events.len() > 0
+        if (sampled) {
+            if (glm_device_embed_enqueue(token) != 0 || glm_device_stack_enqueue_profiled(stack, collective, profile) != 0) { return -1 }
+        } else if (count > 0 && queue_row(stack, token, collective) != 0) { return -1 }
+        if (glm_device_token_enqueue(token, collective.comm) != 0 ||
+            tensor_download_on(stack.stream, output, token.token, 8) != 0 ||
+            cuda_stream_sync(stack.stream) != 0) { return -1 }
+        next<Int> = -1
+        freedom { next = at(from<loc<Int>>(output)) }
+        if (next < 0 || next >= 154880) { return -1 }
+        if (glm_eos(next)) {
+            println("GLM_DEVICE_GENERATE_EOS rank=" + rank.to_string() + " id=" + next.to_string())
+            break
+        }
+        if (rank == 0) {
+            println("GLM_DEVICE_EMIT id=" + next.to_string() + " arrival_ms=" + time_mono_millis().to_string())
+        }
+        if (sampled && !glm_device_profile_report(profile, rank)) { return -1 }
+        count = count + 1
+    }
+    return count
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    workload<String> = env_get("VYBFORGE_DEVICE_WORKLOAD") else "code"
+    limit_text<String> = env_get("VYBFORGE_DEVICE_GENERATE_TOKENS") else "16"
+    limit<Int> = limit_text.to_int()
+    ids<Vec<Int>> = prompt_ids(glm53_benchmark_ids(workload))
+    capacity<Int> = 512
+    rank<Int> = 0
+    if ((env_get("RANK") else "0") == "1") { rank = 1 }
+    peer<String> = env_get("PEER_IP") else "192.168.192.1"
+    port_text<String> = env_get("PORT") else "18445"
+    if (ids.len() == 0 || limit < 1 || ids.len() + limit > capacity || tensor_init() != 0) { return 1 }
+    compute<Int> = cuda_stream_nonblocking()
+    transfer<Int> = cuda_stream_nonblocking()
+    communication<Int> = cuda_stream_nonblocking()
+    comm<Int> = glm_device_comm_create(rank, peer, port_text.to_int())
+    collective<GlmDeviceCollective> = glm_device_collective_create(compute, communication, comm)
+    if (collective.comm == 0 || transfer == 0) { return 2 }
+    stack<GlmDeviceStack> = glm_device_stack_load(checkpoint, 83, 45, rank, capacity, compute, transfer)
+    if (stack.input == 0 || stack.output == 0 || stack.layers.len() != 45) { return 3 }
+    lm<Int> = module_load_path("native/build/lm_head.ptx")
+    token<GlmDeviceToken> = glm_device_token_create(checkpoint, 83, rank, compute, transfer, lm,
+        stack.input, stack.output, stack.row_count)
+    host<Int> = pinned_alloc((ids.len() + 1) * 8)
+    if (token.arena == 0 || host == 0) { return 4 }
+    println("GLM_DEVICE_GENERATE_READY rank=" + rank.to_string() + " workload=" + workload + " layers=45")
+    profile<GlmDeviceLayerProfile> = GlmDeviceLayerProfile { events = Vec() }
+    if ((env_get("VYBFORGE_DEVICE_PROFILE") else "0") == "1") { profile = glm_device_profile_open(stack.layers.len()) }
+    emitted<Int> = generate(borrow(stack), borrow(token), borrow(collective), borrow(ids), host, limit, rank, borrow(profile))
+    glm_device_profile_close(borrow(profile))
+    if (emitted < 0) { return 5 }
+    glm_device_token_destroy(borrow(token))
+    glm_device_stack_destroy(borrow(stack))
+    glm_device_collective_destroy(borrow(collective))
+    cuda_stream_destroy(communication)
+    cuda_stream_destroy(transfer)
+    cuda_stream_destroy(compute)
+    pinned_free(host)
+    if (glm_device_comm_destroy(comm) != 0) { return 6 }
+    println("GLM_DEVICE_GENERATE_DONE rank=" + rank.to_string() + " emitted=" + emitted.to_string())
+    return 0
+}

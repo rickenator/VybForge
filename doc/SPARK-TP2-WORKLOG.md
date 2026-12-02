@@ -2683,3 +2683,55 @@ each Spark, and select `native/host/test_glm_device_routed_layer.vyb`.
 Raw logs and hashes are in
 `native-diagnostics-20261201/device-routed-layer-v2`. The first
 failed comparison is retained in `device-routed-layer-v1`.
+
+### Full native greedy generation smoke
+
+The resident stack now loads all 45 layers and holds token
+embeddings, KDA state, DSA state and both vocabulary shards on
+the devices. Each rank owns half of the routed experts. The GPU
+embeds the selected token, advances the DSA cursor, and performs
+final normalization and rank-wise vocabulary selection. The host
+reads only each completed token ID during greedy generation.
+
+The first full-stack attempt with per-layer metadata resolution
+was stopped after it reached layer 14 on Lefty and layer 24 on
+Righty. The loader was CPU-bound on both ranks. A native one-pass
+planner matched all 54,432 routed tensor locations per rank
+against the independently archived shard plan. The decoder now
+collects the small non-expert catalog in the same header pass and
+uses it for startup. This avoids repeated index and header scans.
+
+The source and PTX snapshot in `device-greedy-code-16-v2` ran all 45
+layers on both Sparks with the frozen 60-token code prompt. Both
+ranks completed. All 16 emitted IDs match the prefix from the
+archived legacy greedy request. Engine output recorded 1.53453
+tokens/s over the 15 inter-emission intervals. TTFT after the
+request began was 39,387 ms. This short diagnostic timing is
+recorded as `timing_source=engine_emit`. The native throughput
+verifier rejects engine-timed receipts for release. A synthetic
+CPU test rejected engine-timed traces and accepted caller traces
+with the same crafted arrivals.
+
+One warmed decode pass had 667.144 ms across the stack on Lefty
+and 666.709 ms on Righty. On Lefty the three dense layers used
+21.506 ms, 31 KDA MoE layers used 478.424 ms, and 11 DSA MoE
+layers used 167.214 ms. These CUDA event intervals include
+dependencies on the communication stream. They are one pass
+and should not be used to estimate percentiles.
+
+Reproduce the diagnostic from Godzilla with the pinned compiler:
+
+```bash
+VYB_STDLIB="$vyb_root/stdlib" make -f native/Makefile VYB="$vyb_root/build/vyb" glm53-ptx
+VYBFORGE_DEVICE_PROFILE=1 bash scripts/device_pair.sh code 16 resident-code-smoke
+```
+
+Use `native/host/glm_device_receipt.vyb` with
+`VYBFORGE_DEVICE_LEFT_LOG`, `VYBFORGE_DEVICE_RIGHT_LOG`,
+`VYBFORGE_DEVICE_RECEIPT` and `VYBFORGE_DEVICE_REFERENCE` to
+reproduce the token-prefix check. Pass `--module-path native/glm53
+--module-path native/json --module-path native/tokenizer`.
+Raw rank and parity logs, the exact staged source archive hash,
+PTX hashes and sampled layer timings are stored in
+`native-diagnostics-20261201/device-greedy-code-16-v2`. The
+earlier startup and I/O samples are in `device-stack-45-v1`.

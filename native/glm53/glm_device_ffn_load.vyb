@@ -1,5 +1,6 @@
 // Stage resident hyperconnections, router and dense or shared FFN weights.
-import gx::{GxLoc, gx_resolve}
+import gx::{GxLoc}
+import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty, glm_device_lookup}
 import tensor::{dev_alloc, dev_free, tensor_upload_on}
 import cuda_graph::{cuda_stream_sync}
 import glm_device_kda_load::{glm_device_read_slice, glm_device_unpack_weight}
@@ -15,6 +16,12 @@ glm_ffn_layer_scratch_bytes()<Int> -> { return 12288 * 4096 * 2 + 4096 * 8 }
 
 share(all)
 glm_ffn_layer_load(dir<String>, shards<Int>, layer<Int>, stream<Int>, pinned<Int>)<GlmFfnLayerImage> -> {
+    catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
+    return glm_ffn_layer_load_from(borrow(catalog), dir, shards, layer, stream, pinned)
+}
+
+share(all)
+glm_ffn_layer_load_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>, stream<Int>, pinned<Int>)<GlmFfnLayerImage> -> {
     empty<GlmFfnLayerImage> = GlmFfnLayerImage {
         arena = 0, attn_hc = 0, attn_constants = 0, ffn_hc = 0, ffn_constants = 0, gate = 0, up = 0, down = 0, router = 0, router_bias = 0
     }
@@ -45,7 +52,7 @@ glm_ffn_layer_load(dir<String>, shards<Int>, layer<Int>, stream<Int>, pinned<Int
         if ((i % 4 != 0 && i < 8) || i == 12) { width = 8 }
         bytes = bytes + width * counts[i]
     }
-    tensors<GxLoc> = gx_resolve(dir, shards, want)
+    tensors<GxLoc> = glm_device_lookup(catalog, dir, shards, want)
     for (i in 0..tensors_used - 1) {
         dtype<String> = "BF16"
         width<Int> = 2

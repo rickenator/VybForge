@@ -1,0 +1,151 @@
+// Verify paired native generator emissions and export a reusable receipt.
+import env::{env_get}
+import io::{open_read, read_all, open_write, write_str, close}
+import glm_bench_metrics::{GlmBenchMetrics, glm_bench_metrics}
+import glm53_benchmark_fixture::{glm53_benchmark_ids}
+import glm_speculative::{glm_eos}
+import json_parse
+
+read_log(path<String>)<String> -> {
+    match (open_read(path)) {
+        file -> { value<String> = read_all(file) else ""; close(file); return value }
+        ? -> { return "" }
+    }
+    return ""
+}
+
+field(line<String>, key<String>)<Int> -> {
+    start<Int> = line.index_of(key)
+    if (start < 0) { return -1 }
+    i<Int> = start + key.len()
+    first<Int> = i
+    v<Int> = 0
+    while (i < line.len()) {
+        ch<Int> = line.char_at(i) as Int
+        if (ch == 32 || ch == 13) { break }
+        if (ch < 48 || ch > 57 || i - first >= 18) { return -1 }
+        v = v * 10 + ch - 48
+        i = i + 1
+    }
+    if (i == first) { return -1 }
+    return v
+}
+
+struct GlmDeviceRun {
+    start<Int>, context<Int>, done<Int>, tokens<Vec<Int>>, arrivals<Vec<Int>>
+}
+
+load_run(path<String>, rank<Int>, label<String>)<GlmDeviceRun> -> {
+    bad<GlmDeviceRun> = GlmDeviceRun { start = -1, context = -1, done = -1, tokens = Vec(), arrivals = Vec() }
+    result<GlmDeviceRun> = GlmDeviceRun { start = -1, context = -1, done = -1, tokens = Vec(), arrivals = Vec() }
+    log<String> = read_log(path)
+    begin<Int> = 0
+    i<Int> = 0
+    ready<Bool> = false
+    while (i < log.len()) {
+        if ((log.char_at(i) as Int) == 10) {
+            line<String> = log.substring(begin, i)
+            if (line.index_of("GLM_DEVICE_GENERATE_READY ") == 0) {
+                if (ready || field(line, "rank=") != rank || field(line, "layers=") != 45 ||
+                    line.index_of("workload=" + label + " ") < 0) { return bad }
+                ready = true
+            } else if (line.index_of("GLM_DEVICE_CALL ") == 0) {
+                if (rank != 0 || !ready || result.start >= 0 || result.done >= 0) { return bad }
+                result.start = field(line, "started_ms=")
+                result.context = field(line, "prompt_tokens=")
+                if (result.start < 0 || result.context <= 0) { return bad }
+            } else if (line.index_of("GLM_DEVICE_EMIT ") == 0) {
+                if (rank != 0 || result.start < 0 || result.done >= 0 || result.tokens.len() >= 160) { return bad }
+                id<Int> = field(line, "id=")
+                when<Int> = field(line, "arrival_ms=")
+                if (id < 0 || id >= 154880 || glm_eos(id) || when < result.start ||
+                    (result.arrivals.len() > 0 && when < result.arrivals.get(result.arrivals.len() - 1))) { return bad }
+                result.tokens.push(id)
+                result.arrivals.push(when)
+            } else if (line.index_of("GLM_DEVICE_GENERATE_DONE ") == 0) {
+                if (!ready || result.done >= 0 || field(line, "rank=") != rank) { return bad }
+                result.done = field(line, "emitted=")
+                if (result.done < 0) { return bad }
+            }
+            begin = i + 1
+        }
+        i = i + 1
+    }
+    if (begin != log.len() || !ready || result.done < 0 || (rank == 0 && result.done != result.tokens.len())) { return bad }
+    return result
+}
+
+numbers(vec<their<Vec<Int> const>>)<String> -> {
+    result<String> = "["
+    for (i in 0..vec.len() - 1) {
+        if (i > 0) { result = result + "," }
+        result = result + vec.get(i).to_string()
+    }
+    return result + "]"
+}
+
+reference_prefix(path<String>, label<String>, actual<their<Vec<Int> const>>)<Bool> -> {
+    match (json_parse_strict(read_log(path))) {
+        doc -> {
+            root<Int> = doc.root
+            ids<Int> = doc.get(root, "token_ids")
+            if (doc.kind(doc.get(root, "complete")) != "true" || doc.sval(doc.get(root, "workload")) != label ||
+                doc.sval(doc.get(root, "mode")) != "greedy" || doc.kind(ids) != "array" ||
+                doc.len(ids) < actual.len()) { return false }
+            for (i in 0..actual.len() - 1) {
+                value<Int> = doc.elem(ids, i)
+                if (doc.kind(value) != "number" || doc.num(value) != (actual.get(i) as Float)) {
+                    println("GLM_DEVICE_GREEDY_MISMATCH index=" + i.to_string() +
+                        " device=" + actual.get(i).to_string() + " reference=" + doc.int(value).to_string())
+                    return false
+                }
+            }
+            return true
+        }
+        ? -> { return false }
+    }
+    return false
+}
+
+main()<Int> -> {
+    label<String> = env_get("VYBFORGE_DEVICE_WORKLOAD") else "code"
+    first<String> = env_get("VYBFORGE_DEVICE_LEFT_LOG") else ""
+    second<String> = env_get("VYBFORGE_DEVICE_RIGHT_LOG") else ""
+    receipt<String> = env_get("VYBFORGE_DEVICE_RECEIPT") else ""
+    oracle<String> = env_get("VYBFORGE_DEVICE_REFERENCE") else ""
+    fixture<String> = glm53_benchmark_ids(label)
+    if (fixture.len() == 0 || receipt.len() == 0 || first.len() == 0 || second.len() == 0) { return 1 }
+    context<Int> = 1
+    for (i in 0..fixture.len() - 1) {
+        if ((fixture.char_at(i) as Int) == 32) { context = context + 1 }
+    }
+    left<GlmDeviceRun> = load_run(first, 0, label)
+    right<GlmDeviceRun> = load_run(second, 1, label)
+    if (left.done <= 0 || left.done != right.done || left.context != context) { return 2 }
+
+    text<String> = "{\"complete\":true,\"workload\":\"" + label + "\",\"mode\":\"greedy\",\"timing_source\":\"engine_emit\""+
+        ",\"context_tokens\":" + context.to_string() + ",\"started_ms\":" + left.start.to_string() +
+        ",\"token_ids\":" + numbers(borrow(left.tokens)) + ",\"arrival_ms\":" + numbers(borrow(left.arrivals)) + "}\n"
+    match (open_write(receipt)) {
+        target -> { written<Int> = write_str(target, text) else -1; close(target); if (written != text.len()) { return 3 } }
+        ? -> { return 3 }
+    }
+    first_ms<Int> = left.arrivals.get(0)
+    last_ms<Int> = left.arrivals.get(left.done - 1)
+    if (last_ms > first_ms) {
+        rate<Float> = 1000.0 * ((left.done - 1) as Float) / ((last_ms - first_ms) as Float)
+        println("GLM_DEVICE_SMOKE emitted=" + left.done.to_string() + " ttft_ms=" +
+            (first_ms - left.start).to_string() + " engine_emit_tokens_per_second=" + rate.to_string())
+    }
+    metrics<GlmBenchMetrics> = glm_bench_metrics(borrow(left.arrivals), left.start)
+    if (metrics.measured > 0) {
+        println("GLM_DEVICE_TIMING measured=" + metrics.measured.to_string() + " p50_ms=" + metrics.p50_ms.to_string() +
+            " p95_ms=" + metrics.p95_ms.to_string() + " tokens_per_second=" + metrics.tokens_per_second.to_string() +
+            " source=engine_emit")
+    }
+    if (oracle.len() > 0) {
+        if (!reference_prefix(oracle, label, borrow(left.tokens))) { return 4 }
+        println("GLM_DEVICE_GREEDY_PREFIX_OK tokens=" + left.done.to_string())
+    }
+    return 0
+}

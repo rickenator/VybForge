@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Launch the native device generator on the paired Sparks from Godzilla.
+set -euo pipefail
+
+usage() { printf 'Usage: %s {code|math|code-context|math-context} TOKEN_LIMIT RUN_NAME\n' "$0" >&2; }
+if [[ $# != 3 ]]; then usage; exit 2; fi
+workload=$1
+limit=$2
+run=$3
+case "$workload" in code|math|code-context|math-context) ;; *) usage; exit 2 ;; esac
+if [[ ! $limit =~ ^[1-9][0-9]*$ || ! $run =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then usage; exit 2; fi
+
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+cd "$root"
+toolchain=${TP_VYB_DIR:-/srv/models/vybforge/toolchains/vyb-d78b0f69}
+toolchain_hash=${TP_VYB_SHA256:-6784618e01b581af52cbcdbc42a6569e564ba500b96be542fc6510747f12d99f}
+rank0=${TP_LEFTY:-lefty.tail62b3b3.ts.net}
+rank1=${TP_RIGHTY:-righty.tail62b3b3.ts.net}
+peer=${TP_LEFTY_PEER_IP:-192.168.192.1}
+port=${TP_DEVICE_PORT:-18445}
+stage="/tmp/vybforge-device-$run"
+artifacts=${VYBFORGE_DEVICE_ARTIFACTS:-"$root/artifacts/tp2/$run"}
+mkdir -p "$(dirname "$artifacts")"
+mkdir "$artifacts"
+git rev-parse HEAD >"$artifacts/commit"
+git status --short >"$artifacts/source-status"
+
+kernels=(kda_decode dsa_mla bfgemm layer glm_shared_ffn glm_route_select exl3 exl3mv lm_head)
+ptx=()
+for kernel in "${kernels[@]}"; do ptx+=("native/build/$kernel.ptx"); done
+bundle=$(mktemp "/tmp/vybforge-device-$run.XXXXXXXX.tar")
+tar -cf "$bundle" native/{tensor,glm53,torchload,json,tokenizer}/*.vyb     native/host/glm_device_generate.vyb native/exl3/map.bin "${ptx[@]}"
+sha256sum "$bundle" "${ptx[@]}" >"$artifacts/input.sha256"
+
+exec 8>/tmp/vybforge_tppair.lock
+flock -w "${TP_DEVICE_LOCK_WAIT:-1200}" 8
+for node in "$rank0" "$rank1"; do
+    actual=$(ssh -o ConnectTimeout=5 "$node" "sha256sum $toolchain/build/vyb")
+    if [[ ${actual%% *} != "$toolchain_hash" ]]; then
+        printf 'Compiler digest mismatch on %s\n' "$node" >&2
+        exit 3
+    fi
+    ssh -o ConnectTimeout=5 "$node" "mkdir -p $stage"
+    scp -q "$bundle" "$node:$stage/input.tar"
+    ssh -o ConnectTimeout=5 "$node" "cd $stage && tar -xf input.tar"
+done
+
+rank=0
+pids=()
+for node in "$rank0" "$rank1"; do
+    ssh -o ConnectTimeout=5 "$node"         "cd $stage && timeout -k 30s 1800s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_PROFILE=${VYBFORGE_DEVICE_PROFILE:-0} VYBFORGE_DEVICE_WORKLOAD=$workload VYBFORGE_DEVICE_GENERATE_TOKENS=$limit RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path native/tokenizer --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda native/host/glm_device_generate.vyb"         >"$artifacts/rank$rank.log" 2>&1 &
+    pids+=("$!")
+    if [[ $rank == 0 ]]; then sleep 4; fi
+    rank=$((rank + 1))
+done
+rc=0
+for pid in "${pids[@]}"; do wait "$pid" || rc=1; done
+tail -n 12 "$artifacts"/rank{0,1}.log
+for rank in 0 1; do
+    grep -q "^GLM_DEVICE_GENERATE_DONE rank=$rank " "$artifacts/rank$rank.log" || rc=1
+done
+exit "$rc"

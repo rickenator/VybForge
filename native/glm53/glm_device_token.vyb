@@ -1,0 +1,113 @@
+// Packed vocabulary shards and token selection for the resident stack.
+import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
+import gx::{GxLoc, gx_resolve}
+import glm_device_kda_load::{glm_device_read_slice}
+import device_bf16::{device_parameter_block}
+
+share(all)
+ncclAllGather(src<Int>, dst<Int>, count<Int>, dtype<Int>, comm<Int>, stream<Int>)<CInt>
+
+share(all)
+struct GlmDeviceToken {
+    arena<Int>, stream<Int>, decode_graph<Int>, embed_fn<Int>, pick_fn<Int>,
+    params<Int>, token<Int>, candidate<Int>, gathered<Int>
+}
+
+token_stage(path<String>, offset<Int>, device<Int>, bytes<Int>, stream<Int>, host<Int>, chunk<Int>)<Bool> -> {
+    at_bytes<Int> = 0
+    while (at_bytes < bytes) {
+        n<Int> = bytes - at_bytes
+        if (n > chunk) { n = chunk }
+        if (!glm_device_read_slice(path, offset + at_bytes, host, n) ||
+            tensor_upload_on(stream, device + at_bytes, host, n) != 0 || cuda_stream_sync(stream) != 0) { return false }
+        at_bytes = at_bytes + n
+    }
+    return true
+}
+
+share(all)
+glm_device_token_create(dir<String>, shards<Int>, rank<Int>, stream<Int>, transfer<Int>,
+                        lm<Int>, residual_input<Int>, residual_output<Int>, row_count<Int>)<GlmDeviceToken> -> {
+    empty<GlmDeviceToken> = GlmDeviceToken { arena = 0, stream = 0, decode_graph = 0, embed_fn = 0,
+        pick_fn = 0, params = 0, token = 0, candidate = 0, gathered = 0 }
+    if (rank < 0 || rank > 1 || shards <= 0 || stream == 0 || transfer == 0 ||
+        lm == 0 || residual_input == 0 || residual_output == 0 || row_count == 0) { return empty }
+    want<Vec<String>> = Vec()
+    want.push("model.language_model.embed_tokens.weight")
+    want.push("lm_head.weight")
+    want.push("model.language_model.norm.weight")
+    src<GxLoc> = gx_resolve(dir, shards, want)
+    vocab_bytes<Int> = 154880 * 4096 * 2
+    norm_bytes<Int> = 4096 * 2
+    if (src.found.get(0) != 1 || src.found.get(1) != 1 || src.found.get(2) != 1 ||
+        src.dts.get(0) != "BF16" || src.dts.get(1) != "BF16" || src.dts.get(2) != "BF16" ||
+        src.nbytes.get(0) != vocab_bytes || src.nbytes.get(1) != vocab_bytes || src.nbytes.get(2) != norm_bytes) { return empty }
+    embed_fn<Int> = module_func(lm, "glm_embed_one")
+    first_pick<Int> = module_func(lm, "glm_head_pick")
+    last_pick<Int> = module_func(lm, "glm_head_pick_rank_pair")
+    normalize<Int> = module_func(lm, "glm_head_normalize_one")
+    project<Int> = module_func(lm, "glm_head_project")
+    if (embed_fn == 0 || first_pick == 0 || last_pick == 0 || normalize == 0 || project == 0) { return empty }
+    shard<Int> = vocab_bytes / 2
+    blocks<Int> = 77440 / 8
+    arena<Int> = dev_alloc(vocab_bytes + shard + norm_bytes + 4096 * 8 + blocks * 16 + 56 + 400)
+    if (arena == 0) { return empty }
+    weights<Int> = arena + vocab_bytes
+    norm<Int> = weights + shard
+    activation<Int> = norm + norm_bytes
+    blocks_out<Int> = activation + 4096 * 8
+    token<Int> = blocks_out + blocks * 16
+    candidate<Int> = token + 8
+    gathered<Int> = candidate + 16
+    params<Int> = gathered + 32
+    chunk<Int> = 32 * 1048576
+    host<Int> = pinned_alloc(chunk)
+    if (host == 0) { dev_free(arena); return empty }
+    loaded<Bool> = token_stage(src.paths.get(0), src.off.get(0), arena, vocab_bytes, transfer, host, chunk) &&
+        token_stage(src.paths.get(1), src.off.get(1) + rank * shard, weights, shard, transfer, host, chunk) &&
+        token_stage(src.paths.get(2), src.off.get(2), norm, norm_bytes, transfer, host, chunk)
+    if (!loaded) { pinned_free(host); dev_free(arena); return empty }
+    device_parameter_block(host, [arena, token, residual_input, row_count, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 80, [residual_output, norm, activation, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 160, [activation, weights, blocks_out, 4096, 77440, rank * 77440, 0, 1, 0])
+    device_parameter_block(host + 240, [blocks_out, candidate, blocks, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 320, [gathered, token, 0, 0, 0, 0, 0, 0, 0])
+    rc<Int> = tensor_upload_on(stream, params, host, 400)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(arena); return empty }
+    rc = launch1_on(stream, normalize, 1, 256, params + 80) as Int
+    if (rc == 0) { rc = launch1_on(stream, project, blocks, 256, params + 160) as Int }
+    if (rc == 0) { rc = launch1_on(stream, first_pick, 1, 256, params + 240) as Int }
+    graph<Int> = cuda_graph_end(stream, rc)
+    if (graph == 0) { dev_free(arena); return empty }
+    return GlmDeviceToken { arena = arena, stream = stream, decode_graph = graph, embed_fn = embed_fn,
+        pick_fn = last_pick, params = params, token = token, candidate = candidate, gathered = gathered }
+}
+
+share(all)
+glm_device_embed_enqueue(state<their<GlmDeviceToken> const>)<Int> -> {
+    if (state.arena == 0) { return -1 }
+    return launch1_on(state.stream, state.embed_fn, 16, 256, state.params) as Int
+}
+
+share(all)
+glm_device_token_enqueue(state<their<GlmDeviceToken> const>, comm<Int>)<Int> -> {
+    if (state.decode_graph == 0 || comm == 0) { return -1 }
+    rc<Int> = cuda_graph_enqueue(state.decode_graph, state.stream)
+    if (rc != 0) { return rc }
+    freedom { rc = ncclAllGather(state.candidate, state.gathered, 2, 8, comm, state.stream) as Int }
+    if (rc != 0) { return rc }
+    return launch1_on(state.stream, state.pick_fn, 1, 32, state.params + 320) as Int
+}
+
+share(all)
+glm_device_token_destroy(state<their<GlmDeviceToken>>) -> {
+    if (state.arena == 0) { return }
+    cuda_stream_sync(state.stream)
+    cuda_graph_release(state.decode_graph, 0)
+    dev_free(state.arena)
+    state.arena = 0
+    state.decode_graph = 0
+}

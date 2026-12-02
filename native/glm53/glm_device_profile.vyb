@@ -1,0 +1,70 @@
+// Record compute-stream boundaries without synchronizing individual layers.
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventDestroy_v2, cuEventElapsedTime}
+
+share(all)
+struct GlmDeviceLayerProfile {
+    events<Vec<Int>>
+}
+
+share(all)
+glm_device_profile_close(profile<their<GlmDeviceLayerProfile>>) -> {
+    for (i in 0..profile.events.len() - 1) {
+        handle<Int> = profile.events.get(i)
+        freedom { cuEventDestroy_v2(handle) }
+    }
+    profile.events = Vec<Int>()
+}
+
+profile_event()<Int> -> {
+    freedom {
+        handle<Int> = 0
+        if (cuEventCreate(loc(handle), 0) != 0) { return 0 }
+        return handle
+    }
+}
+
+share(all)
+glm_device_profile_open(depth<Int>)<GlmDeviceLayerProfile> -> {
+    profile<GlmDeviceLayerProfile> = GlmDeviceLayerProfile { events = Vec() }
+    if (depth <= 0) { return profile }
+    for (i in 0..depth) {
+        handle<Int> = profile_event()
+        if (handle == 0) {
+            glm_device_profile_close(borrow(profile))
+            return profile
+        }
+        profile.events.push(handle)
+    }
+    return profile
+}
+
+share(all)
+glm_device_profile_mark(profile<their<GlmDeviceLayerProfile> const>, stream<Int>, boundary<Int>)<Int> -> {
+    if (boundary < 0 || boundary >= profile.events.len() || stream == 0) { return -1 }
+    handle<Int> = profile.events.get(boundary)
+    freedom { return cuEventRecord(handle, from<loc<CVoid>>(stream)) as Int }
+}
+
+profile_elapsed(beg<Int>, end<Int>)<Float> -> {
+    freedom {
+        ms<Float32> = 0.0 as Float32
+        if (cuEventElapsedTime(loc(ms), beg, end) != 0) { return -1.0 }
+        return ms as Float
+    }
+}
+
+// Invoke after the request's existing completion event or output copy.
+share(all)
+glm_device_profile_report(profile<their<GlmDeviceLayerProfile> const>, rank<Int>)<Bool> -> {
+    if (profile.events.len() < 2) { return false }
+    total<Float> = 0.0
+    for (i in 0..profile.events.len() - 2) {
+        ms<Float> = profile_elapsed(profile.events.get(i), profile.events.get(i + 1))
+        if (ms < 0.0) { return false }
+        println("GLM_DEVICE_LAYER_TIME rank=" + rank.to_string() + " layer=" + i.to_string() +
+            " gpu_ms=" + ms.to_string_precise())
+        total = total + ms
+    }
+    println("GLM_DEVICE_STACK_TIME rank=" + rank.to_string() + " gpu_ms=" + total.to_string_precise())
+    return true
+}

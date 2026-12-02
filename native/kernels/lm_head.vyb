@@ -1,6 +1,8 @@
 // Vocabulary-projection kernels. Keep the BF16 rows in checkpoint order
 // and give the 32 lanes of a warp adjacent elements from one weight row.
 
+import vmath::{vsqrt}
+
 pick_head_pair(incoming<Float>, score<Float>, best<Float>, best_score<Float>)<Bool> -> {
     if (best == -1.0) { return false }
     if (incoming == -1.0) { return true }
@@ -142,4 +144,74 @@ glm_head_pick(p<Int>) -> {
         st_f64(dst, best)
         st_f64(dst + 8, best_score)
     }
+}
+// Embedding and final normalization for the resident decoder.
+glm_embed_one(p<Int>) -> {
+    table<Int> = ld_i64(p)
+    token<Int> = ld_i64(ld_i64(p + 8))
+    out<Int> = ld_i64(p + 16)
+    if (token < 0 || token >= 154880) { return }
+    i<Int> = blk_x() * dim_x() + tid_x()
+    if (i == 0) {
+        cursor<Int> = ld_i64(p + 24)
+        st_i64(cursor, ld_i64(cursor) + 1)
+    }
+    if (i < 4096) {
+        value<Float> = ld_bf16(table + (token * 4096 + i) * 2)
+        h<Int> = 0
+        while (h < 4) { st_f64(out + (h * 4096 + i) * 8, value); h = h + 1 }
+    }
+}
+
+glm_head_normalize_one(p<Int>) -> {
+    streams<Int> = ld_i64(p)
+    norm<Int> = ld_i64(p + 8)
+    output<Int> = ld_i64(p + 16)
+    lane<Int> = tid_x()
+    i<Int> = lane
+    while (i < 4096) {
+        total<Float> = 0.0
+        h<Int> = 0
+        while (h < 4) {
+            total = total + ld_f64(streams + (h * 4096 + i) * 8)
+            h = h + 1
+        }
+        st_f64(output + i * 8, total / 4.0)
+        i = i + dim_x()
+    }
+    kernel_barrier()
+    if (lane == 0) {
+        squares<Float> = 0.0
+        i = 0
+        while (i < 4096) {
+            value<Float> = ld_f64(output + i * 8)
+            squares = squares + value * value
+            i = i + 1
+        }
+        st_shared_f64(0, 1.0 / vsqrt(squares / 4096.0 + 1e-5, 40))
+    }
+    kernel_barrier()
+    i = lane
+    while (i < 4096) {
+        value2<Float> = ld_f64(output + i * 8) * ld_shared_f64(0) * ld_bf16(norm + i * 2)
+        st_f64(output + i * 8, value2)
+        i = i + dim_x()
+    }
+}
+
+glm_head_pick_rank_pair(p<Int>) -> {
+    if (tid_x() != 0) { return }
+    pairs<Int> = ld_i64(p)
+    output<Int> = ld_i64(p + 8)
+    first<Float> = ld_f64(pairs)
+    second<Float> = ld_f64(pairs + 16)
+    a<Float> = ld_f64(pairs + 8)
+    b<Float> = ld_f64(pairs + 24)
+    token<Int> = -1
+    if (first >= 0.0 && first < 154880.0 && second >= 0.0 && second < 154880.0 &&
+        a - a == 0.0 && b - b == 0.0) {
+        token = first as Int
+        if (b > a || (b == a && second < first)) { token = second as Int }
+    }
+    st_i64(output, token)
 }

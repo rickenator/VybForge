@@ -1,6 +1,8 @@
 // Resolve and stage a complete rank's expert table before decode. Every
 // nonzero slot belongs to this rank and has passed the checkpoint dtype gate.
-import gx::{GxLoc, gx_expert_window, gx_resolve_win}
+import gx::{GxLoc, gx_expert_window, gx_resolve_win, gx_shard_path}
+import safetensors::{StIndex, st_open}
+import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
 import tensor::{dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on}
 import cuda_graph::{cuda_stream_sync}
 import glm_device_kda_load::{glm_device_read_slice}
@@ -45,6 +47,11 @@ glm_device_expert_load(dir<String>, index<String>, shards<Int>, layer<Int>, rank
         }
         packed_bytes = packed_bytes + count
     }
+    return expert_upload(borrow(tensors), ranks, rank, stream, pinned, packed_bytes)
+}
+
+expert_upload(tensors<their<GxLoc> const>, ranks<Int>, rank<Int>, stream<Int>, pinned<Int>, packed_bytes<Int>)<GlmExpertWeightImage> -> {
+    empty<GlmExpertWeightImage> = GlmExpertWeightImage { arena = 0, table = 0, count = 0, packed_bytes = 0 }
     table_bytes<Int> = 9 * 288 * 8
     arena<Int> = dev_alloc(table_bytes + packed_bytes)
     if (arena == 0) { return empty }
@@ -59,8 +66,8 @@ glm_device_expert_load(dir<String>, index<String>, shards<Int>, layer<Int>, rank
     }
     destination<Int> = arena + table_bytes
     i<Int> = 0
-    while (i < names.len()) {
-        count2<Int> = bytes[i % 9]
+    while (i < tensors.nbytes.len()) {
+        count2<Int> = tensors.nbytes.get(i)
         if (!glm_device_read_slice(tensors.paths.get(i), tensors.off.get(i), pinned, count2) ||
             tensor_upload_on(stream, destination, pinned, count2) != 0 ||
             cuda_stream_sync(stream) != 0) {
@@ -80,4 +87,101 @@ glm_device_expert_load(dir<String>, index<String>, shards<Int>, layer<Int>, rank
     pinned_free(table)
     if (rc != 0 || finished != 0) { dev_free(arena); return empty }
     return GlmExpertWeightImage { arena = arena, table = arena, count = 288 / ranks, packed_bytes = packed_bytes }
+}
+
+// The full model only needs a compact dense array of offsets. Walk each
+// shard header once and discard its Strings before reading the next shard.
+share(all)
+struct GlmExpertPlan {
+    depth<Int>, rank<Int>, shards<Int>, shard<Vec<Int>>, offsets<Vec<Int>>, small<GlmDeviceCatalog>
+}
+
+expert_suffix_slot(name<String>)<Int> -> {
+    suffixes<[String;9]> = [".gate_proj.trellis", ".gate_proj.suh", ".gate_proj.svh",
+        ".up_proj.trellis", ".up_proj.suh", ".up_proj.svh",
+        ".down_proj.trellis", ".down_proj.suh", ".down_proj.svh"]
+    for (i in 0..8) {
+        position<Int> = name.len() - suffixes[i].len()
+        if (position >= 0 && name.substring(position, name.len()) == suffixes[i]) { return i }
+    }
+    return -1
+}
+
+expert_manifest_entry(name<String>, depth<Int>, rank<Int>)<Int> -> {
+    prefix<String> = "model.language_model.layers."
+    marker<String> = ".mlp.experts."
+    if (name.index_of(prefix) != 0) { return -1 }
+    first<Int> = name.index_of(marker)
+    if (first <= prefix.len()) { return -1 }
+    layer<Int> = name.substring(prefix.len(), first).to_int()
+    if (layer < 3 || layer >= depth) { return -1 }
+    start<Int> = first + marker.len()
+    end<Int> = start
+    while (end < name.len() && (name.char_at(end) as Int) != 46) { end = end + 1 }
+    if (end == start || end >= name.len()) { return -1 }
+    expert<Int> = name.substring(start, end).to_int()
+    if (expert < 0 || expert >= 288 || expert % 2 != rank) { return -1 }
+    field<Int> = expert_suffix_slot(name)
+    if (field < 0) { return -1 }
+    return ((layer - 3) * 144 + expert / 2) * 9 + field
+}
+
+share(all)
+glm_device_expert_plan(dir<String>, shards<Int>, depth<Int>, rank<Int>)<GlmExpertPlan> -> {
+    catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
+    plan<GlmExpertPlan> = GlmExpertPlan { depth = 0, rank = rank, shards = shards,
+        shard = Vec(), offsets = Vec(), small = catalog }
+    if (depth < 4 || depth > 45 || rank < 0 || rank > 1 || shards <= 0) { return plan }
+    slots<Int> = (depth - 3) * 144 * 9
+    for (i in 0..slots - 1) { plan.shard.push(0); plan.offsets.push(0) }
+    bytes<[Int;9]> = [4194304, 8192, 4096, 4194304, 8192, 4096, 4194304, 4096, 8192]
+    found<Int> = 0
+    for (sh in 1..shards) {
+        header<StIndex> = st_open(gx_shard_path(dir, sh, shards))
+        if (header.n == 0) { return plan }
+        for (i in 0..header.n - 1) {
+            name<String> = header.names.get(i)
+            if (name.index_of(".mlp.experts.") < 0) {
+                plan.small.names.push(name)
+                plan.small.shards.push(sh)
+                plan.small.offsets.push(header.data_base + header.doff.get(i))
+                plan.small.sizes.push(header.dlen.get(i))
+                plan.small.types.push(header.dtypes.get(i))
+            }
+            slot<Int> = expert_manifest_entry(name, depth, rank)
+            if (slot >= 0) {
+                field<Int> = slot % 9
+                dtype<String> = "F16"
+                if (field % 3 == 0) { dtype = "I16" }
+                if (plan.shard.get(slot) != 0 || header.dtypes.get(i) != dtype || header.dlen.get(i) != bytes[field]) {
+                    println("GLM_DEVICE_EXPERT_PLAN_FAIL shard=" + sh.to_string() + " slot=" + slot.to_string())
+                    return plan
+                }
+                plan.shard.set(slot, sh)
+                plan.offsets.set(slot, header.data_base + header.doff.get(i))
+                found = found + 1
+            }
+        }
+    }
+    if (found != slots) { println("GLM_DEVICE_EXPERT_PLAN_FAIL missing=" + (slots - found).to_string()); return plan }
+    plan.depth = depth
+    return plan
+}
+
+share(all)
+glm_device_expert_load_planned(plan<their<GlmExpertPlan> const>, dir<String>, layer<Int>,
+                               stream<Int>, pinned<Int>)<GlmExpertWeightImage> -> {
+    empty<GlmExpertWeightImage> = GlmExpertWeightImage { arena = 0, table = 0, count = 0, packed_bytes = 0 }
+    if (layer < 3 || layer >= plan.depth || stream == 0 || pinned == 0) { return empty }
+    count<Int> = 144 * 9
+    start<Int> = (layer - 3) * count
+    bytes<[Int;9]> = [4194304, 8192, 4096, 4194304, 8192, 4096, 4194304, 4096, 8192]
+    locs<GxLoc> = GxLoc { found = Vec(), shard = Vec(), tix = Vec(), off = Vec(), nbytes = Vec(), dts = Vec(), paths = Vec() }
+    for (i in 0..count - 1) {
+        sh<Int> = plan.shard.get(start + i)
+        locs.paths.push(gx_shard_path(dir, sh, plan.shards))
+        locs.off.push(plan.offsets.get(start + i))
+        locs.nbytes.push(bytes[i % 9])
+    }
+    return expert_upload(borrow(locs), 2, plan.rank, stream, pinned, 144 * 12619776)
 }
