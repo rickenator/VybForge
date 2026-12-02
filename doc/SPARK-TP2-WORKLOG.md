@@ -1803,3 +1803,50 @@ prefill layer boundaries to locate the first divergence.
 `live-math-greedy-01` stages the opt-in diagnostics change `f930f95`
 with the same one-row settings as the code baseline and switches
 `BENCH_WORKLOAD=math`. It is the first native math streaming probe.
+
+### First complete native math sample and code prefill capture
+
+The math run emitted 160 tokens, with 144 in the measured window.
+No speculative drafting was enabled. The Vyb client recorded
+0.294344 tokens/s, 254,050 ms to first token, 2,875 ms p50 and
+4,418 ms p95 between emissions. Both ranks finished. The highest
+sampled device use was 127,122,178,048 bytes on Lefty and
+127,829,049,344 bytes on Righty, both after prefill. The process RSS
+high-water marks were 21,375,632 and 22,271,104 KiB, respectively.
+These are a single baseline trial and device-wide CUDA samples.
+The reference returned 160 tokens on both workloads and reported
+3.3105 s and 3.7228 s of internal decode time for code and math,
+respectively. Its timing excludes caller-side token arrival.
+
+The same code prompt was replayed with `PREFILL_TRACE=1` at
+`live-code-prefill-trace-01`. It emitted the same nine IDs, and the
+benchmark rejected the short sample again. Both ranks captured 46
+finite last-token residual matrices, including the input embedding.
+The capture headers confirm all 60 frozen input IDs. On each rank,
+the relative L2 difference between the native and independent CPU
+results after layers 0, 1 and 2 was 1.615e-6, 1.576e-6 and 1.705e-6.
+Layer 3 attention agrees to 1.969e-6 on the recorded squared-norm
+checksum. This attention comparison uses the full prompt checksum.
+
+The CPU MoE oracle had assumed the trellis and both scaling tensors
+shared a shard. Layer 3 expert 94's gate projection disproved that
+assumption. The trellis is in shard 4 and both scaling tensors are
+in shard 3. The oracle now resolves each component through the index.
+
+The full Vyb server compiled on Godzilla and executed the trace
+on both Sparks. Godzilla's project checkout holds the recorded
+launch settings, raw rank logs, benchmark receipts, and captures in
+`artifacts/tp2/native-diagnostics-20261201`. From the isolated
+worktree, run the exact diagnostic command with the archived settings.
+
+```sh
+bash "$HOME/Projects/VybForge/artifacts/tp2/native-diagnostics-20261201/vybforge-live-code-prefill-trace-01.sh" trace
+```
+
+Initial math timings show different bottlenecks across the run.
+For the 20–29 decode step window, the median sum of routed NCCL spans
+per step was about 1,030 ms on Lefty and 162 ms on Righty. Late in
+the same trial, both ranks reported about 132 ms while the MoE
+prelude itself consumed more time. These spans include peer waits.
+Gate the packed FP64 MoE projection separately before using it in
+a serving comparison.

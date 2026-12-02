@@ -1419,6 +1419,26 @@ main()<Int> -> {
                         r = r + 1
                     }
 
+                    prefill_trace<String> = env_get("VYBFORGE_PREFILL_TRACE") else ""
+                    if (prefill_trace.len() > 0) {
+                        if (!greedy) { println("PREFILL_TRACE_FAIL requires a generation request"); return 8 }
+                        header<String> = "VYB-GLM53-PREFILL-F64-V1 rank=" + tpRank.to_string() +
+                            " layers=" + nlay.to_string() + " width=" + (sv_HC * sv_H).to_string() +
+                            " ids=" + q_ids + "\n"
+                        written<Bool> = false
+                        match (open_write(prefill_trace)) {
+                            f -> {
+                                bytes<Int> = write_str(f, header) else -1
+                                close(f)
+                                written = bytes == header.len()
+                            }
+                            ? -> { }
+                        }
+                        input_row<Vec<Float>> = streams.slice((sv_R - 1) * sv_HC * sv_H, sv_HC * sv_H)
+                        if (!written || !glm_gate_write(prefill_trace, borrow(input_row), sv_HC * sv_H)) {
+                            println("PREFILL_TRACE_FAIL embedding"); return 8
+                        }
+                    }
                     set_prefill_detail(profile_layers)
                     println("CHAIN phase 1: prefill " + sv_R.to_string() + " tokens, " + nlay.to_string() + " layers")
                     n = 0
@@ -1453,6 +1473,12 @@ main()<Int> -> {
                         println("SEC P1ffn " + (now_ms() - secP).to_string())
                         secP = now_ms()
                         streams = streams2
+                        if (prefill_trace.len() > 0) {
+                            last_row<Vec<Float>> = streams.slice((sv_R - 1) * sv_HC * sv_H, sv_HC * sv_H)
+                            if (!glm_gate_write(prefill_trace, borrow(last_row), sv_HC * sv_H)) {
+                                println("PREFILL_TRACE_FAIL layer=" + n.to_string()); return 8
+                            }
+                        }
                         if (gate_capture && !glm_gate_write(gate_path, borrow(streams), 20 * sv_HC * sv_H)) {
                             println("GLM_GATE_CAPTURE_FAIL prefill layer " + n.to_string()); return 8
                         }
@@ -1515,6 +1541,9 @@ glg<GxLoc> = gx_resolve_tab(tabs.get(44), dir, total, wlg)
                         } else { println("LOGITS_FAIL resolve") }
                     }
 
+                    if (prefill_trace.len() > 0) {
+                        println("PREFILL_TRACE_OK rank=" + tpRank.to_string() + " frames=" + (nlay + 1).to_string())
+                    }
                     if (trace_mem) { glm_memory_log(trace_rank, "after_prefill", true) }
                     if (gate_capture && target.gpu != 0) {
                         first_row<Int> = sv_R - 4

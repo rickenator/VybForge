@@ -175,6 +175,9 @@ start_rank() {   # $1=host $2=rank $3=world $4=http $5=log
     CAPTURE="VYBFORGE_GATE_OUT=/tmp/$RUN_OWNER.rank$R.numeric"
     if [ "${GATE_ROLLBACK:-0}" = 1 ]; then CAPTURE="$CAPTURE VYBFORGE_GATE_ROLLBACK=1"; fi
   fi
+  if [ "${PREFILL_TRACE:-0}" = 1 ]; then
+    CAPTURE="$CAPTURE VYBFORGE_PREFILL_TRACE=/tmp/$RUN_OWNER.rank$R.prefill"
+  fi
   if [ "$R" = "0" ] && [ "$W" != "1" ]; then PUSH="VYBFORGE_TP_HTTP_PEER=$TS_R_ROCE VYBFORGE_TP_HTTP_PORT=$HTTP1"; fi
   # Expert residency (round 232): P6_ECACHE_GB keeps the routed-expert packed bytes in HOST RAM, keyed
   # per (layer, expert, slot). It defaults OFF in the engine, which is why every step in rounds 226-231
@@ -305,6 +308,10 @@ do_pair() {
     return 1
   fi
   if [[ -n "$workload" || "${GATE_FULL:-0}" = 1 ]]; then MEM_TRACE=1; fi
+  if [ "${PREFILL_TRACE:-0}" = 1 ] && [ -z "$workload" ]; then
+    echo "PREFILL_TRACE requires a streaming benchmark workload" >&2
+    return 1
+  fi
   if [ -n "$workload" ]; then
     if [[ "$workload" != code && "$workload" != math ]] || [ "$NLAY" != 45 ]; then
       echo "BENCH_WORKLOAD requires code or math and all 45 layers" >&2
@@ -382,6 +389,13 @@ do_pair() {
     ssh -o ConnectTimeout=8 "$H" "grep -E '^LOGITS |LOGITS_SUM|CHAIN_OK|CHAIN_FAIL|GREEDY_OK|GREEDY_FAIL|TP_RANK|TP_COMM|TP_PUSH' $RLOG > /tmp/tp2_r${RK}_logits.txt 2>/dev/null; echo \"   rank$RK logits lines: \$(wc -l < /tmp/tp2_r${RK}_logits.txt)\""
     scp -q "$H:/tmp/tp2_r${RK}_logits.txt" "$OUT/rank${RK}_logits.txt"
     scp -q "$H:$RLOG" "$OUT/rank$RK.log" || client_rc=1
+    if [ "${PREFILL_TRACE:-0}" = 1 ]; then
+      if ! grep -q "^PREFILL_TRACE_OK rank=$RK frames=$((NLAY + 1))$" "$OUT/rank$RK.log" ||
+         ! scp -q "$H:/tmp/$RUN_OWNER.rank$RK.prefill" "$OUT/rank$RK.prefill"; then
+        echo "   rank$RK: missing full prefill trace" >&2
+        client_rc=1
+      fi
+    fi
     scp -q "$H:/tmp/$RUN_OWNER.rank$RK.chain" "$OUT/rank${RK}_chain.txt" 2>/dev/null || echo "   rank$RK: no chain file"
     echo "   rank$RK tail:"; ssh -o ConnectTimeout=8 "$H" "tail -3 $RLOG" | sed 's/^/      /'
   done

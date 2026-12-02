@@ -68,10 +68,9 @@ def read_layer3_non_expert():
 
 def read_expert_exl3(expert, proj, idx):
     pre = f"model.language_model.layers.3.mlp.experts.{expert}.{proj}."
-    with safe_open(f"{V.CKPT}/{idx[pre + 'trellis']}", framework="pt", device="cpu") as f:
-        tre = f.get_tensor(pre + "trellis").numpy()
-        suh = f.get_tensor(pre + "suh").numpy()
-        svh = f.get_tensor(pre + "svh").numpy()
+    tre = read_one(pre + "trellis", idx)
+    suh = read_one(pre + "suh", idx)
+    svh = read_one(pre + "svh", idx)
     return dequant_exl3_fast(tre, suh, svh)
 
 
