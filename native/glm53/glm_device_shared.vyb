@@ -3,7 +3,7 @@
 import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
 
-import device_bf16::{device_parameter_block, device_bf16_params_rows, device_bf16_enqueue}
+import device_bf16::{device_parameter_block, device_bf16_params_rows, device_bf16_enqueue_rows}
 
 share(all)
 struct GlmDeviceShared {
@@ -106,11 +106,11 @@ device_ffn_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared_modul
     pinned_free(host)
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
     rc = launch1_on(stream, cast, rows * 16, 256, params) as Int
-    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 80, intermediate) }
-    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 240, intermediate) }
+    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 80, intermediate, rows) }
+    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 240, intermediate, rows) }
     if (rc == 0) { rc = launch1_on(stream, swiglu, rows * intermediate / 256, 256, params + 400) as Int }
     if (rc == 0) { rc = launch1_on(stream, cast, rows * intermediate / 256, 256, params + 480) as Int }
-    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 560, 4096) }
+    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 560, 4096, rows) }
     graph<Int> = cuda_graph_end(stream, rc)
     if (graph == 0) { dev_free(params); return empty }
     return GlmDeviceShared { graph = graph, stream = stream, params = params, residual = residual, reduced = reduced, rows = rows }
