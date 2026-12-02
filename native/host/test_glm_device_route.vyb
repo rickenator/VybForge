@@ -1,0 +1,101 @@
+import env::{env_get}
+import tensor::{tensor_init, module_load_path, dev_alloc, dev_free, pinned_alloc, pinned_free,
+    tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_wait_event, cuda_stream_sync, cuda_stream_destroy,
+    cuda_dependency_create, cuda_dependency_record, cuda_dependency_destroy}
+import glm_device_route::{GlmDeviceRoute, glm_device_route_create, glm_device_route_enqueue, glm_device_route_destroy}
+
+seed(addr_base<Int>, rank<Int>) -> {
+    weights<Int> = addr_base + 4096 * 8
+    bias<Int> = weights + 288 * 4096 * 2
+    table<Int> = bias + 288 * 8
+    freedom {
+        i<Int> = 0
+        while (i < (4096 * 8 + 288 * 4096 * 2 + 288 * 16) / 8) {
+            at(from<loc<Int>>(addr_base + i * 8)) = 0
+            i = i + 1
+        }
+        at(from<loc<UInt16>>(weights + 287 * 4096 * 2)) = 16256 as UInt16
+        i = rank
+        while (i < 288) {
+            at(from<loc<Int>>(table + i * 8)) = 1
+            i = i + 2
+        }
+    }
+}
+
+check(output<Int>, rank<Int>, step<Int>)<Bool> -> {
+    freedom {
+        if (at(from<loc<Float>>(output + 160)) != 0.0) { return false }
+        first<Int> = 0
+        if (step == 1) { first = 287 }
+        if (at(from<loc<Float>>(output)) != first as Float) { return false }
+        i<Int> = 0
+        while (i < 8) {
+            id<Int> = at(from<loc<UInt32>>(output + 128 + i * 4)) as Int
+            expected<Int> = 4294967295
+            if (i < 4) { expected = i * 2 + rank }
+            if (i == 3 && rank == 1 && step == 1) { expected = 287 }
+            if (id != expected) { return false }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+exercise(route<their<GlmDeviceRoute> const>, transfer<Int>, input_ready<Int>, route_ready<Int>,
+         hidden<Int>, buffer<Int>, output<Int>, rank<Int>)<Int> -> {
+    for (step in 0..1) {
+        freedom { at(from<loc<Float>>(buffer)) = (step * 2) as Float }
+        if (tensor_upload_on(transfer, hidden, buffer, 8) != 0 ||
+            cuda_dependency_record(transfer, input_ready) != 0 ||
+            cuda_stream_wait_event(route.stream, input_ready) != 0 ||
+            glm_device_route_enqueue(route) != 0 ||
+            cuda_dependency_record(route.stream, route_ready) != 0 ||
+            cuda_stream_wait_event(transfer, route_ready) != 0 ||
+            tensor_download_on(transfer, output, route.pairs, 128) != 0 ||
+            tensor_download_on(transfer, output + 128, route.ids, 32) != 0 ||
+            tensor_download_on(transfer, output + 160, route.status, 8) != 0 ||
+            cuda_stream_sync(transfer) != 0) { return 7 }
+        if (!check(output, rank, step)) { return 8 }
+    }
+    return 0
+}
+
+main()<Int> -> {
+    path<String> = env_get("VYBFORGE_ROUTE_PTX") else "native/build/glm_route_select.ptx"
+    rank<Int> = 0
+    if ((env_get("VYBFORGE_ROUTE_TEST_RANK") else "0") == "1") { rank = 1 }
+    init<Int> = tensor_init()
+    if (init != 0) { println("GLM_DEVICE_ROUTE_INIT_FAIL rc=" + init.to_string()); return 1 }
+    cuda_module<Int> = module_load_path(path)
+    compute<Int> = cuda_stream_nonblocking()
+    transfer<Int> = cuda_stream_nonblocking()
+    input_ready<Int> = cuda_dependency_create()
+    route_ready<Int> = cuda_dependency_create()
+    if (cuda_module == 0 || compute == 0 || transfer == 0 || input_ready == 0 || route_ready == 0) { return 2 }
+    bytes<Int> = 4096 * 8 + 288 * 4096 * 2 + 288 * 16
+    gpu<Int> = dev_alloc(bytes)
+    host<Int> = pinned_alloc(bytes + 168)
+    if (gpu == 0 || host == 0) { return 3 }
+    gate<Int> = gpu + 4096 * 8
+    bias<Int> = gate + 288 * 4096 * 2
+    table<Int> = bias + 288 * 8
+    seed(host, rank)
+    if (tensor_upload_on(transfer, gpu, host, bytes) != 0 || cuda_stream_sync(transfer) != 0) { return 4 }
+    route<GlmDeviceRoute> = glm_device_route_create(cuda_module, compute, gpu, gate, bias, table)
+    if (route.graph == 0) { return 5 }
+    rc<Int> = exercise(borrow(route), transfer, input_ready, route_ready, gpu, host, host + bytes, rank)
+    cuda_stream_sync(transfer)
+    glm_device_route_destroy(borrow(route))
+    cuda_dependency_destroy(input_ready)
+    cuda_dependency_destroy(route_ready)
+    cuda_stream_destroy(transfer)
+    cuda_stream_destroy(compute)
+    pinned_free(host)
+    dev_free(gpu)
+    if (rc == 0) {
+        println("GLM_DEVICE_ROUTE_OK rank=" + rank.to_string() + " replays=2")
+    }
+    return rc
+}

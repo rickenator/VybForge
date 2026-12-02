@@ -1,0 +1,130 @@
+import cuda_binding::{cuMemcpyHtoD_v2}
+import env::{env_get}
+import io::{open_read, read_all, close}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, bulk_htod, bulk_dtoh, upload_bytes, htod_i,
+    launch1, sync}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import gx::{GxLoc, gx_resolve, gx_read_bytes}
+import vmath::{vexp}
+import glm_engine::{fused_proj_all, had_hoist32}
+import glm_device_route::{GlmDeviceRoute, glm_device_route_create, glm_device_route_enqueue}
+import glm_device_experts::{GlmDeviceExperts, GlmExpertWorkspace, glm_expert_workspace_bytes, glm_expert_workspace,
+    glm_expert_lut_init, glm_device_experts_create, glm_device_experts_enqueue}
+
+expert_table(checkpoint<String>, expert<Int>)<Int> -> {
+    names<Vec<String>> = Vec()
+    projs<[String;3]> = ["gate_proj", "up_proj", "down_proj"]
+    fields<[String;3]> = ["trellis", "suh", "svh"]
+    for (proj in 0..2) {
+        prefix<String> = "model.language_model.layers.3.mlp.experts." + expert.to_string() + "." + projs[proj] + "."
+        for (field in 0..2) { names.push(prefix + fields[field]) }
+    }
+    tensors<GxLoc> = gx_resolve(checkpoint, 83, names)
+    table<Int> = dev_alloc(9 * 288 * 8)
+    blank<Vec<Float>> = Vec()
+    for (i in 0..9 * 288 - 1) { blank.push(0.0) }
+    if (table == 0 || bulk_htod(table, borrow(blank)) != 0) { return 0 }
+    for (i in 0..8) {
+        bytes<Vec<UInt8>> = gx_read_bytes(tensors, i)
+        if (bytes.len() <= 0) { return 0 }
+        device<Int> = dev_alloc(bytes.len())
+        if (device == 0 || upload_bytes(device, borrow(bytes)) != 0 ||
+            htod_i(table + (i * 288 + expert) * 8, device) != 0) { return 0 }
+    }
+    return table
+}
+
+reference_project(exl<Int>, cast<Int>, h<Int>, map<Int>, lut<Int>, table<Int>, expert<Int>, p<Int>,
+                  width<Int>, channels<Int>, vec<their<Vec<Float> const>>)<Vec<Float>> -> {
+    q<Int> = table + expert * 8
+    return fused_proj_all(module_func(exl, "exl3xhat_e"), module_func(exl, "exl3yhat_e"),
+        module_func(exl, "mvnodB_det_e_stage"), module_func(exl, "mvnodR_e"), module_func(exl, "f16lut"),
+        cast, h, map, map + 4112, lut, q, q + 2304, q + 4608, 1, 1, width, channels, vec, p, 0)
+}
+
+check_reference(exl<Int>, cast<Int>, h<Int>, map<Int>, lut<Int>, table<Int>, expert<Int>, p<Int>,
+                input<their<Vec<Float> const>>, result<their<Vec<Float> const>>)<Bool> -> {
+    gate<Vec<Float>> = reference_project(exl, cast, h, map, lut, table, expert, p, 4096, 2048, input)
+    up<Vec<Float>> = reference_project(exl, cast, h, map, lut, table + 6912, expert, p, 4096, 2048, input)
+    if (gate.len() != 2048 || up.len() != 2048) { return false }
+    activation<Vec<Float>> = Vec()
+    for (i in 0..2047) {
+        g<Float> = gate.get(i)
+        u<Float> = up.get(i)
+        if (g > 10.0) { g = 10.0 }
+        if (u > 10.0) { u = 10.0 }
+        if (u < -10.0) { u = -10.0 }
+        sig<Float> = 1.0 / (1.0 + vexp(0.0 - g))
+        activation.push((g * sig) * u)
+    }
+    expected<Vec<Float>> = reference_project(exl, cast, h, map, lut, table + 13824, expert, p, 2048, 4096, borrow(activation))
+    if (expected.len() != 4096 || result.len() != 4096) { return false }
+    error<Float> = 0.0
+    norm<Float> = 0.0
+    for (i in 0..4095) {
+        reference_value<Float> = expected.get(i) * 0.3125
+        diff<Float> = result.get(i) - reference_value
+        error = error + diff * diff
+        norm = norm + reference_value * reference_value
+    }
+    ratio<Float> = error / norm
+    println("GLM_DEVICE_EXPERT_ERROR expert=" + expert.to_string() + " relative_l2_squared=" + ratio.to_string_precise())
+    return norm > 0.0 && ratio <= 1e-11
+}
+
+main()<Int> -> {
+    stage<String> = env_get("VYBFORGE_DEVICE_FIXTURES") else "native/build"
+    tile_map<String> = env_get("VYBFORGE_ROUTE_TILE_MAP") else "native/exl3/map.bin"
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    rank<Int> = 0
+    if ((env_get("VYBFORGE_ROUTE_TEST_RANK") else "0") == "1") { rank = 1 }
+    if (tensor_init() != 0) { return 1 }
+    exl<Int> = module_load_path(stage + "/exl3mv.ptx")
+    setup<Int> = module_load_path(stage + "/exl3.ptx")
+    router<Int> = module_load_path(stage + "/glm_route_select.ptx")
+    cast<Int> = module_func(module_load_path(stage + "/layer.ptx"), "cast32")
+    if (exl == 0 || setup == 0 || router == 0 || cast == 0) { return 2 }
+    p<Int> = dev_alloc(256)
+    map<Int> = dev_alloc(8192)
+    lut<Int> = dev_alloc(65536 * 4)
+    h<Int> = had_hoist32(module_func(setup, "exl3hgen32"))
+    table<Int> = expert_table(checkpoint, rank)
+    if (p == 0 || map == 0 || lut == 0 || h == 0 || table == 0) { return 3 }
+    raw<String> = ""
+    match (open_read(tile_map)) {
+        f -> { raw = read_all(f) else ""; close(f) }
+        ? -> { return 4 }
+    }
+    if (raw.len() != 4112) { return 4 }
+    copy<Int> = -1
+    freedom { copy = cuMemcpyHtoD_v2(map, raw, raw.len()) as Int }
+    if (copy != 0 || htod_i(p, map) != 0 || htod_i(p + 8, 4096) != 0 ||
+        launch1(module_func(setup, "exl3inv"), 1, 256, p) != 0 || sync() != 0) { return 4 }
+    compute<Int> = cuda_stream_nonblocking()
+    scratch<Int> = dev_alloc(glm_expert_workspace_bytes())
+    input<Int> = dev_alloc(4096 * 8)
+    gate<Int> = dev_alloc(288 * 4096 * 2)
+    bias<Int> = dev_alloc(288 * 8)
+    output<Int> = dev_alloc(4096 * 8)
+    if (compute == 0 || scratch == 0 || input == 0 || gate == 0 || bias == 0 || output == 0 ||
+        glm_expert_lut_init(exl, compute, lut) != 0) { return 5 }
+    zeros<Vec<UInt8>> = Vec()
+    for (i in 0..288 * 4096 * 2 - 1) { zeros.push(0 as UInt8) }
+    biases<Vec<Float>> = Vec()
+    for (i in 0..287) { biases.push(0.0) }
+    if (upload_bytes(gate, borrow(zeros)) != 0 || bulk_htod(bias, borrow(biases)) != 0) { return 6 }
+    route<GlmDeviceRoute> = glm_device_route_create(router, compute, input, gate, bias, table)
+    work<GlmExpertWorkspace> = glm_expert_workspace(exl, compute, scratch, h, map, map + 4112)
+    graph<GlmDeviceExperts> = glm_device_experts_create(borrow(work), borrow(route), input, table, lut, output)
+    if (route.graph == 0 || graph.graph == 0) { return 7 }
+    for (step in 0..1) {
+        row<Vec<Float>> = Vec()
+        for (i in 0..4095) { row.push(((i * (step + 1)) % 37 - 18) as Float / 18.0) }
+        if (bulk_htod(input, borrow(row)) != 0 || sync() != 0 || glm_device_route_enqueue(borrow(route)) != 0 ||
+            glm_device_experts_enqueue(borrow(graph)) != 0 || cuda_stream_sync(compute) != 0) { return 8 }
+        result<Vec<Float>> = bulk_dtoh(output, 4096)
+        if (!check_reference(exl, cast, h, map, lut, table, rank, p, borrow(row), borrow(result))) { return 9 }
+    }
+    println("GLM_DEVICE_EXPERT_OK rank=" + rank.to_string() + " checkpoint_layer=3 replays=2")
+    return 0
+}

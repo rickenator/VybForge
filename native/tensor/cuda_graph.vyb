@@ -1,20 +1,10 @@
 // CUDA graphs for kernels with one device parameter-block pointer.
 // Use a blocking stream so synchronous transfers on the legacy stream
 // order argument and table writes before a graph launch.
-import cuda_binding::{cuLaunchKernel}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventDestroy_v2}
+import tensor::{launch1_on}
 
-extern "C" {
-    cuStreamCreate(stream<loc<Int>>, flags<CUInt>)<CInt>
-    cuStreamDestroy_v2(stream<Int>)<CInt>
-    cuStreamSynchronize(stream<Int>)<CInt>
-    cuStreamWaitEvent(stream<Int>, event<Int>, flags<CUInt>)<CInt>
-    cuStreamBeginCapture_v2(stream<Int>, mode<CInt>)<CInt>
-    cuStreamEndCapture(stream<Int>, graph<loc<Int>>)<CInt>
-    cuGraphInstantiateWithFlags(executable<loc<Int>>, graph<Int>, flags<Int>)<CInt>
-    cuGraphLaunch(executable<Int>, stream<Int>)<CInt>
-    cuGraphDestroy(graph<Int>)<CInt>
-    cuGraphExecDestroy(executable<Int>)<CInt>
-}
+import cuda_graph_binding::{cuStreamCreate, cuStreamDestroy_v2, cuStreamSynchronize, cuStreamWaitEvent, cuStreamBeginCapture_v2, cuStreamEndCapture, cuGraphInstantiateWithFlags, cuGraphLaunch, cuGraphDestroy, cuGraphExecDestroy}
 
 share(all)
 cuda_stream_nonblocking()<Int> -> {
@@ -43,12 +33,42 @@ cuda_stream_destroy(stream<Int>) -> {
     freedom { if (stream != 0) { cuStreamDestroy_v2(stream) } }
 }
 
+// Dependency events carry ordering without collecting timing data.
+share(all)
+cuda_dependency_create()<Int> -> {
+    freedom {
+        event<Int> = 0
+        if (cuEventCreate(loc(event), 2) != 0) { return 0 }
+        return event
+    }
+    return 0
+}
+
+share(all)
+cuda_dependency_record(stream<Int>, event<Int>)<Int> -> {
+    if (stream == 0 || event == 0) { return -1 }
+    freedom { return cuEventRecord(event, from<loc<CVoid>>(stream)) as Int }
+    return -1
+}
+
+share(all)
+cuda_dependency_destroy(event<Int>) -> {
+    freedom { if (event != 0) { cuEventDestroy_v2(event) } }
+}
+
+share(all)
+cuda_graph_begin_on(stream<Int>)<Int> -> {
+    if (stream == 0) { return -1 }
+    freedom { return cuStreamBeginCapture_v2(stream, 1) as Int }
+    return -1
+}
+
 share(all)
 cuda_graph_begin()<Int> -> {
     freedom {
         stream<Int> = 0
         if (cuStreamCreate(loc(stream), 0) != 0) { return 0 }
-        if (cuStreamBeginCapture_v2(stream, 1) != 0) {
+        if (cuda_graph_begin_on(stream) != 0) {
             cuStreamDestroy_v2(stream)
             return 0
         }
@@ -59,13 +79,7 @@ cuda_graph_begin()<Int> -> {
 
 share(all)
 cuda_graph_kernel(stream<Int>, fn_handle<Int>, blocks<Int>, threads<Int>, param<Int>)<Int> -> {
-    freedom {
-        value<Int> = param
-        argv<[Int;1]> = [addr(value)]
-        return cuLaunchKernel(from<loc<CVoid>>(fn_handle), blocks, 1, 1, threads, 1, 1, 0,
-            from<loc<CVoid>>(stream), from<loc<CVoid>>(addr(argv)), from<loc<CVoid>>(0)) as Int
-    }
-    return -1
+    return launch1_on(stream, fn_handle, blocks, threads, param) as Int
 }
 
 share(all)

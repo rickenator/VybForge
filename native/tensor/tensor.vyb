@@ -25,6 +25,7 @@ import cuda_binding::{cuInit, cuDeviceGetCount, cuDeviceGet, cuMemHostRegister_v
                       cuDevicePrimaryCtxRetain, cuCtxSetCurrent, cuModuleLoadData,
                       cuModuleGetFunction, cuLaunchKernel, cuMemAlloc_v2,
                       cuMemcpyHtoD_v2, cuMemcpyDtoH_v2, cuMemFree_v2, cuCtxSynchronize}
+import cuda_binding::{cuMemHostAlloc, cuMemFreeHost, cuMemcpyDtoHAsync_v2}
 import io::{open_read, read_all}
 import time::{time_mono_millis}
 
@@ -87,6 +88,30 @@ share(all) dev_alloc(bytes<Int>)<Int> -> {
 // Free a device buffer.
 share(all) dev_free(p<Int>)<CInt> -> {
     freedom { return cuMemFree_v2(p) }
+}
+
+// The caller owns the pinned buffer through completion of its enqueued copies.
+share(all) pinned_alloc(bytes<Int>)<Int> -> {
+    if (bytes <= 0) { return 0 }
+    freedom {
+        host_ptr<Int> = 0
+        if (cuMemHostAlloc(loc(host_ptr), bytes, 0) != 0) { return 0 }
+        return host_ptr
+    }
+}
+
+share(all) pinned_free(host_ptr<Int>)<Int> -> {
+    freedom { return cuMemFreeHost(host_ptr) as Int }
+}
+
+share(all) tensor_upload_on(stream<Int>, dst<Int>, src<Int>, bytes<Int>)<Int> -> {
+    if (stream == 0 || dst == 0 || src == 0 || bytes <= 0) { return -1 }
+    freedom { return cuMemcpyHtoDAsync_v2(dst, from<loc<CVoid>>(src), bytes, from<loc<CVoid>>(stream)) as Int }
+}
+
+share(all) tensor_download_on(stream<Int>, dst<Int>, src<Int>, bytes<Int>)<Int> -> {
+    if (stream == 0 || dst == 0 || src == 0 || bytes <= 0) { return -1 }
+    freedom { return cuMemcpyDtoHAsync_v2(from<loc<CVoid>>(dst), src, bytes, from<loc<CVoid>>(stream)) as Int }
 }
 
 // Copy one 8-byte Float into device buffer p (at byte offset 0 of the caller's
@@ -348,12 +373,15 @@ share(all) gemm_report()<String> -> {
 // Launch a single-8-byte-arg kernel (the params-buffer pattern): grid blocks of
 // `threads` threads, function handle `hfunc`, kernel arg = device pointer `arg`.
 share(all) launch1(hfunc<Int>, blocks<Int>, threads<Int>, arg<Int>)<CInt> -> {
+    return launch1_on(0, hfunc, blocks, threads, arg)
+}
+
+share(all) launch1_on(stream<Int>, hfunc<Int>, blocks<Int>, threads<Int>, arg<Int>)<CInt> -> {
     freedom {
-        slot<loc<CVoid>> = from<loc<CVoid>>(arg)
-        sel<loc<loc<CVoid>>> = loc(slot)
-        pp<loc<CVoid>> = from<loc<CVoid>>(addr(sel))
+        value<Int> = arg
+        argv<[Int;1]> = [addr(value)]
         return cuLaunchKernel(from<loc<CVoid>>(hfunc), blocks, 1, 1, threads, 1, 1, 0,
-                              from<loc<CVoid>>(0), loc(pp), from<loc<CVoid>>(0))
+                              from<loc<CVoid>>(stream), from<loc<CVoid>>(addr(argv)), from<loc<CVoid>>(0))
     }
 }
 

@@ -1,0 +1,67 @@
+// The device decode path starts with one fixed-address routing graph per layer.
+// Its input and weights belong to the caller. One compute stream owns replay
+// and arena lifetime. Consumers on other streams must wait on a dependency event.
+import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
+
+share(all)
+struct GlmDeviceRoute {
+    graph<Int>, stream<Int>, arena<Int>, pairs<Int>, ids<Int>, weights<Int>, status<Int>
+}
+
+share(all)
+glm_device_route_create(cuda_module<Int>, compute<Int>, hidden<Int>, gate<Int>, bias<Int>, rank_table<Int>)<GlmDeviceRoute> -> {
+    empty<GlmDeviceRoute> = GlmDeviceRoute { graph = 0, stream = 0, arena = 0, pairs = 0, ids = 0, weights = 0, status = 0 }
+    if (cuda_module == 0 || compute == 0 || hidden == 0 || gate == 0 || bias == 0 || rank_table == 0) { return empty }
+    project<Int> = module_func(cuda_module, "glm_route_project")
+    select_fn<Int> = module_func(cuda_module, "glm_route_select")
+    pack<Int> = module_func(cuda_module, "glm_route_rank_pack")
+    if (project == 0 || select_fn == 0 || pack == 0) {
+        println("GLM_DEVICE_ROUTE_FAIL missing router kernels")
+        return empty
+    }
+    arena<Int> = dev_alloc(104 + 288 * 8 + 16 * 8 + 8 * 4 + 8 * 8 + 8)
+    if (arena == 0) { return empty }
+    host<Int> = pinned_alloc(104)
+    if (host == 0) { dev_free(arena); return empty }
+    logits<Int> = arena + 104
+    pairs<Int> = logits + 288 * 8
+    ids<Int> = pairs + 16 * 8
+    weights<Int> = ids + 8 * 4
+    status<Int> = weights + 8 * 8
+    args<[Int;13]> = [hidden, gate, logits, 1, logits, bias, pairs, 0, pairs, rank_table, ids, weights, status]
+    freedom {
+        i<Int> = 0
+        while (i < 13) {
+            at(from<loc<Int>>(host + i * 8)) = args[i]
+            i = i + 1
+        }
+        at(from<loc<Float>>(host + 56)) = 2.5
+    }
+    upload<Int> = tensor_upload_on(compute, arena, host, 104)
+    ready<Int> = cuda_stream_sync(compute)
+    pinned_free(host)
+    if (upload != 0 || ready != 0 || cuda_graph_begin_on(compute) != 0) { dev_free(arena); return empty }
+    submitted<Int> = launch1_on(compute, project, 2, 256, arena) as Int
+    if (submitted == 0) { submitted = launch1_on(compute, select_fn, 1, 256, arena + 32) as Int }
+    if (submitted == 0) { submitted = launch1_on(compute, pack, 1, 256, arena + 64) as Int }
+    graph<Int> = cuda_graph_end(compute, submitted)
+    if (graph == 0) { dev_free(arena); return empty }
+    return GlmDeviceRoute { graph = graph, stream = compute, arena = arena, pairs = pairs, ids = ids, weights = weights, status = status }
+}
+
+share(all)
+glm_device_route_enqueue(route<their<GlmDeviceRoute> const>)<Int> -> {
+    if (route.graph == 0) { return -1 }
+    return cuda_graph_enqueue(route.graph, route.stream)
+}
+
+share(all)
+glm_device_route_destroy(route<their<GlmDeviceRoute>>) -> {
+    if (route.arena == 0) { return }
+    cuda_stream_sync(route.stream)
+    cuda_graph_release(route.graph, 0)
+    dev_free(route.arena)
+    route.arena = 0
+    route.graph = 0
+}

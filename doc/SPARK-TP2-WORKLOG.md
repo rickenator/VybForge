@@ -2414,3 +2414,70 @@ Probe commands and raw logs are under
 `native-diagnostics-20261201/home-run-envelope`. The paired math
 receipt, memory samples and parity proof are under
 `native-diagnostics-20261201/live-math-routed-spec-01`.
+
+## Separate device-resident decode path
+
+The device path lives on `codex/spark-device-decode`. The existing
+serving loop supplies the numerical reference. Lefty is rank 0 and
+Righty is rank 1. Queued tuning runs of the reference path were
+canceled to prioritize the device path.
+
+The tensor boundary now supports nonblocking streams, pinned
+asynchronous copies, graph capture on a caller-owned stream, and CUDA
+dependency events. The new router captures BF16 projection, top-eight
+selection and rank-owned packing. The routed FFN consumes those
+device addresses directly, including the selection status, and
+replays the existing EXL3 transforms, dequantized matvec, SwiGLU
+and ascending expert accumulation. Parameters are immutable after
+capture. Each compute stream can reuse one scratch arena across
+layers.
+
+The paired component gate passed on December 2. On both Sparks, the
+routing graph replayed twice with changed activations, using events
+to order a transfer stream and a compute stream. The EXL3 graph
+then replayed twice against checkpoint layer 3 expert 0 on Lefty
+and expert 1 on Righty. All four comparisons against the legacy
+expert projection and host SwiGLU had zero squared relative L2.
+This gate used one real expert per rank with synthetic router input.
+It establishes component fidelity before the full-layer gate.
+
+Initial staging selected an older router PTX that omitted the BF16
+projection symbol. Regenerating PTX from the feature source fixed
+that failure. The first real-expert replay also exposed an incorrect
+LUT slot in the new matvec parameter image. The corrected binding
+uses slot 18, as the kernel reads offset 144. Both ranks passed after
+the correction. The Vyb compiler also duplicated inline extern C
+declarations along converging import paths. Posting the CUDA
+declarations in a binding module compiled and ran on the pinned
+toolchain. On Godzilla, a direct CUDA control returned code 2 from
+primary-context retention with 182 MiB free, so GPU validation ran
+on the Sparks.
+
+Build from the feature checkout with the pinned Vyb compiler. Run
+from its staged copy on each Spark with `rank=0` or `rank=1`:
+
+```bash
+VYB_STDLIB="$vyb_root/stdlib" make -f native/Makefile VYB="$vyb_root/build/vyb" glm53-ptx
+export VYB_STDLIB="$vyb_root/stdlib"
+export VYBFORGE_ROUTE_TEST_RANK="$rank"
+export GX_DIR=/srv/models/glm53-checkpoint
+"$vyb_root/build/vyb" --module-path native/glm53 --module-path native/tensor \
+    --module-path "$vyb_root/bindings/cuda" native/host/test_glm_device_route.vyb
+"$vyb_root/build/vyb" --module-path native/glm53 --module-path native/tensor \
+    --module-path native/json --module-path native/kernels --module-path native/torchload \
+    --module-path "$vyb_root/stdlib/network" --module-path "$vyb_root/bindings/cuda" \
+    native/host/test_glm_device_experts.vyb
+```
+
+The pinned Spark compiler SHA-256 is
+`6784618e01b581af52cbcdbc42a6569e564ba500b96be542fc6510747f12d99f`.
+Godzilla built PTX with `/tmp/vyb-multiline-borrow/build/vyb-short-circuit`.
+The source archive and PTX checksums and four raw component logs are
+under `native-diagnostics-20261201/device-route-v4`.
+
+The existing native MTP diagnostic emitted a complete 12-ID code
+receipt with 6 drafts and 5 acceptances on each rank. All 12 IDs
+match the archived greedy code prefix. The launcher still returned
+a failed result because its broader DSA projection-coverage predicate
+was unsatisfied. The smoke gives acceptance evidence at one short
+code prefix. It gives no release throughput or full numerical gate.

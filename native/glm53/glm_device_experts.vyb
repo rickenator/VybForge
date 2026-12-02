@@ -1,0 +1,183 @@
+// Rank-local routed FFN. Layer descriptors are immutable after construction.
+// Layers submitted to the same stream can share one scratch arena.
+import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
+import glm_device_route::{GlmDeviceRoute}
+
+share(all)
+struct GlmExpertWorkspace {
+    stream<Int>, scratch<Int>, h<Int>, map<Int>, inverse<Int>,
+    xhat<Int>, matvec<Int>, reduce<Int>, yhat<Int>, activate<Int>, combine<Int>, convert<Int>
+}
+
+share(all)
+struct GlmDeviceExperts {
+    graph<Int>, stream<Int>, params<Int>, output<Int>, route_graph<Int>
+}
+
+share(all)
+glm_expert_workspace_bytes()<Int> -> { return 36000000 }
+
+share(all)
+glm_expert_workspace(cuda_module<Int>, stream<Int>, scratch<Int>, h<Int>, map<Int>, inverse<Int>)<GlmExpertWorkspace> -> {
+    return GlmExpertWorkspace { stream = stream, scratch = scratch, h = h, map = map, inverse = inverse,
+        xhat = module_func(cuda_module, "exl3xhat_dyn"), matvec = module_func(cuda_module, "mvnodB_det_dyn_stage"),
+        reduce = module_func(cuda_module, "mvnodR_dyn"), yhat = module_func(cuda_module, "exl3yhat_dyn"),
+        activate = module_func(cuda_module, "exl3_swiglu32"), combine = module_func(cuda_module, "exl3_combine_ordered_checked"),
+        convert = module_func(cuda_module, "exl3_route_input") }
+}
+
+expert_word(p<Int>, slot<Int>, value<Int>) -> {
+    freedom { at(from<loc<Int>>(p + slot * 8)) = value }
+}
+
+expert_projection_params(p<Int>, work<their<GlmExpertWorkspace> const>, src<Int>, dst<Int>,
+                         table<Int>, ids<Int>, lut<Int>, width<Int>, channels<Int>) -> {
+    tiles<Int> = width / 8
+    cast<Int> = work.scratch
+    accum<Int> = cast + 131072
+    partials<Int> = work.scratch + 1048576
+    expert_word(p, 0, cast)
+    expert_word(p, 1, src)
+    expert_word(p, 2, work.h)
+    expert_word(p, 3, channels)
+    expert_word(p, 4, table + 2304)
+    expert_word(p, 21, 1)
+    expert_word(p, 22, width)
+    expert_word(p, 26, ids)
+
+    matrix<Int> = p + 256
+    expert_word(matrix, 0, accum)
+    expert_word(matrix, 1, cast)
+    expert_word(matrix, 3, channels)
+    expert_word(matrix, 4, tiles)
+    expert_word(matrix, 5, table)
+    expert_word(matrix, 6, work.map)
+    expert_word(matrix, 7, work.inverse)
+    expert_word(matrix, 18, lut)
+    expert_word(matrix, 21, 1)
+    expert_word(matrix, 22, width)
+    expert_word(matrix, 23, partials)
+    expert_word(matrix, 24, 8)
+    expert_word(matrix, 25, tiles * (channels / 128))
+    expert_word(matrix, 26, ids)
+
+    reduce<Int> = p + 512
+    expert_word(reduce, 0, accum)
+    expert_word(reduce, 1, partials)
+    expert_word(reduce, 3, channels)
+    expert_word(reduce, 4, tiles)
+    expert_word(reduce, 21, 1)
+    expert_word(reduce, 24, 8)
+    expert_word(reduce, 26, ids)
+
+    output<Int> = p + 768
+    expert_word(output, 0, accum)
+    expert_word(output, 1, dst)
+    expert_word(output, 2, work.h)
+    expert_word(output, 3, channels)
+    expert_word(output, 8, table + 4608)
+    expert_word(output, 21, 1)
+    expert_word(output, 26, ids)
+}
+
+expert_projection_enqueue(work<their<GlmExpertWorkspace> const>, params<Int>, width<Int>, channels<Int>)<Int> -> {
+    stream<Int> = work.stream
+    if (launch1_on(stream, work.xhat, 8 * (width / 128), 256, params) != 0 ||
+        launch1_on(stream, work.matvec, 8 * (width / 8) * (channels / 128), 256, params + 256) != 0 ||
+        launch1_on(stream, work.reduce, 8 * (channels / 256), 256, params + 512) != 0) { return -1 }
+    return launch1_on(stream, work.yhat, 8 * (channels / 128), 256, params + 768) as Int
+}
+
+// Usage: initialize the LUT once on the compute stream before creating layers.
+// The LUT, per-layer trellis tables and input/output addresses remain resident.
+share(all)
+glm_expert_lut_init(cuda_module<Int>, stream<Int>, lut<Int>)<Int> -> {
+    fun<Int> = module_func(cuda_module, "f16lut")
+    if (fun == 0 || stream == 0 || lut == 0) { return -1 }
+    host<Int> = pinned_alloc(8)
+    device<Int> = dev_alloc(8)
+    if (host == 0 || device == 0) {
+        if (host != 0) { pinned_free(host) }
+        if (device != 0) { dev_free(device) }
+        return -1
+    }
+    expert_word(host, 0, lut)
+    rc<Int> = tensor_upload_on(stream, device, host, 8)
+    if (rc == 0) { rc = launch1_on(stream, fun, 256, 256, device) as Int }
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    dev_free(device)
+    if (rc != 0) { return rc }
+    return ready
+}
+
+share(all)
+glm_device_experts_create(work<their<GlmExpertWorkspace> const>, route<their<GlmDeviceRoute> const>,
+                          hidden<Int>, table<Int>, lut<Int>, output<Int>)<GlmDeviceExperts> -> {
+    empty<GlmDeviceExperts> = GlmDeviceExperts { graph = 0, stream = 0, params = 0, output = 0, route_graph = 0 }
+    if (work.stream == 0 || work.stream != route.stream || work.scratch == 0 || route.graph == 0 ||
+        work.h == 0 || work.map == 0 || work.inverse == 0 || hidden == 0 || table == 0 || lut == 0 || output == 0 ||
+        work.convert == 0 || work.xhat == 0 || work.matvec == 0 || work.reduce == 0 ||
+        work.yhat == 0 || work.activate == 0 || work.combine == 0) { return empty }
+    bytes<Int> = 3840
+    params<Int> = dev_alloc(bytes)
+    if (params == 0) { return empty }
+    host<Int> = pinned_alloc(bytes)
+    if (host == 0) { dev_free(params); return empty }
+    i<Int> = 0
+    while (i < bytes / 8) { expert_word(host, i, 0); i = i + 1 }
+    input32<Int> = work.scratch + 262144
+    gate<Int> = input32 + 131072
+    up<Int> = gate + 131072
+    activated<Int> = up + 131072
+    rows<Int> = activated + 65536
+    expert_projection_params(host, work, input32, gate, table, route.ids, lut, 4096, 2048)
+    expert_projection_params(host + 1024, work, input32, up, table + 6912, route.ids, lut, 4096, 2048)
+    expert_projection_params(host + 2048, work, activated, rows, table + 13824, route.ids, lut, 2048, 4096)
+    expert_word(host + 3072, 0, gate)
+    expert_word(host + 3072, 1, up)
+    expert_word(host + 3072, 2, activated)
+    expert_word(host + 3072, 3, 16384)
+    expert_word(host + 3328, 0, rows)
+    expert_word(host + 3328, 1, route.weights)
+    expert_word(host + 3328, 2, route.ids)
+    expert_word(host + 3328, 3, output)
+    expert_word(host + 3328, 4, 4096)
+    expert_word(host + 3328, 5, 8)
+    expert_word(host + 3328, 6, route.status)
+    expert_word(host + 3584, 0, hidden)
+    expert_word(host + 3584, 1, input32)
+    expert_word(host + 3584, 2, 4096)
+    expert_word(host + 3584, 3, 8)
+    stream<Int> = work.stream
+    rc<Int> = tensor_upload_on(stream, params, host, bytes)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
+    rc = launch1_on(stream, work.convert, 128, 256, params + 3584) as Int
+    if (rc == 0) { rc = expert_projection_enqueue(work, params, 4096, 2048) }
+    if (rc == 0) { rc = expert_projection_enqueue(work, params + 1024, 4096, 2048) }
+    if (rc == 0) { rc = launch1_on(stream, work.activate, 64, 256, params + 3072) as Int }
+    if (rc == 0) { rc = expert_projection_enqueue(work, params + 2048, 2048, 4096) }
+    if (rc == 0) { rc = launch1_on(stream, work.combine, 16, 256, params + 3328) as Int }
+    graph<Int> = cuda_graph_end(stream, rc)
+    if (graph == 0) { dev_free(params); return empty }
+    return GlmDeviceExperts { graph = graph, stream = stream, params = params, output = output, route_graph = route.graph }
+}
+
+share(all)
+glm_device_experts_enqueue(experts<their<GlmDeviceExperts> const>)<Int> -> {
+    if (experts.graph == 0) { return -1 }
+    return cuda_graph_enqueue(experts.graph, experts.stream)
+}
+
+share(all)
+glm_device_experts_destroy(experts<their<GlmDeviceExperts>>) -> {
+    if (experts.params == 0) { return }
+    cuda_stream_sync(experts.stream)
+    cuda_graph_release(experts.graph, 0)
+    dev_free(experts.params)
+    experts.params = 0
+    experts.graph = 0
+}
