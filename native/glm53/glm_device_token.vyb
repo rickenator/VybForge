@@ -11,7 +11,8 @@ ncclAllGather(src<Int>, dst<Int>, count<Int>, dtype<Int>, comm<Int>, stream<Int>
 share(all)
 struct GlmDeviceToken {
     arena<Int>, stream<Int>, decode_graph<Int>, embed_fn<Int>, pick_fn<Int>,
-    params<Int>, token<Int>, candidate<Int>, gathered<Int>, logits<Int>
+    params<Int>, token<Int>, candidate<Int>, gathered<Int>, logits<Int>,
+    head_weights<Int>, head_norm<Int>, first_vocab<Int>
 }
 
 token_stage(path<String>, offset<Int>, device<Int>, bytes<Int>, stream<Int>, host<Int>, chunk<Int>)<Bool> -> {
@@ -37,7 +38,7 @@ share(all)
 glm_device_token_create_capture(dir<String>, shards<Int>, rank<Int>, stream<Int>, transfer<Int>,
                         lm<Int>, residual_input<Int>, residual_output<Int>, row_count<Int>, capture<Bool>)<GlmDeviceToken> -> {
     empty<GlmDeviceToken> = GlmDeviceToken { arena = 0, stream = 0, decode_graph = 0, embed_fn = 0,
-        pick_fn = 0, params = 0, token = 0, candidate = 0, gathered = 0, logits = 0 }
+        pick_fn = 0, params = 0, token = 0, candidate = 0, gathered = 0, logits = 0, head_weights = 0, head_norm = 0, first_vocab = 0 }
     if (rank < 0 || rank > 1 || shards <= 0 || stream == 0 || transfer == 0 ||
         lm == 0 || residual_input == 0 || residual_output == 0 || row_count == 0) { return empty }
     want<Vec<String>> = Vec()
@@ -83,7 +84,7 @@ glm_device_token_create_capture(dir<String>, shards<Int>, rank<Int>, stream<Int>
     device_parameter_block(host + 80, [residual_output, norm, activation, 0, 0, 0, 0, 0, 0])
     device_parameter_block(host + 160, [activation, weights, blocks_out, 4096, 77440, rank * 77440, logits, 1, 0])
     device_parameter_block(host + 240, [blocks_out, candidate, blocks, 0, 0, 0, 0, 0, 0])
-    device_parameter_block(host + 320, [gathered, token, 0, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 320, [gathered, token, 1, 0, 0, 0, 0, 0, 0])
     rc<Int> = tensor_upload_on(stream, params, host, 400)
     ready<Int> = cuda_stream_sync(stream)
     pinned_free(host)
@@ -94,7 +95,8 @@ glm_device_token_create_capture(dir<String>, shards<Int>, rank<Int>, stream<Int>
     graph<Int> = cuda_graph_end(stream, rc)
     if (graph == 0) { dev_free(arena); return empty }
     return GlmDeviceToken { arena = arena, stream = stream, decode_graph = graph, embed_fn = embed_fn,
-        pick_fn = last_pick, params = params, token = token, candidate = candidate, gathered = gathered, logits = logits }
+        pick_fn = last_pick, params = params, token = token, candidate = candidate, gathered = gathered, logits = logits,
+        head_weights = weights, head_norm = norm, first_vocab = rank * 77440 }
 }
 
 share(all)
@@ -127,4 +129,78 @@ share(all)
 glm_device_logits_enqueue(state<their<GlmDeviceToken> const>)<Int> -> {
     if (state.decode_graph == 0 || state.logits == 0) { return -1 }
     return cuda_graph_enqueue(state.decode_graph, state.stream)
+}
+
+share(all)
+struct GlmDeviceHeadBatch {
+    arena<Int>, graph<Int>, stream<Int>, params<Int>, rows<Int>,
+    pick<Int>, candidates<Int>, gathered<Int>, tokens<Int>, logits<Int>
+}
+
+// Share the loaded vocabulary shard with the decode graph. Keep the batch
+// activation, local top candidates and rank exchange in persistent buffers.
+share(all)
+glm_device_head_batch_create(state<their<GlmDeviceToken> const>, lm<Int>, residual<Int>,
+                             rows<Int>, capture<Bool>)<GlmDeviceHeadBatch> -> {
+    empty<GlmDeviceHeadBatch> = GlmDeviceHeadBatch { arena = 0, graph = 0, stream = 0, params = 0,
+        rows = 0, pick = 0, candidates = 0, gathered = 0, tokens = 0, logits = 0 }
+    if (state.arena == 0 || residual == 0 || lm == 0 || rows < 2 || rows > 4) { return empty }
+    normalize<Int> = module_func(lm, "glm_head_normalize_one")
+    project<Int> = module_func(lm, "glm_head_project")
+    local_pick<Int> = module_func(lm, "glm_head_pick")
+    if (normalize == 0 || project == 0 || local_pick == 0) { return empty }
+    words<Int> = 77440
+    blocks<Int> = words / 8
+    act_bytes<Int> = rows * 4096 * 8
+    block_bytes<Int> = rows * blocks * 16
+    logits_bytes<Int> = 0
+    if (capture) { logits_bytes = rows * words * 8 }
+    arena<Int> = dev_alloc(act_bytes + block_bytes + rows * 56 + 320 + logits_bytes)
+    if (arena == 0) { return empty }
+    host<Int> = pinned_alloc(320)
+    if (host == 0) { dev_free(arena); return empty }
+    blocks_out<Int> = arena + act_bytes
+    candidates<Int> = blocks_out + block_bytes
+    gathered<Int> = candidates + rows * 16
+    tokens<Int> = gathered + rows * 32
+    params<Int> = tokens + rows * 8
+    logits<Int> = 0
+    if (capture) { logits = params + 320 }
+    device_parameter_block(host, [residual, state.head_norm, arena, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 80, [arena, state.head_weights, blocks_out, 4096, words,
+        state.first_vocab, logits, rows, 0])
+    device_parameter_block(host + 160, [blocks_out, candidates, blocks, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 240, [gathered, tokens, rows, 0, 0, 0, 0, 0, 0])
+    stream<Int> = state.stream
+    rc<Int> = tensor_upload_on(stream, params, host, 320)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(arena); return empty }
+    rc = launch1_on(stream, normalize, rows, 256, params) as Int
+    if (rc == 0) { rc = launch1_on(stream, project, blocks, 256, params + 80) as Int }
+    if (rc == 0) { rc = launch1_on(stream, local_pick, rows, 256, params + 160) as Int }
+    graph<Int> = cuda_graph_end(stream, rc)
+    if (graph == 0) { dev_free(arena); return empty }
+    return GlmDeviceHeadBatch { arena = arena, graph = graph, stream = stream, params = params, rows = rows,
+        pick = state.pick_fn, candidates = candidates, gathered = gathered, tokens = tokens, logits = logits }
+}
+
+share(all)
+glm_device_head_batch_enqueue(batch<their<GlmDeviceHeadBatch> const>, comm<Int>)<Int> -> {
+    if (batch.graph == 0 || comm == 0) { return -1 }
+    rc<Int> = cuda_graph_enqueue(batch.graph, batch.stream)
+    if (rc != 0) { return rc }
+    freedom { rc = ncclAllGather(batch.candidates, batch.gathered, 2 * batch.rows, 8, comm, batch.stream) as Int }
+    if (rc != 0) { return rc }
+    return launch1_on(batch.stream, batch.pick, batch.rows, 32, batch.params + 240) as Int
+}
+
+share(all)
+glm_device_head_batch_destroy(batch<their<GlmDeviceHeadBatch>>) -> {
+    if (batch.arena == 0) { return }
+    cuda_stream_sync(batch.stream)
+    cuda_graph_release(batch.graph, 0)
+    dev_free(batch.arena)
+    batch.arena = 0
+    batch.graph = 0
 }
