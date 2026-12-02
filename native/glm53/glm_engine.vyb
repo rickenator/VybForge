@@ -1172,12 +1172,18 @@ share(all)
 gbO<Int> = 0
 share(all)
 gbPB<Int> = 0
+BF16_WARP_FN<Int> = 0
+BF16_WARP_LOGGED<Bool> = false
 
 // mb16_setup(capK, capN): capK = max rows*K, capN = max KSP*rows*N. Returns 0 on success.
 share(all)
 mb16_setup(capK<Int>, capN<Int>)<Int> -> {
     if (gbA64 != 0) { return 0 }
     if (capK <= 0 || capN <= 0) { return 1 }
+    if ((env_get("P6_BF16_WARP") else "0") == "1") {
+        BF16_WARP_FN = load_fn("native/build/bfgemm.ptx", "bfgemm_warp_decode")
+        if (BF16_WARP_FN == 0) { return 2 }
+    }
     gbA64 = alloc_dev(capK * 8)
     gbA = alloc_dev(capK * 4)
     gbS = alloc_dev(capN * 4)
@@ -1199,7 +1205,13 @@ mm_bf16(x<Vec<Float>>, rows<Int>, K<Int>, dB<Int>, N<Int>, fcast32<Int>, fbpp<In
     if (rows <= 0 || K <= 0 || N <= 0 || dB == 0) { return nonev }
     if (rows * K > GBK || GBKSP * rows * N > GBN) { return nonev }
     if (x.len() < rows * K) { return nonev }
-    bulk_htod(gbA64, view(x))
+    if (bulk_htod(gbA64, view(x)) != 0) { return nonev }
+    if (bf16_use_warp(rows, K, N)) {
+        if (!bf16_cast_device(gbA64, rows * K, fcast32) || !bf16_warp_submit(rows, K, dB, N, gbO)) {
+            return nonev
+        }
+        return bulk_dtoh(gbO, rows * N)
+    }
     # f64 activations -> f32 (params: +0 src, +8 dst, +16 n) -- ONE upload, not three
     wr_pblock9(gbPB, gbA64, gbA, rows * K, 0, 0, 0, 0, 0, 0)
     launch_kernel(fcast32, (rows * K + 255) / 256, gbPB)
@@ -1304,7 +1316,22 @@ bf16_cast_device(input<Int>, count<Int>, fcast<Int>)<Bool> -> {
     return launch_kernel(fcast, (count + 255) / 256, gbPB) == 0
 }
 
+bf16_use_warp(rows<Int>, width<Int>, cols<Int>)<Bool> -> {
+    return BF16_WARP_FN != 0 && rows > 0 && rows <= 2 && width >= 128 && cols >= 128
+}
+
+bf16_warp_submit(rows<Int>, width<Int>, weight<Int>, cols<Int>, output<Int>)<Bool> -> {
+    if (wr_pblock9(gbPB, gbA, weight, output, rows, cols, width, 0, 0, 0) != 0 ||
+        launch_kernel(BF16_WARP_FN, (cols + 7) / 8, gbPB) != 0) { return false }
+    if (!BF16_WARP_LOGGED) {
+        BF16_WARP_LOGGED = true
+        println("BF16_WARP_OK")
+    }
+    return true
+}
+
 bf16_project_cast(rows<Int>, width<Int>, weight<Int>, cols<Int>, project<Int>, reduce_fn<Int>, output<Int>)<Bool> -> {
+    if (bf16_use_warp(rows, width, cols)) { return bf16_warp_submit(rows, width, weight, cols, output) }
     if (wr_pblock9(gbPB, gbA, weight, gbS, rows, cols, width, 0, GBKSP, 1) != 0) { return false }
     blocks<Int> = (((rows + 3) / 4) * cols + 255) / 256
     if (launch_kernel(project, blocks * GBKSP, gbPB) != 0) { return false }

@@ -261,3 +261,48 @@ bfgemm8(p<Int>) -> {
         if (mm0 + 7 < M) { st_f32(SK + (ks * total + (mm0 + 7) * N + nn) * 4, a7) }
     }
 }
+
+// Decode projection for checkpoint weights stored as contiguous [out][in].
+// Each warp reads consecutive BF16 values and reuses them for a second row.
+bfgemm_warp_decode(p<Int>) -> {
+    input<Int> = ld_i64(p)
+    weight<Int> = ld_i64(p + 8)
+    output<Int> = ld_i64(p + 16)
+    rows<Int> = ld_i64(p + 24)
+    cols<Int> = ld_i64(p + 32)
+    width<Int> = ld_i64(p + 40)
+    lane<Int> = tid_x() % 32
+    col<Int> = blk_x() * 8 + tid_x() / 32
+    if (col >= cols) { return }
+    weight_row<Int> = weight + col * width * 2
+    second<Int> = input + width * 4
+    acc0<Float32> = 0.0
+    acc1<Float32> = 0.0
+    k<Int> = lane
+    while (k < width) {
+        w<Float32> = ld_bf16(weight_row + k * 2) as Float32
+        x0<Float32> = ld_f32(input + k * 4)
+        acc0 = acc0 + x0 * w
+        if (rows == 2) {
+            x1<Float32> = ld_f32(second + k * 4)
+            acc1 = acc1 + x1 * w
+        }
+        k = k + 32
+    }
+    sum0<Float> = acc0 as Float
+    sum0 = sum0 + shfl_down_f64(sum0, 16)
+    sum0 = sum0 + shfl_down_f64(sum0, 8)
+    sum0 = sum0 + shfl_down_f64(sum0, 4)
+    sum0 = sum0 + shfl_down_f64(sum0, 2)
+    sum0 = sum0 + shfl_down_f64(sum0, 1)
+    if (lane == 0) { st_f64(output + col * 8, sum0) }
+    if (rows == 2) {
+        sum1<Float> = acc1 as Float
+        sum1 = sum1 + shfl_down_f64(sum1, 16)
+        sum1 = sum1 + shfl_down_f64(sum1, 8)
+        sum1 = sum1 + shfl_down_f64(sum1, 4)
+        sum1 = sum1 + shfl_down_f64(sum1, 2)
+        sum1 = sum1 + shfl_down_f64(sum1, 1)
+        if (lane == 0) { st_f64(output + (cols + col) * 8, sum1) }
+    }
+}
