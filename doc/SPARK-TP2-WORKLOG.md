@@ -1784,3 +1784,22 @@ container's EXL3 snapshot matches the four pinned metadata hashes.
 Compare the fixed prompts with that independent engine before changing
 model arithmetic. Retain tokens and raw caller timing even when a
 run ends earlier than the release benchmark requires.
+
+### Independent checkpoint control
+
+`artifacts/tp2/live-tensorfold-reference-01` contains both request and
+response files from the existing TensorFold v0.6.0 reference pair. The
+snapshot's config, index, tokenizer and chat-template SHA-256 values
+match the hashes above. The requests used the frozen code and math
+texts, one stream, `temperature=0`, `top_p=1`, and `max_tokens=160`.
+TensorFold reported the expected 60 and 82 prompt tokens and returned
+160 reasoning tokens for each workload with `finish_reason=length`.
+The code response began reasoning about the interval tree. Native Vyb
+instead emitted the closing think token first with either vocabulary
+projection. A native-vs-native numerical gate cannot detect this
+shared forward-path discrepancy. Compare the same full prompt at
+prefill layer boundaries to locate the first divergence.
+
+`live-math-greedy-01` stages the opt-in diagnostics change `f930f95`
+with the same one-row settings as the code baseline and switches
+`BENCH_WORKLOAD=math`. It is the first native math streaming probe.
