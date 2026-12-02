@@ -7026,25 +7026,59 @@ shared_hc_apply(routed<Int>, shared_y<Int>, streams<their<Vec<Float> const>>,
 MOE_HC_PACKED_PROJECT<Int> = 0
 MOE_HC_PACKED_LOGGED<Bool> = false
 
-moe_hc_packed_project(hidden<their<Vec<Float> const>>, weight<Int>)<Vec<Float>> -> {
+moe_hc_packed_project(hidden<their<Vec<Float> const>>, weight<Int>)<Bool> -> {
     if (HC != 4 || H != 4096 || weight == 0 || gbO == 0 ||
-        hidden.len() != R * HC * H || !bf16_device_fits(R, HC * H, 24)) { return Vec<Float>() }
+        hidden.len() != R * HC * H || !bf16_device_fits(R, HC * H, 24)) { return false }
     if (MOE_HC_PACKED_PROJECT == 0) {
         MOE_HC_PACKED_PROJECT = load_fn("native/build/glm_shared_ffn.ptx", "glm_hc_packed_project")
-        if (MOE_HC_PACKED_PROJECT == 0) { return Vec<Float>() }
+        if (MOE_HC_PACKED_PROJECT == 0) { return false }
     }
     if (bulk_htod(gbA64, hidden) != 0 ||
         wr_pblock9(gbPB, gbA64, weight, gbO, 0, 0, 0, 0, 0, 0) != 0 ||
         wr_pfdev(gbPB, 24, EPS) != 0 ||
-        launch1(MOE_HC_PACKED_PROJECT, R * 24, 32, gbPB) != 0) { return Vec<Float>() }
+        launch1(MOE_HC_PACKED_PROJECT, R * 24, 32, gbPB) != 0) { return false }
     F64CALLS = F64CALLS + 1
     F64FLOP = F64FLOP + 2.0 * ((R * 24 * HC * H) as Float)
-    return bulk_dtoh(gbO, R * 24)
+    return true
 }
 
 share(all)
 struct MoeHcConstants {
     base<Vec<Float>>, scale<Vec<Float>>, post_norm<Vec<Float>>
+}
+
+MOE_HC_PREPARE<Int> = 0
+MOE_HC_PREP_CONSTANTS<Int> = 0
+MOE_HC_PREP_RESULT<Int> = 0
+MOE_HC_PREP_READY<Int> = 0
+MOE_HC_PREP_LOGGED<Bool> = false
+
+// Packed projection keeps the original streams in gbA64 and its coefficients
+// in gbO. Prepare the normalized FFN input and residual coefficients together.
+moe_hc_prepare(layer<Int>, constants<their<MoeHcConstants> const>)<Vec<Float>> -> {
+    if (layer < 0 || layer >= NLAY || R < 1 || R > 4 ||
+        constants.base.len() != 24 || constants.scale.len() != 3 ||
+        constants.post_norm.len() != H) { return Vec<Float>() }
+    stride<Int> = (27 + H) * 8
+    count<Int> = R * (H + HC + HC * HC)
+    if (MOE_HC_PREPARE == 0) {
+        MOE_HC_PREPARE = load_fn("native/build/glm_shared_ffn.ptx", "glm_hc_prepare")
+    }
+    if (MOE_HC_PREP_CONSTANTS == 0) { MOE_HC_PREP_CONSTANTS = dev_alloc(NLAY * stride) }
+    if (MOE_HC_PREP_RESULT == 0) { MOE_HC_PREP_RESULT = dev_alloc(4 * (H + HC + HC * HC) * 8) }
+    if (MOE_HC_PREPARE == 0 || MOE_HC_PREP_CONSTANTS == 0 || MOE_HC_PREP_RESULT == 0) { return Vec<Float>() }
+    device<Int> = MOE_HC_PREP_CONSTANTS + layer * stride
+    bit<Int> = 1 << layer
+    if ((MOE_HC_PREP_READY & bit) == 0) {
+        if (bulk_htod(device, view(constants.base)) != 0 ||
+            bulk_htod(device + 24 * 8, view(constants.scale)) != 0 ||
+            bulk_htod(device + 27 * 8, view(constants.post_norm)) != 0) { return Vec<Float>() }
+        MOE_HC_PREP_READY = MOE_HC_PREP_READY | bit
+    }
+    if (wr_pblock9(gbPB, gbA64, gbO, device, MOE_HC_PREP_RESULT, R, 0, 0, 0, 0) != 0 ||
+        wr_pfdev(gbPB, 40, HC_EPS) != 0 || wr_pfdev(gbPB, 48, EPS) != 0 ||
+        launch1(MOE_HC_PREPARE, R, 256, gbPB) != 0) { return Vec<Float>() }
+    return bulk_dtoh(MOE_HC_PREP_RESULT, count)
 }
 
 MOE_HC_CACHE_LOGGED<Bool> = false
@@ -7256,10 +7290,22 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     msP1<Int> = time_mono_millis()
 
     mv2<Vec<Float>> = vecf()
+    prepared<Vec<Float>> = vecf()
     if (vfnF != 0 && hc_packed) {
-        mv2 = moe_hc_packed_project(borrow(streams1), vfnF)
-        if (mv2.len() != R * 24) {
+        if (!moe_hc_packed_project(borrow(streams1), vfnF)) {
             println("MOE_HC_PACKED_FAIL layer=" + lkey.to_string()); return nonev
+        }
+        if ((env_get("P6_MOE_HC_DEVICE_PREP") else "0") == "1") {
+            prepared = moe_hc_prepare(lkey, borrow(constants))
+            if (prepared.len() != R * (H + HC + HC * HC)) {
+                println("MOE_HC_PREP_FAIL layer=" + lkey.to_string()); return nonev
+            }
+            if (!MOE_HC_PREP_LOGGED) { MOE_HC_PREP_LOGGED = true; println("MOE_HC_PREP_OK") }
+        } else {
+            mv2 = bulk_dtoh(gbO, R * 24)
+            if (mv2.len() != R * 24) {
+                println("MOE_HC_PACKED_FAIL layer=" + lkey.to_string()); return nonev
+            }
         }
         if (!MOE_HC_PACKED_LOGGED) { MOE_HC_PACKED_LOGGED = true; println("MOE_HC_PACKED_OK") }
     } else {
@@ -7282,26 +7328,21 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     free_dev(d_fnF)
     msP2<Int> = time_mono_millis()
 
-    res2<Vec<Float>> = hc_glue(mv2, constants.base, constants.scale, streams1)
-    collapsed2<Vec<Float>> = Vec()
-    i = 0
-    while (i < R * H) {
-        collapsed2.push(res2.get(i))
-        i = i + 1
+    post2<Vec<Float>> = vecf()
+    comb2<Vec<Float>> = vecf()
+    h2<Vec<Float>> = vecf()
+    collapsed2<Vec<Float>> = vecf()
+    if (prepared.len() > 0) {
+        h2 = prepared.slice(0, R * H)
+        post2 = prepared.slice(R * H, R * HC)
+        comb2 = prepared.slice(R * (H + HC), R * HC * HC)
+    } else {
+        res2<Vec<Float>> = hc_glue(mv2, constants.base, constants.scale, streams1)
+        collapsed2 = res2.slice(0, R * H)
+        post2 = res2.slice(R * H, R * HC)
+        comb2 = res2.slice(R * (H + HC), R * HC * HC)
+        h2 = rms_rows(borrow(collapsed2), R, H, constants.post_norm)
     }
-    post2<Vec<Float>> = Vec()
-    i = 0
-    while (i < R * HC) {
-        post2.push(res2.get(R * H + i))
-        i = i + 1
-    }
-    comb2<Vec<Float>> = Vec()
-    i = 0
-    while (i < R * HC * HC) {
-        comb2.push(res2.get(R * H + R * HC + i))
-        i = i + 1
-    }
-    h2<Vec<Float>> = rms_rows(borrow(collapsed2), R, H, constants.post_norm)
     msP3<Int> = time_mono_millis()
     # P6_MOEDET=1: the MoE is proven bit-identical when re-run on the same inputs (max=0 over all 22
     # DSA layer-steps), so a divergence must come from an INPUT. This digests the one activation input,
@@ -7472,7 +7513,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     # `SEC moekern experts=0` on the same layers -- those layers compute no routed expert at all while still
     # passing the rank-to-rank chain check. Print the three lengths once per layer so the truncation point is
     # named rather than inferred.
-    if (!use_gpu_route && RT_SEL < 14) {
+    if (!use_gpu_route && RT_SEL < 14 && collapsed2.len() == R * H) {
         RT_SEL = RT_SEL + 1
         # where does the NaN enter? h2 is the router's input (post-LN of the collapsed streams) and post_ln is
         # the per-layer norm weight that produced it. If h2 carries NaN the fault is upstream of the router;

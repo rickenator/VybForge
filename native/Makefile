@@ -63,6 +63,7 @@ $(ROOT)/native/build/lm_head.ptx: KERNEL_FLAGS = --kernel-shared 4096
 $(ROOT)/native/build/dsa_mla.ptx: KERNEL_FLAGS = --kernel-shared 8192
 $(ROOT)/native/build/kda_decode.ptx: KERNEL_FLAGS = --kernel-shared 4096
 $(ROOT)/native/build/glm_route_select.ptx: KERNEL_FLAGS = --kernel-shared 8192
+$(ROOT)/native/build/glm_shared_ffn.ptx: KERNEL_FLAGS = --kernel-shared 4096
 
 $(ROOT)/native/build/exl3dq.ptx: KERNEL_FLAGS = --kernel-shared 32768
 $(ROOT)/native/build/exl3mv.ptx: KERNEL_FLAGS = --kernel-shared 40960

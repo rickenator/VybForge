@@ -91,3 +91,124 @@ glm_hc_packed_project(p<Int>) -> {
         st_f64(output + item * 8, acc / vsqrt(squares / 16384.0 + eps, 40))
     }
 }
+
+glm_hc_balance(start<Int>, stride<Int>, eps<Float>) -> {
+    sum<Float> = 0.0
+    i<Int> = 0
+    while (i < 4) {
+        sum = sum + ld_shared_f64(start + stride * i)
+        i = i + 1
+    }
+    i = 0
+    while (i < 4) {
+        index<Int> = start + stride * i
+        st_shared_f64(index, ld_shared_f64(index) / (sum + eps))
+        i = i + 1
+    }
+}
+
+// One block prepares a row's four-stream collapse, residual coefficients
+// and post-attention RMS. Outputs use the host's contiguous row layouts.
+glm_hc_prepare(p<Int>) -> {
+    streams<Int> = ld_i64(p)
+    projection<Int> = ld_i64(p + 8)
+    constants<Int> = ld_i64(p + 16)
+    output<Int> = ld_i64(p + 24)
+    rows<Int> = ld_i64(p + 32)
+    hc_eps<Float> = ld_f64(p + 40)
+    rms_eps<Float> = ld_f64(p + 48)
+    row<Int> = blk_x()
+    thread<Int> = tid_x()
+    if (thread == 0) {
+        coefficients<Int> = projection + row * 24 * 8
+        post<Int> = output + (rows * 4096 + row * 4) * 8
+        comb<Int> = output + (rows * 4100 + row * 16) * 8
+        pre_scale<Float> = ld_f64(constants + 24 * 8)
+        post_scale<Float> = ld_f64(constants + 25 * 8)
+        comb_scale<Float> = ld_f64(constants + 26 * 8)
+        a<Int> = 0
+        while (a < 4) {
+            pre<Float> = ld_f64(coefficients + a * 8) * pre_scale + ld_f64(constants + a * 8)
+            expand<Float> = ld_f64(coefficients + (a + 4) * 8) * post_scale + ld_f64(constants + (a + 4) * 8)
+            st_shared_f64(a, 1.0 / (1.0 + vexp(-pre)) + hc_eps)
+            st_f64(post + a * 8, 2.0 / (1.0 + vexp(-expand)))
+
+            first<Int> = 8 + a * 4
+            max_logit<Float> = -1e30
+            b<Int> = 0
+            while (b < 4) {
+                slot<Int> = first + b
+                z<Float> = ld_f64(coefficients + slot * 8) * comb_scale + ld_f64(constants + slot * 8)
+                if (z > max_logit) { max_logit = z }
+                st_shared_f64(slot, z)
+                b = b + 1
+            }
+            total<Float> = 0.0
+            b = 0
+            while (b < 4) {
+                e<Float> = vexp(ld_shared_f64(first + b) - max_logit)
+                st_shared_f64(first + b, e)
+                total = total + e
+                b = b + 1
+            }
+            b = 0
+            while (b < 4) {
+                slot<Int> = first + b
+                st_shared_f64(slot, ld_shared_f64(slot) / total + hc_eps)
+                b = b + 1
+            }
+            a = a + 1
+        }
+        iteration<Int> = 0
+        while (iteration < 20) {
+            i<Int> = 0
+            if (iteration > 0) {
+                while (i < 4) { glm_hc_balance(8 + i * 4, 1, hc_eps); i = i + 1 }
+            }
+            i = 0
+            while (i < 4) { glm_hc_balance(8 + i, 4, hc_eps); i = i + 1 }
+            iteration = iteration + 1
+        }
+        i<Int> = 0
+        while (i < 16) { st_f64(comb + i * 8, ld_shared_f64(8 + i)); i = i + 1 }
+    }
+    kernel_barrier()
+
+    row_in<Int> = streams + row * 16384 * 8
+    row_out<Int> = output + row * 4096 * 8
+    width<Int> = dim_x()
+    col<Int> = thread
+    squares<Float> = 0.0
+    while (col < 4096) {
+        h<Int> = 0
+        value<Float> = 0.0
+        while (h < 4) {
+            value = value + ld_shared_f64(h) * ld_f64(row_in + (h * 4096 + col) * 8)
+            h = h + 1
+        }
+        st_f64(row_out + col * 8, value)
+        squares = squares + value * value
+        col = col + width
+    }
+    st_shared_f64(32 + thread, squares)
+    kernel_barrier()
+    shift<Int> = width / 2
+    while (shift > 0) {
+        if (thread < shift) {
+            a<Int> = 32 + thread
+            st_shared_f64(a, ld_shared_f64(a) + ld_shared_f64(a + shift))
+        }
+        kernel_barrier()
+        shift = shift / 2
+    }
+    if (thread == 0) {
+        st_shared_f64(32, 1.0 / vsqrt(ld_shared_f64(32) / 4096.0 + rms_eps, 40))
+    }
+    kernel_barrier()
+    col = thread
+    while (col < 4096) {
+        pcol<Int> = row_out + col * 8
+        st_f64(pcol, ld_f64(pcol) * ld_shared_f64(32) * ld_f64(constants + (27 + col) * 8))
+        col = col + width
+    }
+}
