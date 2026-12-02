@@ -2779,6 +2779,10 @@ the frozen checkpoint tokenizer, shares 47 initial IDs with the resident
 engine and five with legacy Vyb. The first mismatch and raw caller traces
 are included with the coding receipts.
 
+The 185-token coding context emitted 160 tokens with 144 measured.
+It reached 1.49741 tokens/s with TTFT 120,288 ms and decode p50/p95
+of 668/698 ms. This is one context characterization run.
+
 The exact comparison against the archived legacy greedy code
 started to differ at index 22, where the legacy engine selected
 2884 and the resident engine selected 1128. Re-tokenizing the
@@ -2829,7 +2833,10 @@ VYB_STDLIB="$vyb_root/stdlib" "$vyb_root/build/vyb" \
 
 The capture entry point compiled on Godzilla. The paired capture and
 comparison are pending. Keep the existing fixed relative L2-squared
-tolerance of 1e-6 alongside the separate greedy token comparison.
+tolerance of 1e-6 alongside the separate greedy token comparison. Set
+`VYBFORGE_GATE_DIAGNOSE=1` to report all 138 frame errors on each rank.
+The diagnostic returned success for identical archived captures and
+located an injected failure at rank 0, prefill layer 0 with exit status 1.
 
 ### Warmed GPU trace
 
