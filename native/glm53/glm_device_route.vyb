@@ -65,3 +65,71 @@ glm_device_route_destroy(route<their<GlmDeviceRoute>>) -> {
     route.arena = 0
     route.graph = 0
 }
+
+share(all)
+struct GlmDeviceBatchRoute {
+    graph<Int>, stream<Int>, arena<Int>, rows<Int>, groups<Int>, offsets<Int>,
+    assignments<Int>, input_rows<Int>, row_map<Int>, weights<Int>, status<Int>
+}
+
+share(all)
+glm_device_batch_route_create(cuda_module<Int>, compute<Int>, hidden<Int>, gate<Int>, bias<Int>,
+                              table<Int>, rows<Int>)<GlmDeviceBatchRoute> -> {
+    empty<GlmDeviceBatchRoute> = GlmDeviceBatchRoute { graph = 0, stream = 0, arena = 0, rows = 0, groups = 0,
+        offsets = 0, assignments = 0, input_rows = 0, row_map = 0, weights = 0, status = 0 }
+    if (rows < 2 || rows > 4 || cuda_module == 0 || compute == 0 ||
+        hidden == 0 || gate == 0 || bias == 0 || table == 0) { return empty }
+    project<Int> = module_func(cuda_module, "glm_route_project")
+    select_fn<Int> = module_func(cuda_module, "glm_route_select")
+    group<Int> = module_func(cuda_module, "glm_route_group_batch")
+    if (project == 0 || select_fn == 0 || group == 0) { return empty }
+    param_bytes<Int> = 160
+    slot_bytes<Int> = rows * 8 * 4
+    arena<Int> = dev_alloc(param_bytes + rows * (288 * 8 + 16 * 8 + 8 * 8 + 8) + 5 * slot_bytes + 4)
+    if (arena == 0) { return empty }
+    host<Int> = pinned_alloc(param_bytes)
+    if (host == 0) { dev_free(arena); return empty }
+    logits<Int> = arena + param_bytes
+    pairs<Int> = logits + rows * 288 * 8
+    weights<Int> = pairs + rows * 16 * 8
+    status<Int> = weights + rows * 8 * 8
+    groups<Int> = status + rows * 8
+    assignments<Int> = groups + slot_bytes
+    input_rows<Int> = assignments + slot_bytes
+    row_map<Int> = input_rows + slot_bytes
+    offsets<Int> = row_map + slot_bytes
+    args<[Int;18]> = [hidden, gate, logits, rows, logits, bias, pairs, 0,
+        pairs, table, groups, offsets, assignments, input_rows, row_map, weights, status, rows]
+    freedom {
+        for (i in 0..17) { at(from<loc<Int>>(host + i * 8)) = args[i] }
+        at(from<loc<Float>>(host + 56)) = 2.5
+    }
+    rc<Int> = tensor_upload_on(compute, arena, host, param_bytes)
+    ready<Int> = cuda_stream_sync(compute)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(compute) != 0) { dev_free(arena); return empty }
+    rc = launch1_on(compute, project, (rows * 288 + 255) / 256, 256, arena) as Int
+    if (rc == 0) { rc = launch1_on(compute, select_fn, rows, 256, arena + 32) as Int }
+    if (rc == 0) { rc = launch1_on(compute, group, 1, 32, arena + 64) as Int }
+    graph<Int> = cuda_graph_end(compute, rc)
+    if (graph == 0) { dev_free(arena); return empty }
+    return GlmDeviceBatchRoute { graph = graph, stream = compute, arena = arena, rows = rows, groups = groups,
+        offsets = offsets, assignments = assignments, input_rows = input_rows, row_map = row_map,
+        weights = weights, status = status }
+}
+
+share(all)
+glm_device_batch_route_enqueue(route<their<GlmDeviceBatchRoute> const>)<Int> -> {
+    if (route.graph == 0) { return -1 }
+    return cuda_graph_enqueue(route.graph, route.stream)
+}
+
+share(all)
+glm_device_batch_route_destroy(route<their<GlmDeviceBatchRoute>>) -> {
+    if (route.arena == 0) { return }
+    cuda_stream_sync(route.stream)
+    cuda_graph_release(route.graph, 0)
+    dev_free(route.arena)
+    route.arena = 0
+    route.graph = 0
+}

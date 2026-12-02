@@ -1,0 +1,174 @@
+// Compare four routed checkpoint rows with their serial TP=2 evaluation.
+import env::{env_get}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, pinned_alloc, launch1_on, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import gx::{gx_read_index}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_parameter_block}
+import glm_device_kda_load::{glm_device_read_slice}
+import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
+import glm_device_ffn_load::{GlmFfnLayerImage, glm_ffn_layer_scratch_bytes, glm_ffn_layer_load_from}
+import glm_device_expert_load::{GlmExpertWeightImage, glm_device_expert_load}
+import glm_device_rank::{glm_device_comm_create}
+import glm_device_collective::{GlmDeviceCollective, glm_device_collective_create}
+import glm_device_route::{GlmDeviceRoute, GlmDeviceBatchRoute, glm_device_route_create, glm_device_batch_route_create}
+import glm_device_experts::{GlmExpertWorkspace, GlmDeviceExperts, glm_expert_workspace, glm_device_experts_create,
+    glm_expert_batch_workspace_bytes, glm_device_experts_batch_create, glm_expert_lut_init}
+import glm_device_shared::{GlmDeviceShared, glm_device_ffn_batch_workspace_bytes,
+    glm_device_shared_create, glm_device_ffn_batch_create}
+import glm_device_moe::{glm_device_moe_enqueue, glm_device_moe_batch_enqueue}
+
+setup(stream<Int>, map<Int>, had<Int>, host<Int>)<Bool> -> {
+    module_handle<Int> = module_load_path("native/build/exl3.ptx")
+    args<Int> = dev_alloc(32)
+    if (module_handle == 0 || args == 0 || !glm_device_read_slice("native/exl3/map.bin", 0, host, 4112)) { return false }
+    if (tensor_upload_on(stream, map, host, 4112) != 0) { return false }
+    freedom {
+        at(from<loc<Int>>(host + 4112)) = had
+        at(from<loc<Int>>(host + 4120)) = map
+        at(from<loc<Int>>(host + 4128)) = 4096
+    }
+    return tensor_upload_on(stream, args, host + 4112, 24) == 0 &&
+        launch1_on(stream, module_func(module_handle, "exl3hgen32"), 64, 256, args) == 0 &&
+        launch1_on(stream, module_func(module_handle, "exl3inv"), 1, 256, args + 8) == 0 &&
+        cuda_stream_sync(stream) == 0
+}
+
+struct SerialMoe {
+    route<GlmDeviceRoute>, experts<GlmDeviceExperts>, shared<GlmDeviceShared>
+}
+
+replay(serial<their<Vec<SerialMoe> const>>, collective<their<GlmDeviceCollective> const>)<Bool> -> {
+    for (row in 0..serial.len() - 1) {
+        graph<SerialMoe> = serial.get(row)
+        if (glm_device_moe_enqueue(borrow(graph.route), borrow(graph.experts), borrow(graph.shared), collective) != 0) { return false }
+    }
+    return true
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    fixture<String> = env_get("VYBFORGE_MOE_BATCH_INPUT") else ""
+    rank<Int> = (env_get("RANK") else "0").to_int()
+    port<Int> = (env_get("PORT") else "18510").to_int()
+    if (fixture == "" || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    comm_stream<Int> = cuda_stream_nonblocking()
+    comm<Int> = glm_device_comm_create(rank, "192.168.192.1", port)
+    collective<GlmDeviceCollective> = glm_device_collective_create(stream, comm_stream, comm)
+    staging<Int> = glm_ffn_layer_scratch_bytes()
+    host<Int> = pinned_alloc(staging + 72)
+    if (collective.comm == 0 || host == 0) { return 2 }
+    bf16<Int> = module_load_path("native/build/glm_bf16_row.ptx")
+    layer_module<Int> = module_load_path("native/build/layer.ptx")
+    hc<Int> = module_load_path("native/build/glm_shared_ffn.ptx")
+    router<Int> = module_load_path("native/build/glm_route_select.ptx")
+    exl<Int> = module_load_path("native/build/exl3mv.ptx")
+    grouped<Int> = module_load_path("native/build/glm_exl3_stage.ptx")
+    layout<GlmBf16Layout> = device_bf16_layout_create(bf16, 4096 * 2048 * 2, host + staging)
+    if (layout.transpose == 0 || layer_module == 0 || hc == 0 || router == 0 || exl == 0 || grouped == 0) { return 3 }
+    catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
+    ffn<GlmFfnLayerImage> = glm_ffn_layer_load_from(borrow(catalog), checkpoint, 83, 3, stream, host, layout)
+    packed<GlmExpertWeightImage> = glm_device_expert_load(checkpoint, gx_read_index(checkpoint), 83, 3, 2, rank, stream, host)
+    if (ffn.arena == 0 || packed.arena == 0) { return 4 }
+
+    rows<Int> = 4
+    hidden_bytes<Int> = rows * 4096 * 8
+    residual_bytes<Int> = rows * 16384 * 8
+    coeff_bytes<Int> = rows * 20 * 8
+    seed_bytes<Int> = hidden_bytes + residual_bytes + 2 * coeff_bytes
+    base<Int> = dev_alloc(seed_bytes + 2 * residual_bytes + 3 * hidden_bytes)
+    map<Int> = dev_alloc(8192)
+    had<Int> = dev_alloc(128 * 128 * 4)
+    lut<Int> = dev_alloc(65536 * 4)
+    scratch<Int> = dev_alloc(glm_expert_batch_workspace_bytes(rows))
+    ffn_scratch<Int> = dev_alloc(glm_device_ffn_batch_workspace_bytes(rows, false))
+    if (base == 0 || scratch == 0 || ffn_scratch == 0 || map == 0 || had == 0 || lut == 0 ||
+        !setup(stream, map, had, host) || glm_expert_lut_init(exl, stream, lut) != 0) { return 5 }
+    if (!glm_device_read_slice(fixture, 0, host, hidden_bytes)) { return 6 }
+    residual<Int> = base + hidden_bytes
+    coeff<Int> = residual + residual_bytes
+    single_coeff<Int> = coeff + coeff_bytes
+    want<Int> = single_coeff + coeff_bytes
+    got<Int> = want + residual_bytes
+    local_out<Int> = got + residual_bytes
+    shared_out<Int> = local_out + hidden_bytes
+    reduced<Int> = shared_out + hidden_bytes
+    freedom {
+        for (i in 0..residual_bytes / 8 - 1) {
+            at(from<loc<Float>>(host + hidden_bytes + i * 8)) = ((i % 93) as Float) / 1000.0
+        }
+        a<Int> = host + hidden_bytes + residual_bytes
+        b<Int> = a + coeff_bytes
+        for (row in 0..rows - 1) {
+            for (i in 0..19) {
+                pos<Int> = rows * 4 + row * 16 + i - 4
+                if (i < 4) { pos = row * 4 + i }
+                val<Float> = (((13 * i + row) % 19) as Float) / 31.0
+                at(from<loc<Float>>(a + pos * 8)) = val
+                at(from<loc<Float>>(b + (row * 20 + i) * 8)) = val
+            }
+        }
+    }
+    if (tensor_upload_on(stream, base, host, seed_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 6 }
+    work<GlmExpertWorkspace> = glm_expert_workspace(exl, stream, scratch, had, map, map + 4112)
+    serial<Vec<SerialMoe>> = Vec()
+    for (row in 0..3) {
+        input<Int> = base + row * 4096 * 8
+        route<GlmDeviceRoute> = glm_device_route_create(router, stream, input, ffn.router, ffn.router_bias, packed.table)
+        expert<GlmDeviceExperts> = glm_device_experts_create(borrow(work), borrow(route), input, packed.table, lut, local_out)
+        shared<GlmDeviceShared> = glm_device_shared_create(stream, bf16, layer_module, hc, ffn_scratch,
+            input, ffn.gate, ffn.up, ffn.down, shared_out, reduced, residual + row * 16384 * 8,
+            single_coeff + row * 20 * 8, want + row * 16384 * 8)
+        if (route.graph == 0 || expert.graph == 0 || shared.graph == 0) { return 7 }
+        serial.push(SerialMoe { route = route, experts = expert, shared = shared })
+    }
+    route4<GlmDeviceBatchRoute> = glm_device_batch_route_create(router, stream, base, ffn.router, ffn.router_bias, packed.table, rows)
+    expert4<GlmDeviceExperts> = glm_device_experts_batch_create(borrow(work), borrow(route4), exl, grouped, base, packed.table, lut, local_out)
+    shared4<GlmDeviceShared> = glm_device_ffn_batch_create(stream, bf16, layer_module, hc, ffn_scratch,
+        base, ffn.gate, ffn.up, ffn.down, shared_out, reduced, residual, coeff, got, rows)
+    if (route4.graph == 0 || expert4.graph == 0 || shared4.graph == 0) { return 8 }
+    if (!replay(borrow(serial), borrow(collective)) ||
+        glm_device_moe_batch_enqueue(borrow(route4), borrow(expert4), borrow(shared4), borrow(collective)) != 0 ||
+        tensor_download_on(stream, host, want, residual_bytes) != 0 ||
+        tensor_download_on(stream, host + residual_bytes, got, residual_bytes) != 0 ||
+        tensor_download_on(stream, host + 2 * residual_bytes, route4.groups, 32 * 4) != 0 ||
+        tensor_download_on(stream, host + 2 * residual_bytes + 128, route4.assignments, 32 * 4) != 0 ||
+        cuda_stream_sync(stream) != 0) { return 9 }
+    freedom {
+        for (i in 0..residual_bytes / 8 - 1) {
+            if (at(from<loc<Int>>(host + i * 8)) != at(from<loc<Int>>(host + residual_bytes + i * 8))) {
+                println("GLM_DEVICE_MOE_BATCH_FAIL coordinate=" + i.to_string()); return 10
+            }
+        }
+        groups<Int> = 0
+        assignments<Int> = 0
+        for (i in 0..31) {
+            if ((at(from<loc<UInt32>>(host + 2 * residual_bytes + i * 4)) as Int) != 4294967295) { groups = groups + 1 }
+            if ((at(from<loc<UInt32>>(host + 2 * residual_bytes + 128 + i * 4)) as Int) != 4294967295) { assignments = assignments + 1 }
+        }
+        if (groups > assignments || assignments == 0) { return 10 }
+        println("GLM_DEVICE_MOE_BATCH_EXACT rank=" + rank.to_string() + " rows=4 residuals=65536 groups=" +
+            groups.to_string() + " assignments=" + assignments.to_string())
+    }
+    first<Int> = 0
+    last<Int> = 0
+    freedom { if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 11 } }
+    for (trial in 0..3) {
+        batched<Bool> = trial == 1 || trial == 2
+        freedom { if (cuEventRecord(first, from<loc<CVoid>>(stream)) != 0) { return 11 } }
+        for (iteration in 1..12) {
+            if (batched) {
+                if (glm_device_moe_batch_enqueue(borrow(route4), borrow(expert4), borrow(shared4), borrow(collective)) != 0) { return 12 }
+            } else if (!replay(borrow(serial), borrow(collective))) { return 12 }
+        }
+        freedom { if (cuEventRecord(last, from<loc<CVoid>>(stream)) != 0) { return 11 } }
+        if (cuda_stream_sync(stream) != 0) { return 12 }
+        freedom {
+            ms<Float32> = 0.0 as Float32
+            if (cuEventElapsedTime(loc(ms), first, last) != 0) { return 11 }
+            println("GLM_DEVICE_MOE_BATCH_TIME trial=" + trial.to_string() + " gpu_ms=" + ((ms as Float) / 12.0).to_string_precise())
+        }
+    }
+    return 0
+}

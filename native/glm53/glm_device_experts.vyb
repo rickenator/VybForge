@@ -3,7 +3,7 @@
 import env::{env_get}
 import tensor::{module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
-import glm_device_route::{GlmDeviceRoute}
+import glm_device_route::{GlmDeviceRoute, GlmDeviceBatchRoute}
 
 share(all)
 struct GlmExpertWorkspace {
@@ -41,10 +41,14 @@ expert_word(p<Int>, slot<Int>, value<Int>) -> {
 
 expert_projection_params(p<Int>, work<their<GlmExpertWorkspace> const>, src<Int>, dst<Int>,
                          table<Int>, ids<Int>, lut<Int>, width<Int>, channels<Int>) -> {
+    expert_projection_params_for(p, work, src, dst, table, ids, lut, width, channels,
+        work.scratch, work.scratch + 131072, work.scratch + 1048576, 8)
+}
+
+expert_projection_params_for(p<Int>, work<their<GlmExpertWorkspace> const>, src<Int>, dst<Int>,
+                             table<Int>, ids<Int>, lut<Int>, width<Int>, channels<Int>,
+                             cast<Int>, accum<Int>, partials<Int>, slots<Int>) -> {
     tiles<Int> = width / 8
-    cast<Int> = work.scratch
-    accum<Int> = cast + 131072
-    partials<Int> = work.scratch + 1048576
     expert_word(p, 0, cast)
     expert_word(p, 1, src)
     expert_word(p, 2, work.h)
@@ -66,7 +70,7 @@ expert_projection_params(p<Int>, work<their<GlmExpertWorkspace> const>, src<Int>
     expert_word(matrix, 21, 1)
     expert_word(matrix, 22, width)
     expert_word(matrix, 23, partials)
-    expert_word(matrix, 24, 8)
+    expert_word(matrix, 24, slots)
     expert_word(matrix, 25, tiles * (channels / 128))
     expert_word(matrix, 26, ids)
 
@@ -76,7 +80,7 @@ expert_projection_params(p<Int>, work<their<GlmExpertWorkspace> const>, src<Int>
     expert_word(reduce, 3, channels)
     expert_word(reduce, 4, tiles)
     expert_word(reduce, 21, 1)
-    expert_word(reduce, 24, 8)
+    expert_word(reduce, 24, slots)
     expert_word(reduce, 26, ids)
 
     output<Int> = p + 768
@@ -90,11 +94,16 @@ expert_projection_params(p<Int>, work<their<GlmExpertWorkspace> const>, src<Int>
 }
 
 expert_projection_enqueue(work<their<GlmExpertWorkspace> const>, params<Int>, width<Int>, channels<Int>)<Int> -> {
+    return expert_projection_enqueue_slots(work, params, width, channels, 8, work.matvec)
+}
+
+expert_projection_enqueue_slots(work<their<GlmExpertWorkspace> const>, params<Int>,
+                                width<Int>, channels<Int>, slots<Int>, matvec<Int>)<Int> -> {
     stream<Int> = work.stream
-    if (launch1_on(stream, work.xhat, 8 * (width / 128), 256, params) != 0 ||
-        launch1_on(stream, work.matvec, 8 * (width / 8) * (channels / 128), 256, params + 256) != 0 ||
-        launch1_on(stream, work.reduce, 8 * (channels / 256), 256, params + 512) != 0) { return -1 }
-    return launch1_on(stream, work.yhat, 8 * (channels / 128), 256, params + 768) as Int
+    if (launch1_on(stream, work.xhat, slots * (width / 128), 256, params) != 0 ||
+        launch1_on(stream, matvec, slots * (width / 8) * (channels / 128), 256, params + 256) != 0 ||
+        launch1_on(stream, work.reduce, slots * (channels / 256), 256, params + 512) != 0) { return -1 }
+    return launch1_on(stream, work.yhat, slots * (channels / 128), 256, params + 768) as Int
 }
 
 // Usage: initialize the LUT once on the compute stream before creating layers.
@@ -188,4 +197,80 @@ glm_device_experts_destroy(experts<their<GlmDeviceExperts>>) -> {
     dev_free(experts.params)
     experts.params = 0
     experts.graph = 0
+}
+
+share(all)
+glm_expert_batch_workspace_bytes(rows<Int>)<Int> -> {
+    if (rows < 2 || rows > 4) { return 0 }
+    return rows * 8 * (3 * 4096 * 4 + 2 * 2048 * 8 + 2048 * 4 + 4096 * 8 + 1048576 * 4)
+}
+
+// Group indices select the trellis in matvec. Input/output transforms
+// and the split reduction operate on compact assignment indices.
+share(all)
+glm_device_experts_batch_create(work<their<GlmExpertWorkspace> const>, route<their<GlmDeviceBatchRoute> const>,
+                                 exl_module<Int>, stage_module<Int>, hidden<Int>,
+                                 table<Int>, lut<Int>, output<Int>)<GlmDeviceExperts> -> {
+    empty<GlmDeviceExperts> = GlmDeviceExperts { graph = 0, stream = 0, params = 0, output = 0, route_graph = 0 }
+    if (work.stream == 0 || work.stream != route.stream || route.graph == 0 || work.scratch == 0 ||
+        hidden == 0 || table == 0 || lut == 0 || output == 0 || work.xhat == 0 ||
+        work.reduce == 0 || work.yhat == 0 || work.activate == 0) { return empty }
+    gather<Int> = module_func(exl_module, "exl3_gather_batch_input")
+    combine<Int> = module_func(exl_module, "exl3_combine_batch_rows")
+    matvec<Int> = module_func(stage_module, "mvnodB_det_grouped_stage")
+    if (gather == 0 || combine == 0 || matvec == 0) { return empty }
+
+    bytes<Int> = 3840
+    params<Int> = dev_alloc(bytes)
+    if (params == 0) { return empty }
+    host<Int> = pinned_alloc(bytes)
+    if (host == 0) { dev_free(params); return empty }
+    for (i in 0..bytes / 8 - 1) { expert_word(host, i, 0) }
+    slots<Int> = route.rows * 8
+    slice<Int> = slots * 4096 * 4
+    cast<Int> = work.scratch
+    accum<Int> = cast + slice
+    input<Int> = accum + slice
+    gate<Int> = input + slice
+    up<Int> = gate + slots * 2048 * 8
+    activated<Int> = up + slots * 2048 * 8
+    results<Int> = activated + slots * 2048 * 4
+    partials<Int> = results + slots * 4096 * 8
+    expert_projection_params_for(host, work, input, gate, table, route.assignments, lut,
+        4096, 2048, cast, accum, partials, slots)
+    expert_projection_params_for(host + 1024, work, input, up, table + 6912, route.assignments, lut,
+        4096, 2048, cast, accum, partials, slots)
+    expert_projection_params_for(host + 2048, work, activated, results, table + 13824, route.assignments, lut,
+        2048, 4096, cast, accum, partials, slots)
+    for (i in 0..2) {
+        base<Int> = host + i * 1024 + 256
+        expert_word(base, 26, route.groups)
+        expert_word(base, 27, route.offsets)
+    }
+    expert_word(host + 3072, 0, gate)
+    expert_word(host + 3072, 1, up)
+    expert_word(host + 3072, 2, activated)
+    expert_word(host + 3072, 3, slots * 2048)
+    expert_word(host + 3328, 0, results)
+    expert_word(host + 3328, 1, route.weights)
+    expert_word(host + 3328, 2, route.row_map)
+    expert_word(host + 3328, 3, output)
+    expert_word(host + 3328, 4, route.status)
+    expert_word(host + 3584, 0, hidden)
+    expert_word(host + 3584, 1, input)
+    expert_word(host + 3584, 2, route.input_rows)
+    stream<Int> = work.stream
+    rc<Int> = tensor_upload_on(stream, params, host, bytes)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
+    rc = launch1_on(stream, gather, slots * 16, 256, params + 3584) as Int
+    if (rc == 0) { rc = expert_projection_enqueue_slots(work, params, 4096, 2048, slots, matvec) }
+    if (rc == 0) { rc = expert_projection_enqueue_slots(work, params + 1024, 4096, 2048, slots, matvec) }
+    if (rc == 0) { rc = launch1_on(stream, work.activate, slots * 8, 256, params + 3072) as Int }
+    if (rc == 0) { rc = expert_projection_enqueue_slots(work, params + 2048, 2048, 4096, slots, matvec) }
+    if (rc == 0) { rc = launch1_on(stream, combine, route.rows * 16, 256, params + 3328) as Int }
+    graph<Int> = cuda_graph_end(stream, rc)
+    if (graph == 0) { dev_free(params); return empty }
+    return GlmDeviceExperts { graph = graph, stream = stream, params = params, output = output, route_graph = route.graph }
 }
