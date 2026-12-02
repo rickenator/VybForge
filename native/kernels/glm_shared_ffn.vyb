@@ -29,3 +29,33 @@ glm_shared_combine(p<Int>) -> {
         st_f64(shared_out + i * 8, ld_f64(routed + i * 8) + ld_f64(shared_out + i * 8))
     }
 }
+
+// A thread produces one hidden coordinate of one residual stream.
+// All four stream inputs for that coordinate are read in reference order.
+glm_shared_hc_apply(p<Int>) -> {
+    routed<Int> = ld_i64(p)
+    shared_y<Int> = ld_i64(p + 8)
+    streams<Int> = ld_i64(p + 16)
+    coeffs<Int> = ld_i64(p + 24)
+    out<Int> = ld_i64(p + 32)
+    width<Int> = 4096
+    rows<Int> = ld_i64(p + 40)
+    i<Int> = blk_x() * dim_x() + tid_x()
+    if (i < rows * 4 * width) {
+        row<Int> = i / (4 * width)
+        head<Int> = (i / width) % 4
+        d<Int> = i % width
+        col<Int> = (row * width + d) * 8
+        y<Float> = ld_f64(routed + col) + ld_f64(shared_y + col)
+        post<Float> = ld_f64(coeffs + (row * 4 + head) * 8)
+        acc<Float> = post * y
+        comb<Int> = coeffs + (rows * 4 + row * 16 + head) * 8
+        first<Int> = streams + (row * 4 * width + d) * 8
+        j<Int> = 0
+        while (j < 4) {
+            acc = acc + ld_f64(comb + j * 32) * ld_f64(first + j * width * 8)
+            j = j + 1
+        }
+        st_f64(out + i * 8, acc)
+    }
+}

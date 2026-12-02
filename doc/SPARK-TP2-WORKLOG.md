@@ -1179,3 +1179,42 @@ for enabled in 0 1; do
     SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 "gate-moe-hc-cache-$enabled"
 done
 ```
+
+### Fuse the MoE sum and its residual update
+
+- With `P6_GPU_MOE_HC=1`, the TP=2 resident routed and shared
+  branches feed the NCCL result and shared output into one Vyb
+  kernel. It adds the expert outputs and applies the four
+  hyperconnection streams in reference order. The host reads back
+  the completed residual streams for the next layer.
+- This is an A/B path. A one-row layer crosses the current host
+  boundary with 128 KiB of residual input and 128 KiB of result,
+  plus the coefficients. The baseline reads 32 KiB of MoE output
+  and applies the residual on the CPU. The new work area is
+  1,049,344 device bytes per rank. Measure this boundary before
+  considering the option a speedup.
+- A CPU-only Vyb test executed the exact kernel body for one, two
+  and four rows. Every coordinate matched an independent host
+  reference, including a test that an invalid routed value
+  propagates into its row's first output. A dispatch mock checked
+  packed offsets, operation order and early failures.
+- The full server compiled on Godzilla. Both Sparks assembled the
+  revised kernel for SM 12.1 with 38 registers, no stack and no
+  spills. The GPUs were still occupied by TensorFold.
+- Rebuild `glm53-ptx`, then run the pinned full numerical gate
+  at widths 1 and 2 with `P6_GPU_MOE_HC=0` and `1`. Both ranks
+  must log the requested width on the enabled path. Compare
+  `SEC_TPRED` and total served token time.
+
+```sh
+for rows in 1 2; do
+  for fused in 0 1; do
+    GATE_FULL=1 DECODE_R="$rows" P6_GPU_MOE_HC="$fused" \
+      P6_GPU_KDA=1 P6_GPU_DSA_MLA=1 P6_GPU_TARGET_HEAD=1 \
+      P6_GPU_ROUTE=1 P6_GPU_ROUTE_FFN=1 P6_GPU_SHARED=1 \
+      P6_DEVFFN_LAYER=all P6_TP_ASYNC=1 \
+      GX_DIR=/srv/models/glm53-checkpoint P6_BF16_ATTN=1 P6_BFCACHE_GB=16 \
+      SKIP_MTP=1 VRAM_GB=82 bash scripts/tp_pair.sh pair 45 2 "gate-gpu-moe-hc-$rows-$fused"
+  done
+done
+```

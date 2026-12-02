@@ -6630,6 +6630,10 @@ SHARED_DEVICE_SWIGLU<Int> = 0
 SHARED_DEVICE_COMBINE<Int> = 0
 SHARED_DEVICE_LOGGED<Int> = 0
 SHARED_REUSE_LOGGED<Int> = 0
+SHARED_HC_MODULE<Int> = 0
+SHARED_HC_ARENA<Int> = 0
+SHARED_HC_FN<Int> = 0
+SHARED_HC_LOGGED<Int> = 0
 
 shared_device_prepare()<Bool> -> {
     if (!bf16_device_fits(R, H, EINTER) || !bf16_device_fits(R, EINTER, H) || R > 4) { return false }
@@ -6638,6 +6642,7 @@ shared_device_prepare()<Bool> -> {
         if (module_addr == 0) { return false }
         SHARED_DEVICE_SWIGLU = module_func(module_addr, "glm_shared_swiglu")
         SHARED_DEVICE_COMBINE = module_func(module_addr, "glm_shared_combine")
+        SHARED_HC_MODULE = module_addr
         if (SHARED_DEVICE_SWIGLU == 0 || SHARED_DEVICE_COMBINE == 0) { return false }
         SHARED_DEVICE_ARENA = dev_alloc(256 + 4 * (2 * H + 3 * EINTER) * 8)
     }
@@ -6676,6 +6681,32 @@ shared_device_combine(routed<Int>, shared<Int>, count<Int>)<Vec<Float>> -> {
     if (wr_pblock9(params, routed, shared, count, 0, 0, 0, 0, 0, 0) != 0) { return Vec<Float>() }
     if (launch_kernel(SHARED_DEVICE_COMBINE, (count + 255) / 256, params) != 0) { return Vec<Float>() }
     return bulk_dtoh(shared, count)
+}
+
+shared_hc_prepare()<Bool> -> {
+    if (R < 1 || R > 4 || HC != 4 || H != 4096 || SHARED_HC_MODULE == 0) { return false }
+    if (SHARED_HC_ARENA == 0) {
+        SHARED_HC_FN = module_func(SHARED_HC_MODULE, "glm_shared_hc_apply")
+        if (SHARED_HC_FN == 0) { return false }
+        SHARED_HC_ARENA = dev_alloc(128 + 4 * (2 * HC * H + HC + HC * HC) * 8)
+    }
+    return SHARED_HC_ARENA != 0
+}
+
+shared_hc_apply(routed<Int>, shared_y<Int>, streams<their<Vec<Float> const>>,
+                post<their<Vec<Float> const>>, comb<their<Vec<Float> const>>)<Vec<Float>> -> {
+    count<Int> = R * HC * H
+    if (streams.len() != count || post.len() != R * HC || comb.len() != R * HC * HC) { return Vec<Float>() }
+    p<Int> = SHARED_HC_ARENA
+    input<Int> = p + 128
+    output<Int> = input + 4 * HC * H * 8
+    coeffs<Int> = output + 4 * HC * H * 8
+    if (bulk_htod(input, streams) != 0) { return Vec<Float>() }
+    if (bulk_htod(coeffs, post) != 0) { return Vec<Float>() }
+    if (bulk_htod(coeffs + R * HC * 8, comb) != 0) { return Vec<Float>() }
+    if (wr_pblock9(p, routed, shared_y, input, coeffs, output, R, 0, 0, 0) != 0) { return Vec<Float>() }
+    if (launch_kernel(SHARED_HC_FN, (count + 255) / 256, p) != 0) { return Vec<Float>() }
+    return bulk_dtoh(output, count)
 }
 
 share(all)
@@ -7564,6 +7595,8 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     # stay 9b68b010 at 16 GB either way.
     tw<Int> = 1
     if (tpc.len() >= 2) { tw = tpc.get(1) }
+    fuse_hc<Bool> = tw > 1 && devAccr != 0 && device_shared && (env_get("P6_GPU_MOE_HC") else "0") == "1"
+    if (fuse_hc && !shared_hc_prepare()) { println("GPU_MOE_HC_FAIL setup"); return nonev }
     tc<Int> = 0
     tdb<Int> = 0
     reduce_stream<Int> = 0
@@ -7657,6 +7690,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     }
 
     mlp<Vec<Float>> = Vec()
+    streams2<Vec<Float>> = Vec()
     # EXPERT-PARALLEL COMBINE (round 226, fixed round 229): accr holds ONLY this rank's owned-expert
     # contribution, while `shared` is duplicated on both ranks. So exactly one all-reduce over accr
     # reassembles the full routed sum, and `shared` must be added AFTER it (adding before would
@@ -7674,7 +7708,10 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         else if (!reduce_waited) { wait_rc = cuda_stream_sync(reduce_stream) }
         if (wait_rc != 0) { println("TPRED_FAIL wait rc=" + wait_rc.to_string()); return nonev }
         tR2<Int> = time_mono_millis()
-        if (shared_ptr != 0) {
+        if (fuse_hc) {
+            streams2 = shared_hc_apply(tdb, shared_ptr, view(streams1), view(post2), view(comb2))
+            if (streams2.len() != R * HC * H) { println("GPU_MOE_HC_FAIL dispatch"); return nonev }
+        } else if (shared_ptr != 0) {
             mlp = shared_device_combine(tdb, shared_ptr, R * H)
             if (mlp.len() != R * H) { println("GPU_SHARED_FAIL combined readback"); return nonev }
         } else {
@@ -7699,7 +7736,7 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
         }
     }
 
-    if (mlp.len() == 0) {
+    if (!fuse_hc && mlp.len() == 0) {
         if (accr.len() != R * H || shared.len() != R * H) { return nonev }
         i = 0
         while (i < R * H) {
@@ -7710,7 +7747,9 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     if (devAccr != 0) {
         row<Int> = 0
         while (row < R) {
-            first_value<Float> = mlp.get(row * H)
+            first_value<Float> = 0.0
+            if (fuse_hc) { first_value = streams2.get(row * HC * H) }
+            else { first_value = mlp.get(row * H) }
             if (first_value - first_value != 0.0) {
                 println("GPU_ROUTE_FAIL nonfinite device accumulation row=" + row.to_string()); return nonev
             }
@@ -7719,7 +7758,14 @@ moe_tail_step(streams1<Vec<Float>>, lpre<String>, tab<String>, dir<String>, tota
     }
 
     mS2<Int> = time_mono_millis()      # end of the shared expert + combine
-    streams2<Vec<Float>> = hc_apply(streams1, mlp, post2, comb2)
+    if (!fuse_hc) { streams2 = hc_apply(streams1, mlp, post2, comb2) }
+    else {
+        bit<Int> = 1 << R
+        if ((SHARED_HC_LOGGED & bit) == 0) {
+            SHARED_HC_LOGGED = SHARED_HC_LOGGED | bit
+            println("GPU_MOE_HC_OK rows=" + R.to_string())
+        }
+    }
     mH2<Int> = time_mono_millis()      # end of hc_apply
     println("SEC_MOE2 n=" + QNLAY.to_string() + " router=" + (mR2 - ms0).to_string() + " experts=" + (mE2 - mR2).to_string() +
             " shared=" + (mS2 - mE2).to_string() + " combine+hc=" + (mH2 - mS2).to_string() +
