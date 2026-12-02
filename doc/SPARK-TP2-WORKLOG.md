@@ -2176,3 +2176,63 @@ and 22,336,716 KiB. The receipt, rank logs and exact launcher are in
 The borrowing fixes are now on the feature branch. The timed source
 is `17db591`. The feature branch also contains periodic memory
 sampling, which was outside this matched timing comparison.
+
+## Operation Home Run
+
+The release objective is now 100 sustained accepted output tokens/s
+from one interactive stream on Lefty and Righty together. Count
+complete tokens delivered to the caller, including draft, verification,
+communication and synchronization in elapsed time. Keep the pinned
+short code and reasoning workloads, three trials per workload
+and 128 measured outputs per trial after 16 warmup tokens. Retain
+the 45-layer numerical gate and exact greedy parity for greedy
+speculation. Characterize longer representative contexts independently
+and report aggregate serving throughput separately. The current
+native serving geometry caps prompt length at 256, so extending that
+limit is work for the longer-context gate.
+
+### Hardware envelope, first pass
+
+Both live Sparks report GB10, Linux `6.17.0-1014-nvidia`, driver
+`580.142`, CUDA compiler `13.0.88`, and installed NCCL package
+`2.31.2-1+cuda13.4`. The direct interface reports a 200,000 Mb/s
+link and active RoCE on both machines. Twenty ICMP echoes each
+way on the direct network gave mean round trips of 0.365 ms from
+Lefty and 0.370 ms from Righty, with zero loss. These are IP
+round trips. NCCL and RDMA transport timing need separate samples.
+
+The published NVIDIA release lists a newer 580 driver, CUDA
+13.0.3, and Linux 7.0. NVIDIA also documents a previous multi-Spark
+performance regression and fixes for unified-memory pressure.
+These are comparison configurations and hypotheses for a controlled
+stack experiment. The timing control remains pinned to the
+live stack until the baseline is measured.
+[NVIDIA DGX Spark release notes](https://docs.nvidia.com/dgx/dgx-spark/release-notes.html)
+
+The Vyb envelope probe built on Godzilla and its PTX assembled for
+SM121 on both Sparks. It measures 256 MiB pinned host/device and
+device/device copies, batch launch, empty synchronization, and
+launch with synchronization. Payload copy bandwidth is one count
+of each transferred byte. Device/device copies perform a read and a
+write, so report payload and traffic estimates distinctly. The next
+idle slot precedes math parity and adds three native NCCL trials
+each for 32 KiB, 1 MiB and 16 MiB. Raw probes, exact launchers
+and ICMP captures are under
+`native-diagnostics-20261201/home-run-envelope`.
+
+The latest native run remains 0.601609 tokens/s on code, with
+1,660–1,664 ms median wall time per rank over the steady decode
+windows. The rank counter reports 0.011755061248 BF16 TFLOP
+per target step. With one row and one BF16 weight per multiply-add,
+that corresponds to about 11.76 GB of nominal BF16 operands per
+rank before cache reuse. Hardware traffic needs measurement, as
+do routed EXL3 bytes, shared weights, metadata, cache accesses
+and duplicated rank reads. Measure those terms and the amortized
+traffic for accepted speculative outputs before drawing a roofline.
+
+The covered-prefix DSA candidate `616ae05` leaves query and latent
+projection results on the GPU through causal MLA. The BF16 candidates
+`819b3fd` batch parameter uploads and `98602f0` read contiguous
+checkpoint weight rows across warps. Native host builds passed.
+The warp and DSA PTX assembled on both Sparks. Preserve the
+separate correctness and timing comparisons for those variants.
