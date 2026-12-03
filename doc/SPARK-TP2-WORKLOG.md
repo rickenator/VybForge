@@ -3611,3 +3611,19 @@ bytes from each rank before accounting for exchange workspace.
 through CUDA's vector load while keeping the same scalar arithmetic.
 19094ab lets two-row and four-row target graphs share the K4 layout.
 Its mixed-width gate and DFlash2 two-row caller control are queued.
+
+The fixed six-row caller suite matched all eight greedy streams, with
+13.0719 code and 11.3547 math medians. Code used 47 verification rounds
+per 160 tokens, versus 54 on four rows. Its cost per verification round
+offset the longer accepted runs. The measured four-row configuration
+remains the best on both workloads. 16acad4 uses the shared device state
+and a two-row graph after first-position rejection, then tries four rows
+again. It queues a mixed-width numerical gate and repeated caller suite.
+
+The full CUDA interval accounting on the best build found recorded GPU
+work covering 158.42 of 160.78 target milliseconds on Lefty, with
+about 27.01 ms of accumulated overlapping GPU operations. This rules
+out launch gaps as the main cost on that trace. ac83602 queues an exact
+real-weight router control with interleaved shared products to reduce
+the cost of the left-to-right FP64 reduction. [Detailed timings and
+receipts](benchmarks/2026-12-03-spark-target-layout/).

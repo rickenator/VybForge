@@ -21,7 +21,10 @@ The optional suffix-copy drafter matched the same sequences at short
 medians of 13.9117 and 13.3001, below its matched FFN-layout control.
 The six-row target also matched all 138 tensors on each rank. Its three
 checkpoint fixture times were 197.93, 207.32 and 200.58 ms per window.
-The six-row caller benchmark and the native DFlash proposal-tree trial
+The six-row caller benchmark matched all 1,280 token IDs and measured
+13.0719 code and 11.3547 math. The code workload went from 54 rounds
+to 47, but the cost of each six-row verification round more than offset
+the higher acceptance. The native DFlash tree and adaptive-width trials
 use the same frozen target checkpoint and greedy fixture.
 
 ## Weight traffic in one warmed four-row verification round
