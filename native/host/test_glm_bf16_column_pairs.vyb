@@ -28,7 +28,8 @@ main()<Int> -> {
     lossless<Bool> = (env_get("VYBFORGE_BF16_PROBE_LOSSLESS") else "0") == "1"
     k4<Bool> = (env_get("VYBFORGE_BF16_PROBE_K4") else "0") == "1"
     vector_load<Bool> = (env_get("VYBFORGE_BF16_PROBE_K4_VECTOR") else "0") == "1"
-    column_tiles<Bool> = (env_get("VYBFORGE_BF16_PROBE_K4_COLUMNS") else "0") == "1"
+    async_copy<Bool> = (env_get("VYBFORGE_BF16_PROBE_K4_ASYNC") else "0") == "1"
+    column_tiles<Bool> = async_copy || (env_get("VYBFORGE_BF16_PROBE_K4_COLUMNS") else "0") == "1"
     unroll<Bool> = (env_get("VYBFORGE_BF16_PROBE_UNROLL") else "0") == "1"
     rank<Int> = (env_get("RANK") else "0").to_int()
     rows<Int> = (env_get("VYBFORGE_BF16_PAIRS_ROWS") else "2").to_int()
@@ -134,7 +135,17 @@ main()<Int> -> {
         threads = tile
         tile_columns = tile
     }
-    experiment<Int> = module_func(module_handle, entry)
+    candidate_module<Int> = module_handle
+    if (async_copy) {
+        candidate_name = "k4_async"
+        candidate_module = module_load_path("native/build/glm_bf16_async.ptx")
+        if (candidate_module == 0) { return 5 }
+        entry = "glm_bf16_batch_four_k4_async"
+        reference = module_func(module_handle, "glm_bf16_batch_four_k4_columns")
+        device_parameter_block(params, [data, packed_weights, wanted, rows, columns, width, 0, splits, 1])
+        if (tensor_upload_on(stream, args, params, 72) != 0 || cuda_stream_sync(stream) != 0) { return 5 }
+    }
+    experiment<Int> = module_func(candidate_module, entry)
     blocks<Int> = (columns + 255) / 256 * splits
     if (reference == 0 || experiment == 0 || cuda_graph_begin_on(stream) != 0) { return 5 }
     control<Int> = cuda_graph_end(stream, launch1_on(stream, reference, blocks, 256, args) as Int)
@@ -162,6 +173,7 @@ main()<Int> -> {
         graph<Int> = control
         name<String> = "original"
         if (vector_load || column_tiles) { name = "k4" }
+        if (async_copy) { name = "k4_columns" }
         if (trial == 1 || trial == 2) { graph = candidate; name = candidate_name }
         ms<Float> = measure(graph, stream, first, last)
         if (ms <= 0.0) { return 9 }

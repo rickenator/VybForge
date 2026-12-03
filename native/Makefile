@@ -64,6 +64,7 @@ $(TOOLSTAMP): FORCE
 	@rm -f $@.tmp
 
 $(ROOT)/native/build/glm_bf16_row.ptx: KERNEL_FLAGS = --kernel-shared 2176
+$(ROOT)/native/build/glm_bf16_async.ptx: KERNEL_FLAGS = --kernel-shared 16384
 $(ROOT)/native/build/lm_head.ptx: KERNEL_FLAGS = --kernel-shared 4096
 $(ROOT)/native/build/glm_dflash_block.ptx: KERNEL_FLAGS = --kernel-shared 9248
 $(ROOT)/native/build/dsa_mla.ptx: KERNEL_FLAGS = --kernel-shared 8192

@@ -1,0 +1,79 @@
+// Double-buffer the CTA's contiguous BF16 weight strips. Each column
+// retains the same left-to-right FP32 accumulator for each original split.
+glm_bf16_batch_four_k4_async(p<Int>) -> {
+    activations<Int> = ld_i64(p)
+    weights<Int> = ld_i64(p + 8)
+    partials<Int> = ld_i64(p + 16)
+    columns<Int> = ld_i64(p + 32)
+    width<Int> = ld_i64(p + 40)
+    splits<Int> = ld_i64(p + 56)
+    blocks<Int> = (columns + 255) / 256
+    split<Int> = blk_x() / blocks
+    first<Int> = (blk_x() % blocks) * 256
+    count<Int> = 256
+    if (columns - first < count) { count = columns - first }
+    span<Int> = width / splits
+    strips<Int> = span / 16
+    start<Int> = split * span
+    weight<Int> = weights + (first * (width / 4) + (start / 4) * count) * 8
+    read_stride<Int> = count * 32
+    lane<Int> = tid_x()
+    buf<Int> = 0
+    acc0<Float32> = 0.0
+    acc1<Float32> = 0.0
+    acc2<Float32> = 0.0
+    acc3<Float32> = 0.0
+    load_strip(weight, 0, count, lane)
+    for (strip in 0..strips - 1) {
+        if (strip + 1 < strips) {
+            load_strip(weight + (strip + 1) * read_stride, 8192 - buf, count, lane)
+            cp_async_wait(1)
+        } else { cp_async_wait(0) }
+        kernel_barrier()
+        if (lane < count) {
+            for (tile in 0..3) {
+                src<Int> = buf + (tile * count + lane) * 8
+                low<UInt32> = ld_shared_v2_u32(src, 0)
+                high<UInt32> = ld_shared_v2_u32(src, 1)
+                c0<Float32> = f32_from_bits(low << 16)
+                c1<Float32> = f32_from_bits(low & (4294901760 as UInt32))
+                c2<Float32> = f32_from_bits(high << 16)
+                c3<Float32> = f32_from_bits(high & (4294901760 as UInt32))
+                x<Int> = activations + (start + strip * 16 + tile * 4) * 4
+                acc0 = accumulate_four(acc0, x, c0, c1, c2, c3)
+                acc1 = accumulate_four(acc1, x + width * 4, c0, c1, c2, c3)
+                acc2 = accumulate_four(acc2, x + width * 8, c0, c1, c2, c3)
+                acc3 = accumulate_four(acc3, x + width * 12, c0, c1, c2, c3)
+            }
+        }
+        kernel_barrier()
+        buf = 8192 - buf
+    }
+    if (lane < count) {
+        dst<Int> = partials + (split * 4 * columns + first + lane) * 4
+        st_f32(dst, acc0)
+        st_f32(dst + columns * 4, acc1)
+        st_f32(dst + columns * 8, acc2)
+        st_f32(dst + columns * 12, acc3)
+    }
+}
+
+load_strip(weight<Int>, buffer<Int>, count<Int>, lane<Int>) -> {
+    packs<Int> = count * 2
+    if (lane < packs) {
+        offset<Int> = lane * 16
+        cp_async_16(buffer + offset, weight + offset)
+    }
+    if (lane + 256 < packs) {
+        offset<Int> = (lane + 256) * 16
+        cp_async_16(buffer + offset, weight + offset)
+    }
+    cp_async_commit()
+}
+
+accumulate_four(acc<Float32>, x<Int>, a<Float32>, b<Float32>, c<Float32>, d<Float32>)<Float32> -> {
+    sum<Float32> = acc + ld_f32n(x) * a
+    sum = sum + ld_f32n(x + 4) * b
+    sum = sum + ld_f32n(x + 8) * c
+    return sum + ld_f32n(x + 12) * d
+}
