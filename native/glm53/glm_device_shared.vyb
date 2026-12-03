@@ -20,7 +20,9 @@ glm_device_shared_workspace_bytes()<Int> -> {
 ffn_workspace_bytes(intermediate<Int>, rows<Int>)<Int> -> {
     widest<Int> = 4096
     if (intermediate > widest) { widest = intermediate }
-    return 4 * widest * 4 + rows * (8 * widest * 4 + 3 * intermediate * 8)
+    padded<Int> = rows
+    if (padded < 4) { padded = 4 }
+    return padded * widest * 4 + rows * (8 * widest * 4 + 3 * intermediate * 8)
 }
 
 share(all)
@@ -46,7 +48,7 @@ glm_device_dense_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared
 // occupy one contiguous plane, followed by the row-major combine matrices.
 share(all)
 glm_device_ffn_batch_workspace_bytes(rows<Int>, dense<Bool>)<Int> -> {
-    if (rows < 2 || rows > 4) { return 0 }
+    if (rows < 2 || rows > 8) { return 0 }
     intermediate<Int> = 2048
     if (dense) { intermediate = 12288 }
     return ffn_workspace_bytes(intermediate, rows)
@@ -78,10 +80,11 @@ device_ffn_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared_modul
     empty<GlmDeviceShared> = GlmDeviceShared { graph = 0, stream = 0, params = 0, residual = 0, reduced = 0, rows = 0 }
     if (stream == 0 || bf16_module == 0 || layer_module == 0 || shared_module == 0 || scratch == 0 ||
         hidden == 0 || gate_weight == 0 || up_weight == 0 || down_weight == 0 || ffn_out == 0 ||
-        streams == 0 || (!plain && coefficients == 0) || (plain && reduced == 0) || output == 0 || rows < 1 || rows > 4) { return empty }
+        streams == 0 || (!plain && coefficients == 0) || (plain && reduced == 0) || output == 0 || rows < 1 || rows > 8) { return empty }
     cast<Int> = module_func(layer_module, "cast32")
     project_name<String> = "bfgemm_p"
     if (rows > 1) { project_name = "glm_bf16_batch_p" }
+    if (rows > 4) { project_name = "glm_bf16_batch_wide_p" }
     project<Int> = module_func(bf16_module, project_name)
     reduce<Int> = module_func(layer_module, "gemm32_r")
     swiglu<Int> = module_func(shared_module, "glm_shared_swiglu")
@@ -97,7 +100,9 @@ device_ffn_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared_modul
     cast_input<Int> = scratch
     widest<Int> = 4096
     if (intermediate > widest) { widest = intermediate }
-    partials<Int> = cast_input + 4 * widest * 4
+    padded<Int> = rows
+    if (padded < 4) { padded = 4 }
+    partials<Int> = cast_input + padded * widest * 4
     gate<Int> = partials + rows * 8 * widest * 4
     up<Int> = gate + rows * intermediate * 8
     activated<Int> = up + rows * intermediate * 8

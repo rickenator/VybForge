@@ -155,8 +155,10 @@ glm_device_kda_destroy(attention<their<GlmDeviceKda>>) -> {
 
 share(all)
 glm_device_kda_batch_workspace_bytes(rows<Int>)<Int> -> {
-    if (rows < 2 || rows > 4) { return 0 }
-    return 4 * 8192 * 4 + rows * 8 * 8192 * 4 + (rows * (6 * 8192 + 256) + 5 * 8192 + 64) * 8
+    if (rows < 2 || rows > 8) { return 0 }
+    padded<Int> = rows
+    if (padded < 4) { padded = 4 }
+    return padded * 8192 * 4 + rows * 8 * 8192 * 4 + (rows * (6 * 8192 + 256) + 5 * 8192 + 64) * 8
 }
 
 // The large projections share one weight traversal across verification
@@ -176,13 +178,15 @@ glm_device_kda_verify_create(stream<Int>, kda_module<Int>, bf16_module<Int>, lay
                              input<Int>, output<Int>, weights<their<GlmKdaWeights> const>,
                              state<their<GlmKdaState> const>, rows<Int>, prefixes<Int>)<GlmDeviceKda> -> {
     empty<GlmDeviceKda> = GlmDeviceKda { graph = 0, stream = 0, params = 0, output = 0 }
-    if (rows < 2 || rows > 4 || stream == 0 || scratch == 0 || input == 0 || output == 0 ||
+    if (rows < 2 || rows > 8 || stream == 0 || scratch == 0 || input == 0 || output == 0 ||
         state.state == 0 || state.history_q == 0 || state.history_k == 0 || state.history_v == 0 ||
         weights.query == 0 || weights.key == 0 || weights.value == 0 || weights.decay_a == 0 ||
         weights.decay_b == 0 || weights.gate_a == 0 || weights.gate_b == 0 || weights.beta == 0 ||
         weights.norm == 0 || weights.conv_decay == 0 || weights.output == 0) { return empty }
     cast<Int> = module_func(layer_module, "cast32")
-    project<Int> = module_func(bf16_module, "glm_bf16_batch_p")
+    project_name<String> = "glm_bf16_batch_p"
+    if (rows > 4) { project_name = "glm_bf16_batch_wide_p" }
+    project<Int> = module_func(bf16_module, project_name)
     reduce<Int> = module_func(layer_module, "gemm32_r")
     stage<Int> = module_func(kda_module, "kda_stage_batched_row")
     beta_name<String> = "kda_beta_raw"
@@ -211,7 +215,9 @@ glm_device_kda_verify_create(stream<Int>, kda_module<Int>, bf16_module<Int>, lay
 
     span<Int> = 8192 * 8
     vectors<Int> = rows * span
-    partials<Int> = scratch + 4 * 8192 * 4
+    padded<Int> = rows
+    if (padded < 4) { padded = 4 }
+    partials<Int> = scratch + padded * 8192 * 4
     q<Int> = partials + rows * 8 * 8192 * 4
     gate<Int> = q + 4 * vectors
     normalized<Int> = gate + vectors

@@ -10,11 +10,11 @@ import glm_device_collective::{GlmDeviceCollective, glm_device_collective_create
 import glm_device_stack::{GlmDeviceStack, glm_device_stack_load_rows, glm_device_stack_load_verify, glm_device_stack_reset, glm_device_stack_enqueue, glm_device_stack_gate_enqueue_rows, glm_device_stack_retain_prefix}
 import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_token_create, glm_device_head_batch_create, glm_device_head_batch_enqueue}
 
-struct GateEmbedding { function<Int>, params<Int>, tokens<Int> }
+struct GateEmbedding { function<Int>, params<Int>, tokens<Int>, rows<Int> }
 
 embed_window(stream<Int>, embedding<GateEmbedding>, ids<Int>)<Bool> -> {
-    return tensor_upload_on(stream, embedding.tokens, ids, 32) == 0 &&
-        launch1_on(stream, embedding.function, 64, 256, embedding.params) == 0
+    return tensor_upload_on(stream, embedding.tokens, ids, embedding.rows * 8) == 0 &&
+        launch1_on(stream, embedding.function, embedding.rows * 16, 256, embedding.params) == 0
 }
 
 gate_window(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
@@ -27,11 +27,12 @@ measure_window(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCol
                head<their<GlmDeviceHeadBatch> const>, comm<Int>, embedding<GateEmbedding>,
                ids<Int>, first<Int>, last<Int>)<Float> -> {
     if (glm_device_stack_reset(stack) != 0) { return -1.0 }
-    for (i in 0..5) {
+    windows<Int> = 24 / stack.batch_rows
+    for (i in 0..windows - 1) {
         if (i == 1) {
             freedom { if (cuEventRecord(first, from<loc<CVoid>>(stack.stream)) != 0) { return -1.0 } }
         }
-        if (!embed_window(stack.stream, embedding, ids + i * 32) ||
+        if (!embed_window(stack.stream, embedding, ids + i * stack.batch_rows * 8) ||
             glm_device_stack_enqueue(stack, collective) != 0 ||
             glm_device_head_batch_enqueue(head, comm) != 0) { return -1.0 }
     }
@@ -42,7 +43,7 @@ measure_window(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCol
     freedom {
         ms<Float32> = 0.0 as Float32
         if (cuEventElapsedTime(loc(ms), first, last) != 0) { return -1.0 }
-        return (ms as Float) / 5.0
+        return (ms as Float) / ((windows - 1) as Float)
     }
 }
 
@@ -56,6 +57,13 @@ gate_logits(stack<their<GlmDeviceStack> const>, head<their<GlmDeviceHeadBatch> c
 
 gate_prefill(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
              embedding<GateEmbedding>, ids<Int>, host<Int>, rollback<Bool>)<Int> -> {
+    if (stack.batch_rows == 8) {
+        if (!gate_window(stack, collective, embedding, ids, host, 20, 0, 8) ||
+            !gate_window(stack, collective, embedding, ids + 8 * 8, host, 20, 8, 8) ||
+            !gate_window(stack, collective, embedding, ids + 16 * 8, host, 20, 16, 4) ||
+            glm_device_stack_retain_prefix(stack, 4) != 0) { return -1 }
+        return 3
+    }
     if (!rollback) {
         for (row in 0..4) {
             if (!gate_window(stack, collective, embedding, ids + row * 32, host, 20, row * 4, 4)) { return -1 }
@@ -71,7 +79,7 @@ gate_prefill(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceColle
         if (trial < 3) { kept = trial + 1 }
         if (trial == 6) { kept = 2 }
         trial_ids<Int> = ids + row * 8
-        if (trial < 3) { trial_ids = ids + (24 + trial * 4) * 8 }
+        if (trial < 3) { trial_ids = ids + (28 + trial * 4) * 8 }
         if (!gate_window(stack, collective, embedding, trial_ids, host, 20, row, kept) ||
             glm_device_stack_retain_prefix(stack, kept) != 0) { return -1 }
         row = row + kept
@@ -80,11 +88,11 @@ gate_prefill(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceColle
     return 1
 }
 
-load_gate_stack(checkpoint<String>, rank<Int>, compute<Int>, transfer<Int>, rollback<Bool>)<GlmDeviceStack> -> {
-    if (rollback) {
-        return glm_device_stack_load_verify(checkpoint, 83, 45, rank, 32, compute, transfer, 4)
+load_gate_stack(checkpoint<String>, rank<Int>, compute<Int>, transfer<Int>, rollback<Bool>, rows<Int>)<GlmDeviceStack> -> {
+    if (rollback || rows == 8) {
+        return glm_device_stack_load_verify(checkpoint, 83, 45, rank, 32, compute, transfer, rows)
     }
-    return glm_device_stack_load_rows(checkpoint, 83, 45, rank, 32, compute, transfer, 4)
+    return glm_device_stack_load_rows(checkpoint, 83, 45, rank, 32, compute, transfer, rows)
 }
 
 main()<Int> -> {
@@ -101,32 +109,34 @@ main()<Int> -> {
     collective<GlmDeviceCollective> = glm_device_collective_create(compute, communication, comm)
     if (collective.comm == 0 || transfer == 0) { return 2 }
     rollback<Bool> = (env_get("VYBFORGE_DEVICE_GATE_ROLLBACK") else "0") == "1"
-    stack<GlmDeviceStack> = load_gate_stack(checkpoint, rank, compute, transfer, rollback)
+    width<Int> = (env_get("VYBFORGE_DEVICE_GATE_ROWS") else "4").to_int()
+    if (width != 4 && width != 8) { return 2 }
+    stack<GlmDeviceStack> = load_gate_stack(checkpoint, rank, compute, transfer, rollback, width)
     if (stack.input == 0 || stack.layers.len() != 45) { return 3 }
     lm<Int> = module_load_path("native/build/lm_head.ptx")
     token<GlmDeviceToken> = glm_device_token_create(checkpoint, 83, rank, compute, transfer, lm,
         stack.input, stack.output, stack.row_count)
-    head<GlmDeviceHeadBatch> = glm_device_head_batch_create(borrow(token), lm, stack.output, 4, true)
+    head<GlmDeviceHeadBatch> = glm_device_head_batch_create(borrow(token), lm, stack.output, width, true)
     embed_fn<Int> = module_func(lm, "glm_embed_rows")
-    device<Int> = dev_alloc(32 + 72)
+    device<Int> = dev_alloc(width * 8 + 72)
     row_bytes<Int> = 4 * 4096 * 8
     span<Int> = 45 * row_bytes
     logits_bytes<Int> = 77440 * 8
     prefill_bytes<Int> = 20 * span + logits_bytes
-    host<Int> = pinned_alloc(prefill_bytes + 36 * 8 + 72)
+    host<Int> = pinned_alloc(prefill_bytes + 40 * 8 + 72)
     if (head.logits == 0 || embed_fn == 0 || device == 0 || host == 0 ||
         glm_device_stack_reset(borrow(stack)) != 0 || !glm_gate_begin(path, rank)) { return 4 }
     ids<Int> = host + prefill_bytes
-    fixture<[Int;24]> = [785, 1234, 4321, 111, 222, 333, 444, 555, 666, 777, 888, 999,
-        1010, 1111, 1212, 1313, 1414, 1515, 1616, 1717, 1818, 1919, 2020, 2121]
+    fixture<[Int;28]> = [785, 1234, 4321, 111, 222, 333, 444, 555, 666, 777, 888, 999,
+        1010, 1111, 1212, 1313, 1414, 1515, 1616, 1717, 1818, 1919, 2020, 2121, 2222, 2323, 2424, 2525]
     wrong_suffix<[Int;12]> = [785, 321, 123, 456, 1234, 4321, 654, 789, 111, 222, 333, 987]
     freedom {
-        for (i in 0..23) { at(from<loc<Int>>(ids + i * 8)) = fixture[i] }
-        for (i in 0..11) { at(from<loc<Int>>(ids + (24 + i) * 8)) = wrong_suffix[i] }
+        for (i in 0..27) { at(from<loc<Int>>(ids + i * 8)) = fixture[i] }
+        for (i in 0..11) { at(from<loc<Int>>(ids + (28 + i) * 8)) = wrong_suffix[i] }
     }
-    embedding<GateEmbedding> = GateEmbedding { function = embed_fn, params = device + 32, tokens = device }
-    device_parameter_block(ids + 36 * 8, [token.arena, embedding.tokens, stack.input, 0, 0, 0, 0, 0, 0])
-    if (tensor_upload_on(compute, embedding.params, ids + 36 * 8, 72) != 0) { return 5 }
+    embedding<GateEmbedding> = GateEmbedding { function = embed_fn, params = device + width * 8, tokens = device, rows = width }
+    device_parameter_block(ids + 40 * 8, [token.arena, embedding.tokens, stack.input, 0, 0, 0, 0, 0, 0])
+    if (tensor_upload_on(compute, embedding.params, ids + 40 * 8, 72) != 0) { return 5 }
     last_prefill<Int> = gate_prefill(borrow(stack), borrow(collective), embedding, ids, host, rollback)
     if (last_prefill < 0 ||
         !gate_logits(borrow(stack), borrow(head), comm, host + 20 * span, last_prefill, 1) ||
@@ -147,7 +157,8 @@ main()<Int> -> {
     for (trial in 1..3) {
         ms<Float> = measure_window(borrow(stack), borrow(collective), borrow(head), comm, embedding, ids, first, last)
         if (ms <= 0.0) { return 7 }
-        println("GLM_DEVICE_VERIFY_TIME rows=4 measured_windows=5 trial=" + trial.to_string() +
+        println("GLM_DEVICE_VERIFY_TIME rows=" + width.to_string() + " measured_windows=" +
+            (24 / width - 1).to_string() + " trial=" + trial.to_string() +
             " mean_window_gpu_ms=" + ms.to_string_precise())
     }
     freedom { cuEventDestroy_v2(first); cuEventDestroy_v2(last) }

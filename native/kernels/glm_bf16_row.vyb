@@ -54,9 +54,12 @@ bfgemm_p(p<Int>) -> {
     }
 }
 
-// Share each packed weight read across up to four consecutive target rows.
+// Share each packed weight read across consecutive target rows.
 // The FP32 addition order is the single-row order for each row independently.
-glm_bf16_batch_p(p<Int>) -> {
+glm_bf16_batch_p(p<Int>) -> { glm_bf16_batch_core(p, false) }
+glm_bf16_batch_wide_p(p<Int>) -> { glm_bf16_batch_core(p, true) }
+
+glm_bf16_batch_core(p<Int>, wide<Bool>) -> {
     activations<Int> = ld_i64(p)
     weight<Int> = ld_i64(p + 8)
     partial<Int> = ld_i64(p + 16)
@@ -67,7 +70,7 @@ glm_bf16_batch_p(p<Int>) -> {
     blocks<Int> = (columns + 255) / 256
     split<Int> = blk_x() / blocks
     column<Int> = blk_x() % blocks * 256 + tid_x()
-    if (column < columns && rows >= 2 && rows <= 4) {
+    if (column < columns && rows >= 2 && rows <= 8) {
         span<Int> = (width + splits - 1) / splits
         begin<Int> = split * span
         end<Int> = begin + span
@@ -79,6 +82,10 @@ glm_bf16_batch_p(p<Int>) -> {
         sum1<Float32> = 0.0
         sum2<Float32> = 0.0
         sum3<Float32> = 0.0
+        sum4<Float32> = 0.0
+        sum5<Float32> = 0.0
+        sum6<Float32> = 0.0
+        sum7<Float32> = 0.0
         while (begin < end) {
             coef<Float32> = ld_bf16(weight_ptr) as Float32
             a<Float32> = ld_f32(input_ptr)
@@ -93,6 +100,22 @@ glm_bf16_batch_p(p<Int>) -> {
                 d<Float32> = ld_f32(input_ptr + 3 * row_stride)
                 sum3 = sum3 + d * coef
             }
+            if (wide && rows > 4) {
+                value4<Float32> = ld_f32(input_ptr + 4 * row_stride)
+                sum4 = sum4 + value4 * coef
+            }
+            if (wide && rows > 5) {
+                value5<Float32> = ld_f32(input_ptr + 5 * row_stride)
+                sum5 = sum5 + value5 * coef
+            }
+            if (wide && rows > 6) {
+                value6<Float32> = ld_f32(input_ptr + 6 * row_stride)
+                sum6 = sum6 + value6 * coef
+            }
+            if (wide && rows > 7) {
+                value7<Float32> = ld_f32(input_ptr + 7 * row_stride)
+                sum7 = sum7 + value7 * coef
+            }
             input_ptr = input_ptr + 4
             weight_ptr = weight_ptr + columns * 2
             begin = begin + 1
@@ -103,5 +126,9 @@ glm_bf16_batch_p(p<Int>) -> {
         st_f32(output + stride, sum1)
         if (rows > 2) { st_f32(output + 2 * stride, sum2) }
         if (rows > 3) { st_f32(output + 3 * stride, sum3) }
+        if (wide && rows > 4) { st_f32(output + 4 * stride, sum4) }
+        if (wide && rows > 5) { st_f32(output + 5 * stride, sum5) }
+        if (wide && rows > 6) { st_f32(output + 6 * stride, sum6) }
+        if (wide && rows > 7) { st_f32(output + 7 * stride, sum7) }
     }
 }

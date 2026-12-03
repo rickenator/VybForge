@@ -23,7 +23,7 @@ case "$exl3_stage" in default|dedicated|paired-fixed) ;; *) printf 'Invalid rout
 rows=${VYBFORGE_DEVICE_GATE_ROWS:-1}
 case "$rows" in
     1) test_source=native/host/test_glm_device_gate.vyb ;;
-    4) test_source=native/host/test_glm_device_batch_gate.vyb ;;
+    4|8) test_source=native/host/test_glm_device_batch_gate.vyb ;;
     *) printf 'Invalid gate width: %s\n' "$rows" >&2; exit 2 ;;
 esac
 printf '%s\n' "$rows" >"$artifacts/rows"
@@ -61,7 +61,7 @@ done
 pids=()
 for rank in 0 1; do
     ssh -o ConnectTimeout=5 "${nodes[rank]}" \
-        "cd $stage && timeout -k 30s 1800s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_BF16_LAYOUT=$layout VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage VYBFORGE_DEVICE_GATE_ROLLBACK=$rollback VYBFORGE_DEVICE_GATE_CAPTURE=$stage/rank$rank.numeric RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda $test_source" \
+        "cd $stage && timeout -k 30s 1800s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_BF16_LAYOUT=$layout VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage VYBFORGE_DEVICE_GATE_ROWS=$rows VYBFORGE_DEVICE_GATE_ROLLBACK=$rollback VYBFORGE_DEVICE_GATE_CAPTURE=$stage/rank$rank.numeric RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda $test_source" \
         >"$artifacts/rank$rank.log" 2>&1 &
     pids+=("$!")
     if [[ $rank == 0 ]]; then sleep 4; fi

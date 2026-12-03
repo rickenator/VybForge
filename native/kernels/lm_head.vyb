@@ -31,7 +31,10 @@ head_record_projection(batch<Int>, warp<Int>, token<Float>, score<Float>,
 
 // Each warp reads one weight row and scores it against up to four hidden
 // rows. Each accumulator follows the same channel order as single-row decode.
-glm_head_project(p<Int>) -> {
+glm_head_project(p<Int>) -> { glm_head_project_core(p, false) }
+glm_head_project_wide(p<Int>) -> { glm_head_project_core(p, true) }
+
+glm_head_project_core(p<Int>, wide<Bool>) -> {
     x<Int> = ld_i64(p)
     w<Int> = ld_i64(p + 8)
     pairs<Int> = ld_i64(p + 16)
@@ -49,6 +52,10 @@ glm_head_project(p<Int>) -> {
     acc1<Float32> = 0.0
     acc2<Float32> = 0.0
     acc3<Float32> = 0.0
+    acc4<Float32> = 0.0
+    acc5<Float32> = 0.0
+    acc6<Float32> = 0.0
+    acc7<Float32> = 0.0
     if (row < count) {
         offset<Int> = w + row * width * 2
         k<Int> = lane
@@ -68,6 +75,22 @@ glm_head_project(p<Int>) -> {
                 a3<Float32> = ld_f64(x + (3 * width + k) * 8) as Float32
                 acc3 = acc3 + a3 * b
             }
+            if (wide && rows > 4) {
+                a4<Float32> = ld_f64(x + (4 * width + k) * 8) as Float32
+                acc4 = acc4 + a4 * b
+            }
+            if (wide && rows > 5) {
+                a5<Float32> = ld_f64(x + (5 * width + k) * 8) as Float32
+                acc5 = acc5 + a5 * b
+            }
+            if (wide && rows > 6) {
+                a6<Float32> = ld_f64(x + (6 * width + k) * 8) as Float32
+                acc6 = acc6 + a6 * b
+            }
+            if (wide && rows > 7) {
+                a7<Float32> = ld_f64(x + (7 * width + k) * 8) as Float32
+                acc7 = acc7 + a7 * b
+            }
             k = k + 32
         }
         token = (first + row) as Float
@@ -85,6 +108,22 @@ glm_head_project(p<Int>) -> {
     if (rows > 3) {
         sum3<Float> = head_warp_sum(acc3)
         if (lane == 0) { head_record_projection(3, warp, token, sum3, logits, row, count) }
+    }
+    if (wide && rows > 4) {
+        sum4<Float> = head_warp_sum(acc4)
+        if (lane == 0) { head_record_projection(4, warp, token, sum4, logits, row, count) }
+    }
+    if (wide && rows > 5) {
+        sum5<Float> = head_warp_sum(acc5)
+        if (lane == 0) { head_record_projection(5, warp, token, sum5, logits, row, count) }
+    }
+    if (wide && rows > 6) {
+        sum6<Float> = head_warp_sum(acc6)
+        if (lane == 0) { head_record_projection(6, warp, token, sum6, logits, row, count) }
+    }
+    if (wide && rows > 7) {
+        sum7<Float> = head_warp_sum(acc7)
+        if (lane == 0) { head_record_projection(7, warp, token, sum7, logits, row, count) }
     }
     kernel_barrier()
     if (t < rows) {
