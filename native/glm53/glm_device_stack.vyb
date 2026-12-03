@@ -1,6 +1,7 @@
 // Resident GLM decode stack. A pair shares expert ownership and keeps
 // attention, history and stable launch parameters local to each rank.
 import env::{env_get}
+import time::{time_mono_millis}
 import device_bf16::{GlmBf16Layout, device_bf16_checkpoint_layout, device_bf16_layout_create, device_parameter_block}
 import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
 import tensor::{module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on, launch1_on}
@@ -21,7 +22,9 @@ import glm_device_ffn_load::{GlmFfnLayerImage, glm_ffn_layer_load_from}
 import glm_device_route::{GlmDeviceRoute, glm_device_route_create_layout, GlmDeviceBatchRoute, glm_device_batch_route_create}
 import glm_device_experts::{GlmExpertWorkspace, GlmDeviceExperts, glm_expert_workspace, glm_expert_workspace_bytes,
     glm_device_experts_create, glm_expert_lut_init, glm_expert_basis_init, glm_expert_batch_workspace_bytes, glm_device_experts_batch_create_tiles}
-import glm_device_expert_load::{GlmExpertWeightImage, GlmExpertPlan, glm_device_expert_plan, glm_device_expert_load_planned}
+import glm_device_expert_load::{GlmExpertWeightImage, GlmExpertPlan, glm_device_expert_plan, glm_device_expert_load_planned,
+    GlmExpertTransfer, glm_device_expert_transfer_empty, glm_device_expert_transfer_open, glm_device_expert_transfer_close,
+    glm_device_expert_load_pipelined}
 import glm_device_shared::{GlmDeviceShared, glm_device_dense_workspace_bytes, glm_device_dense_create,
     glm_device_shared_create, glm_device_ffn_batch_workspace_bytes, glm_device_ffn_batch_create,
     glm_device_shared_enqueue, glm_device_residual_enqueue}
@@ -297,7 +300,9 @@ stack_kda_weights(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<In
     return glm_kda_load_weights_from(catalog, dir, shards, layer, load, pinned, layout)
 }
 
-stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, rank<Int>, load<Int>, pinned<Int>, bf16_module<Int>, bf16_layout<GlmBf16Layout>, retain_prefix<Bool>, scalar_view<Bool>)<Bool> -> {
+stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, rank<Int>, load<Int>, pinned<Int>, bf16_module<Int>,
+                 bf16_layout<GlmBf16Layout>, expert_transfer<their<GlmExpertTransfer> const>,
+                 retain_prefix<Bool>, scalar_view<Bool>)<Bool> -> {
     stream<Int> = stack.stream
     cap<Int> = stack.capacity
     batch_rows<Int> = stack.batch_rows
@@ -383,6 +388,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     primary_layers<Vec<GlmStackLayer>> = Vec()
     scalar_layers<Vec<GlmStackLayer>> = Vec()
     state_ptr<Int> = stack.state_base
+    expert_ms<Int> = 0
     for (layer in 0..depth - 1) {
         ffn_weights<GlmFfnLayerImage> = glm_ffn_layer_load_from(borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout)
         if (!stack_track(stack, ffn_weights.arena)) { return false }
@@ -415,7 +421,14 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         }
         table<Int> = 0
         if (layer >= 3) {
-            packed<GlmExpertWeightImage> = glm_device_expert_load_planned(borrow(plan), dir, layer, load, pinned)
+            started<Int> = time_mono_millis()
+            packed<GlmExpertWeightImage> = GlmExpertWeightImage { arena = 0, table = 0, count = 0, packed_bytes = 0 }
+            if (expert_transfer.stream == 0) {
+                packed = glm_device_expert_load_planned(borrow(plan), dir, layer, load, pinned)
+            } else {
+                packed = glm_device_expert_load_pipelined(borrow(plan), expert_transfer, layer, pinned)
+            }
+            expert_ms = expert_ms + time_mono_millis() - started
             if (!stack_track(stack, packed.arena)) { return false }
             table = packed.table
         }
@@ -433,6 +446,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         stack.scalar_input = scalar.rows
         stack.scalar_output = scalar.rows + (depth % 2) * 16384 * 8
     }
+    println("GLM_DEVICE_EXPERT_LOAD rank=" + rank.to_string() + " wall_ms=" + expert_ms.to_string())
     return state_ptr == stack.state_base + stack.state_bytes
 }
 
@@ -490,7 +504,14 @@ stack_load(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
         println("GLM_DEVICE_BF16_LAYOUT rank=" + rank.to_string() + " layout=" + layout_name)
         println("GLM_DEVICE_KDA_LAYOUT rank=" + rank.to_string() + " layout=" + kda_layout)
         println("GLM_DEVICE_DSA_LAYOUT rank=" + rank.to_string() + " layout=" + dsa_layout)
-        ready = stack_build(borrow(stack), dir, shards, depth, rank, transfer, host, bf16_module, layout, retain_prefix, scalar_view)
+        expert_transfer<GlmExpertTransfer> = glm_device_expert_transfer_empty()
+        pipelined<Bool> = depth > 3 && (env_get("VYBFORGE_DEVICE_LOAD_PIPELINE") else "0") == "1"
+        if (pipelined) { expert_transfer = glm_device_expert_transfer_open(dir, shards, transfer) }
+        if (!pipelined || expert_transfer.stream != 0) {
+            ready = stack_build(borrow(stack), dir, shards, depth, rank, transfer, host, bf16_module, layout,
+                borrow(expert_transfer), retain_prefix, scalar_view)
+        }
+        glm_device_expert_transfer_close(borrow(expert_transfer))
     }
     cuda_stream_sync(transfer)
     if (layout.scratch != 0) { dev_free(layout.scratch) }

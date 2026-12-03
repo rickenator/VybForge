@@ -1,11 +1,13 @@
 // Resolve and stage a complete rank's expert table before decode. Every
 // nonzero slot belongs to this rank and has passed the checkpoint dtype gate.
+import io::{File, open_read, close}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventSynchronize, cuEventDestroy_v2}
 import gx::{GxLoc, gx_expert_window, gx_resolve_win, gx_shard_path}
 import safetensors::{StIndex, st_open}
 import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
 import tensor::{dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on}
 import cuda_graph::{cuda_stream_sync}
-import glm_device_kda_load::{glm_device_read_slice}
+import glm_device_kda_load::{glm_device_read_slice, vyb_pread_into}
 
 share(all)
 struct GlmExpertWeightImage {
@@ -184,4 +186,109 @@ glm_device_expert_load_planned(plan<their<GlmExpertPlan> const>, dir<String>, la
         locs.nbytes.push(bytes[i % 9])
     }
     return expert_upload(borrow(locs), 2, plan.rank, stream, pinned, 144 * 12619776)
+}
+
+// Keep the checkpoint descriptors and two DMA fences for the load lifetime.
+share(all)
+struct GlmExpertTransfer {
+    files<Vec<File>>, first<Int>, second<Int>, stream<Int>
+}
+
+share(all)
+glm_device_expert_transfer_empty()<GlmExpertTransfer> -> {
+    return GlmExpertTransfer { files = Vec(), first = 0, second = 0, stream = 0 }
+}
+
+share(all)
+glm_device_expert_transfer_close(transfer<their<GlmExpertTransfer>>) -> {
+    i<Int> = 0
+    while (i < transfer.files.len()) {
+        close(transfer.files.get(i))
+        i = i + 1
+    }
+    for (slot in 0..1) {
+        event<Int> = transfer.first
+        if (slot == 1) { event = transfer.second }
+        if (event != 0) { freedom { cuEventDestroy_v2(event) } }
+    }
+    transfer.files = Vec<File>()
+    transfer.first = 0
+    transfer.second = 0
+    transfer.stream = 0
+}
+
+share(all)
+glm_device_expert_transfer_open(dir<String>, shards<Int>, stream<Int>)<GlmExpertTransfer> -> {
+    transfer<GlmExpertTransfer> = glm_device_expert_transfer_empty()
+    if (stream == 0 || shards <= 0) { return transfer }
+    for (i in 1..shards) {
+        match (open_read(gx_shard_path(dir, i, shards))) {
+            fd -> { transfer.files.push(fd) }
+            ? -> { glm_device_expert_transfer_close(borrow(transfer)); return transfer }
+        }
+    }
+    for (slot in 0..1) {
+        event<Int> = 0
+        rc<Int> = -1
+        freedom { rc = cuEventCreate(loc(event), 2) as Int }
+        if (rc != 0) { glm_device_expert_transfer_close(borrow(transfer)); return transfer }
+        if (slot == 0) { transfer.first = event } else { transfer.second = event }
+    }
+    transfer.stream = stream
+    return transfer
+}
+
+share(all)
+glm_device_expert_load_pipelined(plan<their<GlmExpertPlan> const>, transfer<their<GlmExpertTransfer> const>,
+                                 layer<Int>, pinned<Int>)<GlmExpertWeightImage> -> {
+    empty<GlmExpertWeightImage> = GlmExpertWeightImage { arena = 0, table = 0, count = 0, packed_bytes = 0 }
+    if (layer < 3 || layer >= plan.depth || transfer.stream == 0 || pinned == 0 ||
+        transfer.files.len() != plan.shards || transfer.first == 0 || transfer.second == 0) { return empty }
+    data_bytes<Int> = 144 * 12619776
+    table_bytes<Int> = 9 * 288 * 8
+    arena<Int> = dev_alloc(table_bytes + data_bytes)
+    table<Int> = pinned_alloc(table_bytes)
+    if (arena == 0 || table == 0) {
+        if (arena != 0) { dev_free(arena) }
+        if (table != 0) { pinned_free(table) }
+        return empty
+    }
+    bytes<[Int;9]> = [4194304, 8192, 4096, 4194304, 8192, 4096, 4194304, 4096, 8192]
+    count<Int> = 144 * 9
+    begin<Int> = (layer - 3) * count
+    destination<Int> = arena + table_bytes
+    ok<Bool> = true
+    freedom {
+        for (entry in 0..table_bytes / 8 - 1) {
+            at(from<loc<Int>>(table + entry * 8)) = 0
+        }
+    }
+    for (i in 0..count - 1) {
+        slot<Int> = i % 2
+        event<Int> = transfer.first
+        if (slot == 1) { event = transfer.second }
+        if (i >= 2) {
+            freedom { ok = cuEventSynchronize(event) == 0 }
+            if (!ok) { break }
+        }
+        field<Int> = i % 9
+        size<Int> = bytes[field]
+        src<Int> = pinned + slot * 4194304
+        sh<Int> = plan.shard.get(begin + i)
+        if (sh < 1 || sh > transfer.files.len()) { ok = false; break }
+        file<File> = transfer.files.get(sh - 1)
+        offset<Int> = plan.offsets.get(begin + i)
+        freedom { ok = (vyb_pread_into(file.fd, offset, src, size) as Int) == size }
+        if (!ok || tensor_upload_on(transfer.stream, destination, src, size) != 0) { ok = false; break }
+        freedom { ok = cuEventRecord(event, from<loc<CVoid>>(transfer.stream)) == 0 }
+        if (!ok) { break }
+        entry<Int> = field * 288 + (i / 9) * 2 + plan.rank
+        freedom { at(from<loc<Int>>(table + entry * 8)) = destination }
+        destination = destination + size
+    }
+    if (ok) { ok = tensor_upload_on(transfer.stream, arena, table, table_bytes) == 0 }
+    ready<Int> = cuda_stream_sync(transfer.stream)
+    pinned_free(table)
+    if (!ok || ready != 0) { dev_free(arena); return empty }
+    return GlmExpertWeightImage { arena = arena, table = arena, count = 144, packed_bytes = data_bytes }
 }
