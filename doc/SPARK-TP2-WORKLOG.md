@@ -3570,3 +3570,23 @@ the actual dense, KDA, DSA and vocabulary shapes gives about
 requiring a change in weight traversal or acceptance width to
 reach 100 accepted tokens/s.
 [Raw target logs, calculation and reproduction](benchmarks/2026-12-03-spark-target-layout/).
+
+
+### Full target layout and native draft branches
+
+bccea22 completed the clean four-row DFlash2 serving suite on both
+Sparks. Short medians rose to 14.5587 code and 13.8209 math after the
+ordered K4 layout reached the unpacked KDA and DSA projections. The
+longer contexts reached 13.3482 and 12.3256. The caller matched all
+1,280 greedy token IDs. The integrated copy-draft experiment produced
+the same outputs at 13.9117 and 13.3001 with the earlier FFN layout.
+The six-row gate matched all 138 tensors on each rank and timed
+197.93–207.32 ms per fixture window. Its caller suite is queued.
+[Raw caller, numerical and reproduction receipts](benchmarks/2026-12-03-spark-target-layout/).
+
+a9dacfd reuses hyperconnection weights across two rows with the
+original FP64 addition order. 3213669 combines DFlash2's block
+proposals with the native tree verifier. Rank-local vocabulary
+runner-up candidates feed the proposal builder. A device gather
+populates draft context in accepted path order. Both variants have
+compiled host and PTX code and are queued for paired validation.

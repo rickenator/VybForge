@@ -11,7 +11,18 @@ on Righty. The corresponding controls took 0.157–0.162 and
 0.165–0.169 ms. The full FFN layout matched both 138-tensor tree captures
 and all eight greedy streams. It reached 14.1121 code and 13.337 math.
 Extending the layout to KDA and DSA matched both tree captures, including
-the next-token comparisons after branch commit.
+the next-token comparisons after branch commit. Its DFlash2 caller suite
+at bccea22 matched all 1,280 greedy tokens and finished eight requests on
+both ranks. The short medians were 14.5587 code and 13.8209 math. The
+185-token coding and 202-token math contexts reached 13.3482 and 12.3256.
+Every request generated 160 caller tokens, including 144 timed tokens.
+
+The optional suffix-copy drafter matched the same sequences at short
+medians of 13.9117 and 13.3001, below its matched FFN-layout control.
+The six-row target also matched all 138 tensors on each rank. Its three
+checkpoint fixture times were 197.93, 207.32 and 200.58 ms per window.
+The six-row caller benchmark and the native DFlash proposal-tree trial
+use the same frozen target checkpoint and greedy fixture.
 
 ## Weight traffic in one warmed four-row verification round
 
@@ -56,5 +67,8 @@ bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-bf16-probe.sh 93ba2
 bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-recurrence.sh b45b0fa
 bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-ffn.sh ad37b17
 bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-target.sh bccea22
+bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-copy.sh 0af7307
+bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-six.sh 23fffa1
+bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-branch.sh 3213669
 bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-route-profile.sh bccea22
 ```
