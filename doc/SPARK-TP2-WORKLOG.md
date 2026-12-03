@@ -3724,3 +3724,21 @@ four concurrent requests. The archived reference used one request
 at a time. The exact Vyb target continues to read the pinned BF16
 values for its dense layers.
 [Saved configuration fields](benchmarks/2026-12-03-spark-target-layout/tensorfold-reference-config.txt).
+
+The shared target-and-draft vocabulary pass at 6205f16 matched all
+eight caller streams. It measured 14.0406 code and 12.5326 math.
+The extra rounds from weaker cached-tail proposals persisted, so both
+lookahead variants remain experimental. The resident column-tiled BF16
+variant at 143d463 matched both exact captures and tree rollback. Its
+four-row fixture took 155.90–165.96 ms against 156.38–157.87 ms for the
+control. The measured serving build uses the established layout.
+
+b9423e5 and bb5af5e add paired GPU probes that compare every rollback
+prefix against full FP64 state snapshots at widths four and sixteen.
+2bd8908 integrates alternating update buffers for causal windows. Each
+layer restores the accepted prefix in its next recurrence and keeps
+one live matrix, the convolution ring, and two sets of update vectors.
+At four rows that layout allocates 401,080,320 fewer recurrent-state
+bytes per rank across the 34 KDA layers. The host and PTX builds passed.
+The exact paired rollback gate and both isolated probes are queued.
+[Reproduction commands and raw controls](benchmarks/2026-12-03-spark-target-layout/).
