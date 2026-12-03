@@ -1022,11 +1022,12 @@ generate_lookup(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> 
                 verifier<their<DeviceVerifier> const>,
                 collective<their<GlmDeviceCollective> const>, ids<their<Vec<Int> const>>,
                 host<Int>, limit<Int>, rank<Int>, client<Int>)<Int> -> {
-    if (verifier.memory == 0 || ids.len() == 0 || limit < 1 || ids.len() + limit + 3 > stack.capacity ||
+    width<Int> = stack.batch_rows
+    if (verifier.memory == 0 || ids.len() == 0 || limit < 1 || ids.len() + limit + width - 1 > stack.capacity ||
         glm_device_stack_reset(stack) != 0) { return -1 }
     history<Vec<Int>> = Vec()
-    windows<Int> = (ids.len() + 3) / 4
-    for (i in 0..windows * 4 - 1) {
+    windows<Int> = (ids.len() + width - 1) / width
+    for (i in 0..windows * width - 1) {
         value<Int> = 0
         if (i < ids.len()) {
             value = ids.get(i)
@@ -1040,11 +1041,11 @@ generate_lookup(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> 
         println("GLM_DEVICE_CALL started_ms=" + time_mono_millis().to_string() + " prompt_tokens=" + ids.len().to_string())
     }
     for (i in 0..windows - 1) {
-        if (!verify_submit(stack, collective, verifier, host + i * 32)) { return -1 }
+        if (!verify_submit(stack, collective, verifier, host + i * width * 8)) { return -1 }
     }
-    last<Int> = (ids.len() - 1) % 4
+    last<Int> = (ids.len() - 1) % width
     inputs<Int> = host + stack.capacity * 8
-    outputs<Int> = inputs + 32
+    outputs<Int> = inputs + width * 8
     if (glm_device_stack_retain_prefix(stack, last + 1) != 0 ||
         !verify_read(stack, verifier, collective.comm, outputs)) { return -1 }
     seed<Int> = -1
@@ -1063,10 +1064,10 @@ generate_lookup(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> 
     accepted<Int> = 0
     while (emitted < limit) {
         remaining<Int> = limit - emitted
-        wanted<Int> = 3
+        wanted<Int> = width - 1
         if (remaining <= wanted) { wanted = remaining - 1 }
         drafts<Vec<Int>> = glm_lookup_drafts(borrow(history), wanted)
-        scalar<Bool> = stack.scalar_input != 0 && drafts.len() < 3
+        scalar<Bool> = stack.scalar_input != 0 && drafts.len() < width - 1
         freedom { at(from<loc<Int>>(inputs)) = seed }
         if (scalar) {
             drafts = Vec<Int>()
@@ -1078,7 +1079,7 @@ generate_lookup(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> 
                 cuda_stream_sync(stack.stream) != 0) { return -1 }
         } else {
             freedom {
-                for (i in 0..2) {
+                for (i in 0..width - 2) {
                     value<Int> = 0
                     if (i < drafts.len()) { value = drafts.get(i) }
                     at(from<loc<Int>>(inputs + (i + 1) * 8)) = value
@@ -1268,6 +1269,7 @@ serve_device(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> con
     completed<Int> = 0
     capacity<Int> = stack.capacity - (prefill_stack.batch_rows - 1)
     mode<String> = "greedy"
+    if (stack.batch_rows == 16) { mode = "speculative" }
     match (mtp) {
         loaded -> { mode = "speculative" }
         ? -> { }
@@ -1347,6 +1349,7 @@ load_generation_stack(checkpoint<String>, rank<Int>, capacity<Int>, compute<Int>
     if (mode == "dflash-two") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 2) }
     if (mode == "dflash-six") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 6) }
     if (mode == "mtp-four" || mode == "dflash") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 4) }
+    if (mode == "lookup-sixteen") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 16) }
     if (mode == "lookup") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 4) }
     return glm_device_stack_load(checkpoint, 83, 45, rank, capacity, compute, transfer)
 }
@@ -1368,7 +1371,7 @@ main()<Int> -> {
     mtp_mode<Bool> = mode == "mtp-mixed" || mode == "mtp-tree" || mode == "mtp" || mode == "mtp-four" || mode == "mtp-wide"
     dflash_mode<Bool> = adaptive || mode == "dflash" || mode == "dflash-two" || mode == "dflash-six" ||
         mode == "dflash-wide" || mode == "dflash-tree"
-    if (mode != "off" && mode != "lookup" && mode != "lookup-hybrid" && !mtp_mode && !dflash_mode) { return 1 }
+    if (mode != "off" && mode != "lookup" && mode != "lookup-hybrid" && mode != "lookup-sixteen" && !mtp_mode && !dflash_mode) { return 1 }
     rank<Int> = 0
     if ((env_get("RANK") else "0") == "1") { rank = 1 }
     peer<String> = env_get("PEER_IP") else "192.168.192.1"
@@ -1406,6 +1409,7 @@ main()<Int> -> {
         host_bytes = host_bytes + (4 + stack.batch_rows) * 8
         if (tree) { host_bytes = host_bytes + stack.batch_rows * 8 }
     }
+    if (mode == "lookup-sixteen") { host_bytes = (capacity + 2 * owner.batch_rows) * 8 }
     if (dflash_mode) { host_bytes = (capacity + 4 * owner.batch_rows + 6) * 8 }
     host<Int> = pinned_alloc(host_bytes)
     if (token.arena == 0 || host == 0) { return 4 }

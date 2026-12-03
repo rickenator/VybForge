@@ -59,6 +59,8 @@ case "$kda_recompute:$kda_rotate" in
     *) exit 2 ;;
 esac
 kda_packed=${VYBFORGE_DEVICE_KDA_PACKED:-0}
+kda_packed_pairs=${VYBFORGE_DEVICE_KDA_PACKED_PAIRS:-0}
+case "$kda_packed_pairs:$kda_packed" in 0:*|1:1) ;; *) exit 2 ;; esac
 kda_pack_out=${VYBFORGE_DEVICE_KDA_PACK_OUT:-0}
 kda_overlap=${VYBFORGE_DEVICE_KDA_OVERLAP:-0}
 case "$kda_overlap" in 0|1) ;; *) exit 2 ;; esac
@@ -109,6 +111,7 @@ printf "%s\n" "$kda_batch_state" >"$artifacts/kda-batch-state"
 printf "%s\n" "$kda_compact" >"$artifacts/kda-compact"
 printf "%s\n" "$kda_recompute" >"$artifacts/kda-recompute"
 printf "%s\n" "$kda_packed" >"$artifacts/kda-packed"
+printf "%s\n" "$kda_packed_pairs" >"$artifacts/kda-packed-pairs"
 printf "%s\n" "$kda_pack_out" >"$artifacts/kda-pack-out"
 printf "%s\n" "$kda_overlap" >"$artifacts/kda-overlap"
 
@@ -127,7 +130,7 @@ printf "%s\n" "$exl3_warp_load" >"$artifacts/exl3-warp-load"
 rows=${VYBFORGE_DEVICE_GATE_ROWS:-1}
 case "$rows" in
     1) test_source=native/host/test_glm_device_gate.vyb ;;
-    2|4|6|8) test_source=native/host/test_glm_device_batch_gate.vyb ;;
+    2|4|6|8|16) test_source=native/host/test_glm_device_batch_gate.vyb ;;
     *) printf 'Invalid gate width: %s\n' "$rows" >&2; exit 2 ;;
 esac
 printf '%s\n' "$rows" >"$artifacts/rows"
@@ -160,7 +163,7 @@ toolchain_hash=${TP_VYB_SHA256:-6784618e01b581af52cbcdbc42a6569e564ba500b96be542
 nodes=("${TP_LEFTY:-lefty.tail62b3b3.ts.net}" "${TP_RIGHTY:-righty.tail62b3b3.ts.net}")
 peer=${TP_LEFTY_PEER_IP:-192.168.192.1}
 port=${TP_DEVICE_PORT:-18446}
-ptx=(native/build/{kda_decode,glm_kda_batch,dsa_mla,bfgemm,glm_bf16_row,layer,glm_shared_ffn,glm_route_select,exl3,exl3mv,glm_exl3_stage,glm_exl3_stage_pair,glm_exl3_stage_trellis,glm_exl3_stage_fused,glm_exl3_stage_fused_wide,glm_exl3_stage_fused_reduce,glm_exl3_stage_fused_reduce2,lm_head}.ptx)
+ptx=(native/build/{kda_decode,glm_kda_batch,dsa_mla,bfgemm,glm_bf16_row,layer,glm_shared_ffn,glm_route_select,exl3,exl3mv,glm_exl3_stage,glm_exl3_stage_pair,glm_exl3_stage_trellis,glm_exl3_stage_fused,glm_exl3_stage_fused_wide,glm_exl3_stage_fused_reduce,glm_exl3_stage_fused_reduce2,glm_exl3_stage_fused_reduce16,lm_head}.ptx)
 bundle=$(mktemp "/tmp/vybforge-device-gate-$run.XXXXXXXX.tar")
 tar -cf "$bundle" native/{tensor,glm53,torchload,json}/*.vyb "$test_source" native/exl3/map.bin "${ptx[@]}"
 sha256sum "$bundle" "${ptx[@]}" >"$artifacts/input.sha256"
@@ -201,6 +204,7 @@ gate_env=(
     "VYBFORGE_DEVICE_KDA_COMPACT=$kda_compact"
     "VYBFORGE_DEVICE_KDA_RECOMPUTE=$kda_recompute"
     "VYBFORGE_DEVICE_KDA_PACKED=$kda_packed"
+    "VYBFORGE_DEVICE_KDA_PACKED_PAIRS=$kda_packed_pairs"
     "VYBFORGE_DEVICE_KDA_PACK_OUT=$kda_pack_out"
     "VYBFORGE_DEVICE_KDA_OVERLAP=$kda_overlap"
     "VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage"

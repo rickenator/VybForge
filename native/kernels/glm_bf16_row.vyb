@@ -206,7 +206,10 @@ glm_bf16_batch_six_lossless_p(p<Int>) -> { glm_bf16_batch_lossless(p, 6, false) 
 
 glm_bf16_batch_eight_lossless_p(p<Int>) -> { glm_bf16_batch_lossless(p, 8, false) }
 
+glm_bf16_batch_two_lossless_bitpair(p<Int>) -> { glm_bf16_batch_lossless(p, 2, true) }
 glm_bf16_batch_four_lossless_bitpair(p<Int>) -> { glm_bf16_batch_lossless(p, 4, true) }
+glm_bf16_batch_six_lossless_bitpair(p<Int>) -> { glm_bf16_batch_lossless(p, 6, true) }
+glm_bf16_batch_eight_lossless_bitpair(p<Int>) -> { glm_bf16_batch_lossless(p, 8, true) }
 
 // Reconstruct two adjacent BF16 words. The carries and masks stay
 // inside their own 16-bit lanes, including exponent zero.
@@ -218,6 +221,9 @@ bf16_lossless_unpack_pair(mantissas<UInt32>, codes<UInt32>, base<UInt32>)<UInt32
     biased<UInt32> = (exponents + (bias | (bias << 16))) & nonzero
     return (values & 8323199) | ((values & 8388736) << 8) | (biased << 7)
 }
+
+glm_bf16_batch_sixteen_lossless_p(p<Int>) -> { glm_bf16_batch_lossless(p, 16, false) }
+glm_bf16_batch_sixteen_lossless_bitpair(p<Int>) -> { glm_bf16_batch_lossless(p, 16, true) }
 
 glm_bf16_batch_lossless(p<Int>, rows<Int>, bitpair<Bool>) -> {
     activations<Int> = ld_i64(p)
@@ -244,6 +250,14 @@ glm_bf16_batch_lossless(p<Int>, rows<Int>, bitpair<Bool>) -> {
     x5<Int> = x4 + width * 4
     x6<Int> = x5 + width * 4
     x7<Int> = x6 + width * 4
+    x8<Int> = x7 + width * 4
+    x9<Int> = x8 + width * 4
+    x10<Int> = x9 + width * 4
+    x11<Int> = x10 + width * 4
+    x12<Int> = x11 + width * 4
+    x13<Int> = x12 + width * 4
+    x14<Int> = x13 + width * 4
+    x15<Int> = x14 + width * 4
     header<Int> = weight + ((begin / 4) * tiles + column / 32) * 4
     lane<Int> = column % 32
     sum0<Float32> = 0.0
@@ -254,6 +268,14 @@ glm_bf16_batch_lossless(p<Int>, rows<Int>, bitpair<Bool>) -> {
     sum5<Float32> = 0.0
     sum6<Float32> = 0.0
     sum7<Float32> = 0.0
+    sum8<Float32> = 0.0
+    sum9<Float32> = 0.0
+    sum10<Float32> = 0.0
+    sum11<Float32> = 0.0
+    sum12<Float32> = 0.0
+    sum13<Float32> = 0.0
+    sum14<Float32> = 0.0
+    sum15<Float32> = 0.0
     while (begin < finish) {
         descriptor<UInt32> = ld_u32(header)
         tile<Int> = weight + ((descriptor & (2147483647 as UInt32)) as Int)
@@ -317,7 +339,7 @@ glm_bf16_batch_lossless(p<Int>, rows<Int>, bitpair<Bool>) -> {
             x4 = x4 + 16
             x5 = x5 + 16
         }
-        if (rows == 8) {
+        if (rows >= 8) {
             sum6 = sum6 + ld_f32n(x6) * c0
             sum7 = sum7 + ld_f32n(x7) * c0
             sum6 = sum6 + ld_f32n(x6 + 4) * c1
@@ -328,6 +350,24 @@ glm_bf16_batch_lossless(p<Int>, rows<Int>, bitpair<Bool>) -> {
             sum7 = sum7 + ld_f32n(x7 + 12) * c3
             x6 = x6 + 16
             x7 = x7 + 16
+        }
+        if (rows == 16) {
+            sum8 = bf16_accumulate_k4(sum8, x8, c0, c1, c2, c3, false)
+            x8 = x8 + 16
+            sum9 = bf16_accumulate_k4(sum9, x9, c0, c1, c2, c3, false)
+            x9 = x9 + 16
+            sum10 = bf16_accumulate_k4(sum10, x10, c0, c1, c2, c3, false)
+            x10 = x10 + 16
+            sum11 = bf16_accumulate_k4(sum11, x11, c0, c1, c2, c3, false)
+            x11 = x11 + 16
+            sum12 = bf16_accumulate_k4(sum12, x12, c0, c1, c2, c3, false)
+            x12 = x12 + 16
+            sum13 = bf16_accumulate_k4(sum13, x13, c0, c1, c2, c3, false)
+            x13 = x13 + 16
+            sum14 = bf16_accumulate_k4(sum14, x14, c0, c1, c2, c3, false)
+            x14 = x14 + 16
+            sum15 = bf16_accumulate_k4(sum15, x15, c0, c1, c2, c3, false)
+            x15 = x15 + 16
         }
         x = x + 16
         y = y + 16
@@ -345,9 +385,19 @@ glm_bf16_batch_lossless(p<Int>, rows<Int>, bitpair<Bool>) -> {
         st_f32(dst + columns * 16, sum4)
         st_f32(dst + columns * 20, sum5)
     }
-    if (rows == 8) {
+    if (rows >= 8) {
         st_f32(dst + columns * 24, sum6)
         st_f32(dst + columns * 28, sum7)
+    }
+    if (rows == 16) {
+        st_f32(dst + columns * 32, sum8)
+        st_f32(dst + columns * 36, sum9)
+        st_f32(dst + columns * 40, sum10)
+        st_f32(dst + columns * 44, sum11)
+        st_f32(dst + columns * 48, sum12)
+        st_f32(dst + columns * 52, sum13)
+        st_f32(dst + columns * 56, sum14)
+        st_f32(dst + columns * 60, sum15)
     }
 }
 
@@ -460,6 +510,9 @@ glm_bf16_batch_four_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 4, false, true)
 glm_bf16_batch_six_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 6, false, true) }
 glm_bf16_batch_eight_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 8, false, true) }
 
+glm_bf16_batch_sixteen_k4(p<Int>) -> { glm_bf16_batch_k4(p, 16, false, false) }
+glm_bf16_batch_sixteen_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 16, false, true) }
+
 glm_bf16_batch_k4(p<Int>, rows<Int>, vector_load<Bool>, column_tiles<Bool>) -> {
     activations<Int> = ld_i64(p)
     weights<Int> = ld_i64(p + 8)
@@ -482,6 +535,14 @@ glm_bf16_batch_k4(p<Int>, rows<Int>, vector_load<Bool>, column_tiles<Bool>) -> {
     x5<Int> = x4 + width * 4
     x6<Int> = x5 + width * 4
     x7<Int> = x6 + width * 4
+    x8<Int> = x7 + width * 4
+    x9<Int> = x8 + width * 4
+    x10<Int> = x9 + width * 4
+    x11<Int> = x10 + width * 4
+    x12<Int> = x11 + width * 4
+    x13<Int> = x12 + width * 4
+    x14<Int> = x13 + width * 4
+    x15<Int> = x14 + width * 4
     stride<Int> = columns * 8
     weight<Int> = weights + (tile * columns + column) * 8
     if (column_tiles) {
@@ -499,6 +560,14 @@ glm_bf16_batch_k4(p<Int>, rows<Int>, vector_load<Bool>, column_tiles<Bool>) -> {
     acc5<Float32> = 0.0
     acc6<Float32> = 0.0
     acc7<Float32> = 0.0
+    acc8<Float32> = 0.0
+    acc9<Float32> = 0.0
+    acc10<Float32> = 0.0
+    acc11<Float32> = 0.0
+    acc12<Float32> = 0.0
+    acc13<Float32> = 0.0
+    acc14<Float32> = 0.0
+    acc15<Float32> = 0.0
     while (tile < limit) {
         pair<Int> = ld_i64(weight)
         low<UInt32> = pair as UInt32
@@ -521,11 +590,29 @@ glm_bf16_batch_k4(p<Int>, rows<Int>, vector_load<Bool>, column_tiles<Bool>) -> {
             x4 = x4 + 16
             x5 = x5 + 16
         }
-        if (rows == 8) {
+        if (rows >= 8) {
             acc6 = bf16_accumulate_k4(acc6, x6, c0, c1, c2, c3, vector_load)
             acc7 = bf16_accumulate_k4(acc7, x7, c0, c1, c2, c3, vector_load)
             x6 = x6 + 16
             x7 = x7 + 16
+        }
+        if (rows == 16) {
+            acc8 = bf16_accumulate_k4(acc8, x8, c0, c1, c2, c3, vector_load)
+            x8 = x8 + 16
+            acc9 = bf16_accumulate_k4(acc9, x9, c0, c1, c2, c3, vector_load)
+            x9 = x9 + 16
+            acc10 = bf16_accumulate_k4(acc10, x10, c0, c1, c2, c3, vector_load)
+            x10 = x10 + 16
+            acc11 = bf16_accumulate_k4(acc11, x11, c0, c1, c2, c3, vector_load)
+            x11 = x11 + 16
+            acc12 = bf16_accumulate_k4(acc12, x12, c0, c1, c2, c3, vector_load)
+            x12 = x12 + 16
+            acc13 = bf16_accumulate_k4(acc13, x13, c0, c1, c2, c3, vector_load)
+            x13 = x13 + 16
+            acc14 = bf16_accumulate_k4(acc14, x14, c0, c1, c2, c3, vector_load)
+            x14 = x14 + 16
+            acc15 = bf16_accumulate_k4(acc15, x15, c0, c1, c2, c3, vector_load)
+            x15 = x15 + 16
         }
         x0 = x0 + 16
         x1 = x1 + 16
@@ -543,9 +630,19 @@ glm_bf16_batch_k4(p<Int>, rows<Int>, vector_load<Bool>, column_tiles<Bool>) -> {
         st_f32(dst + columns * 16, acc4)
         st_f32(dst + columns * 20, acc5)
     }
-    if (rows == 8) {
+    if (rows >= 8) {
         st_f32(dst + columns * 24, acc6)
         st_f32(dst + columns * 28, acc7)
+    }
+    if (rows == 16) {
+        st_f32(dst + columns * 32, acc8)
+        st_f32(dst + columns * 36, acc9)
+        st_f32(dst + columns * 40, acc10)
+        st_f32(dst + columns * 44, acc11)
+        st_f32(dst + columns * 48, acc12)
+        st_f32(dst + columns * 52, acc13)
+        st_f32(dst + columns * 56, acc14)
+        st_f32(dst + columns * 60, acc15)
     }
 }
 

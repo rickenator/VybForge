@@ -457,6 +457,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     }
     compact<Bool> = (env_get("VYBFORGE_DEVICE_KDA_COMPACT") else "0") == "1"
     if (compact && (!rotating || tree_view || stack.kda_heads != 32)) { return false }
+    if (batch_rows > 8 && (batch_rows != 16 || !compact || !ffn_k4 || !attn_k4)) { return false }
     layer_state_bytes<Int> = kda_bytes
     if (rotating) {
         stack.state_slots = batch_rows
@@ -523,6 +524,10 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
             stage_path = base + "glm_exl3_stage_fused_reduce.ptx"
             if (batch_rows == 2) { stage_path = base + "glm_exl3_stage_fused_reduce2.ptx" }
             grouped_tiles = 7
+        }
+        if (batch_rows == 16) {
+            if (stage_layout != "paired-fused-reduce") { return false }
+            stage_path = base + "glm_exl3_stage_fused_reduce16.ptx"
         }
         stage_module = module_load_path(stage_path)
         cursor_name<String> = "dsa_batch_advance"
@@ -764,7 +769,7 @@ stack_load(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
         cursor_fn = 0, cursor_args = 0, state_slot = 0, state_slots = 0, commit_fn = 0, commit_args = 0, state_base = 0, state_bytes = 0, kda_meta = 0, prefixes = Vec(), layers = Vec(), scalar_input = 0, scalar_output = 0, scalar_layers = Vec(), alternate_input = 0, alternate_output = 0, alternate_cursor_args = 0, alternate_layers = Vec(),
         kda_fork = cuda_capture_fork_empty(), dsa_fork = cuda_capture_fork_empty(), tree = stack_tree_empty(), memory = Vec(), graphs = Vec() }
     if (compute == 0 || transfer == 0 || depth < 1 || depth > 45 || rank < 0 || rank > 1 ||
-        shards <= 0 || capacity < batch_rows || capacity > 512 || batch_rows < 1 || batch_rows > 8 || (retain_prefix && batch_rows < 2)) { return stack }
+        shards <= 0 || capacity < batch_rows || capacity > 512 || batch_rows < 1 || batch_rows > 16 || (retain_prefix && batch_rows < 2)) { return stack }
     kda_layout<String> = env_get("VYBFORGE_DEVICE_KDA_LAYOUT") else "replicated"
     if (kda_layout == "head-sharded") { stack.kda_heads = 32 }
     else if (kda_layout != "replicated") { return stack }

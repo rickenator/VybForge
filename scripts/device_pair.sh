@@ -40,7 +40,7 @@ case "$layout" in checkpoint|coalesced) ;; *) printf 'Invalid BF16 layout: %s\n'
 spec_mode=${VYBFORGE_DEVICE_SPEC_MODE:-off}
 case "$spec_mode" in
     off) ;;
-    lookup|lookup-hybrid|mtp|mtp-four|mtp-wide|mtp-mixed|mtp-tree|dflash|dflash-two|dflash-six|dflash-wide|dflash-tree|dflash-adaptive)
+    lookup|lookup-hybrid|lookup-sixteen|mtp|mtp-four|mtp-wide|mtp-mixed|mtp-tree|dflash|dflash-two|dflash-six|dflash-wide|dflash-tree|dflash-adaptive)
         if [[ $layout != coalesced ]]; then
             printf 'Speculative verification requires coalesced BF16\n' >&2
             exit 2
@@ -66,7 +66,7 @@ if [[ $spec_mode == *-tree && ($mtp_gpu_verify != 1 || $mtp_probe != 0 ||
     exit 2
 fi
 bench_mode=greedy
-if [[ $spec_mode == mtp* || $spec_mode == dflash* ]]; then
+if [[ $spec_mode == mtp* || $spec_mode == dflash* || $spec_mode == lookup-sixteen ]]; then
     bench_mode=speculative
 fi
 dflash_checkpoint=
@@ -145,6 +145,8 @@ case "$kda_recompute:$kda_rotate" in
     *) exit 2 ;;
 esac
 kda_packed=${VYBFORGE_DEVICE_KDA_PACKED:-0}
+kda_packed_pairs=${VYBFORGE_DEVICE_KDA_PACKED_PAIRS:-0}
+case "$kda_packed_pairs:$kda_packed" in 0:*|1:1) ;; *) exit 2 ;; esac
 kda_pack_out=${VYBFORGE_DEVICE_KDA_PACK_OUT:-0}
 kda_overlap=${VYBFORGE_DEVICE_KDA_OVERLAP:-0}
 case "$kda_overlap" in 0|1) ;; *) exit 2 ;; esac
@@ -216,6 +218,7 @@ printf "%s\n" "$kda_batch_state" >"$artifacts/kda-batch-state"
 printf "%s\n" "$kda_compact" >"$artifacts/kda-compact"
 printf "%s\n" "$kda_recompute" >"$artifacts/kda-recompute"
 printf "%s\n" "$kda_packed" >"$artifacts/kda-packed"
+printf "%s\n" "$kda_packed_pairs" >"$artifacts/kda-packed-pairs"
 printf "%s\n" "$kda_pack_out" >"$artifacts/kda-pack-out"
 printf "%s\n" "$kda_overlap" >"$artifacts/kda-overlap"
 printf '%s\n' "$spec_mode" >"$artifacts/spec-mode"
@@ -228,7 +231,7 @@ if [[ -n $dflash_checkpoint ]]; then
     printf '%s\n' "$dflash_lookahead" >"$artifacts/draft-lookahead"
 fi
 
-kernels=(kda_decode glm_kda_batch dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 lm_head)
+kernels=(kda_decode glm_kda_batch dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 glm_exl3_stage_fused_reduce16 lm_head)
 if [[ -n $dflash_checkpoint ]]; then
     kernels+=(glm_dflash_block)
     if [[ $dflash_mma == 1 ]]; then
@@ -282,6 +285,7 @@ rank_env=(
     "VYBFORGE_DEVICE_KDA_COMPACT=$kda_compact"
     "VYBFORGE_DEVICE_KDA_RECOMPUTE=$kda_recompute"
     "VYBFORGE_DEVICE_KDA_PACKED=$kda_packed"
+    "VYBFORGE_DEVICE_KDA_PACKED_PAIRS=$kda_packed_pairs"
     "VYBFORGE_DEVICE_KDA_PACK_OUT=$kda_pack_out"
     "VYBFORGE_DEVICE_KDA_OVERLAP=$kda_overlap"
     "VYBFORGE_DEVICE_SPEC_MODE=$spec_mode"

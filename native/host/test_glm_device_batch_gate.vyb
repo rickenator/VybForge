@@ -47,6 +47,7 @@ measure_window(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCol
                ids<Int>, first<Int>, last<Int>)<Float> -> {
     if (glm_device_stack_reset(stack) != 0) { return -1.0 }
     windows<Int> = 24 / stack.batch_rows
+    if (windows < 2) { windows = 2 }
     for (i in 0..windows - 1) {
         if (i == 1) {
             freedom { if (cuEventRecord(first, from<loc<CVoid>>(stack.stream)) != 0) { return -1.0 } }
@@ -150,7 +151,9 @@ load_gate_stack(checkpoint<String>, rank<Int>, compute<Int>, transfer<Int>, roll
     if (tree_mode) { return glm_device_stack_load_tree(checkpoint, 83, 45, rank, 32, compute, transfer) }
     if (mixed) { return glm_device_stack_load_mixed(checkpoint, 83, 45, rank, 32, compute, transfer) }
     if (rollback || rows > 4) {
-        return glm_device_stack_load_verify(checkpoint, 83, 45, rank, 32, compute, transfer, rows)
+        capacity<Int> = 32
+        if (rows == 16) { capacity = 48 }
+        return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, rows)
     }
     return glm_device_stack_load_rows(checkpoint, 83, 45, rank, 32, compute, transfer, rows)
 }
@@ -273,7 +276,7 @@ main()<Int> -> {
     mixed<Bool> = (env_get("VYBFORGE_DEVICE_GATE_MIXED") else "0") == "1"
     tree_mode<Bool> = (env_get("VYBFORGE_DEVICE_GATE_TREE") else "0") == "1"
     width<Int> = (env_get("VYBFORGE_DEVICE_GATE_ROWS") else "4").to_int()
-    if (width != 2 && width != 4 && width != 6 && width != 8) { return 2 }
+    if (width != 2 && width != 4 && width != 6 && width != 8 && width != 16) { return 2 }
     if ((mixed || tree_mode) && (width != 4 || !rollback)) { return 2 }
     if (tree_mode && (mixed || replay)) { return 2 }
     stack<GlmDeviceStack> = load_gate_stack(checkpoint, rank, compute, transfer, rollback, width, mixed, tree_mode)
@@ -350,17 +353,20 @@ main()<Int> -> {
     freedom {
         if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 7 }
     }
+    measured_windows<Int> = 24 / width - 1
+    if (measured_windows < 1) { measured_windows = 1 }
     for (trial in 1..3) {
         ms<Float> = measure_window(borrow(stack), borrow(collective), borrow(head), comm, embedding, ids, first, last)
         if (ms <= 0.0) { return 7 }
         println("GLM_DEVICE_VERIFY_TIME rows=" + width.to_string() + " measured_windows=" +
-            (24 / width - 1).to_string() + " trial=" + trial.to_string() +
+            measured_windows.to_string() + " trial=" + trial.to_string() +
             " mean_window_gpu_ms=" + ms.to_string_precise())
     }
     freedom { cuEventDestroy_v2(first); cuEventDestroy_v2(last) }
     if (rollback) {
         retained<String> = "1,2,3"
         if (width == 2 || mixed) { retained = "1" }
+        if (width > 4) { retained = (20 % width).to_string() }
         println("GLM_DEVICE_GATE_ROLLBACK_OK rank=" + rank.to_string() + " retained_prefix_lengths=" + retained)
     }
     if (mixed) {
