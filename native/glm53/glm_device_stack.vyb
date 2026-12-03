@@ -303,6 +303,7 @@ stack_kda_weights(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<In
 stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, rank<Int>, load<Int>, pinned<Int>, bf16_module<Int>,
                  bf16_layout<GlmBf16Layout>, expert_transfer<their<GlmExpertTransfer> const>,
                  retain_prefix<Bool>, scalar_view<Bool>)<Bool> -> {
+    start_ms<Int> = time_mono_millis()
     stream<Int> = stack.stream
     cap<Int> = stack.capacity
     batch_rows<Int> = stack.batch_rows
@@ -314,6 +315,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         if (plan.depth != depth) { return false }
         println("GLM_DEVICE_STACK_EXPERT_PLAN rank=" + rank.to_string() + " layers=" + (depth - 3).to_string())
     }
+    plan_ms<Int> = time_mono_millis() - start_ms
     base<String> = "native/build/"
     kda_module<Int> = module_load_path(base + "kda_decode.ptx")
     dsa_module<Int> = module_load_path(base + "dsa_mla.ptx")
@@ -393,7 +395,10 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     scalar_layers<Vec<GlmStackLayer>> = Vec()
     state_ptr<Int> = stack.state_base
     expert_ms<Int> = 0
+    dense_ms<Int> = 0
+    capture_ms<Int> = 0
     for (layer in 0..depth - 1) {
+        dense_start<Int> = time_mono_millis()
         ffn_weights<GlmFfnLayerImage> = glm_ffn_layer_load_from(borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout)
         if (!stack_track(stack, ffn_weights.arena)) { return false }
         attention<GlmStackAttention> = stack_empty_attention()
@@ -423,6 +428,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
             }
             state_ptr = state_ptr + kda_bytes
         }
+        dense_ms = dense_ms + time_mono_millis() - dense_start
         table<Int> = 0
         if (layer >= 3) {
             started<Int> = time_mono_millis()
@@ -436,10 +442,12 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
             if (!stack_track(stack, packed.arena)) { return false }
             table = packed.table
         }
+        capture_start<Int> = time_mono_millis()
         if (!stack_capture_layer(stack, borrow(primary), modules, borrow(ffn_weights), table, layer,
             attention, borrow(primary_layers))) { return false }
         if (scalar_view && !stack_capture_layer(stack, borrow(scalar), modules, borrow(ffn_weights), table, layer,
             scalar_attention, borrow(scalar_layers))) { return false }
+        capture_ms = capture_ms + time_mono_millis() - capture_start
         println("GLM_DEVICE_STACK_READY rank=" + rank.to_string() + " layer=" + layer.to_string())
     }
     stack.layers = primary_layers
@@ -451,6 +459,9 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         stack.scalar_output = scalar.rows + (depth % 2) * 16384 * 8
     }
     println("GLM_DEVICE_EXPERT_LOAD rank=" + rank.to_string() + " wall_ms=" + expert_ms.to_string())
+    println("GLM_DEVICE_STACK_LOAD rank=" + rank.to_string() + " plan_ms=" + plan_ms.to_string() +
+        " dense_and_attention_ms=" + dense_ms.to_string() + " ffn_graph_ms=" + capture_ms.to_string() +
+        " total_ms=" + (time_mono_millis() - start_ms).to_string())
     return state_ptr == stack.state_base + stack.state_bytes
 }
 

@@ -8,7 +8,7 @@ import cuda_graph::{cuda_stream_sync}
 import glm_device_kda::{GlmKdaWeights}
 
 share(all)
-vyb_pread_into(fd<Int>, offset<Int>, dst<Int>, bytes<Int>)<CInt>
+vyb_pread_into(fd<Int>, offset<Int>, dst<Int>, bytes<Int>)<Int>
 
 share(all)
 struct GlmKdaWeightImage {
@@ -18,14 +18,29 @@ struct GlmKdaWeightImage {
 share(all)
 glm_kda_load_scratch_bytes()<Int> -> { return 4096 * 8192 * 2 + 4096 * 64 * 8 }
 
+// Retain partial progress if the storage backend completes a short read.
+// The runtime returns negative errno values for interrupted reads.
+share(all)
+glm_device_read_fd(fd<Int>, offset<Int>, dst<Int>, bytes<Int>)<Bool> -> {
+    if (fd < 0 || offset < 0 || dst == 0 || bytes <= 0) { return false }
+    done<Int> = 0
+    while (done < bytes) {
+        actual<Int> = -1
+        freedom { actual = vyb_pread_into(fd, offset + done, dst + done, bytes - done) }
+        if (actual == -4) { continue }
+        if (actual <= 0 || actual > bytes - done) { return false }
+        done = done + actual
+    }
+    return true
+}
+
 share(all)
 glm_device_read_slice(path<String>, offset<Int>, dst<Int>, bytes<Int>)<Bool> -> {
     match (open_read(path)) {
         fd -> {
-            actual<Int> = -1
-            freedom { actual = vyb_pread_into(fd.fd, offset, dst, bytes) as Int }
+            complete<Bool> = glm_device_read_fd(fd.fd, offset, dst, bytes)
             close(fd)
-            return actual == bytes
+            return complete
         }
         ? -> { return false }
     }
