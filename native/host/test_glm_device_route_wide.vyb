@@ -1,0 +1,100 @@
+// Verify all rank-local assignments, including rows in the second mask.
+import env::{env_get}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free,
+    tensor_upload_on, tensor_download_on, launch1_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_stream_destroy}
+import device_bf16::{device_parameter_block}
+
+expert_for(row<Int>, slot<Int>)<Int> -> { return (row * 13 + slot * 17) % 288 }
+
+main()<Int> -> {
+    rank<Int> = (env_get("RANK") else "0").to_int()
+    if (rank < 0 || rank > 1 || tensor_init() != 0) { return 1 }
+    module_handle<Int> = module_load_path("native/build/glm_route_select.ptx")
+    pack<Int> = module_func(module_handle, "glm_route_group_sixteen")
+    stream<Int> = cuda_stream_nonblocking()
+    if (pack == 0 || stream == 0) { return 2 }
+    rows<Int> = 16
+    slots<Int> = 8 * rows
+    pairs_bytes<Int> = slots * 16
+    input_bytes<Int> = pairs_bytes + 288 * 8
+    plan_bytes<Int> = slots * 28 + 8 + rows * 8
+    arena<Int> = dev_alloc(input_bytes + plan_bytes + 80)
+    host<Int> = pinned_alloc(input_bytes + plan_bytes + 80)
+    if (arena == 0 || host == 0) { return 2 }
+    groups<Int> = arena + input_bytes
+    offsets<Int> = groups + slots * 4
+    assignments<Int> = offsets + (slots + 2) * 4
+    input_rows<Int> = assignments + slots * 4
+    row_map<Int> = input_rows + slots * 4
+    weights<Int> = row_map + slots * 4
+    status<Int> = weights + slots * 8
+    params<Int> = status + rows * 8
+    freedom {
+        for (row in 0..rows - 1) {
+            for (slot in 0..7) {
+                pair<Int> = host + (row * 8 + slot) * 16
+                at(from<loc<Float>>(pair)) = expert_for(row, slot) as Float
+                at(from<loc<Float>>(pair + 8)) = ((row + slot + 1) as Float) / 97.0
+            }
+        }
+        for (id in 0..287) {
+            owned<Int> = 0
+            if (id % 2 == rank) { owned = 1 }
+            at(from<loc<Int>>(host + pairs_bytes + id * 8)) = owned
+        }
+    }
+    host_params<Int> = host + input_bytes + plan_bytes
+    device_parameter_block(host_params, [arena, arena + pairs_bytes, groups, offsets, assignments,
+        input_rows, row_map, weights, status])
+    freedom { at(from<loc<Int>>(host_params + 72)) = rows }
+    if (tensor_upload_on(stream, arena, host, input_bytes) != 0 ||
+        tensor_upload_on(stream, params, host_params, 80) != 0 ||
+        launch1_on(stream, pack, 1, 256, params) != 0 ||
+        tensor_download_on(stream, host, groups, plan_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 3 }
+    delta<Int> = groups - host
+    offsets = offsets - delta
+    assignments = assignments - delta
+    input_rows = input_rows - delta
+    row_map = row_map - delta
+    weights = weights - delta
+    status = status - delta
+    count<Int> = 0
+    grouped<Int> = 0
+    local<[Int;16]> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    freedom {
+        for (id in 0..287) {
+            before<Int> = count
+            if (id % 2 == rank) {
+                for (row in 0..rows - 1) {
+                    for (slot in 0..7) {
+                        if (expert_for(row, slot) == id) {
+                            destination<Int> = row * 8 + local[row]
+                            if (at(from<loc<UInt32>>(assignments + count * 4)) as Int != id ||
+                                at(from<loc<UInt32>>(input_rows + count * 4)) as Int != row ||
+                                at(from<loc<UInt32>>(row_map + destination * 4)) as Int != count ||
+                                at(from<loc<Float>>(weights + destination * 8)) != ((row + slot + 1) as Float) / 97.0) { return 4 }
+                            local[row] = local[row] + 1
+                            count = count + 1
+                        }
+                    }
+                }
+            }
+            if (count != before) {
+                if (at(from<loc<UInt32>>(host + grouped * 4)) as Int != id ||
+                    at(from<loc<UInt32>>(offsets + grouped * 4)) as Int != before) { return 5 }
+                grouped = grouped + 1
+            }
+        }
+        if (at(from<loc<UInt32>>(offsets + grouped * 4)) as Int != count) { return 6 }
+        for (row in 0..rows - 1) {
+            if (at(from<loc<Float>>(status + row * 8)) != 0.0) { return 6 }
+        }
+    }
+    println("GLM_DEVICE_WIDE_ROUTE_EXACT rank=" + rank.to_string() + " rows=" + rows.to_string() +
+        " groups=" + grouped.to_string() + " assignments=" + count.to_string())
+    dev_free(arena)
+    pinned_free(host)
+    cuda_stream_destroy(stream)
+    return 0
+}

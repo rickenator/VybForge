@@ -372,7 +372,10 @@ glm_route_rank_pack(p<Int>) -> {
 
 // Pack rank-owned assignments in expert order. One group owns one packed
 // weight traversal, with a compact contiguous range of input rows.
-glm_route_group_batch(p<Int>) -> {
+glm_route_group_batch(p<Int>) -> { route_group_batch(p, false) }
+glm_route_group_sixteen(p<Int>) -> { route_group_batch(p, true) }
+
+route_group_batch(p<Int>, wide<Bool>) -> {
     if (tid_x() != 0) { return }
     pairs<Int> = ld_i64(p)
     table<Int> = ld_i64(p + 8)
@@ -384,6 +387,7 @@ glm_route_group_batch(p<Int>) -> {
     weights<Int> = ld_i64(p + 56)
     status<Int> = ld_i64(p + 64)
     rows<Int> = ld_i64(p + 72)
+    if (rows < 1 || rows > 16 || (!wide && rows > 8)) { return }
     for (i in 0..rows * 8 - 1) {
         st_u32(experts + i * 4, 4294967295 as UInt32)
         st_u32(assignment_ids + i * 4, 4294967295 as UInt32)
@@ -392,9 +396,14 @@ glm_route_group_batch(p<Int>) -> {
         st_f64(weights + i * 8, 0.0)
     }
     for (i in 0..rows - 1) { st_i64(status + i * 8, 9221120237041090560) }
-    for (expert in 0..287) { st_shared_u32(expert * 4, 0 as UInt32) }
+    for (expert in 0..287) {
+        st_shared_u32(expert * 4, 0 as UInt32)
+        if (wide) { st_shared_u32((288 + expert) * 4, 0 as UInt32) }
+    }
     for (row in 0..rows - 1) {
         lane_shift<Int> = row * 4
+        plane<Int> = 0
+        if (wide && row >= 8) { lane_shift = (row - 8) * 4; plane = 288 }
         for (slot in 0..7) {
             pair<Int> = pairs + (row * 8 + slot) * 16
             raw<Float> = ld_f64(pair)
@@ -402,30 +411,38 @@ glm_route_group_batch(p<Int>) -> {
             if (raw - raw != 0.0 || raw < 0.0 || raw >= 288.0 || value - value != 0.0 || value < 0.0) { return }
             id<Int> = raw as Int
             if ((id as Float) != raw) { return }
-            mask<Int> = ld_shared_u32(id * 4) as Int
+            address<Int> = (id + plane) * 4
+            mask<Int> = ld_shared_u32(address) as Int
             if (((mask >> lane_shift) & 15) != 0) { return }
-            st_shared_u32(id * 4, (mask | ((slot + 1) << lane_shift)) as UInt32)
+            st_shared_u32(address, (mask | ((slot + 1) << lane_shift)) as UInt32)
         }
     }
     group<Int> = 0
     assigned<Int> = 0
     row_counts<Int> = 0
+    right_counts<Int> = 0
     for (expert in 0..287) {
         mask<Int> = ld_shared_u32(expert * 4) as Int
-        if (mask != 0 && ld_i64(table + expert * 8) != 0) {
+        right_mask<Int> = 0
+        if (wide) { right_mask = ld_shared_u32((288 + expert) * 4) as Int }
+        if ((mask != 0 || right_mask != 0) && ld_i64(table + expert * 8) != 0) {
             st_u32(experts + group * 4, expert as UInt32)
             st_u32(offsets + group * 4, assigned as UInt32)
             for (row in 0..rows - 1) {
                 shift<Int> = row * 4
-                selected<Int> = (mask >> shift) & 15
+                field<Int> = mask
+                counts<Int> = row_counts
+                if (wide && row >= 8) { shift = (row - 8) * 4; field = right_mask; counts = right_counts }
+                selected<Int> = (field >> shift) & 15
                 if (selected > 0) {
-                    local<Int> = (row_counts >> shift) & 15
+                    local<Int> = (counts >> shift) & 15
                     dst<Int> = row * 8 + local
                     st_u32(assignment_ids + assigned * 4, expert as UInt32)
                     st_u32(input_rows + assigned * 4, row as UInt32)
                     st_u32(row_map + dst * 4, assigned as UInt32)
                     st_f64(weights + dst * 8, ld_f64(pairs + (row * 8 + selected - 1) * 16 + 8))
-                    row_counts = row_counts + (1 << shift)
+                    if (wide && row >= 8) { right_counts = right_counts + (1 << shift) }
+                    else { row_counts = row_counts + (1 << shift) }
                     assigned = assigned + 1
                 }
             }
