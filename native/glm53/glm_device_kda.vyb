@@ -179,7 +179,8 @@ glm_device_kda_head_workspace_bytes(rows<Int>, heads<Int>)<Int> -> {
     padded<Int> = rows
     if (padded < 4) { padded = 4 }
     steps<Int> = 1
-    if ((env_get("VYBFORGE_DEVICE_KDA_BATCH_STATE") else "0") == "1") { steps = rows }
+    if ((env_get("VYBFORGE_DEVICE_KDA_BATCH_STATE") else "0") == "1" ||
+        (env_get("VYBFORGE_DEVICE_KDA_COMPACT") else "0") == "1") { steps = rows }
     return padded * channels * 4 + rows * 8 * channels * 4 +
         (rows * (6 * channels + 256 + heads) + steps * 5 * channels) * 8
 }
@@ -240,7 +241,7 @@ glm_device_kda_head_graph_with_slots(stream<Int>, kda_module<Int>, bf16_module<I
                                     state<their<GlmKdaState> const>, rows<Int>, prefixes<Int>, heads<Int>,
                                     slot<Int>, slots<Int>, fork<CudaCaptureFork>, parents<Int>)<GlmDeviceKda> -> {
     return glm_device_kda_head_graph_with_batch_state(stream, kda_module, bf16_module, layer_module,
-        scratch, input, output, weights, state, rows, prefixes, heads, slot, slots, fork, parents, 0)
+        scratch, input, output, weights, state, rows, prefixes, heads, slot, slots, fork, parents, 0, 0, 0)
 }
 
 share(all)
@@ -248,7 +249,7 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
                                           scratch<Int>, input<Int>, output<Int>, weights<their<GlmKdaWeights> const>,
                                           state<their<GlmKdaState> const>, rows<Int>, prefixes<Int>, heads<Int>,
                                           slot<Int>, slots<Int>, fork<CudaCaptureFork>, parents<Int>,
-                                          batch_recur<Int>)<GlmDeviceKda> -> {
+                                          batch_recur<Int>, records<Int>, compact_meta<Int>)<GlmDeviceKda> -> {
     empty<GlmDeviceKda> = GlmDeviceKda { graph = 0, stream = 0, params = 0, output = 0 }
     if (rows < 1 || rows > 8 || (heads != 32 && heads != 64) || stream == 0 || scratch == 0 || input == 0 || output == 0 ||
         state.state == 0 || state.history_q == 0 || state.history_k == 0 || state.history_v == 0 ||
@@ -331,12 +332,15 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
     batch_args<Int> = beta_args + 72
     bytes<Int> = batch_args
     if (batch_recur != 0) { bytes = bytes + 72 }
+    if (compact_meta != 0) { bytes = bytes + 16 }
     params<Int> = dev_alloc(bytes)
     if (params == 0) { return empty }
     host<Int> = pinned_alloc(bytes)
     if (host == 0) { dev_free(params); return empty }
 
     span<Int> = channels * 8
+    history_span<Int> = state_span
+    if (compact_meta != 0) { history_span = 9 * span }
     vectors<Int> = rows * span
     padded<Int> = rows
     if (padded < 4) { padded = 4 }
@@ -354,6 +358,12 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
     beta_rows<Int> = step + step_count * 5 * span
     if (batch_recur != 0) {
         device_parameter_block(host + batch_args, [state.state, step, span, beta_rows, heads, rows, slot, slots, state_span])
+        if (compact_meta != 0) {
+            freedom {
+                at(from<loc<Int>>(host + batch_args + 72)) = records
+                at(from<loc<Int>>(host + batch_args + 80)) = compact_meta
+            }
+        }
     }
     device_parameter_block(host + beta_args, [input, weights.beta, beta_rows, heads, 0, 0, 0, 0, 0])
     device_parameter_block(host, [input, scratch, rows * 4096, 0, 0, 0, 0, 0, 0])
@@ -405,7 +415,7 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
             at(from<loc<Int>>(p + 280)) = slot
             at(from<loc<Int>>(p + 288)) = row
             at(from<loc<Int>>(p + 296)) = slots
-            at(from<loc<Int>>(p + 304)) = state_span
+            at(from<loc<Int>>(p + 304)) = history_span
             at(from<loc<Int>>(p + 312)) = parents
         }
         device_parameter_block(p + recur_offset, [prior.state, row_step, row_step + span, row_step + 2 * span, row_step + 3 * span,

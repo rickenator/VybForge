@@ -1,9 +1,10 @@
 // Keep a 128 by 32 state panel on chip for every row of a causal window.
 // Preserve the ordered FP64 reductions and publish every rollback slot.
-kda_recur_batch_state(p<Int>) -> { kda_recur_batch(p, false) }
-kda_recur_batch_record(p<Int>) -> { kda_recur_batch(p, true) }
+kda_recur_batch_state(p<Int>) -> { kda_recur_batch(p, 0) }
+kda_recur_batch_record(p<Int>) -> { kda_recur_batch(p, 1) }
+kda_recur_batch_compact(p<Int>) -> { kda_recur_batch(p, 2) }
 
-kda_recur_batch(p<Int>, record_only<Bool>) -> {
+kda_recur_batch(p<Int>, mode<Int>) -> {
     state<Int> = ld_i64(p)
     steps<Int> = ld_i64(p + 8)
     span<Int> = ld_i64(p + 16)
@@ -13,15 +14,35 @@ kda_recur_batch(p<Int>, record_only<Bool>) -> {
     slot<Int> = ld_i64(ld_i64(p + 48))
     slots<Int> = ld_i64(p + 56)
     state_span<Int> = ld_i64(p + 64)
+    record_only<Bool> = mode > 0
     records<Int> = 0
+    previous<Int> = 0
+    kept<Int> = 0
     if (record_only) { records = ld_i64(p + 72) }
+    if (mode == 2) {
+        meta<Int> = ld_i64(p + 80)
+        kept = ld_i64(meta + 8)
+        plane<Int> = ld_i64(meta + 16)
+        stride<Int> = slots * 3 * span
+        previous = records + (1 - plane) * stride
+        records = records + plane * stride
+        slot = 0
+    }
     head<Int> = blk_x() / 4
     first<Int> = (blk_x() % 4) * 32
     thread<Int> = tid_x()
     original<Int> = state + slot * state_span + (head * 16384 + first) * 8
     for (part in 0..31) {
         i<Int> = part * 128 + thread
-        st_shared_f64(i, ld_f64(original + (i / 32 * 128 + i % 32) * 8))
+        address<Int> = original + (i / 32 * 128 + i % 32) * 8
+        value<Float> = ld_f64(address)
+        if (mode == 2 && kept > 0) {
+            key_index<Int> = head * 128 + i / 32
+            delta_index<Int> = head * 128 + first + i % 32
+            value = kda_apply_recorded_cell(value, previous, span, key_index, delta_index, kept)
+            st_f64(address, value)
+        }
+        st_shared_f64(i, value)
     }
     kernel_barrier()
     if (record_only && first == 0) {
@@ -81,7 +102,13 @@ kda_commit_recorded_prefix(p<Int>) -> {
     if (element >= elements || kept < 1 || kept > 16) { return }
     row_element<Int> = element / 128
     column_element<Int> = element % 128 + row_element / 128 * 128
-    value<Float> = ld_f64(source + element * 8)
+    value<Float> = kda_apply_recorded_cell(ld_f64(source + element * 8), records, span,
+        row_element, column_element, kept)
+    st_f64(result + element * 8, value)
+}
+
+kda_apply_recorded_cell(base<Float>, records<Int>, span<Int>, row_element<Int>, column_element<Int>, kept<Int>)<Float> -> {
+    value<Float> = base
     for (row in 0..kept - 1) {
         frame<Int> = records + row * 3 * span
         key<Float> = ld_f64(frame + row_element * 8)
@@ -89,5 +116,5 @@ kda_commit_recorded_prefix(p<Int>) -> {
         delta<Float> = ld_f64(frame + 2 * span + column_element * 8)
         value = value * decay + key * delta
     }
-    st_f64(result + element * 8, value)
+    return value
 }

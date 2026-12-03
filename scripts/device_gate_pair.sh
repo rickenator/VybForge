@@ -50,6 +50,8 @@ case "$ffn_k4:$attn_k4" in
 esac
 kda_rotate=${VYBFORGE_DEVICE_KDA_ROTATE:-0}
 kda_batch_state=${VYBFORGE_DEVICE_KDA_BATCH_STATE:-0}
+kda_compact=${VYBFORGE_DEVICE_KDA_COMPACT:-0}
+case "$kda_compact:$kda_rotate" in 0:*|1:1) ;; *) exit 2 ;; esac
 case "$kda_batch_state:$kda_rotate" in 0:*|1:1) ;; *) exit 2 ;; esac
 kda_recompute=${VYBFORGE_DEVICE_KDA_RECOMPUTE:-0}
 case "$kda_recompute:$kda_rotate" in
@@ -104,6 +106,7 @@ printf "%s\n" "$hc_pair" >"$artifacts/hc-pair"
 printf "%s\n" "$dense_shards" >"$artifacts/dense-shards"
 printf "%s\n" "$kda_rotate" >"$artifacts/kda-rotate"
 printf "%s\n" "$kda_batch_state" >"$artifacts/kda-batch-state"
+printf "%s\n" "$kda_compact" >"$artifacts/kda-compact"
 printf "%s\n" "$kda_recompute" >"$artifacts/kda-recompute"
 printf "%s\n" "$kda_packed" >"$artifacts/kda-packed"
 printf "%s\n" "$kda_pack_out" >"$artifacts/kda-pack-out"
@@ -195,6 +198,7 @@ gate_env=(
     "VYBFORGE_DEVICE_K4_COLUMNS=$k4_columns"
     "VYBFORGE_DEVICE_KDA_ROTATE=$kda_rotate"
     "VYBFORGE_DEVICE_KDA_BATCH_STATE=$kda_batch_state"
+    "VYBFORGE_DEVICE_KDA_COMPACT=$kda_compact"
     "VYBFORGE_DEVICE_KDA_RECOMPUTE=$kda_recompute"
     "VYBFORGE_DEVICE_KDA_PACKED=$kda_packed"
     "VYBFORGE_DEVICE_KDA_PACK_OUT=$kda_pack_out"

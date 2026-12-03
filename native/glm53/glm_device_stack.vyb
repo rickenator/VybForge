@@ -72,7 +72,7 @@ stack_tree_empty()<GlmStackTree> -> {
 share(all)
 struct GlmDeviceStack {
     stream<Int>, capacity<Int>, batch_rows<Int>, kda_heads<Int>, dsa_heads<Int>, input<Int>, output<Int>, row_count<Int>,
-    cursor_fn<Int>, cursor_args<Int>, state_slot<Int>, state_slots<Int>, commit_fn<Int>, commit_args<Int>, state_base<Int>, state_bytes<Int>, prefixes<Vec<GlmStackKdaPrefix>>, layers<Vec<GlmStackLayer>>,
+    cursor_fn<Int>, cursor_args<Int>, state_slot<Int>, state_slots<Int>, commit_fn<Int>, commit_args<Int>, state_base<Int>, state_bytes<Int>, kda_meta<Int>, prefixes<Vec<GlmStackKdaPrefix>>, layers<Vec<GlmStackLayer>>,
     scalar_input<Int>, scalar_output<Int>, scalar_layers<Vec<GlmStackLayer>>,
     alternate_input<Int>, alternate_output<Int>, alternate_cursor_args<Int>, alternate_layers<Vec<GlmStackLayer>>,
     kda_fork<CudaCaptureFork>, dsa_fork<CudaCaptureFork>, tree<GlmStackTree>, memory<Vec<Int>>, graphs<Vec<Int>>
@@ -136,6 +136,7 @@ glm_device_stack_reset(stack<their<GlmDeviceStack> const>)<Int> -> {
     rc<Int> = cuda_memset_zero_on(stack.stream, stack.state_base, stack.state_bytes)
     if (rc != 0) { return rc }
     rc = cuda_memset_zero_on(stack.stream, stack.row_count, 8)
+    if (rc == 0 && stack.kda_meta != 0) { rc = cuda_memset_zero_on(stack.stream, stack.kda_meta, 24) }
     if (rc != 0 || stack.state_slot == 0) { return rc }
     return cuda_memset_zero_on(stack.stream, stack.state_slot, 8)
 }
@@ -288,9 +289,11 @@ stack_capture_kda(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> co
     if (stack.kda_heads == 32) {
         batch_recur<Int> = 0
         if (parents == 0) { batch_recur = modules.kda_batch }
+        records<Int> = 0
+        if (stack.kda_meta != 0) { records = state.history_q + stack.state_slots * stack.kda_heads * 9 * 128 * 8 }
         attn.sharded = glm_device_kda_head_shard_batch_state(stack.stream, modules.kda, modules.bf16, modules.layer,
             work.kda, input, output, weights, borrow(state), work.width, saved, stack.state_slot, stack.state_slots,
-            stack.kda_fork, parents, batch_recur)
+            stack.kda_fork, parents, batch_recur, records, stack.kda_meta)
         if (attn.sharded.arena != 0) {
             stack_graph(stack, attn.sharded.local.graph, attn.sharded.local.params)
             stack_track(stack, attn.sharded.arena)
@@ -452,11 +455,20 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         stack.dsa_fork = cuda_capture_fork_create()
         if (stack.dsa_fork.stream == 0) { return false }
     }
+    compact<Bool> = (env_get("VYBFORGE_DEVICE_KDA_COMPACT") else "0") == "1"
+    if (compact && (!rotating || tree_view || stack.kda_heads != 32)) { return false }
     layer_state_bytes<Int> = kda_bytes
     if (rotating) {
         stack.state_slots = batch_rows
         if (tree_view) { stack.state_slots = batch_rows + 1 }
         layer_state_bytes = kda_bytes * stack.state_slots
+    }
+    if (compact) {
+        stack.kda_meta = stack_alloc(stack, 24)
+        if (stack.kda_meta == 0) { return false }
+        // One accepted matrix, the existing nine history lanes, and two
+        // three-vector record planes for consecutive verification windows.
+        layer_state_bytes = stack.kda_heads * (128 * 128 + 15 * 128 * stack.state_slots) * 8
     }
     stack.state_bytes = (depth - dsa_layers) * layer_state_bytes + dsa_layers * cache_bytes
     stack.state_base = stack_alloc(stack, stack.state_bytes)
@@ -470,14 +482,16 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     if (stack.row_count == 0) { return false }
     if (rotating) {
         stack.state_slot = stack_alloc(stack, 8)
-        stack.commit_fn = module_func(kda_module, "kda_commit_state_slot")
+        commit_name<String> = "kda_commit_state_slot"
+        if (compact) { commit_name = "kda_commit_state_slot_compact" }
+        stack.commit_fn = module_func(kda_module, commit_name)
         commit_width<Int> = batch_rows - 1
         if (tree_view) { commit_width = batch_rows }
         stack.commit_args = stack_alloc(stack, commit_width * 72)
         if (stack.state_slot == 0 || stack.commit_fn == 0 || stack.commit_args == 0) { return false }
         for (kept in 1..commit_width) {
             device_parameter_block(pinned + (kept - 1) * 72, [stack.state_slot, stack.row_count,
-                stack.row_count + kept * 8, kept, stack.state_slots, 0, 0, 0, 0])
+                stack.row_count + kept * 8, kept, stack.state_slots, stack.kda_meta, 0, 0, 0])
         }
         rc<Int> = tensor_upload_on(load, stack.commit_args, pinned, commit_width * 72)
         ready<Int> = cuda_stream_sync(load)
@@ -511,15 +525,17 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
             grouped_tiles = 7
         }
         stage_module = module_load_path(stage_path)
-        stack.cursor_fn = module_func(dsa_module, "dsa_batch_advance")
+        cursor_name<String> = "dsa_batch_advance"
+        if (compact) { cursor_name = "dsa_batch_advance_compact" }
+        stack.cursor_fn = module_func(dsa_module, cursor_name)
         stack.cursor_args = stack_alloc(stack, 72)
         if (stage_module == 0 || stack.cursor_fn == 0 || stack.cursor_args == 0) { return false }
-        device_parameter_block(pinned, [stack.row_count, batch_rows, cap, 0, 0, 0, 0, 0, 0])
+        device_parameter_block(pinned, [stack.row_count, batch_rows, cap, stack.kda_meta, 0, 0, 0, 0, 0])
         if (tensor_upload_on(load, stack.cursor_args, pinned, 72) != 0 || cuda_stream_sync(load) != 0) { return false }
         if (two_row_view) {
             stack.alternate_cursor_args = stack_alloc(stack, 72)
             if (stack.alternate_cursor_args == 0) { return false }
-            device_parameter_block(pinned, [stack.row_count, 2, cap, 0, 0, 0, 0, 0, 0])
+            device_parameter_block(pinned, [stack.row_count, 2, cap, stack.kda_meta, 0, 0, 0, 0, 0])
             if (tensor_upload_on(load, stack.alternate_cursor_args, pinned, 72) != 0 || cuda_stream_sync(load) != 0) { return false }
         }
     }
@@ -537,11 +553,13 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     if (dense_shards && (depth <= 3 || batch_rows < 2 || scalar_view || stack.kda_heads != 32 ||
         (env_get("VYBFORGE_DEVICE_SHARED_SHARDS") else "0") != "1")) { return false }
     kda_batch<Int> = 0
-    if ((env_get("VYBFORGE_DEVICE_KDA_BATCH_STATE") else "0") == "1") {
+    if (compact || (env_get("VYBFORGE_DEVICE_KDA_BATCH_STATE") else "0") == "1") {
         if (!rotating || stack.kda_heads != 32) { return false }
         batch_module<Int> = module_load_path(base + "glm_kda_batch.ptx")
         if (batch_module == 0) { return false }
-        kda_batch = module_func(batch_module, "kda_recur_batch_state")
+        batch_name<String> = "kda_recur_batch_state"
+        if (compact) { batch_name = "kda_recur_batch_compact" }
+        kda_batch = module_func(batch_module, batch_name)
         if (kda_batch == 0) { return false }
     }
     modules<GlmStackModules> = GlmStackModules { kda = kda_module, dsa = dsa_module, layer = layer_module,
@@ -719,7 +737,7 @@ glm_device_stack_two_row_view(owner<their<GlmDeviceStack> const>)<GlmDeviceStack
         kda_heads = owner.kda_heads, dsa_heads = owner.dsa_heads, input = owner.alternate_input, output = owner.alternate_output,
         row_count = owner.row_count, cursor_fn = owner.cursor_fn, cursor_args = owner.alternate_cursor_args,
         state_slot = owner.state_slot, state_slots = owner.state_slots, commit_fn = owner.commit_fn,
-        commit_args = owner.commit_args, state_base = owner.state_base, state_bytes = owner.state_bytes,
+        commit_args = owner.commit_args, state_base = owner.state_base, state_bytes = owner.state_bytes, kda_meta = owner.kda_meta,
         prefixes = Vec(), layers = owner.alternate_layers, scalar_input = 0, scalar_output = 0, scalar_layers = Vec(),
         alternate_input = 0, alternate_output = 0, alternate_cursor_args = 0, alternate_layers = Vec(),
         kda_fork = cuda_capture_fork_empty(), dsa_fork = cuda_capture_fork_empty(), tree = stack_tree_empty(), memory = Vec(), graphs = Vec() }
@@ -743,7 +761,7 @@ glm_device_stack_tree_view(owner<their<GlmDeviceStack> const>)<GlmDeviceStack> -
 stack_load(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
            compute<Int>, transfer<Int>, batch_rows<Int>, retain_prefix<Bool>, scalar_view<Bool>, two_row_view<Bool>, tree_view<Bool>)<GlmDeviceStack> -> {
     stack<GlmDeviceStack> = GlmDeviceStack { stream = compute, capacity = capacity, batch_rows = batch_rows, kda_heads = 64, dsa_heads = 64, input = 0, output = 0, row_count = 0,
-        cursor_fn = 0, cursor_args = 0, state_slot = 0, state_slots = 0, commit_fn = 0, commit_args = 0, state_base = 0, state_bytes = 0, prefixes = Vec(), layers = Vec(), scalar_input = 0, scalar_output = 0, scalar_layers = Vec(), alternate_input = 0, alternate_output = 0, alternate_cursor_args = 0, alternate_layers = Vec(),
+        cursor_fn = 0, cursor_args = 0, state_slot = 0, state_slots = 0, commit_fn = 0, commit_args = 0, state_base = 0, state_bytes = 0, kda_meta = 0, prefixes = Vec(), layers = Vec(), scalar_input = 0, scalar_output = 0, scalar_layers = Vec(), alternate_input = 0, alternate_output = 0, alternate_cursor_args = 0, alternate_layers = Vec(),
         kda_fork = cuda_capture_fork_empty(), dsa_fork = cuda_capture_fork_empty(), tree = stack_tree_empty(), memory = Vec(), graphs = Vec() }
     if (compute == 0 || transfer == 0 || depth < 1 || depth > 45 || rank < 0 || rank > 1 ||
         shards <= 0 || capacity < batch_rows || capacity > 512 || batch_rows < 1 || batch_rows > 8 || (retain_prefix && batch_rows < 2)) { return stack }
