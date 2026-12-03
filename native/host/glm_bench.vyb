@@ -141,6 +141,73 @@ bench_run(label<String>, mode<String>, ip<String>, port<Int>, path<String>)<Int>
     return 0
 }
 
+bench_cli_field(line<String>, key<String>)<Int> -> {
+    start<Int> = line.index_of(key)
+    if (start < 0) { return -1 }
+    start = start + key.len()
+    pos<Int> = start
+    value<Int> = 0
+    while (pos < line.len() && (line.char_at(pos) as Int) != 32) {
+        digit<Int> = (line.char_at(pos) as Int) - 48
+        if (digit < 0 || digit > 9 || pos - start >= 15) { return -1 }
+        value = value * 10 + digit
+        pos = pos + 1
+    }
+    if (pos == start) { return -1 }
+    return value
+}
+
+// Use native process emission stamps for diagnostic CLI comparisons.
+bench_cli_trace(source<String>, output<String>, label<String>, mode<String>)<Int> -> {
+    fixture<String> = glm53_benchmark_ids(label)
+    if (fixture == "" || output == "" || source == output) { return 2 }
+    raw<String> = ""
+    match (open_read(source)) {
+        f -> { raw = read_all(f) else ""; close(f) }
+        ? -> { return 2 }
+    }
+    context<Int> = 1
+    for (i in 0..fixture.len() - 1) {
+        if ((fixture.char_at(i) as Int) == 32) { context = context + 1 }
+    }
+    started<Int> = -1
+    done<Int> = -1
+    tokens<Vec<Int>> = Vec()
+    arrivals<Vec<Int>> = Vec()
+    while (raw.len() > 0) {
+        end<Int> = raw.index_of("\n")
+        if (end < 0) { return 4 }
+        line<String> = raw.substring(0, end)
+        raw = raw.substring(end + 1, raw.len())
+        if (line.index_of("GLM_DEVICE_CALL ") == 0) {
+            if (started >= 0 || bench_cli_field(line, " prompt_tokens=") != context) { return 4 }
+            started = bench_cli_field(line, " started_ms=")
+            if (started < 0) { return 4 }
+        } else if (line.index_of("GLM_DEVICE_EMIT ") == 0) {
+            value<Int> = bench_cli_field(line, " id=")
+            arrival<Int> = bench_cli_field(line, " arrival_ms=")
+            if (started < 0 || done >= 0 || tokens.len() >= 160 || arrival < started ||
+                value < 0 || value >= 154880 || value == 154820 || value == 154827 || value == 154829) { return 4 }
+            tokens.push(value)
+            arrivals.push(arrival)
+        } else if (line.index_of("GLM_DEVICE_GENERATE_DONE rank=0 ") == 0) {
+            if (done >= 0) { return 4 }
+            done = bench_cli_field(line, " emitted=")
+            if (done != tokens.len()) { return 4 }
+        }
+    }
+    if (started < 0 || done <= 0) { return 4 }
+    trace<String> = "{\"complete\":true,\"workload\":\"" + label + "\",\"mode\":\"" + mode +
+        "\",\"timing_source\":\"native_cli\",\"context_tokens\":" + context.to_string() +
+        ",\"started_ms\":" + started.to_string() + ",\"token_ids\":" + bench_numbers(borrow(tokens)) +
+        ",\"arrival_ms\":" + bench_numbers(borrow(arrivals)) + "}\n"
+    if (!bench_write(output, trace)) { return 2 }
+    m<GlmBenchMetrics> = glm_bench_metrics(borrow(arrivals), started)
+    if (m.measured == 0) { return 5 }
+    bench_print(label + "-native-cli", borrow(m))
+    return 0
+}
+
 bench_report_one(path<String>, label<String>, mode<String>, starts<their<Vec<Int>>>)<Float> -> {
     raw<String> = ""
     match (open_read(path)) {
@@ -264,6 +331,11 @@ main()<Int> -> {
     mode<String> = env_get("VYBFORGE_BENCH_MODE") else "greedy"
     if (mode != "greedy" && mode != "speculative") { println("Benchmark mode must be greedy or speculative"); return 2 }
     label<String> = env_get("VYBFORGE_BENCH_WORKLOAD") else ""
+    cli<String> = env_get("VYBFORGE_BENCH_FROM_NATIVE_LOG") else ""
+    if (cli != "") {
+        out<String> = env_get("VYBFORGE_BENCH_TRACE") else ""
+        return bench_cli_trace(cli, out, label, mode)
+    }
     greedy_path<String> = env_get("VYBFORGE_BENCH_PARITY_GREEDY") else ""
     spec_path<String> = env_get("VYBFORGE_BENCH_PARITY_SPECULATIVE") else ""
     if (greedy_path != "" || spec_path != "") {
