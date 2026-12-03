@@ -10,7 +10,7 @@ import glm_device_hc::{GlmDeviceHc, glm_device_hc_create_rows, glm_device_hc_enq
 import glm_device_kda::{GlmDeviceKda, GlmKdaState, GlmKdaWeights, glm_device_kda_workspace_bytes, glm_device_kda_create,
     glm_device_kda_batch_workspace_bytes, glm_device_kda_head_graph_create_rotating, glm_device_kda_enqueue,
     glm_device_kda_state_at_heads, glm_device_kda_state_bytes_for, glm_device_kda_head_workspace_bytes}
-import glm_device_kda_load::{GlmKdaWeightImage, glm_kda_load_weights_from, glm_kda_load_head_shard}
+import glm_device_kda_load::{GlmKdaWeightImage, glm_kda_load_weights_from, glm_kda_load_head_shard, glm_kda_load_head_packed}
 import glm_device_kda_shard::{GlmDeviceKdaHeadShard, glm_device_kda_head_shard_empty,
     glm_device_kda_head_shard_create_rotating, glm_device_kda_head_shard_enqueue}
 import glm_device_dsa::{GlmDsaInputs, GlmDsaCache, GlmDeviceDsa, GlmDsaWeights, glm_device_dsa_workspace_bytes, glm_device_dsa_create_heads, glm_device_dsa_enqueue}
@@ -307,7 +307,8 @@ stack_capture_layer(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> 
 }
 
 stack_kda_weights(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>,
-                   load<Int>, pinned<Int>, layout<GlmBf16Layout>, rank<Int>, heads<Int>)<GlmKdaWeightImage> -> {
+                   load<Int>, pinned<Int>, layout<GlmBf16Layout>, rank<Int>, heads<Int>, packed<Bool>)<GlmKdaWeightImage> -> {
+    if (packed) { return glm_kda_load_head_packed(catalog, dir, shards, layer, rank, load, pinned, layout) }
     if (heads == 32) { return glm_kda_load_head_shard(catalog, dir, shards, layer, rank, load, pinned, layout) }
     return glm_kda_load_weights_from(catalog, dir, shards, layer, load, pinned, layout)
 }
@@ -319,6 +320,8 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     stream<Int> = stack.stream
     cap<Int> = stack.capacity
     batch_rows<Int> = stack.batch_rows
+    packed_kda<Bool> = (env_get("VYBFORGE_DEVICE_KDA_PACKED") else "0") == "1"
+    if (packed_kda && (batch_rows != 2 || stack.kda_heads != 32 || scalar_view)) { return false }
     empty_catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
     plan<GlmExpertPlan> = GlmExpertPlan { depth = 0, rank = rank, shards = shards,
         shard = Vec(), offsets = Vec(), small = empty_catalog }
@@ -453,7 +456,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
             }
             state_ptr = state_ptr + cache_bytes
         } else {
-            kda<GlmKdaWeightImage> = stack_kda_weights(borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout, rank, stack.kda_heads)
+            kda<GlmKdaWeightImage> = stack_kda_weights(borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout, rank, stack.kda_heads, packed_kda)
             if (!stack_track(stack, kda.arena)) { return false }
             attention = stack_capture_kda(stack, borrow(primary), modules, borrow(kda.weights), state_ptr, saved)
             if (attention.kda.graph == 0 && attention.sharded.arena == 0) { return false }

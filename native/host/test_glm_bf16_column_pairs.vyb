@@ -5,7 +5,7 @@ import tensor::{tensor_init, module_load_path, module_func, dev_alloc, pinned_al
     tensor_download_on, launch1_on}
 import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue}
 import gx::{GxLoc, gx_resolve}
-import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_bf16_stage, device_parameter_block}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_bf16_stage, device_parameter_block, device_bf16_pack_lossless}
 import glm_device_kda_load::{glm_device_read_slice}
 
 measure(graph<Int>, stream<Int>, first<Int>, last<Int>)<Float> -> {
@@ -20,60 +20,6 @@ measure(graph<Int>, stream<Int>, first<Int>, last<Int>)<Float> -> {
         if (cuEventElapsedTime(loc(ms), first, last) != 0) { return -1.0 }
         return (ms as Float) / 96.0
     }
-}
-
-// Encode directly from checkpoint order. The raw tile covers every
-// exceptional BF16 bit pattern, including infinities and NaN payloads.
-pack_lossless(source<Int>, packed<Int>, width<Int>, columns<Int>, base<Int>)<Int> -> {
-    tiles<Int> = columns / 32
-    cursor<Int> = width * tiles
-    index<Int> = 0
-    freedom {
-        for (k in 0..width / 4 - 1) {
-            for (block in 0..tiles - 1) {
-                first<Int> = source + (block * 32 * width + k * 4) * 2
-                raw<Bool> = false
-                for (lane in 0..31) {
-                    for (step in 0..3) {
-                        word<Int> = at(from<loc<UInt16>>(first + (lane * width + step) * 2)) as Int
-                        exponent<Int> = (word >> 7) & 255
-                        if (exponent != 0 && (exponent < base || exponent >= base + 15)) { raw = true }
-                    }
-                }
-                descriptor<UInt32> = cursor as UInt32
-                tile<Int> = packed + cursor
-                if (raw) {
-                    descriptor = descriptor | (2147483648 as UInt32)
-                    for (lane in 0..31) {
-                        for (step in 0..3) {
-                            word<UInt16> = at(from<loc<UInt16>>(first + (lane * width + step) * 2))
-                            at(from<loc<UInt16>>(tile + lane * 8 + step * 2)) = word
-                        }
-                    }
-                    cursor = cursor + 256
-                } else {
-                    for (lane in 0..31) {
-                        mantissas<Int> = 0
-                        exponents<Int> = 0
-                        for (step in 0..3) {
-                            word<Int> = at(from<loc<UInt16>>(first + (lane * width + step) * 2)) as Int
-                            m<Int> = ((word >> 8) & 128) | (word & 127)
-                            e<Int> = (word >> 7) & 255
-                            if (e != 0) { e = e - base + 1 }
-                            mantissas = mantissas | (m << (step * 8))
-                            exponents = exponents | (e << (step * 4))
-                        }
-                        at(from<loc<UInt32>>(tile + lane * 4)) = mantissas as UInt32
-                        at(from<loc<UInt16>>(tile + 128 + lane * 2)) = exponents as UInt16
-                    }
-                    cursor = cursor + 192
-                }
-                at(from<loc<UInt32>>(packed + index * 4)) = descriptor
-                index = index + 1
-            }
-        }
-    }
-    return cursor
 }
 
 main()<Int> -> {
@@ -113,7 +59,7 @@ main()<Int> -> {
     if (lossless) {
         pack_host<Int> = pinned_alloc(weight_bytes + weight_bytes / 64)
         if (pack_host == 0) { return 3 }
-        packed_bytes<Int> = pack_lossless(host, pack_host, width, columns, exponent_base)
+        packed_bytes<Int> = device_bf16_pack_lossless(host, pack_host, width, columns, exponent_base)
         packed_weights = dev_alloc(packed_bytes)
         if (packed_weights == 0 || tensor_upload_on(stream, packed_weights, pack_host, packed_bytes) != 0 ||
             cuda_stream_sync(stream) != 0) { return 3 }

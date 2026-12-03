@@ -3,7 +3,7 @@ import io::{open_read, close}
 import st_offsets::{st_read_fd}
 import gx::{GxLoc}
 import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty, glm_device_lookup}
-import device_bf16::{GlmBf16Layout, device_bf16_checkpoint_layout, device_bf16_stage}
+import device_bf16::{GlmBf16Layout, device_bf16_checkpoint_layout, device_bf16_stage, device_bf16_pack_lossless}
 import tensor::{dev_alloc, dev_free, tensor_upload_on}
 import cuda_graph::{cuda_stream_sync}
 import glm_device_kda::{GlmKdaWeights}
@@ -68,7 +68,7 @@ glm_kda_load_weights(dir<String>, shards<Int>, layer<Int>, transfer<Int>, pinned
 
 share(all)
 glm_kda_load_weights_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>, transfer<Int>, pinned<Int>, layout<GlmBf16Layout>)<GlmKdaWeightImage> -> {
-    return kda_load_image(catalog, dir, shards, layer, transfer, pinned, layout, -1)
+    return kda_load_image(catalog, dir, shards, layer, transfer, pinned, layout, -1, 0)
 }
 
 // Keep 32 contiguous heads of every output-major KDA projection. Output
@@ -76,7 +76,14 @@ glm_kda_load_weights_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, s
 share(all)
 glm_kda_load_head_shard(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>, rank<Int>,
                         transfer<Int>, pinned<Int>, layout<GlmBf16Layout>)<GlmKdaWeightImage> -> {
-    return kda_load_image(catalog, dir, shards, layer, transfer, pinned, layout, rank)
+    return kda_load_image(catalog, dir, shards, layer, transfer, pinned, layout, rank, 0)
+}
+
+// Only the two-row target uses the packed query, key and value matrices.
+share(all)
+glm_kda_load_head_packed(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>, rank<Int>,
+                         transfer<Int>, pinned<Int>, layout<GlmBf16Layout>)<GlmKdaWeightImage> -> {
+    return kda_load_image(catalog, dir, shards, layer, transfer, pinned, layout, rank, 109)
 }
 
 share(all)
@@ -95,9 +102,9 @@ glm_device_compact_bf16_input_shard(host<Int>, rank<Int>, width<Int>, columns<In
 }
 
 kda_load_image(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>, transfer<Int>,
-               pinned<Int>, layout<GlmBf16Layout>, rank<Int>)<GlmKdaWeightImage> -> {
+               pinned<Int>, layout<GlmBf16Layout>, rank<Int>, packed_base<Int>)<GlmKdaWeightImage> -> {
     missing<GlmKdaWeights> = GlmKdaWeights { query = 0, key = 0, value = 0, decay_a = 0, decay_b = 0, beta = 0,
-        gate_a = 0, gate_b = 0, norm = 0, output = 0, conv_decay = 0 }
+        gate_a = 0, gate_b = 0, norm = 0, output = 0, conv_decay = 0, packed_base = 0 }
     empty<GlmKdaWeightImage> = GlmKdaWeightImage { arena = 0, weights = missing }
     if (pinned == 0 || transfer == 0 || layer < 0 || shards <= 0 || rank < -1 || rank > 1 ||
         (rank >= 0 && layout.transpose == 0)) { return empty }
@@ -122,6 +129,7 @@ kda_load_image(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>,
         item_bytes<Int> = 2
         if (i >= 8) { item_bytes = 8 }
         bytes = bytes + local[i] * item_bytes
+        if (packed_base != 0 && i < 3) { bytes = bytes + local[i] / 32 }
     }
     tensors<GxLoc> = glm_device_lookup(catalog, dir, shards, want)
     for (i in 0..14) {
@@ -158,7 +166,11 @@ kda_load_image(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>,
             transfer_bytes = local[i] * 8
         }
         target<Int> = arena + offsets.get(i)
-        if (i < 8) {
+        if (packed_base != 0 && i < 3) {
+            packed_bytes<Int> = device_bf16_pack_lossless(pinned, expanded, 4096, local[i] / 4096, packed_base)
+            if (tensor_upload_on(transfer, target, expanded, packed_bytes) != 0 ||
+                cuda_stream_sync(transfer) != 0) { dev_free(arena); return empty }
+        } else if (i < 8) {
             width<Int> = widths[i]
             if (i == 7 && rank >= 0) {
                 glm_device_compact_bf16_input_shard(pinned, rank, width, counts[i] / width)
@@ -175,7 +187,7 @@ kda_load_image(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>,
         query = arena + offsets.get(0), key = arena + offsets.get(1), value = arena + offsets.get(2),
         decay_a = arena + offsets.get(3), decay_b = arena + offsets.get(4), gate_a = arena + offsets.get(5),
         gate_b = arena + offsets.get(6), output = arena + offsets.get(7), beta = arena + offsets.get(8),
-        norm = arena + offsets.get(9), conv_decay = arena + offsets.get(10)
+        norm = arena + offsets.get(9), conv_decay = arena + offsets.get(10), packed_base = packed_base
     }
     return GlmKdaWeightImage { arena = arena, weights = weights }
 }

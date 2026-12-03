@@ -65,10 +65,23 @@ gate_prefill(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceColle
         return 3
     }
     if (!rollback) {
-        for (row in 0..4) {
-            if (!gate_window(stack, collective, embedding, ids + row * 32, host, 20, row * 4, 4)) { return -1 }
+        width<Int> = stack.batch_rows
+        for (window in 0..20 / width - 1) {
+            row<Int> = window * width
+            if (!gate_window(stack, collective, embedding, ids + row * 8, host, 20, row, width)) { return -1 }
         }
-        return 3
+        return width - 1
+    }
+    if (stack.batch_rows == 2) {
+        if (!gate_window(stack, collective, embedding, ids + 28 * 8, host, 20, 0, 1) ||
+            glm_device_stack_retain_prefix(stack, 1) != 0) { return -1 }
+        for (window in 0..8) {
+            row<Int> = 1 + window * 2
+            if (!gate_window(stack, collective, embedding, ids + row * 8, host, 20, row, 2)) { return -1 }
+        }
+        if (!gate_window(stack, collective, embedding, ids + 19 * 8, host, 20, 19, 1) ||
+            glm_device_stack_retain_prefix(stack, 1) != 0) { return -1 }
+        return 0
     }
 
     // The first three windows carry a wrong suffix. Keep 1, 2 and 3
@@ -110,7 +123,7 @@ main()<Int> -> {
     if (collective.comm == 0 || transfer == 0) { return 2 }
     rollback<Bool> = (env_get("VYBFORGE_DEVICE_GATE_ROLLBACK") else "0") == "1"
     width<Int> = (env_get("VYBFORGE_DEVICE_GATE_ROWS") else "4").to_int()
-    if (width != 4 && width != 8) { return 2 }
+    if (width != 2 && width != 4 && width != 8) { return 2 }
     stack<GlmDeviceStack> = load_gate_stack(checkpoint, rank, compute, transfer, rollback, width)
     if (stack.input == 0 || stack.layers.len() != 45) { return 3 }
     lm<Int> = module_load_path("native/build/lm_head.ptx")
@@ -164,7 +177,11 @@ main()<Int> -> {
             " mean_window_gpu_ms=" + ms.to_string_precise())
     }
     freedom { cuEventDestroy_v2(first); cuEventDestroy_v2(last) }
-    if (rollback) { println("GLM_DEVICE_GATE_ROLLBACK_OK rank=" + rank.to_string() + " retained_prefix_lengths=1,2,3") }
+    if (rollback) {
+        retained<String> = "1,2,3"
+        if (width == 2) { retained = "1" }
+        println("GLM_DEVICE_GATE_ROLLBACK_OK rank=" + rank.to_string() + " retained_prefix_lengths=" + retained)
+    }
     println("GLM_DEVICE_GATE_CAPTURE_OK rank=" + rank.to_string() + " tensors=138")
     return 0
 }

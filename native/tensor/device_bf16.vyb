@@ -81,3 +81,58 @@ device_bf16_stage(layout<GlmBf16Layout>, stream<Int>, target<Int>, host<Int>, wi
     if (rc != 0) { return rc }
     return ready
 }
+
+// Encode directly from checkpoint order. The raw tile covers every
+// exceptional BF16 bit pattern, including infinities and NaN payloads.
+share(all)
+device_bf16_pack_lossless(source<Int>, packed<Int>, width<Int>, columns<Int>, base<Int>)<Int> -> {
+    tiles<Int> = columns / 32
+    cursor<Int> = width * tiles
+    index<Int> = 0
+    freedom {
+        for (k in 0..width / 4 - 1) {
+            for (block in 0..tiles - 1) {
+                first<Int> = source + (block * 32 * width + k * 4) * 2
+                raw<Bool> = false
+                for (lane in 0..31) {
+                    for (step in 0..3) {
+                        word<Int> = at(from<loc<UInt16>>(first + (lane * width + step) * 2)) as Int
+                        exponent<Int> = (word >> 7) & 255
+                        if (exponent != 0 && (exponent < base || exponent >= base + 15)) { raw = true }
+                    }
+                }
+                descriptor<UInt32> = cursor as UInt32
+                tile<Int> = packed + cursor
+                if (raw) {
+                    descriptor = descriptor | (2147483648 as UInt32)
+                    for (lane in 0..31) {
+                        for (step in 0..3) {
+                            word<UInt16> = at(from<loc<UInt16>>(first + (lane * width + step) * 2))
+                            at(from<loc<UInt16>>(tile + lane * 8 + step * 2)) = word
+                        }
+                    }
+                    cursor = cursor + 256
+                } else {
+                    for (lane in 0..31) {
+                        mantissas<Int> = 0
+                        exponents<Int> = 0
+                        for (step in 0..3) {
+                            word<Int> = at(from<loc<UInt16>>(first + (lane * width + step) * 2)) as Int
+                            m<Int> = ((word >> 8) & 128) | (word & 127)
+                            e<Int> = (word >> 7) & 255
+                            if (e != 0) { e = e - base + 1 }
+                            mantissas = mantissas | (m << (step * 8))
+                            exponents = exponents | (e << (step * 4))
+                        }
+                        at(from<loc<UInt32>>(tile + lane * 4)) = mantissas as UInt32
+                        at(from<loc<UInt16>>(tile + 128 + lane * 2)) = exponents as UInt16
+                    }
+                    cursor = cursor + 192
+                }
+                at(from<loc<UInt32>>(packed + index * 4)) = descriptor
+                index = index + 1
+            }
+        }
+    }
+    return cursor
+}

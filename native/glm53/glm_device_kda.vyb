@@ -9,7 +9,7 @@ import device_bf16::{device_parameter_block, device_bf16_params, device_bf16_enq
 share(all)
 struct GlmKdaWeights {
     query<Int>, key<Int>, value<Int>, decay_a<Int>, decay_b<Int>, beta<Int>,
-    gate_a<Int>, gate_b<Int>, norm<Int>, output<Int>, conv_decay<Int>
+    gate_a<Int>, gate_b<Int>, norm<Int>, output<Int>, conv_decay<Int>, packed_base<Int>
 }
 
 share(all)
@@ -229,6 +229,12 @@ glm_device_kda_head_graph_create_rotating(stream<Int>, kda_module<Int>, bf16_mod
     if (rows > 1) { project_name = "glm_bf16_batch_p" }
     if (rows > 4) { project_name = "glm_bf16_batch_wide_p" }
     project<Int> = module_func(bf16_module, project_name)
+    packed<Int> = 0
+    if (weights.packed_base != 0) {
+        if (rows != 2 || heads != 32) { return empty }
+        packed = module_func(bf16_module, "glm_bf16_batch_two_lossless_p")
+        if (packed == 0) { return empty }
+    }
     reduce<Int> = module_func(layer_module, "gemm32_r")
     stage<Int> = module_func(kda_module, "kda_stage_batched_row")
     beta_name<String> = "kda_beta_raw"
@@ -296,6 +302,9 @@ glm_device_kda_head_graph_create_rotating(stream<Int>, kda_module<Int>, bf16_mod
     for (i in 0..7) {
         device_bf16_params_rows(host + projection_offset + i * 160, scratch, matrices[i], partials,
             outputs[i], in_width[i], out_width[i], rows)
+        if (packed != 0 && i < 3) {
+            freedom { at(from<loc<Int>>(host + projection_offset + i * 160 + 48)) = weights.packed_base }
+        }
     }
     if (heads == 32) {
         device_parameter_block(host + projection_offset + 7 * 160,
@@ -345,7 +354,9 @@ glm_device_kda_head_graph_create_rotating(stream<Int>, kda_module<Int>, bf16_mod
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
     rc = launch1_on(stream, cast, rows * 16, 256, params) as Int
     for (i in 0..4) {
-        if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce,
+        function<Int> = project
+        if (packed != 0 && i < 3) { function = packed }
+        if (rc == 0) { rc = device_bf16_enqueue_rows(stream, function, reduce,
             params + projection_offset + i * 160, out_width[i], rows) }
     }
     for (i in 0..1) {
