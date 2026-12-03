@@ -4,7 +4,7 @@
 import exl3_stage_trellis_dot::{decode_weight, decode_trellis_window, trellis_dot8}
 
 share(all)
-fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>) -> {
+fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>, prefetch<Bool>) -> {
     columns<Int> = ld_i64(p + 24)
     width<Int> = ld_i64(p + 176)
     col_tiles<Int> = columns / 16
@@ -28,19 +28,46 @@ fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>) 
     col<Int> = thread % 16
     output_row<Int> = thread / 16
     running<Float32> = 0.0
-    for (block in 0..width / 256 - 1) {
+    chunks<Int> = width / 256
+    word0<UInt32> = 0
+    word1<UInt32> = 0
+    word2<UInt32> = 0
+    word3<UInt32> = 0
+    if (prefetch && thread < 128) {
+        src<Int> = weight + ((thread / 8) * col_tiles + col_tile) * 128 + (thread % 8) * 16
+        word0 = ld_v4_u32(src, 0)
+        word1 = ld_v4_u32(src, 1)
+        word2 = ld_v4_u32(src, 2)
+        word3 = ld_v4_u32(src, 3)
+    }
+    for (block in 0..chunks - 1) {
         if (thread < 128) {
-            k_tile<Int> = block * 16 + thread / 8
-            tile<Int> = k_tile * col_tiles + col_tile
-            if (column_major) { tile = col_tile * (width / 16) + k_tile }
-            src<Int> = weight + tile * 128 + (thread % 8) * 16
             dst<Int> = (thread / 8) * 132 + (thread % 8) * 16
-            st_shared_u32(dst, ld_v4_u32(src, 0))
-            st_shared_u32(dst + 4, ld_v4_u32(src, 1))
-            st_shared_u32(dst + 8, ld_v4_u32(src, 2))
-            st_shared_u32(dst + 12, ld_v4_u32(src, 3))
+            if (!prefetch) {
+                k_tile<Int> = block * 16 + thread / 8
+                tile<Int> = k_tile * col_tiles + col_tile
+                if (column_major) { tile = col_tile * (width / 16) + k_tile }
+                src<Int> = weight + tile * 128 + (thread % 8) * 16
+                word0 = ld_v4_u32(src, 0)
+                word1 = ld_v4_u32(src, 1)
+                word2 = ld_v4_u32(src, 2)
+                word3 = ld_v4_u32(src, 3)
+            }
+            st_shared_u32(dst, word0)
+            st_shared_u32(dst + 4, word1)
+            st_shared_u32(dst + 8, word2)
+            st_shared_u32(dst + 12, word3)
         }
         kernel_barrier()
+        // Hold the next strip in registers until the current one is reduced.
+        if (prefetch && thread < 128 && block + 1 < chunks) {
+            k_tile<Int> = (block + 1) * 16 + thread / 8
+            src<Int> = weight + (k_tile * col_tiles + col_tile) * 128 + (thread % 8) * 16
+            word0 = ld_v4_u32(src, 0)
+            word1 = ld_v4_u32(src, 1)
+            word2 = ld_v4_u32(src, 2)
+            word3 = ld_v4_u32(src, 3)
+        }
         for (half in 0..1) {
             split<Int> = thread / 16 + half * 16
             packed<Int> = split / 2 * 132
