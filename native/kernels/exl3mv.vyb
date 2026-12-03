@@ -925,6 +925,75 @@ exl3yhat_dyn(p<Int>) -> {
     }
 }
 
+// Broadcast each input from its owning warp lane and derive the
+// checkpoint basis sign from the Walsh indices. The FP32 sum still
+// visits each of the 128 terms in ascending order.
+exl3xhat_warp(p<Int>) -> { exl3_hadamard_warp(p, true) }
+exl3yhat_warp(p<Int>) -> { exl3_hadamard_warp(p, false) }
+
+exl3_hadamard_warp(p<Int>, incoming<Bool>) -> {
+    slots<Int> = ld_i64(p + 208)
+    stride<Int> = ld_i64(p + 24)
+    scale_table<Int> = ld_i64(p + 64)
+    src<Int> = ld_i64(p)
+    dst<Int> = ld_i64(p + 8)
+    if (incoming) {
+        stride = ld_i64(p + 176)
+        scale_table = ld_i64(p + 32)
+        src = ld_i64(p + 8)
+        dst = ld_i64(p)
+    }
+    batches<Int> = ld_i64(p + 168)
+    tiles<Int> = stride / 128
+    slot<Int> = blk_x() / tiles
+    tile<Int> = blk_x() % tiles
+    expert<Int> = ld_u32(slots + slot * 4) as Int
+    d<Int> = tid_x()
+    if (d >= 128) { return }
+    if (expert == 4294967295) {
+        if (!incoming) {
+            for (row in 0..batches - 1) {
+                st_f64(dst + ((slot * batches + row) * stride + tile * 128 + d) * 8, 0.0)
+            }
+        }
+        return
+    }
+    scales<Int> = ld_i64(scale_table + expert * 8) + tile * 256
+    lane<Int> = d % 32
+    magnitude<Float32> = 0.08838834764831845 as Float32
+    for (row in 0..batches - 1) {
+        base<Int> = (slot * batches + row) * stride + tile * 128
+        acc<Float32> = 0.0
+        for (segment in 0..3) {
+            begin<Int> = segment * 32
+            k<Int> = begin + lane
+            data<Float32> = ld_f32n(src + (base + k) * 4)
+            coefficient<Float32> = 0.0
+            if (incoming) {
+                data = magnitude * data
+                coefficient = ld_f16(scales + k * 2) as Float32
+            }
+            for (j in 0..31) {
+                value<Float32> = shfl_idx_f32(data, j)
+                parity<UInt32> = (popc_u32((d & (begin + j)) as UInt32) as UInt32) & 1
+                sign<UInt32> = parity << 31
+                if (incoming) {
+                    signed_value<Float32> = f32_from_bits(f32_bits(value) ^ sign)
+                    acc = acc + signed_value * shfl_idx_f32(coefficient, j)
+                } else {
+                    basis<Float32> = f32_from_bits(f32_bits(magnitude) ^ sign)
+                    acc = acc + basis * value
+                }
+            }
+        }
+        if (incoming) { st_f32(dst + (base + d) * 4, acc) }
+        else {
+            scale<Float32> = ld_f16(scales + d * 2) as Float32
+            st_f64(dst + (base + d) * 8, acc * scale)
+        }
+    }
+}
+
 // ============================================================================
 // mvnod5 — GATHER-COST SPIKE. Identical to mvnod4 except the four nibble
 // gathers use a CONSTANT index (nidx := 0, pp := iK) instead of the per-element
