@@ -3119,3 +3119,44 @@ EXL3 stage. Commit 11f2851 also queues bitwise and timed comparisons
 of the replicated KDA query matrix and a two-rank column-sharded
 projection including NCCL exchange. The post-fix Nsight trace is
 staged from the exact caller benchmark commit.
+### Native one-token MTP improves the full paired suite
+
+The clean aba6461 run delivered median caller throughput of 4.14520
+accepted tokens/s on code and 4.10900 on math across three requests
+each. All eight code, math and extended-context requests matched
+greedy token for token. Both Sparks completed the suite.
+[Paired HTTP measurements and commands](benchmarks/2026-12-02-spark-mtp-http/).
+
+The eight-row numerical gate at d052b45 matched the original
+138-tensor capture byte for byte on both ranks with the fixed-point
+EXL3 kernel, and measured 0.922–0.930 s per teacher-forced window.
+The real code run at width eight matched all 160 output IDs and
+delivered 2.47491 accepted tokens/s over 144 measured tokens. The
+engine accepted 102 of 377 proposals, and drafting used 5.71 s.
+Continue using the measured two-row path while reducing the target
+window cost.
+
+The fixed scalar Nsight trace attributes 82 ms to BF16 projection
+and FFN work, 79–84 ms to routed EXL3, 32–34 ms each to expert
+routing and hyperconnections, 25–32 ms to NCCL, 24 ms to KDA
+preparation and recurrence, and 9.6 ms to DSA. Only 2.2 ms on
+rank 0 fell between the scheduled GPU operations. The trace receipt is
+[here](benchmarks/2026-12-02-spark-mtp-http/critical-path.log).
+
+KDA head sharding at f168cd7 matched both complete 45-layer gate
+captures byte for byte. The isolated checkpoint probe moved a one-row
+layer from about 2.08 ms to 1.53 ms including the rank-ordered NCCL
+exchange. The DSA sharding probe at 0657a2f matched 20,480 output
+values on each rank and moved from about 1.95–2.18 ms to 1.43–1.62 ms
+with NCCL. Parallel Sinkhorn at 80b65d2 matched 16,464 values per
+rank and moved from 0.321–0.338 ms to 0.183–0.190 ms for four rows.
+Direct trellis extraction matched 65,536 values per rank. Its
+measured times overlapped paired fixed-point.
+
+Vyb f9f5fd7a adds native packed BF16 MMA lowering. The initial
+VybForge kernel reconstructed the tested FP32 inputs from three BF16
+limbs and produced squared relative L2 of 1.94e-13 against the
+existing projection. Against the independent FP64 sample oracle,
+its squared error was 3.61e-12 versus 1.64e-12 for the current
+projection, so the probe failed. ba9bbec uses FP64 tile subtotals
+and is queued for a paired retry.
