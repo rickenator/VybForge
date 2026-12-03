@@ -132,3 +132,18 @@ glm_bf16_batch_core(p<Int>, wide<Bool>) -> {
         if (wide && rows > 7) { st_f32(output + 7 * stride, sum7) }
     }
 }
+
+// NCCL gathers both column shards rank-major. Restore the target row layout.
+glm_bf16_join_rank_columns(p<Int>) -> {
+    gathered<Int> = ld_i64(p)
+    output<Int> = ld_i64(p + 8)
+    rows<Int> = ld_i64(p + 16)
+    half_cols<Int> = ld_i64(p + 24)
+    i<Int> = blk_x() * dim_x() + tid_x()
+    if (i >= rows * half_cols * 2) { return }
+    col<Int> = i % (half_cols * 2)
+    row<Int> = i / (half_cols * 2)
+    rank<Int> = col / half_cols
+    src<Int> = (rank * rows + row) * half_cols + col % half_cols
+    st_f64(output + i * 8, ld_f64(gathered + src * 8))
+}

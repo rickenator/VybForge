@@ -1,0 +1,70 @@
+// Exact output-column sharding of a resident BF16 projection over two ranks.
+import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
+import device_bf16::{device_parameter_block, device_bf16_params_rows, device_bf16_enqueue_rows}
+import glm_device_token::{ncclAllGather}
+
+share(all)
+struct GlmDeviceBf16Shard {
+    stream<Int>, arena<Int>, graph<Int>, join<Int>, join_args<Int>, local<Int>, gathered<Int>, elements<Int>
+}
+
+share(all)
+glm_device_bf16_shard_create(stream<Int>, bf16<Int>, layer<Int>, input<Int>, weights<Int>, output<Int>,
+                             width<Int>, columns<Int>, rows<Int>)<GlmDeviceBf16Shard> -> {
+    empty<GlmDeviceBf16Shard> = GlmDeviceBf16Shard {
+        stream = 0, arena = 0, graph = 0, join = 0, join_args = 0, local = 0, gathered = 0, elements = 0
+    }
+    if (stream == 0 || bf16 == 0 || layer == 0 || input == 0 || weights == 0 || output == 0 ||
+        width <= 0 || columns <= 0 || columns % 64 != 0 || rows < 1 || rows > 8) { return empty }
+    half_cols<Int> = columns / 2
+    project_name<String> = "bfgemm_p"
+    if (rows > 1) { project_name = "glm_bf16_batch_p" }
+    if (rows > 4) { project_name = "glm_bf16_batch_wide_p" }
+    project<Int> = module_func(bf16, project_name)
+    reduce<Int> = module_func(layer, "gemm32_r")
+    join<Int> = module_func(bf16, "glm_bf16_join_rank_columns")
+    if (project == 0 || reduce == 0 || join == 0) { return empty }
+
+    elements<Int> = rows * half_cols
+    partial_bytes<Int> = elements * 8 * 4
+    local_bytes<Int> = elements * 8
+    arena<Int> = dev_alloc(partial_bytes + local_bytes * 3 + 240)
+    if (arena == 0) { return empty }
+    host<Int> = pinned_alloc(240)
+    if (host == 0) { dev_free(arena); return empty }
+    local<Int> = arena + partial_bytes
+    gathered<Int> = local + local_bytes
+    params<Int> = gathered + 2 * local_bytes
+    device_bf16_params_rows(host, input, weights, arena, local, width, half_cols, rows)
+    device_parameter_block(host + 160, [gathered, output, rows, half_cols, 0, 0, 0, 0, 0])
+    rc<Int> = tensor_upload_on(stream, params, host, 240)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(arena); return empty }
+    graph<Int> = cuda_graph_end(stream, device_bf16_enqueue_rows(stream, project, reduce, params, half_cols, rows))
+    if (graph == 0) { dev_free(arena); return empty }
+    return GlmDeviceBf16Shard { stream = stream, arena = arena, graph = graph,
+        join = join, join_args = params + 160, local = local, gathered = gathered, elements = elements }
+}
+
+share(all)
+glm_device_bf16_shard_enqueue(projection<their<GlmDeviceBf16Shard> const>, comm<Int>)<Int> -> {
+    if (projection.graph == 0 || comm == 0) { return -1 }
+    rc<Int> = cuda_graph_enqueue(projection.graph, projection.stream)
+    if (rc != 0) { return rc }
+    freedom { rc = ncclAllGather(projection.local, projection.gathered, projection.elements, 8, comm, projection.stream) as Int }
+    if (rc != 0) { return rc }
+    return launch1_on(projection.stream, projection.join, (projection.elements * 2 + 255) / 256,
+        256, projection.join_args) as Int
+}
+
+share(all)
+glm_device_bf16_shard_destroy(projection<their<GlmDeviceBf16Shard>>) -> {
+    if (projection.arena == 0) { return }
+    cuda_stream_sync(projection.stream)
+    cuda_graph_release(projection.graph, 0)
+    dev_free(projection.arena)
+    projection.arena = 0
+    projection.graph = 0
+}

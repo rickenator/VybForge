@@ -1,0 +1,114 @@
+// Compare sharded and replicated KDA projection weights on the Spark pair.
+import env::{env_get}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue}
+import gx::{GxLoc, gx_resolve}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_bf16_stage,
+    device_bf16_params_rows, device_bf16_enqueue_rows}
+import glm_device_kda_load::{glm_device_read_slice}
+import glm_device_rank::{glm_device_comm_create}
+import glm_device_bf16_shard::{GlmDeviceBf16Shard, glm_device_bf16_shard_create, glm_device_bf16_shard_enqueue}
+
+measure(control<Int>, shard<their<GlmDeviceBf16Shard> const>, comm<Int>, stream<Int>,
+         start<Int>, stop<Int>, sharded<Bool>)<Float> -> {
+    freedom { if (cuEventRecord(start, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    for (i in 1..24) {
+        if (sharded) {
+            if (glm_device_bf16_shard_enqueue(shard, comm) != 0) { return -1.0 }
+        } else if (cuda_graph_enqueue(control, stream) != 0) { return -1.0 }
+    }
+    freedom { if (cuEventRecord(stop, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    if (cuda_stream_sync(stream) != 0) { return -1.0 }
+    freedom {
+        ms<Float32> = 0.0 as Float32
+        if (cuEventElapsedTime(loc(ms), start, stop) != 0) { return -1.0 }
+        return (ms as Float) / 24.0
+    }
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    fixture<String> = env_get("VYBFORGE_BF16_TP_FIXTURE") else ""
+    rank<Int> = (env_get("RANK") else "0").to_int()
+    peer<String> = env_get("PEER_IP") else "192.168.192.1"
+    port<Int> = (env_get("PORT") else "18526").to_int()
+    rows<Int> = (env_get("VYBFORGE_BF16_PROBE_ROWS") else "4").to_int()
+    if (rows < 1 || rows > 4 || fixture == "" || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    comm<Int> = glm_device_comm_create(rank, peer, port)
+    bf16<Int> = module_load_path("native/build/glm_bf16_row.ptx")
+    layer<Int> = module_load_path("native/build/layer.ptx")
+    if (stream == 0 || comm == 0 || bf16 == 0 || layer == 0) { return 2 }
+    width<Int> = 4096
+    columns<Int> = 8192
+    weight_bytes<Int> = width * columns * 2
+    output_bytes<Int> = rows * columns * 8
+    weights<Int> = dev_alloc(weight_bytes * 3 / 2)
+    host<Int> = pinned_alloc(weight_bytes + 72)
+    if (host == 0 || weights == 0) { return 2 }
+    layout<GlmBf16Layout> = device_bf16_layout_create(bf16, weight_bytes, host + weight_bytes)
+    names<Vec<String>> = Vec()
+    names.push("model.language_model.layers.0.self_attn.q_proj.weight")
+    info<GxLoc> = gx_resolve(checkpoint, 83, names)
+    if (layout.transpose == 0 || info.found.get(0) != 1 || info.dts.get(0) != "BF16" ||
+        info.nbytes.get(0) != weight_bytes ||
+        !glm_device_read_slice(info.paths.get(0), info.off.get(0), host, weight_bytes) ||
+        device_bf16_stage(layout, stream, weights, host, width, columns) != 0 ||
+        device_bf16_stage(layout, stream, weights + weight_bytes, host + rank * weight_bytes / 2,
+            width, columns / 2) != 0) { return 3 }
+    input_bytes<Int> = rows * width * 4
+    partial_bytes<Int> = rows * columns * 8 * 4
+    data<Int> = dev_alloc(input_bytes + partial_bytes + 2 * output_bytes + 160)
+    if (data == 0 || !glm_device_read_slice(fixture, 0, host, width * 8)) { return 4 }
+    partials<Int> = data + input_bytes
+    wanted<Int> = partials + partial_bytes
+    got<Int> = wanted + output_bytes
+    args<Int> = got + output_bytes
+    cast_host<Int> = host + width * 8
+    freedom {
+        for (r in 0..rows - 1) {
+            for (i in 0..width - 1) {
+                v<Float> = at(from<loc<Float>>(host + ((i + r * 101) % width) * 8))
+                at(from<loc<Float32>>(cast_host + (r * width + i) * 4)) = v as Float32
+            }
+        }
+    }
+    device_bf16_params_rows(host, data, weights, partials, wanted, width, columns, rows)
+    if (tensor_upload_on(stream, data, cast_host, input_bytes) != 0 ||
+        tensor_upload_on(stream, args, host, 160) != 0 || cuda_stream_sync(stream) != 0) { return 5 }
+    project_name<String> = "bfgemm_p"
+    if (rows > 1) { project_name = "glm_bf16_batch_p" }
+    project<Int> = module_func(bf16, project_name)
+    reduce<Int> = module_func(layer, "gemm32_r")
+    if (project == 0 || reduce == 0 || cuda_graph_begin_on(stream) != 0) { return 5 }
+    control<Int> = cuda_graph_end(stream, device_bf16_enqueue_rows(stream, project, reduce, args, columns, rows))
+    shard<GlmDeviceBf16Shard> = glm_device_bf16_shard_create(stream, bf16, layer, data,
+        weights + weight_bytes, got, width, columns, rows)
+    if (control == 0 || shard.graph == 0 || cuda_graph_enqueue(control, stream) != 0 ||
+        glm_device_bf16_shard_enqueue(borrow(shard), comm) != 0 ||
+        tensor_download_on(stream, host, wanted, output_bytes) != 0 ||
+        tensor_download_on(stream, host + output_bytes, got, output_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 6 }
+    freedom {
+        for (i in 0..output_bytes / 8 - 1) {
+            a<Int> = at(from<loc<Int>>(host + i * 8))
+            b<Int> = at(from<loc<Int>>(host + output_bytes + i * 8))
+            if (a != b) { println("GLM_BF16_TP_FAIL rank=" + rank.to_string() + " element=" + i.to_string()); return 7 }
+        }
+    }
+    println("GLM_BF16_TP_EXACT rank=" + rank.to_string() + " rows=" + rows.to_string() +
+        " f64_values=" + (output_bytes / 8).to_string())
+    start<Int> = 0
+    stop<Int> = 0
+    freedom { if (cuEventCreate(loc(start), 0) != 0 || cuEventCreate(loc(stop), 0) != 0) { return 8 } }
+    for (i in 0..3) {
+        sharded<Bool> = i == 1 || i == 2
+        ms<Float> = measure(control, borrow(shard), comm, stream, start, stop, sharded)
+        if (ms <= 0.0) { return 9 }
+        label<String> = "replicated"
+        if (sharded) { label = "sharded" }
+        println("GLM_BF16_TP_TIME rank=" + rank.to_string() + " rows=" + rows.to_string() + " mode=" + label +
+            " trial=" + i.to_string() + " gpu_ms=" + ms.to_string_precise())
+    }
+    return 0
+}
