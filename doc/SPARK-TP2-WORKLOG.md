@@ -3349,3 +3349,28 @@ graphs waiting on the normalized hidden state. The detached paired gate
 and repeated serving check are queued. Router weight reuse across
 two rows and column-local EXL3 trellis layouts are separate timing
 experiments, each requiring exact output comparison first.
+
+
+### Shared expert starts at the activation dependency
+
+596bac2 matched all 138 capture tensors and all three four-row rollback
+lengths. At two-row verification, code and math medians reached 9.70481
+and 9.60448 accepted tok/s. Four rows reached 9.40255 and 9.73894. All
+16 requests matched all 160 greedy token IDs. Four rows decreased
+first-token time and increased the p95 gap between emitted tokens.
+[HTTP and microbenchmark receipts](benchmarks/2026-12-03-spark-early-shared/).
+
+Full-width BF16 unrolling preserved the original split arithmetic and
+showed overlapping timings. The narrow 32-thread case was slower.
+The two-row router and EXL3 trellis-layout probes were exact, with
+timings that overlap established kernels. The cyclic EXL3 word reuse
+passed the 32,768-value routed comparison on both Sparks.
+
+Lossless BF16 packed the Q projection shards into 25,912,128 and
+25,889,728 bytes, down from 33,554,432 bytes each. Both ranks matched
+all 65,536 FP32 split values. The isolated projection was faster on
+Righty and had overlapping times on Lefty. 2b8bc6b runs the packed
+Q, K and V projections in the KDA target with an opt-in flag and adds
+a two-row rollback gate. The initial integrated version reserves
+worst-case storage for all-raw tiles. The paired full-model gate
+and repeated caller suite are queued.
