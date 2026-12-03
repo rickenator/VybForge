@@ -3,7 +3,7 @@
 import glm_device_route::{GlmDeviceRoute, glm_device_route_enqueue,
     GlmDeviceBatchRoute, glm_device_batch_route_enqueue}
 import glm_device_experts::{GlmDeviceExperts, glm_device_experts_enqueue}
-import glm_device_shared::{GlmDeviceShared, glm_device_shared_enqueue, glm_device_residual_enqueue}
+import glm_device_shared::{GlmDeviceShared, glm_device_shared_enqueue, glm_device_residual_enqueue, glm_device_shared_exchange_enqueue}
 import glm_device_collective::{GlmDeviceCollective, glm_device_reduce_enqueue, glm_device_reduce_join,
     glm_device_overlap_enqueue, glm_device_overlap_join}
 
@@ -36,12 +36,14 @@ glm_device_moe_batch_enqueue(route<their<GlmDeviceBatchRoute> const>, experts<th
 moe_finish(experts<their<GlmDeviceExperts> const>, shared<their<GlmDeviceShared> const>,
             collective<their<GlmDeviceCollective> const>, distributed<Bool>)<Int> -> {
     overlap<Bool> = distributed && collective.shared_stream != 0
+    exchange<Bool> = shared.exchange != 0
+    if (exchange && (!distributed || experts.output != shared.exchange)) { return -1 }
     if (overlap) {
         started<Int> = glm_device_overlap_enqueue(collective, shared.graph)
         if (started != 0) { return started }
     }
     rc<Int> = glm_device_experts_enqueue(experts)
-    if (rc == 0 && distributed) {
+    if (rc == 0 && distributed && !exchange) {
         rc = glm_device_reduce_enqueue(collective, experts.output, shared.reduced, 4096 * shared.rows)
     }
     if (overlap) {
@@ -49,7 +51,10 @@ moe_finish(experts<their<GlmDeviceExperts> const>, shared<their<GlmDeviceShared>
         if (rc == 0) { rc = joined }
     } else if (rc == 0) { rc = glm_device_shared_enqueue(shared) }
     if (rc != 0) { return rc }
-    if (distributed) {
+    if (exchange) {
+        rc = glm_device_shared_exchange_enqueue(shared, collective.comm)
+        if (rc != 0) { return rc }
+    } else if (distributed) {
         rc = glm_device_reduce_join(collective)
         if (rc != 0) { return rc }
     }
