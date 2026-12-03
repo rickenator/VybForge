@@ -438,3 +438,76 @@ glm_dflash_cast_bf16(p<Int>) -> {
         st_u32(output + pair * 4, low | (high << 16))
     }
 }
+
+// Search the already emitted history. The resolver returns an eligible
+// continuation only when at least four suffix tokens and two stored draft
+// tokens are available. Equal matches use the most recent occurrence.
+glm_dflash_copy_probe(p<Int>) -> { dflash_copy_probe(p, false) }
+glm_dflash_copy_after_verify(p<Int>) -> { dflash_copy_probe(p, true) }
+
+dflash_copy_probe(p<Int>, append<Bool>) -> {
+    history<Int> = ld_i64(p)
+    cursor<Int> = ld_i64(p + 8)
+    proposals<Int> = ld_i64(p + 16)
+    report<Int> = ld_i64(p + 24)
+    width<Int> = ld_i64(p + 32)
+    capacity<Int> = ld_i64(p + 40)
+    flag<Int> = report + (4 + width) * 8
+    lane<Int> = tid_x()
+    if (append && lane == 0) {
+        length<Int> = ld_i64(cursor)
+        emitted<Int> = ld_i64(report + 16)
+        if (emitted > 0 && emitted <= width && length >= 0 && length + emitted <= capacity) {
+            for (i in 0..emitted - 1) {
+                st_i64(history + (length + i) * 8, ld_i64(report + (4 + i) * 8))
+            }
+            st_i64(cursor, length + emitted)
+        }
+    }
+    kernel_barrier()
+    length<Int> = ld_i64(cursor)
+    best<Int> = 0
+    end<Int> = lane + 4
+    while (end + 1 < length && length <= capacity) {
+        matched<Int> = 0
+        while (matched < 16 && matched < end &&
+            ld_i64(history + (length - 1 - matched) * 8) == ld_i64(history + (end - 1 - matched) * 8)) {
+            matched = matched + 1
+        }
+        if (matched >= 4) {
+            score<Int> = matched * (capacity + 1) + end
+            if (score > best) { best = score }
+        }
+        end = end + 256
+    }
+    st_shared_f64(lane, best as Float)
+    kernel_barrier()
+    step<Int> = 128
+    while (step > 0) {
+        if (lane < step) {
+            other<Int> = ld_shared_f64(lane + step) as Int
+            if (other > best) { best = other }
+            st_shared_f64(lane, best as Float)
+        }
+        kernel_barrier()
+        step = step / 2
+    }
+    if (lane == 0) {
+        next<Int> = length
+        if (best != 0) { next = best % (capacity + 1) }
+        kept<Int> = 0
+        for (i in 0..width - 2) {
+            token<Int> = -1
+            if (i == kept && next + i < length) {
+                id<Int> = ld_i64(history + (next + i) * 8)
+                if (id >= 0 && id < 154880 && id != 154820 && id != 154827 && id != 154829) {
+                    token = id
+                    kept = kept + 1
+                }
+            }
+            st_i64(proposals + i * 8, token)
+        }
+        if (kept < 2) { kept = 0 }
+        st_i64(flag, kept)
+    }
+}
