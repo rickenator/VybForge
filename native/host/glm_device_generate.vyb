@@ -15,7 +15,8 @@ share(all)
 cuMemGetInfo_v2(free_bytes<loc<Int>>, total_bytes<loc<Int>>)<CInt>
 import time::{time_mono_millis}
 import tensor::{tensor_init, module_load_path, module_func, dev_alloc, dev_free, launch1_on, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on}
-import cuda_graph::{cuda_stream_nonblocking, cuda_stream_destroy, cuda_stream_sync, cuda_copy_on, cuda_memset_zero_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_destroy, cuda_stream_sync, cuda_copy_on, cuda_memset_zero_on,
+    cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_graph_enable_composition}
 import glm53_benchmark_fixture::{glm53_benchmark_ids}
 import glm_speculative::{glm_eos, GlmVerifiedTokens, glm_lookup_drafts, glm_verify_drafts}
 import glm_device_rank::{glm_device_comm_create, glm_device_comm_destroy}
@@ -32,14 +33,14 @@ import glm_device_token::{GlmDeviceToken, glm_device_token_create, glm_device_em
     GlmDeviceHeadBatch, glm_device_head_batch_create, glm_device_head_batch_enqueue, glm_device_head_batch_destroy}
 
 struct DeviceVerifier {
-    memory<Int>, embedding<Int>, head<GlmDeviceHeadBatch>
+    memory<Int>, embedding<Int>, replay<Int>, head<GlmDeviceHeadBatch>
 }
 
 verifier_create(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> const>,
                 lm<Int>, host<Int>)<DeviceVerifier> -> {
     empty<GlmDeviceHeadBatch> = GlmDeviceHeadBatch { arena = 0, graph = 0, stream = 0, params = 0,
         rows = 0, pick = 0, candidates = 0, gathered = 0, tokens = 0, logits = 0 }
-    verifier<DeviceVerifier> = DeviceVerifier { memory = 0, embedding = 0, head = empty }
+    verifier<DeviceVerifier> = DeviceVerifier { memory = 0, embedding = 0, replay = 0, head = empty }
     if (stack.batch_rows == 1) { return verifier }
     input_bytes<Int> = stack.batch_rows * 8
     verifier.embedding = module_func(lm, "glm_embed_rows")
@@ -109,8 +110,24 @@ verify_submit(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceColl
 
 verify_submit_device(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
                      verifier<their<DeviceVerifier> const>)<Bool> -> {
+    if (verifier.replay != 0) { return cuda_graph_enqueue(verifier.replay, stack.stream) == 0 }
     return launch1_on(stack.stream, verifier.embedding, stack.batch_rows * 16, 256,
         verifier.memory + stack.batch_rows * 8) == 0 && glm_device_stack_enqueue(stack, collective) == 0
+}
+
+verify_capture_replay(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier>>,
+                      collective<their<GlmDeviceCollective> const>)<Bool> -> {
+    stream<Int> = stack.stream
+    // Prime the NCCL communicator with this width before capture.
+    if (glm_device_stack_reset(stack) != 0 ||
+        cuda_memset_zero_on(stream, verifier.memory, stack.batch_rows * 8) != 0 ||
+        !verify_submit_device(stack, collective, verifier) || cuda_stream_sync(stream) != 0 ||
+        glm_device_stack_reset(stack) != 0 || cuda_stream_sync(stream) != 0 ||
+        cuda_graph_begin_on(stream) != 0) { return false }
+    rc<Int> = -1
+    if (verify_submit_device(stack, collective, verifier)) { rc = 0 }
+    verifier.replay = cuda_graph_end(stream, rc)
+    return verifier.replay != 0
 }
 
 verify_read(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>, comm<Int>,
@@ -790,6 +807,7 @@ main()<Int> -> {
     capacity<Int> = 512
     mode<String> = env_get("VYBFORGE_DEVICE_SPEC_MODE") else "off"
     mixed<Bool> = mode == "mtp-mixed"
+    replay<Bool> = (env_get("VYBFORGE_DEVICE_STACK_REPLAY") else "0") == "1"
     mtp_mode<Bool> = mixed || mode == "mtp" || mode == "mtp-four" || mode == "mtp-wide"
     if (mode != "off" && mode != "lookup" && mode != "lookup-hybrid" && !mtp_mode) { return 1 }
     rank<Int> = 0
@@ -797,6 +815,10 @@ main()<Int> -> {
     peer<String> = env_get("PEER_IP") else "192.168.192.1"
     port_text<String> = env_get("PORT") else "18445"
     if (ids.len() == 0 || limit < 1 || ids.len() + limit > capacity || tensor_init() != 0) { return 1 }
+    if (replay) {
+        if (!mtp_mode) { return 1 }
+        cuda_graph_enable_composition()
+    }
     compute<Int> = cuda_stream_nonblocking()
     transfer<Int> = cuda_stream_nonblocking()
     communication<Int> = cuda_stream_nonblocking()
@@ -829,6 +851,19 @@ main()<Int> -> {
     if (mixed) {
         prefill_verifier = verifier_create(borrow(owner), borrow(token), lm, host)
         if (prefill_verifier.memory == 0) { return 4 }
+    }
+    if (replay) {
+        if (!verify_capture_replay(borrow(stack), borrow(verifier), borrow(collective))) {
+            println("GLM_DEVICE_REPLAY_FAIL rank=" + rank.to_string() + " width=" + stack.batch_rows.to_string())
+            return 4
+        }
+        if (mixed) {
+            if (!verify_capture_replay(borrow(owner), borrow(prefill_verifier), borrow(collective))) {
+                println("GLM_DEVICE_REPLAY_FAIL rank=" + rank.to_string() + " width=" + owner.batch_rows.to_string())
+                return 4
+            }
+        } else { prefill_verifier = verifier }
+        println("GLM_DEVICE_STACK_REPLAY_READY rank=" + rank.to_string() + " width=" + stack.batch_rows.to_string())
     }
     mtp<DeviceMtp?> = DeviceMtp?()
     if (mtp_mode) {
@@ -869,10 +904,12 @@ main()<Int> -> {
         ? -> { }
     }
     if (mixed) {
+        cuda_graph_release(prefill_verifier.replay, 0)
         glm_device_head_batch_destroy(borrow(prefill_verifier.head))
         dev_free(prefill_verifier.memory)
     }
     if (verifier.memory != 0) {
+        cuda_graph_release(verifier.replay, 0)
         glm_device_head_batch_destroy(borrow(verifier.head))
         dev_free(verifier.memory)
     }

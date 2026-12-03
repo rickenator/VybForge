@@ -2,7 +2,8 @@
 import env::{env_get}
 import cuda_binding::{cuEventCreate, cuEventDestroy_v2, cuEventRecord, cuEventElapsedTime}
 import tensor::{tensor_init, module_load_path, module_func, dev_alloc, pinned_alloc, launch1_on, tensor_upload_on, tensor_download_on}
-import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_graph_begin_on,
+    cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_graph_enable_composition, cuda_graph_composition_enabled}
 import device_bf16::{device_parameter_block}
 import glm_numerical_trace::{glm_gate_begin, glm_gate_write_ptr}
 import glm_device_rank::{glm_device_comm_create}
@@ -19,8 +20,24 @@ embed_window(stream<Int>, embedding<GateEmbedding>, ids<Int>)<Bool> -> {
 
 gate_window(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
             embedding<GateEmbedding>, ids<Int>, output<Int>, output_rows<Int>, at_row<Int>, count<Int>)<Bool> -> {
-    return embed_window(stack.stream, embedding, ids) &&
+    composed<Bool> = cuda_graph_composition_enabled()
+    if (composed && cuda_graph_begin_on(stack.stream) != 0) { return false }
+    okay<Bool> = embed_window(stack.stream, embedding, ids) &&
         glm_device_stack_gate_enqueue_rows(stack, collective, output, output_rows, at_row, count) == 0
+    if (!composed) { return okay }
+    rc<Int> = -1
+    if (okay) { rc = 0 }
+    graph<Int> = cuda_graph_end(stack.stream, rc)
+    okay = graph != 0 && cuda_graph_enqueue(graph, stack.stream) == 0 && cuda_stream_sync(stack.stream) == 0
+    cuda_graph_release(graph, 0)
+    return okay
+}
+
+gate_prime_replay(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
+                   embedding<GateEmbedding>, ids<Int>)<Bool> -> {
+    return glm_device_stack_reset(stack) == 0 && embed_window(stack.stream, embedding, ids) &&
+        glm_device_stack_enqueue(stack, collective) == 0 && cuda_stream_sync(stack.stream) == 0 &&
+        glm_device_stack_reset(stack) == 0 && cuda_stream_sync(stack.stream) == 0
 }
 
 measure_window(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
@@ -136,6 +153,8 @@ main()<Int> -> {
     peer<String> = env_get("PEER_IP") else "192.168.192.1"
     port<Int> = (env_get("PORT") else "18446").to_int()
     if (path == "" || tensor_init() != 0) { return 1 }
+    replay<Bool> = (env_get("VYBFORGE_DEVICE_STACK_REPLAY") else "0") == "1"
+    if (replay) { cuda_graph_enable_composition() }
     compute<Int> = cuda_stream_nonblocking()
     transfer<Int> = cuda_stream_nonblocking()
     communication<Int> = cuda_stream_nonblocking()
@@ -173,6 +192,7 @@ main()<Int> -> {
     embedding<GateEmbedding> = GateEmbedding { function = embed_fn, params = device + width * 8, tokens = device, rows = width }
     device_parameter_block(ids + 40 * 8, [token.arena, embedding.tokens, stack.input, 0, 0, 0, 0, 0, 0])
     if (tensor_upload_on(compute, embedding.params, ids + 40 * 8, 72) != 0) { return 5 }
+    if (replay && !gate_prime_replay(borrow(stack), borrow(collective), embedding, ids)) { return 5 }
     decode<GlmDeviceStack> = stack
     decode_head<GlmDeviceHeadBatch> = head
     decode_embedding<GateEmbedding> = embedding
@@ -185,6 +205,7 @@ main()<Int> -> {
         decode_embedding = GateEmbedding { function = embed_fn, params = decode_tokens + 16, tokens = decode_tokens, rows = 2 }
         device_parameter_block(ids + 40 * 8, [token.arena, decode_tokens, decode.input, 0, 0, 0, 0, 0, 0])
         if (tensor_upload_on(compute, decode_embedding.params, ids + 40 * 8, 72) != 0) { return 5 }
+        if (replay && !gate_prime_replay(borrow(decode), borrow(collective), decode_embedding, ids)) { return 5 }
         last_prefill = gate_prefill_mixed(borrow(stack), borrow(decode), borrow(collective), embedding, decode_embedding, ids, host)
     } else {
         last_prefill = gate_prefill(borrow(stack), borrow(collective), embedding, ids, host, rollback)
@@ -223,6 +244,7 @@ main()<Int> -> {
     if (mixed) {
         println("GLM_DEVICE_GATE_MIXED_OK rank=" + rank.to_string() + " widths=4,2")
     }
+    if (replay) { println("GLM_DEVICE_GATE_STACK_REPLAY_OK rank=" + rank.to_string()) }
     println("GLM_DEVICE_GATE_CAPTURE_OK rank=" + rank.to_string() + " tensors=138")
     return 0
 }

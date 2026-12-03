@@ -2,9 +2,23 @@
 // Use a blocking stream so synchronous transfers on the legacy stream
 // order argument and table writes before a graph launch.
 import cuda_binding::{cuEventCreate, cuEventRecord, cuEventDestroy_v2}
-import tensor::{launch1_on}
+import tensor::{launch1_on, pinned_alloc, pinned_free}
 
-import cuda_graph_binding::{cuStreamCreate, cuStreamDestroy_v2, cuStreamSynchronize, cuStreamWaitEvent, cuStreamBeginCapture_v2, cuStreamEndCapture, cuGraphInstantiateWithFlags, cuGraphLaunch, cuGraphDestroy, cuGraphExecDestroy}
+import cuda_graph_binding::{cuStreamCreate, cuStreamDestroy_v2, cuStreamSynchronize, cuStreamWaitEvent, cuStreamBeginCapture_v2, cuStreamEndCapture, cuGraphInstantiateWithFlags, cuGraphLaunch, cuGraphDestroy, cuGraphExecDestroy,
+    cuStreamGetCaptureInfo_v2, cuGraphAddChildGraphNode, cuStreamUpdateCaptureDependencies}
+
+
+retain_graph_sources<Bool> = false
+
+// Set once before constructing graph handles in a process that composes
+// them as child nodes. The normal path keeps only the executable handle.
+share(all)
+cuda_graph_enable_composition() -> {
+    retain_graph_sources = true
+}
+
+share(all)
+cuda_graph_composition_enabled()<Bool> -> { return retain_graph_sources }
 
 share(all)
 cuda_stream_nonblocking()<Int> -> {
@@ -121,6 +135,16 @@ cuda_graph_end(stream<Int>, submitted<Int>)<Int> -> {
         if (end_rc == 0 && graph != 0 && submitted == 0) {
             if (cuGraphInstantiateWithFlags(loc(executable), graph, 0) != 0) { executable = 0 }
         }
+        if (executable != 0 && retain_graph_sources) {
+            descriptor<Int> = pinned_alloc(16)
+            if (descriptor != 0) {
+                at(from<loc<Int>>(descriptor)) = executable
+                at(from<loc<Int>>(descriptor + 8)) = graph
+                return descriptor
+            }
+            cuGraphExecDestroy(executable)
+            executable = 0
+        }
         if (graph != 0) { cuGraphDestroy(graph) }
         return executable
     }
@@ -129,7 +153,26 @@ cuda_graph_end(stream<Int>, submitted<Int>)<Int> -> {
 
 share(all)
 cuda_graph_enqueue(executable<Int>, stream<Int>)<Int> -> {
-    freedom { return cuGraphLaunch(executable, stream) as Int }
+    if (executable == 0) { return -1 }
+    freedom {
+        if (!retain_graph_sources) { return cuGraphLaunch(executable, stream) as Int }
+        if (stream == 0) { return cuGraphLaunch(at(from<loc<Int>>(executable)), stream) as Int }
+        state<CInt> = 0
+        capture_id<Int> = 0
+        parent<Int> = 0
+        dependencies<Int> = 0
+        count<Int> = 0
+        rc<Int> = cuStreamGetCaptureInfo_v2(stream, loc(state), loc(capture_id), loc(parent),
+            loc(dependencies), loc(count)) as Int
+        if (rc != 0) { return rc }
+        if (state == 0) { return cuGraphLaunch(at(from<loc<Int>>(executable)), stream) as Int }
+        if (state != 1) { return -1 }
+        node<Int> = 0
+        child<Int> = at(from<loc<Int>>(executable + 8))
+        rc = cuGraphAddChildGraphNode(loc(node), parent, dependencies, count, child) as Int
+        if (rc != 0) { return rc }
+        return cuStreamUpdateCaptureDependencies(stream, loc(node), 1, 1 as UInt32) as Int
+    }
     return -1
 }
 
@@ -143,7 +186,13 @@ cuda_graph_replay(executable<Int>, stream<Int>)<Int> -> {
 share(all)
 cuda_graph_release(executable<Int>, stream<Int>) -> {
     freedom {
-        if (executable != 0) { cuGraphExecDestroy(executable) }
+        if (executable != 0) {
+            if (retain_graph_sources) {
+                cuGraphExecDestroy(at(from<loc<Int>>(executable)))
+                cuGraphDestroy(at(from<loc<Int>>(executable + 8)))
+                pinned_free(executable)
+            } else { cuGraphExecDestroy(executable) }
+        }
         if (stream != 0) { cuStreamDestroy_v2(stream) }
     }
 }
