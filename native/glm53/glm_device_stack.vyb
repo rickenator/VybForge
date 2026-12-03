@@ -414,11 +414,19 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         hc_module == 0 || router_module == 0 || exl_module == 0 || setup == 0) { return false }
 
     ffn_k4<Bool> = (env_get("VYBFORGE_DEVICE_FFN_K4") else "0") == "1"
-    ffn_transpose<Int> = 0
-    if (ffn_k4) {
+    attn_k4<Bool> = (env_get("VYBFORGE_DEVICE_ATTN_K4") else "0") == "1"
+    transpose_k4<Int> = 0
+    if (ffn_k4 || attn_k4) {
         if (batch_rows != 4 || two_row_view || scalar_view || bf16_layout.transpose == 0) { return false }
-        ffn_transpose = module_func(bf16_module, "glm_bf16_transpose_k4")
-        if (ffn_transpose == 0) { return false }
+        transpose_k4 = module_func(bf16_module, "glm_bf16_transpose_k4")
+        if (transpose_k4 == 0) { return false }
+    }
+    ffn_transpose<Int> = 0
+    if (ffn_k4) { ffn_transpose = transpose_k4 }
+    attention_layout<GlmBf16Layout> = bf16_layout
+    if (attn_k4) {
+        attention_layout.transpose = transpose_k4
+        attention_layout.k4 = true
     }
 
     kda_bytes<Int> = glm_device_kda_state_bytes_for(stack.kda_heads)
@@ -558,7 +566,8 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         scalar_attention<GlmStackAttention> = stack_empty_attention()
         two_attention<GlmStackAttention> = stack_empty_attention()
         if (layer % 4 == 3) {
-            dsa<GlmDsaLayerImage> = stack_dsa_weights(borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout, rank, stack.dsa_heads)
+            dsa<GlmDsaLayerImage> = stack_dsa_weights(borrow(plan.small), dir, shards, layer, load, pinned,
+                attention_layout, rank, stack.dsa_heads)
             if (!stack_track(stack, dsa.arena)) { return false }
             attention = stack_capture_dsa(stack, borrow(primary), modules, borrow(dsa.projection), borrow(dsa.mla), state_ptr, 0)
             if (attention.dsa_projection.output_graph == 0) { return false }
@@ -577,7 +586,8 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
             }
             state_ptr = state_ptr + cache_bytes
         } else {
-            kda<GlmKdaWeightImage> = stack_kda_weights(borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout, rank, stack.kda_heads, packed_kda, pack_kda_output)
+            kda<GlmKdaWeightImage> = stack_kda_weights(borrow(plan.small), dir, shards, layer, load, pinned,
+                attention_layout, rank, stack.kda_heads, packed_kda, pack_kda_output)
             if (!stack_track(stack, kda.arena)) { return false }
             packed_bytes = packed_bytes + kda.packed_bytes
             attention = stack_capture_kda(stack, borrow(primary), modules, borrow(kda.weights), state_ptr, saved, 0)

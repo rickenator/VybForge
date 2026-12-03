@@ -108,7 +108,11 @@ case "$kda_layout" in
     *) exit 2 ;;
 esac
 ffn_k4=${VYBFORGE_DEVICE_FFN_K4:-0}
-case "$ffn_k4" in 0|1) ;; *) exit 2 ;; esac
+attn_k4=${VYBFORGE_DEVICE_ATTN_K4:-0}
+case "$ffn_k4:$attn_k4" in
+    0:0|0:1|1:0|1:1) ;;
+    *) exit 2 ;;
+esac
 kda_rotate=${VYBFORGE_DEVICE_KDA_ROTATE:-0}
 kda_recompute=${VYBFORGE_DEVICE_KDA_RECOMPUTE:-0}
 case "$kda_recompute:$kda_rotate" in
@@ -170,6 +174,7 @@ printf "%s:%s\n" "$router_stage" "$router_warps" >"$artifacts/router-mode"
 printf "%s\n" "$router_products" >"$artifacts/router-products"
 printf "%s\n" "$kda_beta_stage" >"$artifacts/kda-beta-stage"
 printf "%s\n" "$ffn_k4" >"$artifacts/ffn-k4"
+printf "%s\n" "$attn_k4" >"$artifacts/attn-k4"
 printf "%s\n" "$kda_rotate" >"$artifacts/kda-rotate"
 printf "%s\n" "$kda_recompute" >"$artifacts/kda-recompute"
 printf "%s\n" "$kda_packed" >"$artifacts/kda-packed"
@@ -230,6 +235,7 @@ rank_env=(
     "VYBFORGE_DEVICE_ROUTER_WARPS=$router_warps"
     "VYBFORGE_DEVICE_KDA_BETA_STAGE=$kda_beta_stage"
     "VYBFORGE_DEVICE_FFN_K4=$ffn_k4"
+    "VYBFORGE_DEVICE_ATTN_K4=$attn_k4"
     "VYBFORGE_DEVICE_KDA_ROTATE=$kda_rotate"
     "VYBFORGE_DEVICE_KDA_RECOMPUTE=$kda_recompute"
     "VYBFORGE_DEVICE_KDA_PACKED=$kda_packed"
