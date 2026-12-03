@@ -45,12 +45,12 @@ case "$spec_mode" in
             printf 'Speculative verification requires coalesced BF16 and trace disabled\n' >&2
             exit 2
         fi
-        if [[ $spec_mode == mtp* && $http == 1 ]]; then
-            printf 'MTP probes emit from the native CLI\n' >&2
-            exit 2
-        fi ;;
+        ;;
     *) printf 'Invalid speculative mode: %s\n' "$spec_mode" >&2; exit 2 ;;
 esac
+
+bench_mode=greedy
+if [[ $spec_mode == mtp* ]]; then bench_mode=speculative; fi
 
 exl3_stage=${VYBFORGE_DEVICE_EXL3_STAGE:-default}
 case "$exl3_stage" in default|dedicated|paired-fixed) ;; *) printf 'Invalid routed EXL3 stage: %s\n' "$exl3_stage" >&2; exit 2 ;; esac
@@ -110,7 +110,7 @@ if [[ $http == 1 ]]; then
         if [[ $case == *-context ]]; then trials=1; fi
         for ((trial = 1; trial <= trials; trial++)); do
             trace="$case-$trial.json"
-            if ! ssh -o ConnectTimeout=5 "$rank0"                 "cd $stage && env VYB_STDLIB=$toolchain/stdlib VYBFORGE_BENCH_WORKLOAD=$case VYBFORGE_BENCH_PORT=$http_port VYBFORGE_BENCH_TRACE=$stage/$trace $toolchain/build/vyb --module-path native/json --module-path native/tokenizer --module-path $toolchain/stdlib/network native/host/glm_bench.vyb"\
+            if ! ssh -o ConnectTimeout=5 "$rank0"                 "cd $stage && env VYB_STDLIB=$toolchain/stdlib VYBFORGE_BENCH_WORKLOAD=$case VYBFORGE_BENCH_MODE=$bench_mode VYBFORGE_BENCH_PORT=$http_port VYBFORGE_BENCH_TRACE=$stage/$trace $toolchain/build/vyb --module-path native/json --module-path native/tokenizer --module-path $toolchain/stdlib/network native/host/glm_bench.vyb"\
                 | tee "$artifacts/$case-$trial.client.log"; then rc=1; fi
             scp -q "$rank0:$stage/$trace" "$artifacts/$trace" || rc=1
         done
