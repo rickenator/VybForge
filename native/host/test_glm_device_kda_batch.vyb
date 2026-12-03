@@ -3,12 +3,12 @@
 import env::{env_get}
 import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime}
 import tensor::{tensor_init, module_load_path, module_func, launch1_on, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on}
-import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_memset_zero_on}
 import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_parameter_block}
 import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
 import glm_device_kda_load::{GlmKdaWeightImage, glm_kda_load_weights_from, glm_kda_load_scratch_bytes, glm_device_read_slice}
-import glm_device_kda::{GlmKdaState, GlmDeviceKda, glm_device_kda_create, glm_device_kda_verify_create, glm_device_kda_state_at, glm_device_kda_state_bytes,
-    glm_device_kda_batch_workspace_bytes, glm_device_kda_enqueue}
+import glm_device_kda::{GlmKdaWeights, GlmKdaState, GlmDeviceKda, glm_device_kda_create, glm_device_kda_verify_create, glm_device_kda_state_at, glm_device_kda_state_bytes,
+    glm_device_kda_batch_workspace_bytes, glm_device_kda_enqueue, glm_device_kda_head_graph_create_rotating}
 
 compare(stream<Int>, host<Int>, left<Int>, right<Int>, bytes<Int>, label<String>)<Bool> -> {
     if (tensor_download_on(stream, host, left, bytes) != 0 ||
@@ -102,6 +102,49 @@ beta_probe(stream<Int>, kda_module<Int>, input<Int>, weight<Int>, scratch<Int>, 
     return true
 }
 
+check_rotation(stream<Int>, kda<Int>, bf16<Int>, layer<Int>, scratch<Int>, input<Int>, output<Int>,
+               reference<Int>, host<Int>, fixture<String>, weights<their<GlmKdaWeights> const>,
+               serial<their<Vec<GlmDeviceKda> const>>, live<Int>)<Bool> -> {
+    rows<Int> = serial.len()
+    state_bytes<Int> = glm_device_kda_state_bytes()
+    ring<Int> = dev_alloc(rows * state_bytes + 88)
+    if (ring == 0) { return false }
+    slot<Int> = ring + rows * state_bytes
+    args<Int> = slot + 8
+    cursor<Int> = args + 72
+    select_fn<Int> = module_func(kda, "kda_commit_state_slot")
+    if (select_fn == 0 || !glm_device_read_slice(fixture + "/start.bin", 0, host, state_bytes) ||
+        tensor_upload_on(stream, ring, host, state_bytes) != 0 ||
+        tensor_upload_on(stream, live, host, state_bytes) != 0 ||
+        cuda_memset_zero_on(stream, slot, 8) != 0 || cuda_memset_zero_on(stream, cursor, 8) != 0 ||
+        cuda_stream_sync(stream) != 0) { return false }
+    initial<GlmKdaState> = glm_device_kda_state_at(ring)
+    rotating<GlmDeviceKda> = glm_device_kda_head_graph_create_rotating(stream, kda, bf16, layer, scratch,
+        input, output, weights, borrow(initial), rows, 0, 64, slot)
+    if (rotating.graph == 0) { return false }
+    order<[Int; 6]> = [1, 3, 2, 4, 3, 1]
+    expected_slot<Int> = 0
+    for (i in 0..5) {
+        keep<Int> = order[i]
+        if (glm_device_kda_enqueue(borrow(rotating)) != 0) { return false }
+        for (row in 0..keep - 1) {
+            graph<GlmDeviceKda> = serial.get(row)
+            if (glm_device_kda_enqueue(borrow(graph)) != 0) { return false }
+        }
+        if (!compare(stream, host, reference, output, keep * 4096 * 8, "rotating_output")) { return false }
+        if (keep < rows) {
+            device_parameter_block(host, [slot, cursor, cursor, keep, rows, 0, 0, 0, 0])
+            if (tensor_upload_on(stream, args, host, 72) != 0 || launch1_on(stream, select_fn, 1, 1, args) != 0) { return false }
+        }
+        expected_slot = (expected_slot + keep) % rows
+        if (!compare(stream, host, live, ring + expected_slot * state_bytes, state_bytes, "rotating_state")) { return false }
+        if (tensor_download_on(stream, host, slot, 8) != 0 || cuda_stream_sync(stream) != 0) { return false }
+        freedom { if (at(from<loc<Int>>(host)) != expected_slot) { return false } }
+    }
+    println("GLM_DEVICE_KDA_ROTATION_OK rows=4 windows=6 state_bytes=" + state_bytes.to_string())
+    return true
+}
+
 main()<Int> -> {
     checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
     fixture<String> = env_get("VYBFORGE_KDA_FIXTURE") else ""
@@ -181,5 +224,8 @@ main()<Int> -> {
         }
         if (ms <= 0.0) { return 12 }
     }
+    if ((env_get("VYBFORGE_KDA_ROTATION_PROBE") else "0") == "1" &&
+        !check_rotation(stream, kda_module, bf16, layer_module, scratch, input, batch_out, output,
+            host, fixture, borrow(weights.weights), borrow(serial), serial_state.state)) { return 14 }
     return 0
 }

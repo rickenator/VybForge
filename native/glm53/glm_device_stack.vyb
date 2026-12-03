@@ -8,11 +8,11 @@ import tensor::{module_load_path, module_func, dev_alloc, dev_free, pinned_alloc
 import cuda_graph::{cuda_graph_release, cuda_graph_enqueue, cuda_stream_sync, cuda_memset_zero_on, cuda_copy_on}
 import glm_device_hc::{GlmDeviceHc, glm_device_hc_create_rows, glm_device_hc_enqueue, glm_device_hc_attention_enqueue}
 import glm_device_kda::{GlmDeviceKda, GlmKdaState, GlmKdaWeights, glm_device_kda_workspace_bytes, glm_device_kda_create,
-    glm_device_kda_batch_workspace_bytes, glm_device_kda_verify_create, glm_device_kda_enqueue,
+    glm_device_kda_batch_workspace_bytes, glm_device_kda_head_graph_create_rotating, glm_device_kda_enqueue,
     glm_device_kda_state_at_heads, glm_device_kda_state_bytes_for, glm_device_kda_head_workspace_bytes}
 import glm_device_kda_load::{GlmKdaWeightImage, glm_kda_load_weights_from, glm_kda_load_head_shard}
 import glm_device_kda_shard::{GlmDeviceKdaHeadShard, glm_device_kda_head_shard_empty,
-    glm_device_kda_head_shard_create, glm_device_kda_head_shard_enqueue}
+    glm_device_kda_head_shard_create_rotating, glm_device_kda_head_shard_enqueue}
 import glm_device_dsa::{GlmDsaInputs, GlmDsaCache, GlmDeviceDsa, GlmDsaWeights, glm_device_dsa_workspace_bytes, glm_device_dsa_create_heads, glm_device_dsa_enqueue}
 import glm_device_dsa_projection::{GlmDeviceDsaProjection, GlmDsaProjectionWeights, glm_device_dsa_projection_workspace_rows, glm_device_dsa_projection_create_heads}
 import glm_device_dsa_load::{GlmDsaLayerImage, glm_dsa_load_scratch_bytes, glm_dsa_load_weights_from, glm_dsa_load_head_shard}
@@ -58,7 +58,7 @@ struct GlmStackWorkspace {
 share(all)
 struct GlmDeviceStack {
     stream<Int>, capacity<Int>, batch_rows<Int>, kda_heads<Int>, dsa_heads<Int>, input<Int>, output<Int>, row_count<Int>,
-    cursor_fn<Int>, cursor_args<Int>, state_base<Int>, state_bytes<Int>, prefixes<Vec<GlmStackKdaPrefix>>, layers<Vec<GlmStackLayer>>,
+    cursor_fn<Int>, cursor_args<Int>, state_slot<Int>, commit_fn<Int>, commit_args<Int>, state_base<Int>, state_bytes<Int>, prefixes<Vec<GlmStackKdaPrefix>>, layers<Vec<GlmStackLayer>>,
     scalar_input<Int>, scalar_output<Int>, scalar_layers<Vec<GlmStackLayer>>, memory<Vec<Int>>, graphs<Vec<Int>>
 }
 
@@ -113,7 +113,9 @@ glm_device_stack_reset(stack<their<GlmDeviceStack> const>)<Int> -> {
     if (stack.stream == 0 || stack.state_base == 0 || stack.state_bytes <= 0) { return -1 }
     rc<Int> = cuda_memset_zero_on(stack.stream, stack.state_base, stack.state_bytes)
     if (rc != 0) { return rc }
-    return cuda_memset_zero_on(stack.stream, stack.row_count, 8)
+    rc = cuda_memset_zero_on(stack.stream, stack.row_count, 8)
+    if (rc != 0 || stack.state_slot == 0) { return rc }
+    return cuda_memset_zero_on(stack.stream, stack.state_slot, 8)
 }
 
 stack_workspace(stack<their<GlmDeviceStack>>, width<Int>, expert_work<GlmExpertWorkspace>, layer_module<Int>)<GlmStackWorkspace> -> {
@@ -216,8 +218,8 @@ stack_capture_kda(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> co
     input<Int> = workspace_attention_input(work)
     output<Int> = workspace_attention_output(work)
     if (stack.kda_heads == 32) {
-        attn.sharded = glm_device_kda_head_shard_create(stack.stream, modules.kda, modules.bf16, modules.layer,
-            work.kda, input, output, weights, borrow(state), work.width, saved)
+        attn.sharded = glm_device_kda_head_shard_create_rotating(stack.stream, modules.kda, modules.bf16, modules.layer,
+            work.kda, input, output, weights, borrow(state), work.width, saved, stack.state_slot)
         if (attn.sharded.arena != 0) {
             stack_graph(stack, attn.sharded.local.graph, attn.sharded.local.params)
             stack_track(stack, attn.sharded.arena)
@@ -228,8 +230,8 @@ stack_capture_kda(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> co
         attn.kda = glm_device_kda_create(stack.stream, modules.kda, modules.bf16, modules.layer,
             work.kda, input, output, weights, borrow(state))
     } else {
-        attn.kda = glm_device_kda_verify_create(stack.stream, modules.kda, modules.bf16, modules.layer,
-            work.kda, input, output, weights, borrow(state), work.width, saved)
+        attn.kda = glm_device_kda_head_graph_create_rotating(stack.stream, modules.kda, modules.bf16, modules.layer,
+            work.kda, input, output, weights, borrow(state), work.width, saved, 64, stack.state_slot)
     }
     stack_graph(stack, attn.kda.graph, attn.kda.params)
     return attn
@@ -330,16 +332,32 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     kda_bytes<Int> = glm_device_kda_state_bytes_for(stack.kda_heads)
     cache_bytes<Int> = cap * 768 * 8
     dsa_layers<Int> = depth / 4
-    stack.state_bytes = (depth - dsa_layers) * kda_bytes + dsa_layers * cache_bytes
+    rotating<Bool> = retain_prefix && !scalar_view && (env_get("VYBFORGE_DEVICE_KDA_ROTATE") else "0") == "1"
+    layer_state_bytes<Int> = kda_bytes
+    if (rotating) { layer_state_bytes = kda_bytes * batch_rows }
+    stack.state_bytes = (depth - dsa_layers) * layer_state_bytes + dsa_layers * cache_bytes
     stack.state_base = stack_alloc(stack, stack.state_bytes)
     saved<Int> = 0
     saved_span<Int> = (batch_rows - 1) * kda_bytes
-    if (retain_prefix) {
+    if (retain_prefix && !rotating) {
         saved = stack_alloc(stack, (depth - dsa_layers) * saved_span)
         if (saved == 0) { return false }
     }
     stack.row_count = stack_alloc(stack, (batch_rows + 1) * 8)
     if (stack.row_count == 0) { return false }
+    if (rotating) {
+        stack.state_slot = stack_alloc(stack, 8)
+        stack.commit_fn = module_func(kda_module, "kda_commit_state_slot")
+        stack.commit_args = stack_alloc(stack, (batch_rows - 1) * 72)
+        if (stack.state_slot == 0 || stack.commit_fn == 0 || stack.commit_args == 0) { return false }
+        for (kept in 1..batch_rows - 1) {
+            device_parameter_block(pinned + (kept - 1) * 72, [stack.state_slot, stack.row_count,
+                stack.row_count + kept * 8, kept, batch_rows, 0, 0, 0, 0])
+        }
+        rc<Int> = tensor_upload_on(load, stack.commit_args, pinned, (batch_rows - 1) * 72)
+        ready<Int> = cuda_stream_sync(load)
+        if (rc != 0 || ready != 0) { return false }
+    }
     stage_module<Int> = 0
     grouped_tiles<Int> = 0
     stage_layout<String> = env_get("VYBFORGE_DEVICE_EXL3_STAGE") else "default"
@@ -424,11 +442,11 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
                 scalar_attention = stack_capture_kda(stack, borrow(scalar), modules, borrow(kda.weights), state_ptr, 0)
                 if (scalar_attention.kda.graph == 0 && scalar_attention.sharded.arena == 0) { return false }
             }
-            if (retain_prefix) {
+            if (retain_prefix && !rotating) {
                 stack.prefixes.push(GlmStackKdaPrefix { current = state_ptr, candidates = saved })
                 saved = saved + saved_span
             }
-            state_ptr = state_ptr + kda_bytes
+            state_ptr = state_ptr + layer_state_bytes
         }
         dense_ms = dense_ms + time_mono_millis() - dense_start
         table<Int> = 0
@@ -495,7 +513,7 @@ glm_device_stack_load_hybrid(dir<String>, shards<Int>, depth<Int>, rank<Int>, ca
 stack_load(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
            compute<Int>, transfer<Int>, batch_rows<Int>, retain_prefix<Bool>, scalar_view<Bool>)<GlmDeviceStack> -> {
     stack<GlmDeviceStack> = GlmDeviceStack { stream = compute, capacity = capacity, batch_rows = batch_rows, kda_heads = 64, dsa_heads = 64, input = 0, output = 0, row_count = 0,
-        cursor_fn = 0, cursor_args = 0, state_base = 0, state_bytes = 0, prefixes = Vec(), layers = Vec(), scalar_input = 0, scalar_output = 0, scalar_layers = Vec(), memory = Vec(), graphs = Vec() }
+        cursor_fn = 0, cursor_args = 0, state_slot = 0, commit_fn = 0, commit_args = 0, state_base = 0, state_bytes = 0, prefixes = Vec(), layers = Vec(), scalar_input = 0, scalar_output = 0, scalar_layers = Vec(), memory = Vec(), graphs = Vec() }
     if (compute == 0 || transfer == 0 || depth < 1 || depth > 45 || rank < 0 || rank > 1 ||
         shards <= 0 || capacity < batch_rows || capacity > 512 || batch_rows < 1 || batch_rows > 8 || (retain_prefix && batch_rows < 2)) { return stack }
     kda_layout<String> = env_get("VYBFORGE_DEVICE_KDA_LAYOUT") else "replicated"
@@ -649,8 +667,12 @@ glm_device_stack_enqueue_scalar(stack<their<GlmDeviceStack> const>, collective<t
 // entries beyond the retained cursor are unreachable and may be overwritten.
 share(all)
 glm_device_stack_retain_prefix(stack<their<GlmDeviceStack> const>, kept<Int>)<Int> -> {
-    if (stack.input == 0 || stack.prefixes.len() == 0 || kept < 1 || kept > stack.batch_rows) { return -1 }
+    if (stack.input == 0 || (stack.commit_fn == 0 && stack.prefixes.len() == 0) ||
+        kept < 1 || kept > stack.batch_rows) { return -1 }
     if (kept == stack.batch_rows) { return 0 }
+    if (stack.commit_fn != 0) {
+        return launch1_on(stack.stream, stack.commit_fn, 1, 1, stack.commit_args + (kept - 1) * 72) as Int
+    }
     bytes<Int> = glm_device_kda_state_bytes_for(stack.kda_heads)
     for (i in 0..stack.prefixes.len() - 1) {
         entry<GlmStackKdaPrefix> = stack.prefixes.get(i)

@@ -208,6 +208,15 @@ share(all)
 glm_device_kda_head_graph_create(stream<Int>, kda_module<Int>, bf16_module<Int>, layer_module<Int>, scratch<Int>,
                                  input<Int>, output<Int>, weights<their<GlmKdaWeights> const>,
                                  state<their<GlmKdaState> const>, rows<Int>, prefixes<Int>, heads<Int>)<GlmDeviceKda> -> {
+    return glm_device_kda_head_graph_create_rotating(stream, kda_module, bf16_module, layer_module,
+        scratch, input, output, weights, state, rows, prefixes, heads, 0)
+}
+
+share(all)
+glm_device_kda_head_graph_create_rotating(stream<Int>, kda_module<Int>, bf16_module<Int>, layer_module<Int>, scratch<Int>,
+                                          input<Int>, output<Int>, weights<their<GlmKdaWeights> const>,
+                                          state<their<GlmKdaState> const>, rows<Int>, prefixes<Int>, heads<Int>,
+                                          slot<Int>)<GlmDeviceKda> -> {
     empty<GlmDeviceKda> = GlmDeviceKda { graph = 0, stream = 0, params = 0, output = 0 }
     if (rows < 1 || rows > 8 || (heads != 32 && heads != 64) || stream == 0 || scratch == 0 || input == 0 || output == 0 ||
         state.state == 0 || state.history_q == 0 || state.history_k == 0 || state.history_v == 0 ||
@@ -234,13 +243,24 @@ glm_device_kda_head_graph_create(stream<Int>, kda_module<Int>, bf16_module<Int>,
     batch_beta<Bool> = (env_get("VYBFORGE_DEVICE_KDA_BETA_STAGE") else "0") == "1"
     if (batch_beta) { beta_name = "kda_beta_staged_batch" }
     beta<Int> = module_func(kda_module, beta_name)
-    conv<Int> = module_func(kda_module, "kda_prepare_step_with_beta")
-    recur<Int> = module_func(kda_module, "kda_recur_step")
+    conv_name<String> = "kda_prepare_step_with_beta"
+    recur_name<String> = "kda_recur_step"
+    if (slot != 0) {
+        if (rows < 2 || prefixes != 0) { return empty }
+        conv_name = "kda_prepare_step_rotating"
+        recur_name = "kda_recur_step_rotating"
+    }
+    conv<Int> = module_func(kda_module, conv_name)
+    recur<Int> = module_func(kda_module, recur_name)
     rms<Int> = module_func(kda_module, "kda_gated_rms")
     if (cast == 0 || project == 0 || reduce == 0 || stage == 0 || beta == 0 || conv == 0 || recur == 0 ||
         rms == 0) { return empty }
 
-    row_stride<Int> = 480
+    row_stride<Int> = 528
+    conv_offset<Int> = 160
+    recur_offset<Int> = 320
+    rms_offset<Int> = 448
+    state_span<Int> = glm_device_kda_state_bytes_for(heads)
     projection_offset<Int> = 320
     step_offset<Int> = 1600
     beta_args<Int> = step_offset + row_stride * rows
@@ -284,13 +304,13 @@ glm_device_kda_head_graph_create(stream<Int>, kda_module<Int>, bf16_module<Int>,
     for (row in 0..rows - 1) {
         prior<GlmKdaState> = GlmKdaState { state = state.state, history_q = state.history_q, history_k = state.history_k, history_v = state.history_v }
         next<GlmKdaState> = prior
-        if (prefixes != 0 && row > 0) { prior = glm_device_kda_state_at_heads(prefixes + (row - 1) * glm_device_kda_state_bytes_for(heads), heads) }
-        if (prefixes != 0 && row + 1 < rows) { next = glm_device_kda_state_at_heads(prefixes + row * glm_device_kda_state_bytes_for(heads), heads) }
+        if (prefixes != 0 && row > 0) { prior = glm_device_kda_state_at_heads(prefixes + (row - 1) * state_span, heads) }
+        if (prefixes != 0 && row + 1 < rows) { next = glm_device_kda_state_at_heads(prefixes + row * state_span, heads) }
         p<Int> = host + step_offset + row * row_stride
         row_beta<Int> = beta_rows + row * heads * 8
         device_parameter_block(p, [q, step, row, 4, rows, channels, 0, 0, 0])
         device_parameter_block(p + 80, [input + row * 4096 * 8, weights.beta, row_beta, 0, 0, 0, 0, 0, 0])
-        device_parameter_block(p + 160, [step, prior.history_q, prior.history_k, prior.history_v,
+        device_parameter_block(p + conv_offset, [step, prior.history_q, prior.history_k, prior.history_v,
             weights.conv_decay, heads, 128, 4, 0])
         freedom {
             at(from<loc<Float>>(p + 224)) = 0.08838834764831843
@@ -300,13 +320,23 @@ glm_device_kda_head_graph_create(stream<Int>, kda_module<Int>, bf16_module<Int>,
             at(from<loc<Int>>(p + 256)) = next.history_k
             at(from<loc<Int>>(p + 264)) = next.history_v
             at(from<loc<Int>>(p + 272)) = row_beta
+            at(from<loc<Int>>(p + 280)) = slot
+            at(from<loc<Int>>(p + 288)) = row
+            at(from<loc<Int>>(p + 296)) = rows
+            at(from<loc<Int>>(p + 304)) = state_span
         }
-        device_parameter_block(p + 288, [prior.state, step, step + span, step + 2 * span, step + 3 * span,
+        device_parameter_block(p + recur_offset, [prior.state, step, step + span, step + 2 * span, step + 3 * span,
             row_beta, step + 4 * span, heads, 128])
-        freedom { at(from<loc<Int>>(p + 360)) = next.state }
-        device_parameter_block(p + 368, [step + 4 * span, gate + row * span, weights.norm,
+        freedom {
+            at(from<loc<Int>>(p + recur_offset + 72)) = next.state
+            at(from<loc<Int>>(p + recur_offset + 80)) = slot
+            at(from<loc<Int>>(p + recur_offset + 88)) = row
+            at(from<loc<Int>>(p + recur_offset + 96)) = rows
+            at(from<loc<Int>>(p + recur_offset + 104)) = state_span
+        }
+        device_parameter_block(p + rms_offset, [step + 4 * span, gate + row * span, weights.norm,
             normalized + row * span, 0, 0, 0, 0, 0])
-        freedom { at(from<loc<Float>>(p + 400)) = 1e-5 }
+        freedom { at(from<loc<Float>>(p + rms_offset + 32)) = 1e-5 }
     }
 
     rc<Int> = tensor_upload_on(stream, params, host, bytes)
@@ -330,9 +360,9 @@ glm_device_kda_head_graph_create(stream<Int>, kda_module<Int>, bf16_module<Int>,
         p<Int> = params + step_offset + row * row_stride
         if (rc == 0) { rc = launch1_on(stream, stage, channels / 256, 256, p) as Int }
         if (rc == 0 && !batch_beta) { rc = launch1_on(stream, beta, beta_blocks, beta_threads, p + 80) as Int }
-        if (rc == 0) { rc = launch1_on(stream, conv, heads, 256, p + 160) as Int }
-        if (rc == 0) { rc = launch1_on(stream, recur, heads, 256, p + 288) as Int }
-        if (rc == 0) { rc = launch1_on(stream, rms, heads, 128, p + 368) as Int }
+        if (rc == 0) { rc = launch1_on(stream, conv, heads, 256, p + conv_offset) as Int }
+        if (rc == 0) { rc = launch1_on(stream, recur, heads, 256, p + recur_offset) as Int }
+        if (rc == 0) { rc = launch1_on(stream, rms, heads, 128, p + rms_offset) as Int }
     }
     if (rc == 0) { rc = launch1_on(stream, cast, rows * (channels / 256), 256, params + 240) as Int }
     if (rc == 0) {

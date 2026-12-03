@@ -1,7 +1,27 @@
 // GLM KDA uses vector decay, with state laid out [head, key, value].
 // Consecutive threads own consecutive value columns in one head.
 import vmath::{vexp, vsqrt}
-kda_recur_step(p<Int>) -> {
+kda_slot_offset(slot<Int>, row<Int>, slots<Int>, state_bytes<Int>)<Int> -> {
+    return ((ld_i64(slot) + row) % slots) * state_bytes
+}
+
+// A fully verified window writes the last row into the original slot.
+// A retained shorter prefix changes only the slot and cache cursor.
+kda_commit_state_slot(p<Int>) -> {
+    slot<Int> = ld_i64(p)
+    cursor<Int> = ld_i64(p + 8)
+    retained<Int> = ld_i64(p + 16)
+    kept<Int> = ld_i64(p + 24)
+    slots<Int> = ld_i64(p + 32)
+    st_i64(slot, (ld_i64(slot) + kept) % slots)
+    st_i64(cursor, ld_i64(retained))
+}
+
+kda_recur_step(p<Int>) -> { kda_recur_step_core(p, false) }
+
+kda_recur_step_rotating(p<Int>) -> { kda_recur_step_core(p, true) }
+
+kda_recur_step_core(p<Int>, rotating<Bool>) -> {
     state<Int> = ld_i64(p)
     q<Int> = ld_i64(p + 8)
     k<Int> = ld_i64(p + 16)
@@ -12,6 +32,14 @@ kda_recur_step(p<Int>) -> {
     heads<Int> = ld_i64(p + 56)
     width<Int> = ld_i64(p + 64)
     next_state<Int> = ld_i64(p + 72)
+    if (rotating) {
+        slot<Int> = ld_i64(p + 80)
+        row<Int> = ld_i64(p + 88)
+        slots<Int> = ld_i64(p + 96)
+        span<Int> = ld_i64(p + 104)
+        state = state + kda_slot_offset(slot, row, slots, span)
+        next_state = next_state + kda_slot_offset(slot, row + 1, slots, span)
+    }
     h<Int> = blk_x()
     b<Int> = tid_x()
     if (h < heads && b < width) {
@@ -62,11 +90,13 @@ kda_conv_next(input<Int>, history<Int>, next_history<Int>, weights<Int>, channel
 }
 
 // One CTA per head. Q/K squares are reduced in the reference channel order.
-kda_prepare_step(p<Int>) -> { kda_prepare_step_core(p, false) }
+kda_prepare_step(p<Int>) -> { kda_prepare_step_core(p, false, false) }
 
-kda_prepare_step_with_beta(p<Int>) -> { kda_prepare_step_core(p, true) }
+kda_prepare_step_with_beta(p<Int>) -> { kda_prepare_step_core(p, true, false) }
 
-kda_prepare_step_core(p<Int>, separate_beta<Bool>) -> {
+kda_prepare_step_rotating(p<Int>) -> { kda_prepare_step_core(p, true, true) }
+
+kda_prepare_step_core(p<Int>, separate_beta<Bool>, rotating<Bool>) -> {
     q<Int> = ld_i64(p)
     ringq<Int> = ld_i64(p + 8)
     ringk<Int> = ld_i64(p + 16)
@@ -81,6 +111,20 @@ kda_prepare_step_core(p<Int>, separate_beta<Bool>) -> {
     next_q<Int> = ld_i64(p + 88)
     next_k<Int> = ld_i64(p + 96)
     next_v<Int> = ld_i64(p + 104)
+    if (rotating) {
+        slot<Int> = ld_i64(p + 120)
+        row<Int> = ld_i64(p + 128)
+        slots<Int> = ld_i64(p + 136)
+        span<Int> = ld_i64(p + 144)
+        prior<Int> = kda_slot_offset(slot, row, slots, span)
+        write<Int> = kda_slot_offset(slot, row + 1, slots, span)
+        ringq = ringq + prior
+        ringk = ringk + prior
+        ringv = ringv + prior
+        next_q = next_q + write
+        next_k = next_k + write
+        next_v = next_v + write
+    }
     channels<Int> = heads * width
     lane_bytes<Int> = channels * 8
     head<Int> = blk_x()
