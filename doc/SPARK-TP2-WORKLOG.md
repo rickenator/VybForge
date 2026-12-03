@@ -3590,3 +3590,24 @@ proposals with the native tree verifier. Rank-local vocabulary
 runner-up candidates feed the proposal builder. A device gather
 populates draft context in accepted path order. Both variants have
 compiled host and PTX code and are queued for paired validation.
+
+The archived CUDA trace on bccea22 measured 20.16 ms of drafting,
+160.78–160.79 ms in the target and verifier, and 2.63–2.64 ms for
+draft context commit. The target window earlier spent about 176 ms.
+The larger remaining kernel sums were ordinary K4 BF16 at about
+38.7 ms, routed EXL3 at 36.3–36.6 ms, and packed KDA at 17.2–17.5 ms.
+The hyperconnection pair kernel matched both full numerical gates but
+took 162.51–166.32 ms in the five-window fixture, versus
+156.38–157.87 ms before. Its pending HTTP test was canceled at the
+pair lock. The optional warp-direct EXL3 probe matched 65,536 values
+on each rank, with 1.99–2.05 ms against 2.07–2.16 ms for its control.
+[Updated profile and kernel receipts](benchmarks/2026-12-03-spark-target-layout/).
+
+b2eedab shards the three previously replicated dense FFNs. The
+down-projection receives its eight original FP32 splits by rank and
+reduces them in checkpoint order. It removes 452,984,832 weight
+bytes from each rank before accounting for exchange workspace.
+00f795f adds an isolated test for four aligned activation loads
+through CUDA's vector load while keeping the same scalar arithmetic.
+19094ab lets two-row and four-row target graphs share the K4 layout.
+Its mixed-width gate and DFlash2 two-row caller control are queued.
