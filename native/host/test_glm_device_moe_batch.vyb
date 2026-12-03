@@ -159,12 +159,13 @@ main()<Int> -> {
         println("GLM_DEVICE_MOE_BATCH_EXACT rank=" + rank.to_string() + " rows=4 residuals=65536 groups=" +
             groups.to_string() + " assignments=" + assignments.to_string())
     }
-    pair_probe<Bool> = (env_get("VYBFORGE_MOE_PAIR_PROBE") else "0") == "1"
+    probe_type<Int> = (env_get("VYBFORGE_MOE_PAIR_PROBE") else "0").to_int()
+    pair_probe<Bool> = probe_type == 1 || probe_type == 2
     pair<GlmDeviceExperts> = expert4
     if (pair_probe) {
         pair_module<Int> = module_load_path("native/build/glm_exl3_stage_pair.ptx")
         pair = glm_device_experts_batch_create_tiles(borrow(work), borrow(route4), exl, pair_module,
-            base, packed.table, lut, local_out, true)
+            base, packed.table, lut, local_out, probe_type)
         if (pair.graph == 0 ||
             glm_device_moe_batch_enqueue(borrow(route4), borrow(pair), borrow(shared4), borrow(collective)) != 0 ||
             tensor_download_on(stream, host + residual_bytes, got, residual_bytes) != 0 ||
@@ -193,7 +194,10 @@ main()<Int> -> {
             if (batched) { label = "grouped" }
             if (pair_probe) {
                 label = "grouped"
-                if (batched) { label = "paired" }
+                if (batched) {
+                    label = "paired"
+                    if (probe_type == 2) { label = "paired_fixed" }
+                }
             }
             println("GLM_DEVICE_MOE_BATCH_TIME mode=" + label + " trial=" + trial.to_string() +
                 " gpu_ms=" + ((ms as Float) / 12.0).to_string_precise())

@@ -1,7 +1,7 @@
 // Device-routed twin: route slots index activations/partials, while the expert
 // id table selects the packed-weight pointer before the shared staging pass.
 share(all)
-exl3_stage_routed(p<Int>, packed_base<Int>, grouped<Bool>, halves<Int>) -> {
+exl3_stage_routed(p<Int>, packed_base<Int>, grouped<Bool>, halves<Int>, fixed_decode<Bool>) -> {
     cw<Int> = ld_i64(p + 24)
     nbc128<Int> = cw / 128
     nbc16<Int> = cw / 16
@@ -95,9 +95,21 @@ exl3_stage_routed(p<Int>, packed_base<Int>, grouped<Bool>, halves<Int>) -> {
         w16K = w16K | (nv3 << (((hp4 >> 24) & 255) * 4))
         prodK<Int> = (w16K * 3417055213) & 4294967295
         yK<Int> = (prodK & 2415890431) ^ 996162400
-        loK<Float> = ld_f32n(LUT + (yK & 65535) * 4) as Float
-        hiK<Float> = ld_f32n(LUT + ((yK >> 16) & 65535) * 4) as Float
-        st_shared_f32(bK * 512 + cK * 4, (loK + hiK) as Float32)
+        decoded<Float32> = 0.0
+        if (fixed_decode) {
+            // The trellis mask leaves only binary16 exponents 12 through 15.
+            // Each half therefore represents a signed integer times 2^-13.
+            low<Int> = (1024 + (yK & 1023)) << ((yK >> 10) & 3)
+            high<Int> = (1024 + ((yK >> 16) & 1023)) << ((yK >> 26) & 3)
+            low_sign<Int> = 1 - ((yK >> 14) & 2)
+            high_sign<Int> = 1 - ((yK >> 30) & 2)
+            decoded = ((low * low_sign + high * high_sign) as Float32) * 0.0001220703125
+        } else {
+            loK<Float> = ld_f32n(LUT + (yK & 65535) * 4) as Float
+            hiK<Float> = ld_f32n(LUT + ((yK >> 16) & 65535) * 4) as Float
+            decoded = (loK + hiK) as Float32
+        }
+        st_shared_f32(bK * 512 + cK * 4, decoded)
         k = k + dim_x()
     }
 
