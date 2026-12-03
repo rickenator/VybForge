@@ -50,7 +50,16 @@ measure(graphs<their<Vec<GlmDeviceKda> const>>, stream<Int>, first<Int>, last<In
 
 beta_probe(stream<Int>, kda_module<Int>, input<Int>, weight<Int>, scratch<Int>, host<Int>)<Bool> -> {
     default_fn<Int> = module_func(kda_module, "kda_beta_raw")
-    split_fn<Int> = module_func(kda_module, "kda_beta_split_heads")
+    staged<Bool> = (env_get("VYBFORGE_DEVICE_KDA_BETA_STAGE") else "0") == "1"
+    candidate_name<String> = "kda_beta_split_heads"
+    candidate_blocks<Int> = 8
+    candidate_threads<Int> = 32
+    if (staged) {
+        candidate_name = "kda_beta_staged_full"
+        candidate_blocks = 16
+        candidate_threads = 128
+    }
+    split_fn<Int> = module_func(kda_module, candidate_name)
     a<Int> = scratch + 160
     b<Int> = a + 512
     if (default_fn == 0 || split_fn == 0) { return false }
@@ -58,7 +67,7 @@ beta_probe(stream<Int>, kda_module<Int>, input<Int>, weight<Int>, scratch<Int>, 
     device_parameter_block(host + 80, [input, weight, b, 0, 0, 0, 0, 0, 0])
     if (tensor_upload_on(stream, scratch, host, 160) != 0 ||
         launch1_on(stream, default_fn, 1, 64, scratch) != 0 ||
-        launch1_on(stream, split_fn, 8, 32, scratch + 80) != 0 ||
+        launch1_on(stream, split_fn, candidate_blocks, candidate_threads, scratch + 80) != 0 ||
         !compare(stream, host, a, b, 512, "beta")) { return false }
     println("GLM_DEVICE_KDA_BETA_EXACT heads=64")
     first<Int> = 0
@@ -70,7 +79,13 @@ beta_probe(stream<Int>, kda_module<Int>, input<Int>, weight<Int>, scratch<Int>, 
         threads<Int> = 64
         args<Int> = scratch
         name<String> = "default"
-        if (trial == 1 || trial == 2) { fun = split_fn; blocks = 8; threads = 32; args = scratch + 80; name = "split" }
+        if (trial == 1 || trial == 2) {
+            fun = split_fn
+            blocks = candidate_blocks
+            threads = candidate_threads
+            args = scratch + 80
+            name = candidate_name
+        }
         freedom { if (cuEventRecord(first, from<loc<CVoid>>(stream)) != 0) { return false } }
         for (i in 1..128) {
             if (launch1_on(stream, fun, blocks, threads, args) != 0) { return false }

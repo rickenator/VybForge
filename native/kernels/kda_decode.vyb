@@ -177,6 +177,40 @@ kda_beta_dot(p<Int>, head<Int>, heads<Int>) -> {
     }
 }
 
+// Heads and rows are independent until each recurrence consumes beta.
+kda_beta_staged_full(p<Int>) -> { kda_beta_stage(p, 64, 0, blk_x() * 4) }
+
+kda_beta_staged_batch(p<Int>) -> {
+    heads<Int> = ld_i64(p + 24)
+    head_tiles<Int> = heads / 4
+    kda_beta_stage(p, heads, blk_x() / head_tiles, blk_x() % head_tiles * 4)
+}
+
+kda_beta_stage(p<Int>, heads<Int>, row<Int>, head<Int>) -> {
+    input<Int> = ld_i64(p) + row * 4096 * 8
+    weight<Int> = ld_i64(p + 8)
+    output<Int> = ld_i64(p + 16) + row * heads * 8
+    t<Int> = tid_x()
+    sum<Float> = 0.0
+    for (tile in 0..63) {
+        start<Int> = tile * 64
+        if (t < 64) { st_shared_f64(t, ld_f64(input + (start + t) * 8)) }
+        for (j in 0..1) {
+            item<Int> = t + j * 128
+            index<Int> = (start + item / 4) * heads + head + item % 4
+            st_shared_f64(64 + item, ld_f64(weight + index * 8))
+        }
+        kernel_barrier()
+        if (t < 4) {
+            for (i in 0..63) {
+                sum = sum + ld_shared_f64(i) * ld_shared_f64(64 + i * 4 + t)
+            }
+        }
+        kernel_barrier()
+    }
+    if (t < 4) { st_f64(output + (head + t) * 8, sum) }
+}
+
 // Transfer one row from projection-major [q0,q1,k0,k1,v0,v1,d0,d1]
 // into the existing recurrence workspace.
 kda_stage_projected_row(p<Int>) -> {

@@ -31,6 +31,8 @@ case "$kda_layout" in
     head-sharded) [[ $layout == coalesced ]] || exit 2 ;;
     *) exit 2 ;;
 esac
+kda_beta_stage=${VYBFORGE_DEVICE_KDA_BETA_STAGE:-0}
+case "$kda_beta_stage" in 0|1) ;; *) exit 2 ;; esac
 router_stage=${VYBFORGE_DEVICE_ROUTER_STAGE:-0}
 router_warps=${VYBFORGE_DEVICE_ROUTER_WARPS:-0}
 case "$router_stage:$router_warps" in 0:0|0:1|1:0|1:1) ;; *) exit 2 ;; esac
@@ -50,6 +52,7 @@ printf "%s\n" "$dsa_layout" >"$artifacts/dsa-layout"
 printf "%s\n" "$load_pipeline" >"$artifacts/load-pipeline"
 printf "%s\n" "$shared_overlap" >"$artifacts/shared-overlap"
 printf "%s:%s\n" "$router_stage" "$router_warps" >"$artifacts/router-mode"
+printf "%s\n" "$kda_beta_stage" >"$artifacts/kda-beta-stage"
 
 exl3_stage=${VYBFORGE_DEVICE_EXL3_STAGE:-default}
 case "$exl3_stage" in default|dedicated|paired-fixed|paired-trellis|paired-fused|paired-fused-wide|paired-fused-reduce) ;; *) printf 'Invalid routed EXL3 stage: %s\n' "$exl3_stage" >&2; exit 2 ;; esac
@@ -94,7 +97,7 @@ done
 pids=()
 for rank in 0 1; do
     ssh -o ConnectTimeout=5 "${nodes[rank]}" \
-        "cd $stage && timeout -k 30s 1800s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_BF16_LAYOUT=$layout VYBFORGE_DEVICE_KDA_LAYOUT=$kda_layout VYBFORGE_DEVICE_DSA_LAYOUT=$dsa_layout VYBFORGE_DEVICE_LOAD_PIPELINE=$load_pipeline VYBFORGE_DEVICE_SHARED_OVERLAP=$shared_overlap VYBFORGE_DEVICE_ROUTER_STAGE=$router_stage VYBFORGE_DEVICE_ROUTER_WARPS=$router_warps VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage VYBFORGE_DEVICE_ROUTE_TRAFFIC=$route_traffic VYBFORGE_DEVICE_HC_BALANCE=$hc_balance VYBFORGE_DEVICE_GATE_ROWS=$rows VYBFORGE_DEVICE_GATE_ROLLBACK=$rollback VYBFORGE_DEVICE_GATE_CAPTURE=$stage/rank$rank.numeric RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda $test_source" \
+        "cd $stage && timeout -k 30s 1800s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_BF16_LAYOUT=$layout VYBFORGE_DEVICE_KDA_LAYOUT=$kda_layout VYBFORGE_DEVICE_DSA_LAYOUT=$dsa_layout VYBFORGE_DEVICE_LOAD_PIPELINE=$load_pipeline VYBFORGE_DEVICE_SHARED_OVERLAP=$shared_overlap VYBFORGE_DEVICE_ROUTER_STAGE=$router_stage VYBFORGE_DEVICE_ROUTER_WARPS=$router_warps VYBFORGE_DEVICE_KDA_BETA_STAGE=$kda_beta_stage VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage VYBFORGE_DEVICE_ROUTE_TRAFFIC=$route_traffic VYBFORGE_DEVICE_HC_BALANCE=$hc_balance VYBFORGE_DEVICE_GATE_ROWS=$rows VYBFORGE_DEVICE_GATE_ROLLBACK=$rollback VYBFORGE_DEVICE_GATE_CAPTURE=$stage/rank$rank.numeric RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda $test_source" \
         >"$artifacts/rank$rank.log" 2>&1 &
     pids+=("$!")
     if [[ $rank == 0 ]]; then sleep 4; fi
@@ -104,6 +107,10 @@ rc=0
 for rank in 0 1; do
     if ! wait "${pids[rank]}"; then rc=1; fi
     if ! grep -q "^GLM_DEVICE_GATE_CAPTURE_OK rank=$rank tensors=138$" "$artifacts/rank$rank.log"; then rc=1; fi
-    scp -q "${nodes[rank]}:$stage/rank$rank.numeric" "$artifacts/rank$rank.numeric" || rc=1
+    if scp -q "${nodes[rank]}:$stage/rank$rank.numeric" "$artifacts/rank$rank.numeric.partial"; then
+        mv -- "$artifacts/rank$rank.numeric.partial" "$artifacts/rank$rank.numeric" || rc=1
+    else
+        rc=1
+    fi
 done
 exit "$rc"

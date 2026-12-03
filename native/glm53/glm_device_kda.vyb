@@ -66,6 +66,11 @@ glm_device_kda_create(stream<Int>, kda_module<Int>, bf16_module<Int>, layer_modu
         beta_blocks = 8
         beta_threads = 32
     }
+    if ((env_get("VYBFORGE_DEVICE_KDA_BETA_STAGE") else "0") == "1") {
+        beta_name = "kda_beta_staged_full"
+        beta_blocks = 16
+        beta_threads = 128
+    }
     beta<Int> = module_func(kda_module, beta_name)
     conv<Int> = module_func(kda_module, "kda_prepare_step")
     recur<Int> = module_func(kda_module, "kda_recur_step")
@@ -173,7 +178,7 @@ glm_device_kda_head_workspace_bytes(rows<Int>, heads<Int>)<Int> -> {
     padded<Int> = rows
     if (padded < 4) { padded = 4 }
     return padded * channels * 4 + rows * 8 * channels * 4 +
-        (rows * (6 * channels + 256) + 5 * channels + heads) * 8
+        (rows * (6 * channels + 256 + heads) + 5 * channels) * 8
 }
 
 // The large projections share one weight traversal across verification
@@ -226,6 +231,8 @@ glm_device_kda_head_graph_create(stream<Int>, kda_module<Int>, bf16_module<Int>,
         beta_blocks = 8
         beta_threads = 32
     }
+    batch_beta<Bool> = (env_get("VYBFORGE_DEVICE_KDA_BETA_STAGE") else "0") == "1"
+    if (batch_beta) { beta_name = "kda_beta_staged_batch" }
     beta<Int> = module_func(kda_module, beta_name)
     conv<Int> = module_func(kda_module, "kda_prepare_step")
     recur<Int> = module_func(kda_module, "kda_recur_step")
@@ -236,7 +243,8 @@ glm_device_kda_head_graph_create(stream<Int>, kda_module<Int>, bf16_module<Int>,
     row_stride<Int> = 480
     projection_offset<Int> = 320
     step_offset<Int> = 1600
-    bytes<Int> = step_offset + row_stride * rows
+    beta_args<Int> = step_offset + row_stride * rows
+    bytes<Int> = beta_args + 72
     params<Int> = dev_alloc(bytes)
     if (params == 0) { return empty }
     host<Int> = pinned_alloc(bytes)
@@ -253,6 +261,8 @@ glm_device_kda_head_graph_create(stream<Int>, kda_module<Int>, bf16_module<Int>,
     decay_low<Int> = normalized + vectors
     gate_low<Int> = decay_low + rows * 128 * 8
     step<Int> = gate_low + rows * 128 * 8
+    beta_rows<Int> = step + 5 * span
+    device_parameter_block(host + beta_args, [input, weights.beta, beta_rows, heads, 0, 0, 0, 0, 0])
     device_parameter_block(host, [input, scratch, rows * 4096, 0, 0, 0, 0, 0, 0])
     device_parameter_block(host + 80, [decay_low, scratch, rows * 128, 0, 0, 0, 0, 0, 0])
     device_parameter_block(host + 160, [gate_low, scratch, rows * 128, 0, 0, 0, 0, 0, 0])
@@ -277,8 +287,9 @@ glm_device_kda_head_graph_create(stream<Int>, kda_module<Int>, bf16_module<Int>,
         if (prefixes != 0 && row > 0) { prior = glm_device_kda_state_at_heads(prefixes + (row - 1) * glm_device_kda_state_bytes_for(heads), heads) }
         if (prefixes != 0 && row + 1 < rows) { next = glm_device_kda_state_at_heads(prefixes + row * glm_device_kda_state_bytes_for(heads), heads) }
         p<Int> = host + step_offset + row * row_stride
+        row_beta<Int> = beta_rows + row * heads * 8
         device_parameter_block(p, [q, step, row, 4, rows, channels, 0, 0, 0])
-        device_parameter_block(p + 80, [input + row * 4096 * 8, weights.beta, step + 5 * span, 0, 0, 0, 0, 0, 0])
+        device_parameter_block(p + 80, [input + row * 4096 * 8, weights.beta, row_beta, 0, 0, 0, 0, 0, 0])
         device_parameter_block(p + 160, [step, prior.history_q, prior.history_k, prior.history_v,
             weights.conv_decay, heads, 128, 4, 0])
         freedom {
@@ -290,7 +301,7 @@ glm_device_kda_head_graph_create(stream<Int>, kda_module<Int>, bf16_module<Int>,
             at(from<loc<Int>>(p + 264)) = next.history_v
         }
         device_parameter_block(p + 288, [prior.state, step, step + span, step + 2 * span, step + 3 * span,
-            step + 5 * span, step + 4 * span, heads, 128])
+            row_beta, step + 4 * span, heads, 128])
         freedom { at(from<loc<Int>>(p + 360)) = next.state }
         device_parameter_block(p + 368, [step + 4 * span, gate + row * span, weights.norm,
             normalized + row * span, 0, 0, 0, 0, 0])
@@ -311,10 +322,13 @@ glm_device_kda_head_graph_create(stream<Int>, kda_module<Int>, bf16_module<Int>,
         if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce,
             params + projection_offset + (5 + i) * 160, channels, rows) }
     }
+    if (rc == 0 && batch_beta) {
+        rc = launch1_on(stream, beta, rows * (heads / 4), 128, params + beta_args) as Int
+    }
     for (row in 0..rows - 1) {
         p<Int> = params + step_offset + row * row_stride
         if (rc == 0) { rc = launch1_on(stream, stage, channels / 256, 256, p) as Int }
-        if (rc == 0) { rc = launch1_on(stream, beta, beta_blocks, beta_threads, p + 80) as Int }
+        if (rc == 0 && !batch_beta) { rc = launch1_on(stream, beta, beta_blocks, beta_threads, p + 80) as Int }
         if (rc == 0) { rc = launch1_on(stream, conv, heads, 256, p + 160) as Int }
         if (rc == 0) { rc = launch1_on(stream, recur, heads, 256, p + 288) as Int }
         if (rc == 0) { rc = launch1_on(stream, rms, heads, 128, p + 368) as Int }
