@@ -1,0 +1,61 @@
+// Share one vocabulary traversal between target verification and the
+// four unused positions in a freshly computed DFlash block.
+import tensor::{dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on, module_func}
+import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release,
+    cuda_stream_sync, cuda_copy_on}
+import device_bf16::{device_parameter_block}
+import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_head_empty,
+    glm_device_head_normalized_rows_create, glm_device_head_batch_enqueue, glm_device_head_batch_destroy}
+
+share(all)
+struct GlmDflashJointHead {
+    arena<Int>, prepare<Int>, stream<Int>, head<GlmDeviceHeadBatch>
+}
+
+share(all)
+glm_dflash_joint_head_empty()<GlmDflashJointHead> -> {
+    return GlmDflashJointHead { arena = 0, prepare = 0, stream = 0, head = glm_device_head_empty() }
+}
+
+share(all)
+glm_dflash_joint_head_create(target<their<GlmDeviceToken> const>, lm<Int>, residual<Int>,
+                             draft_normalized<Int>)<GlmDflashJointHead> -> {
+    empty<GlmDflashJointHead> = glm_dflash_joint_head_empty()
+    normalize<Int> = module_func(lm, "glm_head_normalize_one")
+    stream<Int> = target.stream
+    if (normalize == 0 || stream == 0 || residual == 0 || draft_normalized == 0) { return empty }
+    half<Int> = 4 * 4096 * 8
+    arena<Int> = dev_alloc(half * 2 + 72)
+    if (arena == 0) { return empty }
+    params<Int> = arena + half * 2
+    host<Int> = pinned_alloc(72)
+    if (host == 0) { dev_free(arena); return empty }
+    device_parameter_block(host, [residual, target.head_norm, arena, 0, 0, 0, 0, 0, 0])
+    rc<Int> = tensor_upload_on(stream, params, host, 72)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(arena); return empty }
+    rc = launch1_on(stream, normalize, 4, 256, params) as Int
+    if (rc == 0) { rc = cuda_copy_on(stream, arena + half, draft_normalized + half, half) }
+    prepare<Int> = cuda_graph_end(stream, rc)
+    if (prepare == 0) { dev_free(arena); return empty }
+    head<GlmDeviceHeadBatch> = glm_device_head_normalized_rows_create(target, lm, arena, 8, false)
+    if (head.arena == 0) { cuda_graph_release(prepare, 0); dev_free(arena); return empty }
+    return GlmDflashJointHead { arena = arena, prepare = prepare, stream = stream, head = head }
+}
+
+share(all)
+glm_dflash_joint_head_enqueue(joint<their<GlmDflashJointHead> const>, comm<Int>)<Int> -> {
+    rc<Int> = cuda_graph_enqueue(joint.prepare, joint.stream)
+    if (rc != 0) { return rc }
+    return glm_device_head_batch_enqueue(borrow(joint.head), comm)
+}
+
+share(all)
+glm_dflash_joint_head_destroy(joint<their<GlmDflashJointHead>>) -> {
+    if (joint.arena == 0) { return }
+    glm_device_head_batch_destroy(borrow(joint.head))
+    cuda_graph_release(joint.prepare, 0)
+    dev_free(joint.arena)
+    joint.arena = 0
+}

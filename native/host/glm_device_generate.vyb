@@ -29,6 +29,8 @@ import glm_device_stack::{GlmDeviceStack, glm_device_stack_load, glm_device_stac
     glm_device_stack_load_tree, glm_device_stack_tree_view, glm_device_stack_commit_tree, glm_device_stack_enqueue_tapped, GlmDraftTaps, glm_device_stack_open_taps}
 import glm_device_dflash::{GlmDeviceDflash, glm_device_dflash_create, glm_device_dflash_destroy,
     glm_device_dflash_reset, glm_device_dflash_propose, glm_device_dflash_append}
+import glm_device_dflash_head::{GlmDflashJointHead, glm_dflash_joint_head_empty, glm_dflash_joint_head_create,
+    glm_dflash_joint_head_enqueue, glm_dflash_joint_head_destroy}
 import glm_device_profile::{GlmDeviceLayerProfile, glm_device_profile_open, glm_device_profile_close, glm_device_profile_report}
 import glm_device_token::{GlmDeviceToken, glm_device_token_create, glm_device_embed_enqueue, glm_device_token_enqueue, glm_device_token_destroy,
     GlmDeviceHeadBatch, glm_device_head_batch_create, glm_device_head_batch_enqueue, glm_device_head_batch_destroy, ncclAllGather}
@@ -248,9 +250,15 @@ draft_accept_read(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerif
                   host<Int>, wanted<Int>, postcheck<Int>, post_args<Int>)<GlmVerifiedTokens> -> {
     bad<GlmVerifiedTokens> = GlmVerifiedTokens { emitted = Vec(), committed_rows = 0, stopped = true }
     stream<Int> = stack.stream
-    if (glm_device_head_batch_enqueue(borrow(verifier.head), collective.comm) != 0 ||
-        launch1_on(stream, accept, 1, 1, args) != 0) { return bad }
-    words<Int> = 4 + stack.batch_rows
+    if (glm_device_head_batch_enqueue(borrow(verifier.head), collective.comm) != 0) { return bad }
+    return draft_read_verdict(stream, stack.batch_rows, accept, args, report, host, wanted, postcheck, post_args)
+}
+
+draft_read_verdict(stream<Int>, rows<Int>, accept<Int>, args<Int>, report<Int>, host<Int>, wanted<Int>,
+                   postcheck<Int>, post_args<Int>)<GlmVerifiedTokens> -> {
+    bad<GlmVerifiedTokens> = GlmVerifiedTokens { emitted = Vec(), committed_rows = 0, stopped = true }
+    if (launch1_on(stream, accept, 1, 1, args) != 0) { return bad }
+    words<Int> = 4 + rows
     if (postcheck != 0) {
         if (launch1_on(stream, postcheck, 1, 256, post_args) != 0) { return bad }
         words = words + 1
@@ -633,7 +641,7 @@ struct DflashNarrow {
 }
 
 struct DflashLookahead {
-    check<Int>, args<Int>, pack<Int>
+    check<Int>, args<Int>, pack<Int>, joint_accept<Int>, joint<GlmDflashJointHead>
 }
 
 struct DflashServing {
@@ -650,7 +658,9 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
     }
     adaptive<Bool> = stack.batch_rows < prefill.batch_rows
     history<Bool> = (env_get("VYBFORGE_DFLASH2_COPY") else "0") == "1"
-    cache<Bool> = (env_get("VYBFORGE_DFLASH2_LOOKAHEAD") else "0") == "1"
+    reuse_mode<String> = env_get("VYBFORGE_DFLASH2_LOOKAHEAD") else "0"
+    joint_head<Bool> = reuse_mode == "joint"
+    cache<Bool> = reuse_mode == "1" || joint_head
     if ((stack.tree.active || adaptive) && history) { return DflashServing?() }
     if (cache && (stack.tree.active || adaptive || history || prefill.batch_rows != 4)) { return DflashServing?() }
     if ((stack.tree.active || cache) && (env_get("VYBFORGE_DFLASH2_SELECTOR") else "0") != "0") { return DflashServing?() }
@@ -658,7 +668,7 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
     anchor<Int> = prefill_verifier.memory
     head_tokens<Int> = prefill_verifier.head.tokens
     if (stack.tree.active) { anchor = verifier.memory; head_tokens = verifier.head.tokens }
-    model<GlmDeviceDflash> = glm_device_dflash_create(checkpoint, prefill, target, lm, anchor, stack.tree.active, cache)
+    model<GlmDeviceDflash> = glm_device_dflash_create(checkpoint, prefill, target, lm, anchor, stack.tree.active, cache && !joint_head)
     if (model.arena == 0) { return DflashServing?() }
     probe<Int> = 0
     append<Int> = 0
@@ -681,6 +691,7 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
     if (stack.tree.active) { bytes = bytes + 272; host_bytes = 320 }
     if (adaptive) { bytes = bytes + 160; host_bytes = 320 }
     if (cache) { bytes = bytes + 168; host_bytes = 320 }
+    if (joint_head) { bytes = bytes + 80; host_bytes = 400 }
     params<Int> = dev_alloc(bytes)
     host<Int> = pinned_alloc(host_bytes)
     if (params == 0 || host == 0) {
@@ -745,7 +756,8 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
             width, stack.capacity, 0, 0, 0])
         rc = tensor_upload_on(stack.stream, copy.pack, host + 160, 160)
     }
-    lookahead<DflashLookahead> = DflashLookahead { check = 0, args = 0, pack = 0 }
+    lookahead<DflashLookahead> = DflashLookahead { check = 0, args = 0, pack = 0, joint_accept = 0,
+        joint = glm_dflash_joint_head_empty() }
     if (rc == 0 && cache) {
         module_handle<Int> = module_load_path("native/build/glm_dflash_block.ptx")
         lookahead.check = module_func(module_handle, "glm_dflash_confirm_lookahead")
@@ -753,9 +765,21 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
         lookahead.args = lookahead.pack + 80
         if (lookahead.check == 0) { rc = -1 }
         if (rc == 0) {
-            device_parameter_block(host + 160, [anchor, model.tokens + 32, count, width, 0, 0, 0, 0, 0])
-            device_parameter_block(host + 240, [report, model.tokens, 0, 0, 0, 0, 0, 0, 0])
-            rc = tensor_upload_on(stack.stream, lookahead.pack, host + 160, 160)
+            suffix<Int> = model.tokens + 32
+            expected<Int> = model.tokens + 24
+            parameter_bytes<Int> = 160
+            if (joint_head) {
+                lookahead.joint = glm_dflash_joint_head_create(target, lm, prefill.output, model.normalized)
+                if (lookahead.joint.arena == 0) { rc = -1 }
+                expected = lookahead.joint.head.tokens + 32
+                suffix = expected + 8
+                lookahead.joint_accept = lookahead.args + 80
+                parameter_bytes = 240
+                device_parameter_block(host + 320, [anchor, lookahead.joint.head.tokens, count, width, report, 0, 0, 0, 0])
+            }
+            device_parameter_block(host + 160, [anchor, suffix, count, width, 0, 0, 0, 0, 0])
+            device_parameter_block(host + 240, [report, expected, 0, 0, 0, 0, 0, 0, 0])
+            if (rc == 0) { rc = tensor_upload_on(stack.stream, lookahead.pack, host + 160, parameter_bytes) }
         }
     }
     ready<Int> = cuda_stream_sync(stack.stream)
@@ -763,6 +787,7 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
     if (rc != 0 || ready != 0) {
         if (tree.taps.data != 0) { dev_free(tree.taps.data) }
         if (narrow.taps.data != 0) { dev_free(narrow.taps.data) }
+        glm_dflash_joint_head_destroy(borrow(lookahead.joint))
         dev_free(params)
         glm_device_dflash_destroy(borrow(model))
         return DflashServing?()
@@ -772,6 +797,7 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
 }
 
 dflash_serving_close(draft<their<DflashServing>>) -> {
+    glm_dflash_joint_head_destroy(borrow(draft.lookahead.joint))
     glm_device_dflash_destroy(borrow(draft.model))
     if (draft.tree.taps.data != 0) { dev_free(draft.tree.taps.data) }
     if (draft.narrow.taps.data != 0) { dev_free(draft.narrow.taps.data) }
@@ -915,9 +941,16 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
         } else {
             if (launch1_on(stack.stream, draft.pack, 1, 1, pack_args) != 0 ||
                 !dflash_target_window(prefill, prefill_verifier, collective, borrow(draft.model.taps))) { return -1 }
-            verified = draft_accept_read(prefill, prefill_verifier, collective, draft.accept,
-                draft.params + 80, draft.report, report, wanted, postcheck, post_args)
-            if (postcheck != 0 && postcheck == draft.lookahead.check) {
+            check_tail<Bool> = postcheck != 0 && postcheck == draft.lookahead.check
+            if (check_tail && draft.lookahead.joint_accept != 0) {
+                if (glm_dflash_joint_head_enqueue(borrow(draft.lookahead.joint), collective.comm) != 0) { return -1 }
+                verified = draft_read_verdict(stack.stream, width, draft.accept, draft.lookahead.joint_accept,
+                    draft.report, report, wanted, postcheck, post_args)
+            } else {
+                verified = draft_accept_read(prefill, prefill_verifier, collective, draft.accept,
+                    draft.params + 80, draft.report, report, wanted, postcheck, post_args)
+            }
+            if (check_tail) {
                 freedom { reuse_lookahead = at(from<loc<Int>>(copy_flag)) == 1 }
             }
         }
