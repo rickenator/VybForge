@@ -409,14 +409,33 @@ glm_bf16_transpose_k4(p<Int>) -> {
     st_i64(dst, ld_i64(src))
 }
 
-glm_bf16_batch_two_k4(p<Int>) -> { glm_bf16_batch_k4(p, 2, false) }
-glm_bf16_batch_four_k4(p<Int>) -> { glm_bf16_batch_k4(p, 4, false) }
-glm_bf16_batch_six_k4(p<Int>) -> { glm_bf16_batch_k4(p, 6, false) }
-glm_bf16_batch_eight_k4(p<Int>) -> { glm_bf16_batch_k4(p, 8, false) }
+// Store each CTA's weight tiles consecutively across K.
+glm_bf16_transpose_k4_columns(p<Int>) -> {
+    source<Int> = ld_i64(p)
+    output<Int> = ld_i64(p + 8)
+    width<Int> = ld_i64(p + 16)
+    columns<Int> = ld_i64(p + 24)
+    tiles<Int> = columns / 32
+    column<Int> = blk_x() % tiles * 32 + tid_x() % 32
+    k4<Int> = blk_x() / tiles * 8 + tid_x() / 32
+    first<Int> = column / 256 * 256
+    group<Int> = 256
+    if (columns - first < group) { group = columns - first }
+    src<Int> = source + (column * width + 4 * k4) * 2
+    dst<Int> = output + (first * (width / 4) + k4 * group + column - first) * 8
+    st_i64(dst, ld_i64(src))
+}
 
-glm_bf16_batch_four_k4_vector(p<Int>) -> { glm_bf16_batch_k4(p, 4, true) }
+glm_bf16_batch_two_k4(p<Int>) -> { glm_bf16_batch_k4(p, 2, false, false) }
+glm_bf16_batch_four_k4(p<Int>) -> { glm_bf16_batch_k4(p, 4, false, false) }
+glm_bf16_batch_six_k4(p<Int>) -> { glm_bf16_batch_k4(p, 6, false, false) }
+glm_bf16_batch_eight_k4(p<Int>) -> { glm_bf16_batch_k4(p, 8, false, false) }
 
-glm_bf16_batch_k4(p<Int>, rows<Int>, vector_load<Bool>) -> {
+glm_bf16_batch_four_k4_vector(p<Int>) -> { glm_bf16_batch_k4(p, 4, true, false) }
+
+glm_bf16_batch_four_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 4, false, true) }
+
+glm_bf16_batch_k4(p<Int>, rows<Int>, vector_load<Bool>, column_tiles<Bool>) -> {
     activations<Int> = ld_i64(p)
     weights<Int> = ld_i64(p + 8)
     partials<Int> = ld_i64(p + 16)
@@ -438,7 +457,15 @@ glm_bf16_batch_k4(p<Int>, rows<Int>, vector_load<Bool>) -> {
     x5<Int> = x4 + width * 4
     x6<Int> = x5 + width * 4
     x7<Int> = x6 + width * 4
+    stride<Int> = columns * 8
     weight<Int> = weights + (tile * columns + column) * 8
+    if (column_tiles) {
+        first<Int> = column / 256 * 256
+        group<Int> = 256
+        if (columns - first < group) { group = columns - first }
+        weight = weights + (first * (width / 4) + tile * group + column - first) * 8
+        stride = group * 8
+    }
     acc0<Float32> = 0.0
     acc1<Float32> = 0.0
     acc2<Float32> = 0.0
@@ -477,7 +504,7 @@ glm_bf16_batch_k4(p<Int>, rows<Int>, vector_load<Bool>) -> {
         }
         x0 = x0 + 16
         x1 = x1 + 16
-        weight = weight + columns * 8
+        weight = weight + stride
         tile = tile + 1
     }
     dst<Int> = partials + (split * rows * columns + column) * 4
