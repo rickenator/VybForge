@@ -3430,3 +3430,28 @@ layer kernels and inter-rank NCCL operations into one target graph per
 width. A clean build has the composed numerical gate and serving
 suite queued. The paired non-composed overlap control uses the same
 source and options with VYBFORGE_DEVICE_STACK_REPLAY=0.
+
+
+### Full target replay and branched verification
+
+dc37385 composed both target widths with CUDA and NCCL child nodes.
+The mixed gate matched all 138 tensors per rank and its rollback.
+The full repeated caller benchmark had exact greedy parity at
+10.07630 code and 9.97368 math. Its matched non-composed control
+had exact parity at 10.10100 and 9.98752. Replay remains opt-in.
+[Matched caller and CUDA trace receipts](benchmarks/2026-12-03-spark-stack-replay/).
+
+The two-row parallel-router-product probe matched all 576 logits
+per rank. Its kernel ran 0.156–0.160 ms against the 0.258–0.267 ms
+staged control. 0ab91ba generalizes to even-sized target windows and
+is running the mixed-width gate and HTTP check.
+
+The first-depth native draft runner-up added six exact candidates
+across 60 reachable rounds in each workload. The second-depth
+runner-up added eight across 47 reachable rounds on code and four
+across 44 on math. The diagnostics preserved both complete 160-token
+greedy streams. The branch accept kernel passed five cases on each
+Spark, and 51d26b9 matched every KDA branch output and 8,978,432 bytes
+of state per branch against serial checkpoint execution. DSA tree
+ancestry and cache commit now have a separate paired checkpoint
+control queued from ac34f14.
