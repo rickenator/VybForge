@@ -1,7 +1,7 @@
 // Check BF16 scheduling experiments against exact split partials.
 import env::{env_get}
 import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime}
-import tensor::{tensor_init, module_load_path, module_func, dev_alloc, pinned_alloc, tensor_upload_on,
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, pinned_alloc, pinned_free, tensor_upload_on,
     tensor_download_on, launch1_on}
 import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue}
 import gx::{GxLoc, gx_resolve}
@@ -22,9 +22,64 @@ measure(graph<Int>, stream<Int>, first<Int>, last<Int>)<Float> -> {
     }
 }
 
+// Encode directly from checkpoint order. The raw tile covers every
+// exceptional BF16 bit pattern, including infinities and NaN payloads.
+pack_lossless(source<Int>, packed<Int>, width<Int>, columns<Int>, base<Int>)<Int> -> {
+    tiles<Int> = columns / 32
+    cursor<Int> = width * tiles
+    index<Int> = 0
+    freedom {
+        for (k in 0..width / 4 - 1) {
+            for (block in 0..tiles - 1) {
+                first<Int> = source + (block * 32 * width + k * 4) * 2
+                raw<Bool> = false
+                for (lane in 0..31) {
+                    for (step in 0..3) {
+                        word<Int> = at(from<loc<UInt16>>(first + (lane * width + step) * 2)) as Int
+                        exponent<Int> = (word >> 7) & 255
+                        if (exponent != 0 && (exponent < base || exponent >= base + 15)) { raw = true }
+                    }
+                }
+                descriptor<UInt32> = cursor as UInt32
+                tile<Int> = packed + cursor
+                if (raw) {
+                    descriptor = descriptor | (2147483648 as UInt32)
+                    for (lane in 0..31) {
+                        for (step in 0..3) {
+                            word<UInt16> = at(from<loc<UInt16>>(first + (lane * width + step) * 2))
+                            at(from<loc<UInt16>>(tile + lane * 8 + step * 2)) = word
+                        }
+                    }
+                    cursor = cursor + 256
+                } else {
+                    for (lane in 0..31) {
+                        mantissas<Int> = 0
+                        exponents<Int> = 0
+                        for (step in 0..3) {
+                            word<Int> = at(from<loc<UInt16>>(first + (lane * width + step) * 2)) as Int
+                            m<Int> = ((word >> 8) & 128) | (word & 127)
+                            e<Int> = (word >> 7) & 255
+                            if (e != 0) { e = e - base + 1 }
+                            mantissas = mantissas | (m << (step * 8))
+                            exponents = exponents | (e << (step * 4))
+                        }
+                        at(from<loc<UInt32>>(tile + lane * 4)) = mantissas as UInt32
+                        at(from<loc<UInt16>>(tile + 128 + lane * 2)) = exponents as UInt16
+                    }
+                    cursor = cursor + 192
+                }
+                at(from<loc<UInt32>>(packed + index * 4)) = descriptor
+                index = index + 1
+            }
+        }
+    }
+    return cursor
+}
+
 main()<Int> -> {
     checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
     fixture<String> = env_get("VYBFORGE_BF16_PAIRS_FIXTURE") else ""
+    lossless<Bool> = (env_get("VYBFORGE_BF16_PROBE_LOSSLESS") else "0") == "1"
     unroll<Bool> = (env_get("VYBFORGE_BF16_PROBE_UNROLL") else "0") == "1"
     rank<Int> = (env_get("RANK") else "0").to_int()
     rows<Int> = (env_get("VYBFORGE_BF16_PAIRS_ROWS") else "2").to_int()
@@ -32,7 +87,7 @@ main()<Int> -> {
     splits<Int> = (env_get("VYBFORGE_BF16_PAIRS_SPLITS") else "8").to_int()
     tile<Int> = (env_get("VYBFORGE_BF16_PROBE_THREADS") else "256").to_int()
     if (fixture == "" || (rows != 1 && rows != 2) || rank < 0 || rank > 1 ||
-        (unroll && (rows != 2 || (tile != 32 && tile != 64 && tile != 128 && tile != 256))) || columns < 32 || columns > 4096 || columns % 32 != 0 ||
+        ((unroll || lossless) && (rows != 2 || (tile != 32 && tile != 64 && tile != 128 && tile != 256))) || columns < 32 || columns > 4096 || columns % 32 != 0 ||
         (splits != 4 && splits != 8) || tensor_init() != 0) { return 1 }
     stream<Int> = cuda_stream_nonblocking()
     module_handle<Int> = module_load_path("native/build/glm_bf16_row.ptx")
@@ -53,6 +108,19 @@ main()<Int> -> {
         info.nbytes.get(0) != width * 8192 * 2 ||
         !glm_device_read_slice(info.paths.get(0), info.off.get(0) + rank * width * 4096 * 2, host, weight_bytes) ||
         device_bf16_stage(layout, stream, weights, host, width, columns) != 0) { return 3 }
+    packed_weights<Int> = weights
+    exponent_base<Int> = 109
+    if (lossless) {
+        pack_host<Int> = pinned_alloc(weight_bytes + weight_bytes / 64)
+        if (pack_host == 0) { return 3 }
+        packed_bytes<Int> = pack_lossless(host, pack_host, width, columns, exponent_base)
+        packed_weights = dev_alloc(packed_bytes)
+        if (packed_weights == 0 || tensor_upload_on(stream, packed_weights, pack_host, packed_bytes) != 0 ||
+            cuda_stream_sync(stream) != 0) { return 3 }
+        pinned_free(pack_host)
+        println("GLM_BF16_LOSSLESS_SIZE rank=" + rank.to_string() + " raw_bytes=" + weight_bytes.to_string() +
+            " packed_bytes=" + packed_bytes.to_string())
+    }
     if (!glm_device_read_slice(fixture, 0, host, rows * width * 8)) { return 4 }
     x32<Int> = host + rows * width * 8
     freedom {
@@ -66,7 +134,7 @@ main()<Int> -> {
     args<Int> = got + partial_bytes
     params<Int> = x32 + input_bytes
     device_parameter_block(params, [data, weights, wanted, rows, columns, width, 0, splits, 1])
-    device_parameter_block(params + 72, [data, weights, got, rows, columns, width, 0, splits, 1])
+    device_parameter_block(params + 72, [data, packed_weights, got, rows, columns, width, exponent_base, splits, 1])
     if (tensor_upload_on(stream, data, x32, input_bytes) != 0 ||
         tensor_upload_on(stream, args, params, 144) != 0 || cuda_stream_sync(stream) != 0) { return 4 }
     control_name<String> = "bfgemm_p"
@@ -79,6 +147,12 @@ main()<Int> -> {
     if (unroll) {
         candidate_name = "unrolled"
         entry = "glm_bf16_batch_two_unrolled_p"
+        threads = tile
+        tile_columns = tile
+    }
+    if (lossless) {
+        candidate_name = "lossless"
+        entry = "glm_bf16_batch_two_lossless_p"
         threads = tile
         tile_columns = tile
     }

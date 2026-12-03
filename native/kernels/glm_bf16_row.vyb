@@ -189,6 +189,79 @@ glm_bf16_batch_two_unrolled_p(p<Int>) -> {
     st_f32(dst + columns * 4, sum1)
 }
 
+bf16_lossless_unpack(mantissa<UInt32>, code<UInt32>, base<UInt32>)<Float32> -> {
+    exponent<UInt32> = 0
+    if (code != 0) { exponent = base + code - 1 }
+    bits<UInt32> = ((mantissa & 128) << 24) | (exponent << 23) | ((mantissa & 127) << 16)
+    return f32_from_bits(bits)
+}
+
+// Read four consecutive K entries for each lane from a 4 x 32 tile.
+// A header selects losslessly packed sign, mantissa and exponent fields
+// or a raw tile when any exponent falls outside the code range.
+glm_bf16_batch_two_lossless_p(p<Int>) -> {
+    activations<Int> = ld_i64(p)
+    weight<Int> = ld_i64(p + 8)
+    partial<Int> = ld_i64(p + 16)
+    columns<Int> = ld_i64(p + 32)
+    width<Int> = ld_i64(p + 40)
+    base<UInt32> = ld_i64(p + 48) as UInt32
+    splits<Int> = ld_i64(p + 56)
+    threads<Int> = dim_x()
+    blocks<Int> = (columns + threads - 1) / threads
+    split<Int> = blk_x() / blocks
+    column<Int> = blk_x() % blocks * threads + tid_x()
+    if (column >= columns) { return }
+    tiles<Int> = columns / 32
+    span<Int> = width / splits
+    begin<Int> = split * span
+    finish<Int> = begin + span
+    x<Int> = activations + begin * 4
+    y<Int> = x + width * 4
+    header<Int> = weight + ((begin / 4) * tiles + column / 32) * 4
+    lane<Int> = column % 32
+    sum0<Float32> = 0.0
+    sum1<Float32> = 0.0
+    while (begin < finish) {
+        descriptor<UInt32> = ld_u32(header)
+        tile<Int> = weight + ((descriptor & (2147483647 as UInt32)) as Int)
+        c0<Float32> = 0.0
+        c1<Float32> = 0.0
+        c2<Float32> = 0.0
+        c3<Float32> = 0.0
+        if ((descriptor >> 31) == 0) {
+            mantissas<UInt32> = ld_u32(tile + lane * 4)
+            exponents<UInt32> = ld_u16(tile + 128 + lane * 2) as UInt32
+            c0 = bf16_lossless_unpack(mantissas & 255, exponents & 15, base)
+            c1 = bf16_lossless_unpack((mantissas >> 8) & 255, (exponents >> 4) & 15, base)
+            c2 = bf16_lossless_unpack((mantissas >> 16) & 255, (exponents >> 8) & 15, base)
+            c3 = bf16_lossless_unpack(mantissas >> 24, exponents >> 12, base)
+        } else {
+            first<UInt32> = ld_u32(tile + lane * 8)
+            second<UInt32> = ld_u32(tile + lane * 8 + 4)
+            c0 = f32_from_bits(first << 16)
+            c1 = f32_from_bits(first & (4294901760 as UInt32))
+            c2 = f32_from_bits(second << 16)
+            c3 = f32_from_bits(second & (4294901760 as UInt32))
+        }
+        sum0 = sum0 + ld_f32n(x) * c0
+        sum1 = sum1 + ld_f32n(y) * c0
+        sum0 = sum0 + ld_f32n(x + 4) * c1
+        sum1 = sum1 + ld_f32n(y + 4) * c1
+        sum0 = sum0 + ld_f32n(x + 8) * c2
+        sum1 = sum1 + ld_f32n(y + 8) * c2
+        sum0 = sum0 + ld_f32n(x + 12) * c3
+        sum1 = sum1 + ld_f32n(y + 12) * c3
+        x = x + 16
+        y = y + 16
+        begin = begin + 4
+        header = header + tiles * 4
+    }
+    dst<Int> = partial + (split * 2 * columns + column) * 4
+    st_f32(dst, sum0)
+    st_f32(dst + columns * 4, sum1)
+}
+
 // NCCL gathers both column shards rank-major. Restore the target row layout.
 glm_bf16_join_rank_columns(p<Int>) -> {
     gathered<Int> = ld_i64(p)
