@@ -56,7 +56,10 @@ def main():
     query_input = rms_norm(expected, read(draft + "input_layernorm.weight"))
     latent = rms_norm(read(attn + "kv_a_proj_with_mqa.weight") @ query_input,
                       read(attn + "kv_a_layernorm.weight"))
-    value = (read(attn + "kv_b_proj.weight").reshape(128, 256, 512)[:, 128:, :] @ latent).reshape(16384)
+    heads = 64
+    value_width = 256
+    kv_b = read(attn + "kv_b_proj.weight").reshape(heads, 2 * value_width, 512)
+    value = (kv_b[:, value_width:, :] @ latent).reshape(heads * value_width)
     residual = expected + read(attn + "o_proj.weight") @ value
     post = rms_norm(residual, read(draft + "post_attention_layernorm.weight"))
     bf16 = (embedding.astype("<f4").view("<u4") >> 16).astype("<u2")
