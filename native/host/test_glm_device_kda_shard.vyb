@@ -1,0 +1,128 @@
+// Compare a complete head-sharded layer with the replicated KDA graph.
+import env::{env_get}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime}
+import tensor::{tensor_init, module_load_path, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create}
+import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
+import glm_device_kda_load::{GlmKdaWeightImage, glm_kda_load_weights_from, glm_kda_load_head_shard,
+    glm_kda_load_scratch_bytes, glm_device_read_slice}
+import glm_device_kda::{GlmKdaState, GlmDeviceKda, glm_device_kda_state_at_heads, glm_device_kda_state_bytes_for,
+    glm_device_kda_create, glm_device_kda_batch_create, glm_device_kda_head_workspace_bytes, glm_device_kda_enqueue}
+import glm_device_rank::{glm_device_comm_create}
+import glm_device_kda_shard::{GlmDeviceKdaHeadShard, glm_device_kda_head_shard_create, glm_device_kda_head_shard_enqueue}
+
+compare(stream<Int>, host<Int>, want<Int>, got<Int>, bytes<Int>, what<String>)<Bool> -> {
+    if (tensor_download_on(stream, host, want, bytes) != 0 ||
+        tensor_download_on(stream, host + bytes, got, bytes) != 0 || cuda_stream_sync(stream) != 0) { return false }
+    freedom {
+        for (i in 0..bytes / 8 - 1) {
+            a<Int> = at(from<loc<Int>>(host + i * 8))
+            b<Int> = at(from<loc<Int>>(host + bytes + i * 8))
+            if (a != b) {
+                println("GLM_KDA_SHARD_FAIL tensor=" + what + " coordinate=" + i.to_string())
+                return false
+            }
+        }
+    }
+    return true
+}
+
+measure(control<their<GlmDeviceKda> const>, shard<their<GlmDeviceKdaHeadShard> const>, comm<Int>,
+        first<Int>, last<Int>, sharded<Bool>)<Float> -> {
+    stream<Int> = control.stream
+    freedom { if (cuEventRecord(first, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    for (i in 1..24) {
+        if (sharded) {
+            if (glm_device_kda_head_shard_enqueue(shard, comm) != 0) { return -1.0 }
+        } else if (glm_device_kda_enqueue(control) != 0) { return -1.0 }
+    }
+    freedom { if (cuEventRecord(last, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    if (cuda_stream_sync(stream) != 0) { return -1.0 }
+    freedom {
+        elapsed<Float32> = 0.0 as Float32
+        if (cuEventElapsedTime(loc(elapsed), first, last) != 0) { return -1.0 }
+        return (elapsed as Float) / 24.0
+    }
+}
+
+create_control(stream<Int>, kda<Int>, bf16<Int>, layer<Int>, scratch<Int>, x<Int>, y<Int>,
+               weights<their<GlmKdaWeightImage> const>, state<their<GlmKdaState> const>, rows<Int>)<GlmDeviceKda> -> {
+    if (rows == 1) { return glm_device_kda_create(stream, kda, bf16, layer, scratch, x, y, borrow(weights.weights), state) }
+    return glm_device_kda_batch_create(stream, kda, bf16, layer, scratch, x, y, borrow(weights.weights), state, rows)
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    fixture<String> = env_get("VYBFORGE_KDA_FIXTURE") else ""
+    rank<Int> = (env_get("RANK") else "0").to_int()
+    peer<String> = env_get("PEER_IP") else "192.168.192.1"
+    port<Int> = (env_get("PORT") else "18527").to_int()
+    rows<Int> = (env_get("VYBFORGE_KDA_SHARD_ROWS") else "4").to_int()
+    if (fixture == "" || (rows != 1 && rows != 4) || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    comm<Int> = glm_device_comm_create(rank, peer, port)
+    kda<Int> = module_load_path("native/build/kda_decode.ptx")
+    bf16<Int> = module_load_path("native/build/glm_bf16_row.ptx")
+    layer<Int> = module_load_path("native/build/layer.ptx")
+    stage<Int> = glm_kda_load_scratch_bytes()
+    host<Int> = pinned_alloc(stage + 72)
+    if (stream == 0 || comm == 0 || kda == 0 || bf16 == 0 || layer == 0 || host == 0) { return 2 }
+    layout<GlmBf16Layout> = device_bf16_layout_create(bf16, 4096 * 8192 * 2, host + stage)
+    if (layout.transpose == 0) { return 2 }
+    catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
+    full<GlmKdaWeightImage> = glm_kda_load_weights_from(borrow(catalog), checkpoint, 83, 0, stream, host, layout)
+    part<GlmKdaWeightImage> = glm_kda_load_head_shard(borrow(catalog), checkpoint, 83, 0, rank, stream, host, layout)
+    if (full.arena == 0 || part.arena == 0) { return 3 }
+    full_bytes<Int> = glm_device_kda_state_bytes_for(64)
+    shard_bytes<Int> = glm_device_kda_state_bytes_for(32)
+    recurrent<Int> = 32 * 128 * 128 * 8
+    channel_bytes<Int> = 4096 * 8
+    vectors<Int> = rows * channel_bytes
+    scratch<Int> = dev_alloc(glm_device_kda_head_workspace_bytes(rows, 64))
+    data<Int> = dev_alloc(full_bytes + shard_bytes + 3 * vectors)
+    if (scratch == 0 || data == 0 || !glm_device_read_slice(fixture + "/start.bin", 0, host, full_bytes)) { return 4 }
+    original<GlmKdaState> = glm_device_kda_state_at_heads(data, 64)
+    updated<GlmKdaState> = glm_device_kda_state_at_heads(data + full_bytes, 32)
+    if (tensor_upload_on(stream, original.state, host, full_bytes) != 0 ||
+        tensor_upload_on(stream, updated.state, host + rank * recurrent, recurrent) != 0) { return 4 }
+    for (plane in 0..8) {
+        if (tensor_upload_on(stream, updated.history_q + plane * channel_bytes,
+            host + 2 * recurrent + (plane * 2 + rank) * channel_bytes, channel_bytes) != 0) { return 4 }
+    }
+    if (cuda_stream_sync(stream) != 0) { return 4 }
+    for (row in 0..rows - 1) {
+        name<String> = "/row" + (row % 2).to_string() + ".bin"
+        if (!glm_device_read_slice(fixture + name, 0, host + row * channel_bytes, channel_bytes)) { return 5 }
+    }
+    x<Int> = data + full_bytes + shard_bytes
+    wanted<Int> = x + vectors
+    got<Int> = wanted + vectors
+    if (tensor_upload_on(stream, x, host, vectors) != 0 || cuda_stream_sync(stream) != 0) { return 5 }
+    control<GlmDeviceKda> = create_control(stream, kda, bf16, layer, scratch, x, wanted, borrow(full), borrow(original), rows)
+    shard<GlmDeviceKdaHeadShard> = glm_device_kda_head_shard_create(stream, kda, bf16, layer, scratch,
+        x, got, borrow(part.weights), borrow(updated), rows, 0)
+    if (control.graph == 0 || shard.arena == 0 || glm_device_kda_enqueue(borrow(control)) != 0 ||
+        glm_device_kda_head_shard_enqueue(borrow(shard), comm) != 0 ||
+        !compare(stream, host, wanted, got, vectors, "attention") ||
+        !compare(stream, host, original.state + rank * recurrent, updated.state, recurrent, "recurrence")) { return 6 }
+    for (plane in 0..8) {
+        if (!compare(stream, host, original.history_q + (plane * 2 + rank) * channel_bytes,
+            updated.history_q + plane * channel_bytes, channel_bytes, "convolution")) { return 7 }
+    }
+    println("GLM_KDA_SHARD_EXACT rank=" + rank.to_string() + " rows=" + rows.to_string() +
+        " state_bytes=" + shard_bytes.to_string())
+    first<Int> = 0
+    last<Int> = 0
+    freedom { if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 8 } }
+    for (i in 0..3) {
+        sharded<Bool> = i == 1 || i == 2
+        ms<Float> = measure(borrow(control), borrow(shard), comm, first, last, sharded)
+        if (ms <= 0.0) { return 9 }
+        name<String> = "replicated"
+        if (sharded) { name = "sharded" }
+        println("GLM_KDA_SHARD_TIME rank=" + rank.to_string() + " rows=" + rows.to_string() + " mode=" + name +
+            " trial=" + i.to_string() + " gpu_ms=" + ms.to_string_precise())
+    }
+    return 0
+}

@@ -19,13 +19,20 @@ struct GlmKdaState {
 
 // Keep one KDA layer's recurrence and convolution history together.
 share(all)
-glm_device_kda_state_bytes()<Int> -> { return (64 * 128 * 128 + 9 * 8192) * 8 }
+glm_device_kda_state_bytes()<Int> -> { return glm_device_kda_state_bytes_for(64) }
 
 share(all)
-glm_device_kda_state_at(base<Int>)<GlmKdaState> -> {
-    ring<Int> = base + 64 * 128 * 128 * 8
+glm_device_kda_state_bytes_for(heads<Int>)<Int> -> { return heads * (128 * 128 + 9 * 128) * 8 }
+
+share(all)
+glm_device_kda_state_at(base<Int>)<GlmKdaState> -> { return glm_device_kda_state_at_heads(base, 64) }
+
+share(all)
+glm_device_kda_state_at_heads(base<Int>, heads<Int>)<GlmKdaState> -> {
+    channels<Int> = heads * 128
+    ring<Int> = base + channels * 128 * 8
     return GlmKdaState { state = base, history_q = ring,
-        history_k = ring + 3 * 8192 * 8, history_v = ring + 6 * 8192 * 8 }
+        history_k = ring + 3 * channels * 8, history_v = ring + 6 * channels * 8 }
 }
 
 share(all)
@@ -155,10 +162,18 @@ glm_device_kda_destroy(attention<their<GlmDeviceKda>>) -> {
 
 share(all)
 glm_device_kda_batch_workspace_bytes(rows<Int>)<Int> -> {
-    if (rows < 2 || rows > 8) { return 0 }
+    if (rows < 2) { return 0 }
+    return glm_device_kda_head_workspace_bytes(rows, 64)
+}
+
+share(all)
+glm_device_kda_head_workspace_bytes(rows<Int>, heads<Int>)<Int> -> {
+    if (rows < 1 || rows > 8 || (heads != 32 && heads != 64)) { return 0 }
+    channels<Int> = heads * 128
     padded<Int> = rows
     if (padded < 4) { padded = 4 }
-    return padded * 8192 * 4 + rows * 8 * 8192 * 4 + (rows * (6 * 8192 + 256) + 5 * 8192 + 64) * 8
+    return padded * channels * 4 + rows * 8 * channels * 4 +
+        (rows * (6 * channels + 256) + 5 * channels + heads) * 8
 }
 
 // The large projections share one weight traversal across verification
@@ -177,22 +192,36 @@ share(all)
 glm_device_kda_verify_create(stream<Int>, kda_module<Int>, bf16_module<Int>, layer_module<Int>, scratch<Int>,
                              input<Int>, output<Int>, weights<their<GlmKdaWeights> const>,
                              state<their<GlmKdaState> const>, rows<Int>, prefixes<Int>)<GlmDeviceKda> -> {
+    if (rows < 2) { return GlmDeviceKda { graph = 0, stream = 0, params = 0, output = 0 } }
+    return glm_device_kda_head_graph_create(stream, kda_module, bf16_module, layer_module, scratch,
+        input, output, weights, state, rows, prefixes, 64)
+}
+
+// With 32 heads, emit the original four FP32 output partials for this
+// rank. The all-gather must precede the unchanged eight-split reduction.
+share(all)
+glm_device_kda_head_graph_create(stream<Int>, kda_module<Int>, bf16_module<Int>, layer_module<Int>, scratch<Int>,
+                                 input<Int>, output<Int>, weights<their<GlmKdaWeights> const>,
+                                 state<their<GlmKdaState> const>, rows<Int>, prefixes<Int>, heads<Int>)<GlmDeviceKda> -> {
     empty<GlmDeviceKda> = GlmDeviceKda { graph = 0, stream = 0, params = 0, output = 0 }
-    if (rows < 2 || rows > 8 || stream == 0 || scratch == 0 || input == 0 || output == 0 ||
+    if (rows < 1 || rows > 8 || (heads != 32 && heads != 64) || stream == 0 || scratch == 0 || input == 0 || output == 0 ||
         state.state == 0 || state.history_q == 0 || state.history_k == 0 || state.history_v == 0 ||
         weights.query == 0 || weights.key == 0 || weights.value == 0 || weights.decay_a == 0 ||
         weights.decay_b == 0 || weights.gate_a == 0 || weights.gate_b == 0 || weights.beta == 0 ||
         weights.norm == 0 || weights.conv_decay == 0 || weights.output == 0) { return empty }
     cast<Int> = module_func(layer_module, "cast32")
-    project_name<String> = "glm_bf16_batch_p"
+    channels<Int> = heads * 128
+    project_name<String> = "bfgemm_p"
+    if (rows > 1) { project_name = "glm_bf16_batch_p" }
     if (rows > 4) { project_name = "glm_bf16_batch_wide_p" }
     project<Int> = module_func(bf16_module, project_name)
     reduce<Int> = module_func(layer_module, "gemm32_r")
     stage<Int> = module_func(kda_module, "kda_stage_batched_row")
     beta_name<String> = "kda_beta_raw"
     beta_blocks<Int> = 1
-    beta_threads<Int> = 64
-    if ((env_get("VYBFORGE_DEVICE_KDA_BETA_SPLIT") else "0") == "1") {
+    beta_threads<Int> = heads
+    if (heads == 32) { beta_name = "kda_beta_local" }
+    else if ((env_get("VYBFORGE_DEVICE_KDA_BETA_SPLIT") else "0") == "1") {
         beta_name = "kda_beta_split_heads"
         beta_blocks = 8
         beta_threads = 32
@@ -213,12 +242,12 @@ glm_device_kda_verify_create(stream<Int>, kda_module<Int>, bf16_module<Int>, lay
     host<Int> = pinned_alloc(bytes)
     if (host == 0) { dev_free(params); return empty }
 
-    span<Int> = 8192 * 8
+    span<Int> = channels * 8
     vectors<Int> = rows * span
     padded<Int> = rows
     if (padded < 4) { padded = 4 }
-    partials<Int> = scratch + padded * 8192 * 4
-    q<Int> = partials + rows * 8 * 8192 * 4
+    partials<Int> = scratch + padded * channels * 4
+    q<Int> = partials + rows * 8 * channels * 4
     gate<Int> = q + 4 * vectors
     normalized<Int> = gate + vectors
     decay_low<Int> = normalized + vectors
@@ -227,10 +256,10 @@ glm_device_kda_verify_create(stream<Int>, kda_module<Int>, bf16_module<Int>, lay
     device_parameter_block(host, [input, scratch, rows * 4096, 0, 0, 0, 0, 0, 0])
     device_parameter_block(host + 80, [decay_low, scratch, rows * 128, 0, 0, 0, 0, 0, 0])
     device_parameter_block(host + 160, [gate_low, scratch, rows * 128, 0, 0, 0, 0, 0, 0])
-    device_parameter_block(host + 240, [normalized, scratch, rows * 8192, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 240, [normalized, scratch, rows * channels, 0, 0, 0, 0, 0, 0])
 
-    out_width<[Int;8]> = [8192, 8192, 8192, 128, 128, 8192, 8192, 4096]
-    in_width<[Int;8]> = [4096, 4096, 4096, 4096, 4096, 128, 128, 8192]
+    out_width<[Int;8]> = [channels, channels, channels, 128, 128, channels, channels, 4096]
+    in_width<[Int;8]> = [4096, 4096, 4096, 4096, 4096, 128, 128, channels]
     matrices<[Int;8]> = [weights.query, weights.key, weights.value, weights.decay_a, weights.gate_a,
         weights.decay_b, weights.gate_b, weights.output]
     outputs<[Int;8]> = [q, q + vectors, q + 2 * vectors, decay_low, gate_low, q + 3 * vectors, gate, output]
@@ -238,16 +267,20 @@ glm_device_kda_verify_create(stream<Int>, kda_module<Int>, bf16_module<Int>, lay
         device_bf16_params_rows(host + projection_offset + i * 160, scratch, matrices[i], partials,
             outputs[i], in_width[i], out_width[i], rows)
     }
+    if (heads == 32) {
+        device_parameter_block(host + projection_offset + 7 * 160,
+            [scratch, weights.output, output, rows, 4096, channels, 0, 4, 1])
+    }
     for (row in 0..rows - 1) {
         prior<GlmKdaState> = GlmKdaState { state = state.state, history_q = state.history_q, history_k = state.history_k, history_v = state.history_v }
         next<GlmKdaState> = prior
-        if (prefixes != 0 && row > 0) { prior = glm_device_kda_state_at(prefixes + (row - 1) * glm_device_kda_state_bytes()) }
-        if (prefixes != 0 && row + 1 < rows) { next = glm_device_kda_state_at(prefixes + row * glm_device_kda_state_bytes()) }
+        if (prefixes != 0 && row > 0) { prior = glm_device_kda_state_at_heads(prefixes + (row - 1) * glm_device_kda_state_bytes_for(heads), heads) }
+        if (prefixes != 0 && row + 1 < rows) { next = glm_device_kda_state_at_heads(prefixes + row * glm_device_kda_state_bytes_for(heads), heads) }
         p<Int> = host + step_offset + row * row_stride
-        device_parameter_block(p, [q, step, row, 4, rows, 0, 0, 0, 0])
+        device_parameter_block(p, [q, step, row, 4, rows, channels, 0, 0, 0])
         device_parameter_block(p + 80, [input + row * 4096 * 8, weights.beta, step + 5 * span, 0, 0, 0, 0, 0, 0])
         device_parameter_block(p + 160, [step, prior.history_q, prior.history_k, prior.history_v,
-            weights.conv_decay, 64, 128, 4, 0])
+            weights.conv_decay, heads, 128, 4, 0])
         freedom {
             at(from<loc<Float>>(p + 224)) = 0.08838834764831843
             at(from<loc<Float>>(p + 232)) = 1e-6
@@ -257,7 +290,7 @@ glm_device_kda_verify_create(stream<Int>, kda_module<Int>, bf16_module<Int>, lay
             at(from<loc<Int>>(p + 264)) = next.history_v
         }
         device_parameter_block(p + 288, [prior.state, step, step + span, step + 2 * span, step + 3 * span,
-            step + 5 * span, step + 4 * span, 64, 128])
+            step + 5 * span, step + 4 * span, heads, 128])
         freedom { at(from<loc<Int>>(p + 360)) = next.state }
         device_parameter_block(p + 368, [step + 4 * span, gate + row * span, weights.norm,
             normalized + row * span, 0, 0, 0, 0, 0])
@@ -276,18 +309,22 @@ glm_device_kda_verify_create(stream<Int>, kda_module<Int>, bf16_module<Int>, lay
     for (i in 0..1) {
         if (rc == 0) { rc = launch1_on(stream, cast, (rows + 1) / 2, 256, params + (i + 1) * 80) as Int }
         if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce,
-            params + projection_offset + (5 + i) * 160, 8192, rows) }
+            params + projection_offset + (5 + i) * 160, channels, rows) }
     }
     for (row in 0..rows - 1) {
         p<Int> = params + step_offset + row * row_stride
-        if (rc == 0) { rc = launch1_on(stream, stage, 32, 256, p) as Int }
+        if (rc == 0) { rc = launch1_on(stream, stage, channels / 256, 256, p) as Int }
         if (rc == 0) { rc = launch1_on(stream, beta, beta_blocks, beta_threads, p + 80) as Int }
-        if (rc == 0) { rc = launch1_on(stream, conv, 64, 256, p + 160) as Int }
-        if (rc == 0) { rc = launch1_on(stream, recur, 64, 256, p + 288) as Int }
-        if (rc == 0) { rc = launch1_on(stream, rms, 64, 128, p + 368) as Int }
+        if (rc == 0) { rc = launch1_on(stream, conv, heads, 256, p + 160) as Int }
+        if (rc == 0) { rc = launch1_on(stream, recur, heads, 256, p + 288) as Int }
+        if (rc == 0) { rc = launch1_on(stream, rms, heads, 128, p + 368) as Int }
     }
-    if (rc == 0) { rc = launch1_on(stream, cast, rows * 32, 256, params + 240) as Int }
-    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + projection_offset + 7 * 160, 4096, rows) }
+    if (rc == 0) { rc = launch1_on(stream, cast, rows * (channels / 256), 256, params + 240) as Int }
+    if (rc == 0) {
+        out_args<Int> = params + projection_offset + 7 * 160
+        if (heads == 32) { rc = launch1_on(stream, project, 4 * (4096 / 256), 256, out_args) as Int }
+        else { rc = device_bf16_enqueue_rows(stream, project, reduce, out_args, 4096, rows) }
+    }
     graph<Int> = cuda_graph_end(stream, rc)
     if (graph == 0) { dev_free(params); return empty }
     return GlmDeviceKda { graph = graph, stream = stream, params = params, output = output }

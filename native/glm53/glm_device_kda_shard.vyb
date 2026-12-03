@@ -1,0 +1,64 @@
+// Two ranks own disjoint KDA heads. Gather their ordered output partials.
+import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_stream_sync}
+import device_bf16::{device_parameter_block}
+import glm_device_kda::{GlmKdaWeights, GlmKdaState, GlmDeviceKda, glm_device_kda_head_graph_create,
+    glm_device_kda_enqueue, glm_device_kda_destroy}
+import glm_device_token::{ncclAllGather}
+
+share(all)
+struct GlmDeviceKdaHeadShard {
+    arena<Int>, reduce<Int>, params<Int>, gathered<Int>, count<Int>, rows<Int>, local<GlmDeviceKda>
+}
+
+share(all)
+glm_device_kda_head_shard_create(stream<Int>, kda<Int>, bf16<Int>, layer<Int>, scratch<Int>,
+                                 input<Int>, output<Int>, weights<their<GlmKdaWeights> const>,
+                                 state<their<GlmKdaState> const>, rows<Int>, prefixes<Int>)<GlmDeviceKdaHeadShard> -> {
+    empty_local<GlmDeviceKda> = GlmDeviceKda { graph = 0, stream = 0, params = 0, output = 0 }
+    empty<GlmDeviceKdaHeadShard> = GlmDeviceKdaHeadShard {
+        arena = 0, reduce = 0, params = 0, gathered = 0, count = 0, rows = 0, local = empty_local
+    }
+    if (stream == 0 || layer == 0 || bf16 == 0 || output == 0 || rows < 1 || rows > 8) { return empty }
+    reduce<Int> = module_func(layer, "gemm32_r")
+    if (reduce == 0) { return empty }
+    count<Int> = rows * 4096 * 4
+    span<Int> = count * 4
+    arena<Int> = dev_alloc(3 * span + 72)
+    if (arena == 0) { return empty }
+    local<GlmDeviceKda> = glm_device_kda_head_graph_create(stream, kda, bf16, layer, scratch,
+        input, arena, weights, state, rows, prefixes, 32)
+    if (local.graph == 0) { dev_free(arena); return empty }
+    host<Int> = pinned_alloc(72)
+    if (host == 0) { glm_device_kda_destroy(borrow(local)); dev_free(arena); return empty }
+    gathered<Int> = arena + span
+    params<Int> = gathered + 2 * span
+    device_parameter_block(host, [gathered, output, rows, 4096, 0, 0, 8, 0, 0])
+    rc<Int> = tensor_upload_on(stream, params, host, 72)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0) { glm_device_kda_destroy(borrow(local)); dev_free(arena); return empty }
+    return GlmDeviceKdaHeadShard { arena = arena, reduce = reduce, params = params,
+        gathered = gathered, count = count, rows = rows, local = local }
+}
+
+share(all)
+glm_device_kda_head_shard_enqueue(projection<their<GlmDeviceKdaHeadShard> const>, comm<Int>)<Int> -> {
+    if (projection.arena == 0 || comm == 0) { return -1 }
+    stream<Int> = projection.local.stream
+    rc<Int> = glm_device_kda_enqueue(borrow(projection.local))
+    if (rc != 0) { return rc }
+    freedom {
+        rc = ncclAllGather(projection.local.output, projection.gathered, projection.count, 7, comm, stream) as Int
+    }
+    if (rc != 0) { return rc }
+    return launch1_on(stream, projection.reduce, projection.rows * 16, 256, projection.params) as Int
+}
+
+share(all)
+glm_device_kda_head_shard_destroy(projection<their<GlmDeviceKdaHeadShard>>) -> {
+    if (projection.arena == 0) { return }
+    glm_device_kda_destroy(borrow(projection.local))
+    dev_free(projection.arena)
+    projection.arena = 0
+}
