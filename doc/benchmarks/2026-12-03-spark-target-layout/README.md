@@ -98,3 +98,18 @@ All 83 mounted files on each rank matched the expected sizes. The
 mounted shard payloads were kept out of the timing window. To verify
 their bytes independently, run `sha256sum -c` from the checkpoint directory
 with `checkpoint-exl3.sha256` before starting the timed serving run.
+
+The dense split and direct EXL3 warp-load build at 2818bd4 measured
+14.8837 accepted tokens/s on coding and 14.1607 on math. Both ranks
+completed all eight requests. Its full numerical and rollback gates
+passed and all 1,280 caller IDs matched. The same run recorded 13.6558
+coding and 12.5863 math at the longer prompt lengths. The proposal tree
+retains the higher measured throughput on those two fixtures.
+
+The saved TensorFold v0.6.0 diagnostic container used
+`TF_GLM_DENSE=fp8` on both Sparks. That environment setting requests
+conversion of the original dense BF16 checkpoint weights. The older
+48.33 code and 42.98 math figures use that container's own decode
+timing and one request per workload. The Vyb dense layout changes
+preserve the BF16 checkpoint bits and original reduction order.
+[TensorFold recipe's dense precision options](https://github.com/MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold#what-the-patches-change).

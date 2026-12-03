@@ -3708,3 +3708,19 @@ sizes. The expected per-shard SHA-256 values and a separate payload
 verification command are archived. The latter holds the benchmark
 lease so disk reads and caching occur outside any measured request.
 [Checkpoints, numerical gates and caller traces](benchmarks/2026-12-03-spark-target-layout/).
+
+2818bd4 completed the dense FFN split and direct warp-load cohort
+at 14.8837 code and 14.1607 math, the best short-workload result on both
+cases so far. It passed both exact numeric files, the tree rollback
+gate and all 1,280 caller token comparisons. Reported peak sampled
+device usage was 129,649,184,768 bytes on Lefty and 129,691,992,064
+on Righty, with eight complete requests per rank. The user-facing
+verifier still returns the two failed 100 tokens/s conditions.
+[Raw serving and numerical receipts](benchmarks/2026-12-03-spark-target-layout/).
+
+The saved TensorFold control configuration identifies FP8 dense
+weights, DFlash policy `fnc7:0.3`, TP=2 and a server configured for
+four concurrent requests. The archived reference used one request
+at a time. The exact Vyb target continues to read the pinned BF16
+values for its dense layers.
+[Saved configuration fields](benchmarks/2026-12-03-spark-target-layout/tensorfold-reference-config.txt).
