@@ -10,7 +10,7 @@ import glm_device_hc::{GlmDeviceHc, glm_device_hc_create_rows, glm_device_hc_enq
 import glm_device_kda::{GlmDeviceKda, GlmKdaState, GlmKdaWeights, glm_device_kda_workspace_bytes, glm_device_kda_create,
     glm_device_kda_batch_workspace_bytes, glm_device_kda_head_graph_create_rotating, glm_device_kda_enqueue,
     glm_device_kda_state_at_heads, glm_device_kda_state_bytes_for, glm_device_kda_head_workspace_bytes}
-import glm_device_kda_load::{GlmKdaWeightImage, glm_kda_load_weights_from, glm_kda_load_head_shard, glm_kda_load_head_packed}
+import glm_device_kda_load::{GlmKdaWeightImage, glm_kda_load_weights_from, glm_kda_load_head_shard, glm_kda_load_head_packed, glm_kda_packed_load_scratch_bytes}
 import glm_device_kda_shard::{GlmDeviceKdaHeadShard, glm_device_kda_head_shard_empty,
     glm_device_kda_head_shard_create_rotating, glm_device_kda_head_shard_enqueue}
 import glm_device_dsa::{GlmDsaInputs, GlmDsaCache, GlmDeviceDsa, GlmDsaWeights, glm_device_dsa_workspace_bytes, glm_device_dsa_create_heads, glm_device_dsa_enqueue}
@@ -434,6 +434,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     expert_ms<Int> = 0
     dense_ms<Int> = 0
     capture_ms<Int> = 0
+    packed_bytes<Int> = 0
     for (layer in 0..depth - 1) {
         dense_start<Int> = time_mono_millis()
         ffn_weights<GlmFfnLayerImage>
@@ -458,6 +459,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         } else {
             kda<GlmKdaWeightImage> = stack_kda_weights(borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout, rank, stack.kda_heads, packed_kda)
             if (!stack_track(stack, kda.arena)) { return false }
+            packed_bytes = packed_bytes + kda.packed_bytes
             attention = stack_capture_kda(stack, borrow(primary), modules, borrow(kda.weights), state_ptr, saved)
             if (attention.kda.graph == 0 && attention.sharded.arena == 0) { return false }
             if (scalar_view) {
@@ -499,6 +501,9 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     if (scalar_view) {
         stack.scalar_input = scalar.rows
         stack.scalar_output = scalar.rows + (depth % 2) * 16384 * 8
+    }
+    if (packed_kda) {
+        println("GLM_DEVICE_KDA_PACKING rank=" + rank.to_string() + " resident_qkv_bytes=" + packed_bytes.to_string())
     }
     println("GLM_DEVICE_EXPERT_LOAD rank=" + rank.to_string() + " wall_ms=" + expert_ms.to_string())
     println("GLM_DEVICE_STACK_LOAD rank=" + rank.to_string() + " plan_ms=" + plan_ms.to_string() +
@@ -545,6 +550,10 @@ stack_load(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
     if (dsa_layout == "head-sharded") { stack.dsa_heads = 32 }
     else if (dsa_layout != "replicated") { return stack }
     scratch_bytes<Int> = glm_dsa_load_scratch_bytes()
+    if ((env_get("VYBFORGE_DEVICE_KDA_PACKED") else "0") == "1") {
+        packed_scratch<Int> = glm_kda_packed_load_scratch_bytes()
+        if (packed_scratch > scratch_bytes) { scratch_bytes = packed_scratch }
+    }
     host<Int> = pinned_alloc(scratch_bytes + 72)
     if (host == 0) { return stack }
     layout_name<String> = env_get("VYBFORGE_DEVICE_BF16_LAYOUT") else "checkpoint"

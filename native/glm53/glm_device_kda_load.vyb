@@ -10,11 +10,18 @@ import glm_device_kda::{GlmKdaWeights}
 
 share(all)
 struct GlmKdaWeightImage {
-    arena<Int>, weights<GlmKdaWeights>
+    arena<Int>, weights<GlmKdaWeights>, packed_bytes<Int>
 }
 
 share(all)
 glm_kda_load_scratch_bytes()<Int> -> { return 4096 * 8192 * 2 + 4096 * 64 * 8 }
+
+share(all)
+glm_kda_packed_load_scratch_bytes()<Int> -> {
+    matrix<Int> = 4096 * 4096 * 2
+    // The checkpoint slice plus three all-raw packed matrices.
+    return matrix + 3 * (matrix + matrix / 64)
+}
 
 share(all)
 glm_device_read_fd(fd<Int>, offset<Int>, dst<Int>, bytes<Int>)<Bool> -> {
@@ -105,9 +112,9 @@ kda_load_image(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>,
                pinned<Int>, layout<GlmBf16Layout>, rank<Int>, packed_base<Int>)<GlmKdaWeightImage> -> {
     missing<GlmKdaWeights> = GlmKdaWeights { query = 0, key = 0, value = 0, decay_a = 0, decay_b = 0, beta = 0,
         gate_a = 0, gate_b = 0, norm = 0, output = 0, conv_decay = 0, packed_base = 0 }
-    empty<GlmKdaWeightImage> = GlmKdaWeightImage { arena = 0, weights = missing }
+    empty<GlmKdaWeightImage> = GlmKdaWeightImage { arena = 0, weights = missing, packed_bytes = 0 }
     if (pinned == 0 || transfer == 0 || layer < 0 || shards <= 0 || rank < -1 || rank > 1 ||
-        (rank >= 0 && layout.transpose == 0)) { return empty }
+        (rank >= 0 && layout.transpose == 0) || (packed_base != 0 && rank < 0)) { return empty }
     prefix<String> = "model.language_model.layers." + layer.to_string() + ".self_attn."
     fields<[String;15]> = ["q_proj.weight", "k_proj.weight", "v_proj.weight", "f_a_proj.weight", "f_b_proj.weight",
         "g_a_proj.weight", "g_b_proj.weight", "o_proj.weight", "b_proj.weight", "o_norm.weight", "q_conv1d.weight",
@@ -121,16 +128,7 @@ kda_load_image(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>,
         }
     }
     want<Vec<String>> = Vec()
-    offsets<Vec<Int>> = Vec()
-    bytes<Int> = 0
-    for (i in 0..14) {
-        want.push(prefix + fields[i])
-        offsets.push(bytes)
-        item_bytes<Int> = 2
-        if (i >= 8) { item_bytes = 8 }
-        bytes = bytes + local[i] * item_bytes
-        if (packed_base != 0 && i < 3) { bytes = bytes + local[i] / 32 }
-    }
+    for (i in 0..14) { want.push(prefix + fields[i]) }
     tensors<GxLoc> = glm_device_lookup(catalog, dir, shards, want)
     for (i in 0..14) {
         dtype<String> = "BF16"
@@ -141,11 +139,34 @@ kda_load_image(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>,
             return empty
         }
     }
+    offsets<Vec<Int>> = Vec()
+    bytes<Int> = 0
+    first<Int> = 0
+    if (packed_base != 0) {
+        checkpoint_bytes<Int> = local[0] * 2
+        packed_host<Int> = pinned + checkpoint_bytes
+        for (i in 0..2) {
+            if (!glm_device_read_slice(tensors.paths.get(i), tensors.off.get(i) + rank * checkpoint_bytes,
+                pinned, checkpoint_bytes)) { return empty }
+            offsets.push(bytes)
+            bytes = bytes + device_bf16_pack_lossless(pinned, packed_host + bytes, 4096, local[i] / 4096, packed_base)
+        }
+        first = 3
+    }
+    packed_bytes<Int> = bytes
+    for (i in first..14) {
+        offsets.push(bytes)
+        item_bytes<Int> = 2
+        if (i >= 8) { item_bytes = 8 }
+        bytes = bytes + local[i] * item_bytes
+    }
     arena<Int> = dev_alloc(bytes)
     if (arena == 0) { return empty }
+    if (packed_bytes != 0 && (tensor_upload_on(transfer, arena, pinned + local[0] * 2, packed_bytes) != 0 ||
+        cuda_stream_sync(transfer) != 0)) { dev_free(arena); return empty }
     expanded<Int> = pinned + 4096 * 8192 * 2
     widths<[Int;8]> = [4096, 4096, 4096, 4096, 128, 4096, 128, 8192]
-    for (i in 0..14) {
+    for (i in first..14) {
         raw_bytes<Int> = tensors.nbytes.get(i)
         offset<Int> = tensors.off.get(i)
         if (i != 7 && local[i] != counts[i]) {
@@ -166,11 +187,7 @@ kda_load_image(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>,
             transfer_bytes = local[i] * 8
         }
         target<Int> = arena + offsets.get(i)
-        if (packed_base != 0 && i < 3) {
-            packed_bytes<Int> = device_bf16_pack_lossless(pinned, expanded, 4096, local[i] / 4096, packed_base)
-            if (tensor_upload_on(transfer, target, expanded, packed_bytes) != 0 ||
-                cuda_stream_sync(transfer) != 0) { dev_free(arena); return empty }
-        } else if (i < 8) {
+        if (i < 8) {
             width<Int> = widths[i]
             if (i == 7 && rank >= 0) {
                 glm_device_compact_bf16_input_shard(pinned, rank, width, counts[i] / width)
@@ -189,5 +206,5 @@ kda_load_image(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>,
         gate_b = arena + offsets.get(6), output = arena + offsets.get(7), beta = arena + offsets.get(8),
         norm = arena + offsets.get(9), conv_decay = arena + offsets.get(10), packed_base = packed_base
     }
-    return GlmKdaWeightImage { arena = arena, weights = weights }
+    return GlmKdaWeightImage { arena = arena, weights = weights, packed_bytes = packed_bytes }
 }
