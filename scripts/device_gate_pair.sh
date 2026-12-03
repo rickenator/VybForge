@@ -27,6 +27,13 @@ case "$rows" in
     *) printf 'Invalid gate width: %s\n' "$rows" >&2; exit 2 ;;
 esac
 printf '%s\n' "$rows" >"$artifacts/rows"
+rollback=${VYBFORGE_DEVICE_GATE_ROLLBACK:-0}
+case "$rollback" in
+    0) ;;
+    1) [[ $rows == 4 ]] || { printf 'Rollback requires four rows\n' >&2; exit 2; } ;;
+    *) printf 'Invalid rollback selection: %s\n' "$rollback" >&2; exit 2 ;;
+esac
+printf '%s\n' "$rollback" >"$artifacts/rollback"
 stage="/tmp/vybforge-device-gate-$run"
 toolchain=${TP_VYB_DIR:-/srv/models/vybforge/toolchains/vyb-d78b0f69}
 toolchain_hash=${TP_VYB_SHA256:-6784618e01b581af52cbcdbc42a6569e564ba500b96be542fc6510747f12d99f}
@@ -54,7 +61,7 @@ done
 pids=()
 for rank in 0 1; do
     ssh -o ConnectTimeout=5 "${nodes[rank]}" \
-        "cd $stage && timeout -k 30s 1800s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_BF16_LAYOUT=$layout VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage VYBFORGE_DEVICE_GATE_CAPTURE=$stage/rank$rank.numeric RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda $test_source" \
+        "cd $stage && timeout -k 30s 1800s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_BF16_LAYOUT=$layout VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage VYBFORGE_DEVICE_GATE_ROLLBACK=$rollback VYBFORGE_DEVICE_GATE_CAPTURE=$stage/rank$rank.numeric RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda $test_source" \
         >"$artifacts/rank$rank.log" 2>&1 &
     pids+=("$!")
     if [[ $rank == 0 ]]; then sleep 4; fi

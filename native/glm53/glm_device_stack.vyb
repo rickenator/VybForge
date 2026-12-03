@@ -7,7 +7,8 @@ import tensor::{module_load_path, module_func, dev_alloc, dev_free, pinned_alloc
 import cuda_graph::{cuda_graph_release, cuda_graph_enqueue, cuda_stream_sync}
 import glm_device_hc::{GlmDeviceHc, glm_device_hc_create_rows, glm_device_hc_enqueue, glm_device_hc_attention_enqueue}
 import glm_device_kda::{GlmDeviceKda, GlmKdaState, glm_device_kda_workspace_bytes, glm_device_kda_create,
-    glm_device_kda_batch_workspace_bytes, glm_device_kda_batch_create, glm_device_kda_enqueue}
+    glm_device_kda_batch_workspace_bytes, glm_device_kda_verify_create, glm_device_kda_enqueue,
+    glm_device_kda_state_at, glm_device_kda_state_bytes}
 import glm_device_kda_load::{GlmKdaWeightImage, glm_device_read_slice, glm_kda_load_weights_from}
 import glm_device_dsa::{GlmDsaInputs, GlmDsaCache, GlmDeviceDsa, glm_device_dsa_workspace_bytes, glm_device_dsa_create, glm_device_dsa_enqueue}
 import glm_device_dsa_projection::{GlmDeviceDsaProjection, glm_device_dsa_projection_workspace_rows, glm_device_dsa_projection_create_rows}
@@ -24,6 +25,10 @@ import glm_device_moe::{glm_device_moe_batch_enqueue}
 import glm_device_profile::{GlmDeviceLayerProfile, glm_device_profile_mark}
 import glm_device_layer::{glm_device_kda_layer_enqueue, glm_device_kda_dense_layer_enqueue, glm_device_dsa_layer_enqueue}
 
+extern "C" {
+    cuMemcpyDtoDAsync_v2(dst<Int>, src<Int>, bytes<Int>, stream<Int>)<CInt>
+}
+
 share(all)
 cuMemsetD8Async(dst<Int>, value<UInt8>, bytes<Int>, stream<Int>)<CInt>
 
@@ -36,10 +41,14 @@ struct GlmStackLayer {
     route<GlmDeviceRoute>, batch_route<GlmDeviceBatchRoute>, experts<GlmDeviceExperts>, ffn<GlmDeviceShared>
 }
 
+struct GlmStackKdaPrefix {
+    current<Int>, candidates<Int>
+}
+
 share(all)
 struct GlmDeviceStack {
     stream<Int>, capacity<Int>, batch_rows<Int>, input<Int>, output<Int>, row_count<Int>,
-    cursor_fn<Int>, cursor_args<Int>, state_base<Int>, state_bytes<Int>, layers<Vec<GlmStackLayer>>, memory<Vec<Int>>, graphs<Vec<Int>>
+    cursor_fn<Int>, cursor_args<Int>, state_base<Int>, state_bytes<Int>, prefixes<Vec<GlmStackKdaPrefix>>, layers<Vec<GlmStackLayer>>, memory<Vec<Int>>, graphs<Vec<Int>>
 }
 
 stack_alloc(stack<their<GlmDeviceStack>>, bytes<Int>)<Int> -> {
@@ -78,6 +87,7 @@ glm_device_stack_destroy(stack<their<GlmDeviceStack>>) -> {
     stack.input = 0
     stack.output = 0
     stack.layers = Vec<GlmStackLayer>()
+    stack.prefixes = Vec<GlmStackKdaPrefix>()
     stack.graphs = Vec<Int>()
     stack.memory = Vec<Int>()
 }
@@ -108,7 +118,7 @@ stack_exl3(stream<Int>, setup<Int>, map<Int>, had<Int>, params<Int>, host<Int>)<
         cuda_stream_sync(stream) == 0
 }
 
-stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, rank<Int>, load<Int>, pinned<Int>, bf16_module<Int>, bf16_layout<GlmBf16Layout>)<Bool> -> {
+stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, rank<Int>, load<Int>, pinned<Int>, bf16_module<Int>, bf16_layout<GlmBf16Layout>, retain_prefix<Bool>)<Bool> -> {
     stream<Int> = stack.stream
     cap<Int> = stack.capacity
     batch_rows<Int> = stack.batch_rows
@@ -131,11 +141,17 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     if (kda_module == 0 || dsa_module == 0 || bf16_module == 0 || layer_module == 0 ||
         hc_module == 0 || router_module == 0 || exl_module == 0 || setup == 0) { return false }
 
-    kda_bytes<Int> = (64 * 128 * 128 + 9 * 8192) * 8
+    kda_bytes<Int> = glm_device_kda_state_bytes()
     cache_bytes<Int> = cap * 768 * 8
     dsa_layers<Int> = depth / 4
     stack.state_bytes = (depth - dsa_layers) * kda_bytes + dsa_layers * cache_bytes
     stack.state_base = stack_alloc(stack, stack.state_bytes)
+    saved<Int> = 0
+    saved_span<Int> = (batch_rows - 1) * kda_bytes
+    if (retain_prefix) {
+        saved = stack_alloc(stack, (depth - dsa_layers) * saved_span)
+        if (saved == 0) { return false }
+    }
     stack.row_count = stack_alloc(stack, (batch_rows + 1) * 8)
     if (stack.row_count == 0) { return false }
     stage_module<Int> = 0
@@ -231,16 +247,18 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         } else {
             weights2<GlmKdaWeightImage> = glm_kda_load_weights_from(borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout)
             if (!stack_track(stack, weights2.arena)) { return false }
-            ring<Int> = state_ptr + 64 * 128 * 128 * 8
-            state<GlmKdaState> = GlmKdaState { state = state_ptr, history_q = ring, history_k = ring + 3 * 8192 * 8,
-                history_v = ring + 6 * 8192 * 8 }
+            state<GlmKdaState> = glm_device_kda_state_at(state_ptr)
             state_ptr = state_ptr + kda_bytes
             if (batch_rows == 1) {
                 kda = glm_device_kda_create(stream, kda_module, bf16_module, layer_module, kda_work,
                     attn_input, attention_out, borrow(weights2.weights), borrow(state))
             } else {
-                kda = glm_device_kda_batch_create(stream, kda_module, bf16_module, layer_module, kda_work,
-                    attn_input, attention_out, borrow(weights2.weights), borrow(state), batch_rows)
+                kda = glm_device_kda_verify_create(stream, kda_module, bf16_module, layer_module, kda_work,
+                    attn_input, attention_out, borrow(weights2.weights), borrow(state), batch_rows, saved)
+                if (retain_prefix) {
+                    stack.prefixes.push(GlmStackKdaPrefix { current = state.state, candidates = saved })
+                    saved = saved + saved_span
+                }
             }
             if (!stack_graph(stack, kda.graph, kda.params)) { return false }
         }
@@ -307,10 +325,21 @@ glm_device_stack_load(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<
 share(all)
 glm_device_stack_load_rows(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
                             compute<Int>, transfer<Int>, batch_rows<Int>)<GlmDeviceStack> -> {
+    return stack_load(dir, shards, depth, rank, capacity, compute, transfer, batch_rows, false)
+}
+
+share(all)
+glm_device_stack_load_verify(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
+                              compute<Int>, transfer<Int>, batch_rows<Int>)<GlmDeviceStack> -> {
+    return stack_load(dir, shards, depth, rank, capacity, compute, transfer, batch_rows, true)
+}
+
+stack_load(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
+           compute<Int>, transfer<Int>, batch_rows<Int>, retain_prefix<Bool>)<GlmDeviceStack> -> {
     stack<GlmDeviceStack> = GlmDeviceStack { stream = compute, capacity = capacity, batch_rows = batch_rows, input = 0, output = 0, row_count = 0,
-        cursor_fn = 0, cursor_args = 0, state_base = 0, state_bytes = 0, layers = Vec(), memory = Vec(), graphs = Vec() }
+        cursor_fn = 0, cursor_args = 0, state_base = 0, state_bytes = 0, prefixes = Vec(), layers = Vec(), memory = Vec(), graphs = Vec() }
     if (compute == 0 || transfer == 0 || depth < 1 || depth > 45 || rank < 0 || rank > 1 ||
-        shards <= 0 || capacity < batch_rows || capacity > 512 || batch_rows < 1 || batch_rows > 4) { return stack }
+        shards <= 0 || capacity < batch_rows || capacity > 512 || batch_rows < 1 || batch_rows > 4 || (retain_prefix && batch_rows < 2)) { return stack }
     scratch_bytes<Int> = glm_dsa_load_scratch_bytes()
     host<Int> = pinned_alloc(scratch_bytes + 72)
     if (host == 0) { return stack }
@@ -325,7 +354,7 @@ glm_device_stack_load_rows(dir<String>, shards<Int>, depth<Int>, rank<Int>, capa
     }
     if (bf16_module != 0 && ((batch_rows == 1 && layout_name == "checkpoint") || layout.transpose != 0)) {
         println("GLM_DEVICE_BF16_LAYOUT rank=" + rank.to_string() + " layout=" + layout_name)
-        ready = stack_build(borrow(stack), dir, shards, depth, rank, transfer, host, bf16_module, layout)
+        ready = stack_build(borrow(stack), dir, shards, depth, rank, transfer, host, bf16_module, layout, retain_prefix)
     }
     cuda_stream_sync(transfer)
     if (layout.scratch != 0) { dev_free(layout.scratch) }
@@ -394,6 +423,26 @@ glm_device_stack_enqueue(stack<their<GlmDeviceStack> const>, collective<their<Gl
         if (rc != 0) { return rc }
     }
     return 0
+}
+
+// Queue this after a target window and before the next embedding. DSA
+// entries beyond the retained cursor are unreachable and may be overwritten.
+share(all)
+glm_device_stack_retain_prefix(stack<their<GlmDeviceStack> const>, kept<Int>)<Int> -> {
+    if (stack.input == 0 || stack.prefixes.len() == 0 || kept < 1 || kept > stack.batch_rows) { return -1 }
+    if (kept == stack.batch_rows) { return 0 }
+    bytes<Int> = glm_device_kda_state_bytes()
+    for (i in 0..stack.prefixes.len() - 1) {
+        entry<GlmStackKdaPrefix> = stack.prefixes.get(i)
+        freedom {
+            rc<Int> = cuMemcpyDtoDAsync_v2(entry.current, entry.candidates + (kept - 1) * bytes,
+                bytes, stack.stream) as Int
+            if (rc != 0) { return rc }
+        }
+    }
+    freedom {
+        return cuMemcpyDtoDAsync_v2(stack.row_count, stack.row_count + kept * 8, 8, stack.stream) as Int
+    }
 }
 
 share(all)
