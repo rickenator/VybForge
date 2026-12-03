@@ -1,4 +1,5 @@
 // Packed vocabulary shards and token selection for the resident stack.
+import env::{env_get}
 import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
 import gx::{GxLoc, gx_resolve}
@@ -34,6 +35,10 @@ glm_device_token_create(dir<String>, shards<Int>, rank<Int>, stream<Int>, transf
         residual_input, residual_output, row_count, false)
 }
 
+head_packed_enabled(rows<Int>)<Bool> -> {
+    return rows <= 2 && (env_get("VYBFORGE_DEVICE_HEAD_PACKED") else "0") == "1"
+}
+
 share(all)
 glm_device_token_create_capture(dir<String>, shards<Int>, rank<Int>, stream<Int>, transfer<Int>,
                         lm<Int>, residual_input<Int>, residual_output<Int>, row_count<Int>, capture<Bool>)<GlmDeviceToken> -> {
@@ -55,10 +60,16 @@ glm_device_token_create_capture(dir<String>, shards<Int>, rank<Int>, stream<Int>
     first_pick<Int> = module_func(lm, "glm_head_pick")
     last_pick<Int> = module_func(lm, "glm_head_pick_rank_pair")
     normalize<Int> = module_func(lm, "glm_head_normalize_one")
-    project<Int> = module_func(lm, "glm_head_project")
+    project_name<String> = "glm_head_project"
+    vocab_tile<Int> = 8
+    if (head_packed_enabled(1)) {
+        project_name = "glm_head_project_packed_one"
+        vocab_tile = 16
+    }
+    project<Int> = module_func(lm, project_name)
     if (embed_fn == 0 || first_pick == 0 || last_pick == 0 || normalize == 0 || project == 0) { return empty }
     shard<Int> = vocab_bytes / 2
-    blocks<Int> = 77440 / 8
+    blocks<Int> = 77440 / vocab_tile
     logit_bytes<Int> = 0
     if (capture) { logit_bytes = 77440 * 8 }
     arena<Int> = dev_alloc(vocab_bytes + shard + norm_bytes + 4096 * 8 + blocks * 16 + 56 + 400 + logit_bytes)
@@ -163,12 +174,18 @@ glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residua
     if (state.arena == 0 || residual == 0 || lm == 0 || rows < 1 || rows > 8 || (rows == 1 && !normalized)) { return empty }
     normalize<Int> = module_func(lm, "glm_head_normalize_one")
     project_name<String> = "glm_head_project"
+    vocab_tile<Int> = 8
     if (rows > 4) { project_name = "glm_head_project_wide" }
+    if (head_packed_enabled(rows)) {
+        project_name = "glm_head_project_packed_one"
+        if (rows == 2) { project_name = "glm_head_project_packed_two" }
+        vocab_tile = 16
+    }
     project<Int> = module_func(lm, project_name)
     local_pick<Int> = module_func(lm, "glm_head_pick")
     if (normalize == 0 || project == 0 || local_pick == 0) { return empty }
     words<Int> = 77440
-    blocks<Int> = words / 8
+    blocks<Int> = words / vocab_tile
     act_bytes<Int> = 0
     if (!normalized) { act_bytes = rows * 4096 * 8 }
     block_bytes<Int> = rows * blocks * 16
