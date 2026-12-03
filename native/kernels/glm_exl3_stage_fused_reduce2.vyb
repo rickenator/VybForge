@@ -1,5 +1,34 @@
 // Narrow windows use a smaller static shared arena.
 import exl3_fused_reduce::{fused_k_reduce}
 
-mvnodB_det_grouped_trellis_fused_reduce(p<Int>) -> { fused_k_reduce(p, true) }
-mvnodB_det_scalar_trellis_fused_reduce(p<Int>) -> { fused_k_reduce(p, false) }
+mvnodB_det_grouped_trellis_fused_reduce(p<Int>) -> { fused_k_reduce(p, true, false) }
+mvnodB_det_scalar_trellis_fused_reduce(p<Int>) -> { fused_k_reduce(p, false, false) }
+
+mvnodB_det_grouped_trellis_fused_columns(p<Int>) -> { fused_k_reduce(p, true, true) }
+
+// Transpose the 128-byte tiles of each rank-local trellis. The bits
+// within each tile and the original scale pointers are untouched.
+exl3_transpose_rank_trellis(p<Int>) -> {
+    table<Int> = ld_i64(p)
+    reordered<Int> = ld_i64(p + 8)
+    rank<Int> = ld_i64(p + 16)
+    matrix<Int> = blk_x() / 4096
+    local_block<Int> = blk_x() % 4096
+    field<Int> = matrix % 3 * 288 * 3 + matrix / 3 * 2 + rank
+    slot<Int> = field * 8
+    source<Int> = ld_i64(table + slot)
+    destination<Int> = reordered + 20736 + matrix * 4194304
+    col_tiles<Int> = 128
+    k_tiles<Int> = 256
+    if (matrix % 3 == 2) { col_tiles = 256; k_tiles = 128 }
+    tile<Int> = local_block * 8 + tid_x() / 32
+    word<Int> = tid_x() % 32 * 4
+    col<Int> = tile % col_tiles
+    k<Int> = tile / col_tiles
+    st_u32(destination + (col * k_tiles + k) * 128 + word, ld_u32(source + tile * 128 + word))
+    if (local_block == 0 && tid_x() == 0) {
+        st_i64(reordered + slot, destination)
+        st_i64(reordered + slot + 2304, ld_i64(table + slot + 2304))
+        st_i64(reordered + slot + 4608, ld_i64(table + slot + 4608))
+    }
+}
