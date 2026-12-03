@@ -1,21 +1,49 @@
 // Capture the same prefill-20/decode-2 fixture in four-row causal windows.
 import env::{env_get}
+import cuda_binding::{cuEventCreate, cuEventDestroy_v2, cuEventRecord, cuEventElapsedTime}
 import tensor::{tensor_init, module_load_path, module_func, dev_alloc, pinned_alloc, launch1_on, tensor_upload_on, tensor_download_on}
 import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
 import device_bf16::{device_parameter_block}
 import glm_numerical_trace::{glm_gate_begin, glm_gate_write_ptr}
 import glm_device_rank::{glm_device_comm_create}
 import glm_device_collective::{GlmDeviceCollective, glm_device_collective_create}
-import glm_device_stack::{GlmDeviceStack, glm_device_stack_load_rows, glm_device_stack_reset, glm_device_stack_gate_enqueue_rows}
+import glm_device_stack::{GlmDeviceStack, glm_device_stack_load_rows, glm_device_stack_reset, glm_device_stack_enqueue, glm_device_stack_gate_enqueue_rows}
 import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_token_create, glm_device_head_batch_create, glm_device_head_batch_enqueue}
 
 struct GateEmbedding { function<Int>, params<Int>, tokens<Int> }
 
+embed_window(stream<Int>, embedding<GateEmbedding>, ids<Int>)<Bool> -> {
+    return tensor_upload_on(stream, embedding.tokens, ids, 32) == 0 &&
+        launch1_on(stream, embedding.function, 64, 256, embedding.params) == 0
+}
+
 gate_window(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
             embedding<GateEmbedding>, ids<Int>, output<Int>, output_rows<Int>, at_row<Int>, count<Int>)<Bool> -> {
-    return tensor_upload_on(stack.stream, embedding.tokens, ids, 32) == 0 &&
-        launch1_on(stack.stream, embedding.function, 64, 256, embedding.params) == 0 &&
+    return embed_window(stack.stream, embedding, ids) &&
         glm_device_stack_gate_enqueue_rows(stack, collective, output, output_rows, at_row, count) == 0
+}
+
+measure_window(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
+               head<their<GlmDeviceHeadBatch> const>, comm<Int>, embedding<GateEmbedding>,
+               ids<Int>, first<Int>, last<Int>)<Float> -> {
+    if (glm_device_stack_reset(stack) != 0) { return -1.0 }
+    for (i in 0..5) {
+        if (i == 1) {
+            freedom { if (cuEventRecord(first, from<loc<CVoid>>(stack.stream)) != 0) { return -1.0 } }
+        }
+        if (!embed_window(stack.stream, embedding, ids + i * 32) ||
+            glm_device_stack_enqueue(stack, collective) != 0 ||
+            glm_device_head_batch_enqueue(head, comm) != 0) { return -1.0 }
+    }
+    freedom {
+        if (cuEventRecord(last, from<loc<CVoid>>(stack.stream)) != 0) { return -1.0 }
+    }
+    if (cuda_stream_sync(stack.stream) != 0) { return -1.0 }
+    freedom {
+        ms<Float32> = 0.0 as Float32
+        if (cuEventElapsedTime(loc(ms), first, last) != 0) { return -1.0 }
+        return (ms as Float) / 5.0
+    }
 }
 
 gate_logits(stack<their<GlmDeviceStack> const>, head<their<GlmDeviceHeadBatch> const>, comm<Int>,
@@ -77,6 +105,18 @@ main()<Int> -> {
         }
         if (!glm_gate_write_ptr(path, host + 2 * span + row * logits_bytes, logits_bytes)) { return 6 }
     }
+    first<Int> = 0
+    last<Int> = 0
+    freedom {
+        if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 7 }
+    }
+    for (trial in 1..3) {
+        ms<Float> = measure_window(borrow(stack), borrow(collective), borrow(head), comm, embedding, ids, first, last)
+        if (ms <= 0.0) { return 7 }
+        println("GLM_DEVICE_VERIFY_TIME rows=4 measured_windows=5 trial=" + trial.to_string() +
+            " mean_window_gpu_ms=" + ms.to_string_precise())
+    }
+    freedom { cuEventDestroy_v2(first); cuEventDestroy_v2(last) }
     println("GLM_DEVICE_GATE_CAPTURE_OK rank=" + rank.to_string() + " tensors=138")
     return 0
 }

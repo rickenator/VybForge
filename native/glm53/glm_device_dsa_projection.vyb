@@ -1,7 +1,7 @@
 // Short-context DSA projections, captured around the resident MLA graph.
 import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
-import device_bf16::{device_parameter_block, device_bf16_params, device_bf16_enqueue}
+import device_bf16::{device_parameter_block, device_bf16_params_rows, device_bf16_enqueue_rows}
 import glm_device_dsa::{GlmDsaInputs, GlmDeviceDsa, glm_device_dsa_enqueue}
 
 share(all)
@@ -17,15 +17,28 @@ struct GlmDeviceDsaProjection {
 
 share(all)
 glm_device_dsa_projection_workspace_bytes()<Int> -> {
-    return 4 * 16384 * 4 + 8 * 16384 * 4 + (2 * 1536 + 512 + 128) * 8
+    return glm_device_dsa_projection_workspace_rows(1)
+}
+
+share(all)
+glm_device_dsa_projection_workspace_rows(rows<Int>)<Int> -> {
+    return rows * ((16384 + 8 * 16384) * 4 + (2 * 1536 + 512 + 2 * 128) * 8)
 }
 
 share(all)
 glm_device_dsa_projection_create(stream<Int>, dsa_module<Int>, bf16_module<Int>, layer_module<Int>, scratch<Int>,
                                  hidden<Int>, mla<Int>, output<Int>, inputs<their<GlmDsaInputs> const>,
                                  weights<their<GlmDsaProjectionWeights> const>)<GlmDeviceDsaProjection> -> {
+    return glm_device_dsa_projection_create_rows(stream, dsa_module, bf16_module, layer_module, scratch,
+        hidden, mla, output, inputs, weights, 1)
+}
+
+share(all)
+glm_device_dsa_projection_create_rows(stream<Int>, dsa_module<Int>, bf16_module<Int>, layer_module<Int>, scratch<Int>,
+                                      hidden<Int>, mla<Int>, output<Int>, inputs<their<GlmDsaInputs> const>,
+                                      weights<their<GlmDsaProjectionWeights> const>, rows<Int>)<GlmDeviceDsaProjection> -> {
     empty<GlmDeviceDsaProjection> = GlmDeviceDsaProjection { prepare_graph = 0, output_graph = 0, stream = 0, params = 0 }
-    if (stream == 0 || dsa_module == 0 || bf16_module == 0 || layer_module == 0 || scratch == 0 ||
+    if (rows < 1 || rows > 4 || stream == 0 || dsa_module == 0 || bf16_module == 0 || layer_module == 0 || scratch == 0 ||
         hidden == 0 || mla == 0 || output == 0 || inputs.new_cache_row == 0 || inputs.query == 0 ||
         inputs.index_query == 0 || inputs.index_weights == 0 || weights.q_a == 0 || weights.q_b == 0 ||
         weights.kv_a == 0 || weights.index_key == 0 || weights.index_gate == 0 || weights.index_weight == 0 ||
@@ -33,39 +46,44 @@ glm_device_dsa_projection_create(stream<Int>, dsa_module<Int>, bf16_module<Int>,
         weights.key_bias == 0 || weights.output == 0) { return empty }
     cast<Int> = module_func(layer_module, "cast32")
     project<Int> = module_func(bf16_module, "bfgemm_p")
+    if (rows > 1) { project = module_func(bf16_module, "glm_bf16_batch_p") }
     reduce<Int> = module_func(layer_module, "gemm32_r")
     norm<Int> = module_func(dsa_module, "dsa_decode_norm")
     scale<Int> = module_func(dsa_module, "dsa_decode_scale")
-    if (cast == 0 || project == 0 || reduce == 0 || norm == 0 || scale == 0) { return empty }
-    bytes<Int> = 1920
+    pack_gates<Int> = module_func(dsa_module, "dsa_decode_pack_gates")
+    if (pack_gates == 0 || cast == 0 || project == 0 || reduce == 0 || norm == 0 || scale == 0) { return empty }
+    bytes<Int> = 2000
     params<Int> = dev_alloc(bytes)
     if (params == 0) { return empty }
     host<Int> = pinned_alloc(bytes)
     if (host == 0) { dev_free(params); return empty }
 
     cast_input<Int> = scratch
-    partials<Int> = cast_input + 4 * 16384 * 4
-    q_raw<Int> = partials + 8 * 16384 * 4
-    q_norm<Int> = q_raw + 1536 * 8
-    kv_raw<Int> = q_norm + 1536 * 8
-    key_raw<Int> = kv_raw + 512 * 8
+    partials<Int> = cast_input + rows * 16384 * 4
+    q_raw<Int> = partials + rows * 8 * 16384 * 4
+    q_norm<Int> = q_raw + rows * 1536 * 8
+    kv_raw<Int> = q_norm + rows * 1536 * 8
+    key_raw<Int> = kv_raw + rows * 512 * 8
     row<Int> = inputs.new_cache_row
-    device_parameter_block(host, [hidden, cast_input, 4096, 0, 0, 0, 0, 0, 0])
-    device_bf16_params(host + 80, cast_input, weights.q_a, partials, q_raw, 4096, 1536)
-    device_bf16_params(host + 240, cast_input, weights.kv_a, partials, kv_raw, 4096, 512)
-    device_bf16_params(host + 400, cast_input, weights.index_key, partials, key_raw, 4096, 128)
-    device_bf16_params(host + 560, cast_input, weights.index_gate, partials, row + 640 * 8, 4096, 128)
-    device_bf16_params(host + 720, cast_input, weights.index_weight, partials, inputs.index_weights, 4096, 32)
-    device_parameter_block(host + 880, [q_raw, q_norm, weights.q_norm, 0, 1536, 0, 0, 0, 0])
-    device_parameter_block(host + 960, [kv_raw, row, weights.kv_norm, 0, 512, 0, 0, 0, 0])
-    device_parameter_block(host + 1040, [key_raw, row + 512 * 8, weights.key_norm, weights.key_bias, 128, 0, 0, 0, 0])
+    gates<Int> = row + 640 * 8
+    if (rows > 1) { gates = key_raw + rows * 128 * 8 }
+    device_parameter_block(host, [hidden, cast_input, rows * 4096, 0, 0, 0, 0, 0, 0])
+    device_bf16_params_rows(host + 80, cast_input, weights.q_a, partials, q_raw, 4096, 1536, rows)
+    device_bf16_params_rows(host + 240, cast_input, weights.kv_a, partials, kv_raw, 4096, 512, rows)
+    device_bf16_params_rows(host + 400, cast_input, weights.index_key, partials, key_raw, 4096, 128, rows)
+    device_bf16_params_rows(host + 560, cast_input, weights.index_gate, partials, gates, 4096, 128, rows)
+    device_bf16_params_rows(host + 720, cast_input, weights.index_weight, partials, inputs.index_weights, 4096, 32, rows)
+    device_parameter_block(host + 880, [q_raw, q_norm, weights.q_norm, 0, 1536, 0, 1536, 0, 0])
+    device_parameter_block(host + 960, [kv_raw, row, weights.kv_norm, 0, 512, 0, 768, 0, 0])
+    device_parameter_block(host + 1040, [key_raw, row + 512 * 8, weights.key_norm, weights.key_bias, 128, 0, 768, 0, 0])
     device_parameter_block(host + 1120, [inputs.index_weights, 0, 0, 0, 0, 0, 0, 0, 0])
-    device_parameter_block(host + 1200, [q_raw, cast_input, 1536, 0, 0, 0, 0, 0, 0])
-    device_bf16_params(host + 1280, cast_input, weights.index_query, partials, inputs.index_query, 1536, 4096)
-    device_parameter_block(host + 1440, [q_norm, cast_input, 1536, 0, 0, 0, 0, 0, 0])
-    device_bf16_params(host + 1520, cast_input, weights.q_b, partials, inputs.query, 1536, 16384)
-    device_parameter_block(host + 1680, [mla, cast_input, 16384, 0, 0, 0, 0, 0, 0])
-    device_bf16_params(host + 1760, cast_input, weights.output, partials, output, 16384, 4096)
+    device_parameter_block(host + 1200, [q_raw, cast_input, rows * 1536, 0, 0, 0, 0, 0, 0])
+    device_bf16_params_rows(host + 1280, cast_input, weights.index_query, partials, inputs.index_query, 1536, 4096, rows)
+    device_parameter_block(host + 1440, [q_norm, cast_input, rows * 1536, 0, 0, 0, 0, 0, 0])
+    device_bf16_params_rows(host + 1520, cast_input, weights.q_b, partials, inputs.query, 1536, 16384, rows)
+    device_parameter_block(host + 1680, [mla, cast_input, rows * 16384, 0, 0, 0, 0, 0, 0])
+    device_bf16_params_rows(host + 1760, cast_input, weights.output, partials, output, 16384, 4096, rows)
+    device_parameter_block(host + 1920, [gates, row, 0, 0, 0, 0, 0, 0, 0])
     freedom {
         at(from<loc<Float>>(host + 920)) = 1e-5
         at(from<loc<Float>>(host + 1000)) = 1e-5
@@ -77,28 +95,29 @@ glm_device_dsa_projection_create(stream<Int>, dsa_module<Int>, bf16_module<Int>,
     pinned_free(host)
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
 
-    rc = launch1_on(stream, cast, 16, 256, params) as Int
-    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 80, 1536) }
-    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 240, 512) }
-    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 400, 128) }
-    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 560, 128) }
-    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 720, 32) }
-    if (rc == 0) { rc = launch1_on(stream, norm, 1, 256, params + 880) as Int }
-    if (rc == 0) { rc = launch1_on(stream, norm, 1, 256, params + 960) as Int }
-    if (rc == 0) { rc = launch1_on(stream, norm, 1, 256, params + 1040) as Int }
-    if (rc == 0) { rc = launch1_on(stream, scale, 1, 32, params + 1120) as Int }
-    if (rc == 0) { rc = launch1_on(stream, cast, 6, 256, params + 1200) as Int }
-    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 1280, 4096) }
-    if (rc == 0) { rc = launch1_on(stream, cast, 6, 256, params + 1440) as Int }
-    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 1520, 16384) }
+    rc = launch1_on(stream, cast, rows * 16, 256, params) as Int
+    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 80, 1536, rows) }
+    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 240, 512, rows) }
+    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 400, 128, rows) }
+    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 560, 128, rows) }
+    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 720, 32, rows) }
+    if (rc == 0) { rc = launch1_on(stream, norm, rows, 256, params + 880) as Int }
+    if (rc == 0) { rc = launch1_on(stream, norm, rows, 256, params + 960) as Int }
+    if (rc == 0) { rc = launch1_on(stream, norm, rows, 256, params + 1040) as Int }
+    if (rc == 0) { rc = launch1_on(stream, scale, rows, 32, params + 1120) as Int }
+    if (rc == 0) { rc = launch1_on(stream, cast, rows * 6, 256, params + 1200) as Int }
+    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 1280, 4096, rows) }
+    if (rc == 0) { rc = launch1_on(stream, cast, rows * 6, 256, params + 1440) as Int }
+    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 1520, 16384, rows) }
+    if (rc == 0 && rows > 1) { rc = launch1_on(stream, pack_gates, rows, 128, params + 1920) as Int }
     prepare_graph<Int> = cuda_graph_end(stream, rc)
     if (prepare_graph == 0 || cuda_graph_begin_on(stream) != 0) {
         cuda_graph_release(prepare_graph, 0)
         dev_free(params)
         return empty
     }
-    rc = launch1_on(stream, cast, 64, 256, params + 1680) as Int
-    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 1760, 4096) }
+    rc = launch1_on(stream, cast, rows * 64, 256, params + 1680) as Int
+    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 1760, 4096, rows) }
     output_graph<Int> = cuda_graph_end(stream, rc)
     if (output_graph == 0) {
         cuda_graph_release(prepare_graph, 0)
