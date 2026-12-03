@@ -16,7 +16,7 @@ import glm_device_dsa_load::{GlmDsaLayerImage, glm_dsa_load_scratch_bytes, glm_d
 import glm_device_ffn_load::{GlmFfnLayerImage, glm_ffn_layer_load_from}
 import glm_device_route::{GlmDeviceRoute, glm_device_route_create, GlmDeviceBatchRoute, glm_device_batch_route_create}
 import glm_device_experts::{GlmExpertWorkspace, GlmDeviceExperts, glm_expert_workspace, glm_expert_workspace_bytes,
-    glm_device_experts_create, glm_expert_lut_init, glm_expert_batch_workspace_bytes, glm_device_experts_batch_create}
+    glm_device_experts_create, glm_expert_lut_init, glm_expert_batch_workspace_bytes, glm_device_experts_batch_create_tiles}
 import glm_device_expert_load::{GlmExpertWeightImage, GlmExpertPlan, glm_device_expert_plan, glm_device_expert_load_planned}
 import glm_device_shared::{GlmDeviceShared, glm_device_dense_workspace_bytes, glm_device_dense_create,
     glm_device_shared_create, glm_device_ffn_batch_workspace_bytes, glm_device_ffn_batch_create}
@@ -46,7 +46,7 @@ struct GlmStackKdaPrefix {
 }
 
 struct GlmStackModules {
-    kda<Int>, dsa<Int>, layer<Int>, hc<Int>, router<Int>, bf16<Int>, exl<Int>, grouped<Int>, lut<Int>
+    kda<Int>, dsa<Int>, layer<Int>, hc<Int>, router<Int>, bf16<Int>, exl<Int>, grouped<Int>, grouped_tiles<Int>, lut<Int>
 }
 
 struct GlmStackWorkspace {
@@ -266,8 +266,8 @@ stack_capture_layer(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> 
             batch_route = glm_device_batch_route_create(modules.router, stream, ffn_input,
                 weights.router, weights.router_bias, table, rows)
             if (!stack_graph(stack, batch_route.graph, batch_route.arena)) { return false }
-            experts = glm_device_experts_batch_create(borrow(work.experts), borrow(batch_route),
-                modules.exl, modules.grouped, ffn_input, table, modules.lut, ffn_rows)
+            experts = glm_device_experts_batch_create_tiles(borrow(work.experts), borrow(batch_route),
+                modules.exl, modules.grouped, ffn_input, table, modules.lut, ffn_rows, modules.grouped_tiles)
             if (!stack_graph(stack, experts.graph, experts.params)) { return false }
             shared = ffn_rows + span
             reduce = ffn_rows + 2 * span
@@ -318,8 +318,14 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     stack.row_count = stack_alloc(stack, (batch_rows + 1) * 8)
     if (stack.row_count == 0) { return false }
     stage_module<Int> = 0
+    grouped_tiles<Int> = 0
     if (batch_rows > 1) {
-        stage_module = module_load_path(base + "glm_exl3_stage.ptx")
+        stage_path<String> = base + "glm_exl3_stage.ptx"
+        if ((env_get("VYBFORGE_DEVICE_EXL3_STAGE") else "default") == "paired-fixed") {
+            stage_path = base + "glm_exl3_stage_pair.ptx"
+            grouped_tiles = 2
+        }
+        stage_module = module_load_path(stage_path)
         stack.cursor_fn = module_func(dsa_module, "dsa_batch_advance")
         stack.cursor_args = stack_alloc(stack, 72)
         if (stage_module == 0 || stack.cursor_fn == 0 || stack.cursor_args == 0) { return false }
@@ -336,7 +342,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     if (stack.state_base == 0 || expert_work == 0 || map == 0 || had == 0 || lut == 0 || setup_params == 0) { return false }
     if (!stack_exl3(load, setup, map, had, setup_params, pinned) || glm_expert_lut_init(exl_module, load, lut) != 0) { return false }
     modules<GlmStackModules> = GlmStackModules { kda = kda_module, dsa = dsa_module, layer = layer_module,
-        hc = hc_module, router = router_module, bf16 = bf16_module, exl = exl_module, grouped = stage_module, lut = lut }
+        hc = hc_module, router = router_module, bf16 = bf16_module, exl = exl_module, grouped = stage_module, grouped_tiles = grouped_tiles, lut = lut }
     experts<GlmExpertWorkspace> = glm_expert_workspace(exl_module, stream, expert_work, had, map, map + 4112)
     primary<GlmStackWorkspace> = stack_workspace(stack, batch_rows, experts)
     if (!workspace_valid(borrow(primary))) { return false }
