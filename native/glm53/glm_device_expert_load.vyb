@@ -238,13 +238,32 @@ glm_device_expert_transfer_open(dir<String>, shards<Int>, stream<Int>)<GlmExpert
     return transfer
 }
 
+// Sort the nine metadata records by their physical checkpoint offsets.
+expert_span_order(shards<[Int; 9]>, offsets<[Int; 9]>)<[Int; 9]> -> {
+    order<[Int; 9]> = [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    for (i in 1..8) {
+        entry<Int> = order[i]
+        j<Int> = i
+        while (j > 0) {
+            prior<Int> = order[j - 1]
+            if (shards[prior] < shards[entry] ||
+                (shards[prior] == shards[entry] && offsets[prior] <= offsets[entry])) { break }
+            order[j] = prior
+            j = j - 1
+        }
+        order[j] = entry
+    }
+    return order
+}
+
 share(all)
 glm_device_expert_load_pipelined(plan<their<GlmExpertPlan> const>, transfer<their<GlmExpertTransfer> const>,
                                  layer<Int>, pinned<Int>)<GlmExpertWeightImage> -> {
     empty<GlmExpertWeightImage> = GlmExpertWeightImage { arena = 0, table = 0, count = 0, packed_bytes = 0 }
     if (layer < 3 || layer >= plan.depth || transfer.stream == 0 || pinned == 0 ||
         transfer.files.len() != plan.shards || transfer.first == 0 || transfer.second == 0) { return empty }
-    data_bytes<Int> = 144 * 12619776
+    expert_bytes<Int> = 12619776
+    data_bytes<Int> = 144 * expert_bytes
     table_bytes<Int> = 9 * 288 * 8
     arena<Int> = dev_alloc(table_bytes + data_bytes)
     table<Int> = pinned_alloc(table_bytes)
@@ -263,29 +282,56 @@ glm_device_expert_load_pipelined(plan<their<GlmExpertPlan> const>, transfer<thei
             at(from<loc<Int>>(table + entry * 8)) = 0
         }
     }
-    for (i in 0..count - 1) {
-        slot<Int> = i % 2
-        event<Int> = transfer.first
-        if (slot == 1) { event = transfer.second }
-        if (i >= 2) {
-            freedom { ok = cuEventSynchronize(event) == 0 }
-            if (!ok) { break }
+    ticket<Int> = 0
+    for (expert in 0..143) {
+        shards<[Int; 9]> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        offsets<[Int; 9]> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        for (field in 0..8) {
+            item<Int> = begin + expert * 9 + field
+            shards[field] = plan.shard.get(item)
+            offsets[field] = plan.offsets.get(item)
         }
-        field<Int> = i % 9
-        size<Int> = bytes[field]
-        src<Int> = pinned + slot * 4194304
-        sh<Int> = plan.shard.get(begin + i)
-        if (sh < 1 || sh > transfer.files.len()) { ok = false; break }
-        file<File> = transfer.files.get(sh - 1)
-        offset<Int> = plan.offsets.get(begin + i)
-        ok = glm_device_read_fd(file.fd, offset, src, size)
-        if (!ok || tensor_upload_on(transfer.stream, destination, src, size) != 0) { ok = false; break }
-        freedom { ok = cuEventRecord(event, from<loc<CVoid>>(transfer.stream)) == 0 }
+        order<[Int; 9]> = expert_span_order(shards, offsets)
+        first<Int> = 0
+        while (first < 9) {
+            field<Int> = order[first]
+            sh<Int> = shards[field]
+            if (sh < 1 || sh > transfer.files.len()) { ok = false; break }
+            offset<Int> = offsets[field]
+            size<Int> = bytes[field]
+            next<Int> = first + 1
+            while (next < 9) {
+                next_field<Int> = order[next]
+                if (shards[next_field] != sh || offsets[next_field] != offset + size) { break }
+                size = size + bytes[next_field]
+                next = next + 1
+            }
+            slot<Int> = ticket % 2
+            event<Int> = transfer.first
+            if (slot == 1) { event = transfer.second }
+            if (ticket >= 2) {
+                freedom { ok = cuEventSynchronize(event) == 0 }
+                if (!ok) { break }
+            }
+            file<File> = transfer.files.get(sh - 1)
+            src<Int> = pinned + slot * expert_bytes
+            ok = glm_device_read_fd(file.fd, offset, src, size)
+            if (!ok || tensor_upload_on(transfer.stream, destination, src, size) != 0) { ok = false; break }
+            freedom { ok = cuEventRecord(event, from<loc<CVoid>>(transfer.stream)) == 0 }
+            if (!ok) { break }
+            for (i in first..next - 1) {
+                which<Int> = order[i]
+                entry<Int> = which * 288 + expert * 2 + plan.rank
+                address<Int> = destination + offsets[which] - offset
+                freedom { at(from<loc<Int>>(table + entry * 8)) = address }
+            }
+            destination = destination + size
+            first = next
+            ticket = ticket + 1
+        }
         if (!ok) { break }
-        entry<Int> = field * 288 + (i / 9) * 2 + plan.rank
-        freedom { at(from<loc<Int>>(table + entry * 8)) = destination }
-        destination = destination + size
     }
+    if (ok && destination - arena != table_bytes + data_bytes) { ok = false }
     if (ok) { ok = tensor_upload_on(transfer.stream, arena, table, table_bytes) == 0 }
     ready<Int> = cuda_stream_sync(transfer.stream)
     pinned_free(table)
