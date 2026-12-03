@@ -2,9 +2,20 @@
 // stay device-resident. Input/output are separate normalized/attention rows.
 import env::{env_get}
 import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
-import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
+import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync,
+    cuda_dependency_record, cuda_stream_wait_event}
 import device_bf16::{device_parameter_block, device_bf16_params, device_bf16_enqueue,
     device_bf16_params_rows, device_bf16_enqueue_rows}
+
+share(all)
+struct GlmKdaProjectionFork {
+    stream<Int>, activation_ready<Int>, projections_ready<Int>
+}
+
+share(all)
+glm_kda_projection_fork_empty()<GlmKdaProjectionFork> -> {
+    return GlmKdaProjectionFork { stream = 0, activation_ready = 0, projections_ready = 0 }
+}
 
 share(all)
 struct GlmKdaWeights {
@@ -218,14 +229,14 @@ glm_device_kda_head_graph_create_rotating(stream<Int>, kda_module<Int>, bf16_mod
                                           state<their<GlmKdaState> const>, rows<Int>, prefixes<Int>, heads<Int>,
                                           slot<Int>)<GlmDeviceKda> -> {
     return glm_device_kda_head_graph_with_slots(stream, kda_module, bf16_module, layer_module, scratch,
-        input, output, weights, state, rows, prefixes, heads, slot, rows)
+        input, output, weights, state, rows, prefixes, heads, slot, rows, glm_kda_projection_fork_empty())
 }
 
 share(all)
 glm_device_kda_head_graph_with_slots(stream<Int>, kda_module<Int>, bf16_module<Int>, layer_module<Int>,
                                     scratch<Int>, input<Int>, output<Int>, weights<their<GlmKdaWeights> const>,
                                     state<their<GlmKdaState> const>, rows<Int>, prefixes<Int>, heads<Int>,
-                                    slot<Int>, slots<Int>)<GlmDeviceKda> -> {
+                                    slot<Int>, slots<Int>, fork<GlmKdaProjectionFork>)<GlmDeviceKda> -> {
     empty<GlmDeviceKda> = GlmDeviceKda { graph = 0, stream = 0, params = 0, output = 0 }
     if (rows < 1 || rows > 8 || (heads != 32 && heads != 64) || stream == 0 || scratch == 0 || input == 0 || output == 0 ||
         state.state == 0 || state.history_q == 0 || state.history_k == 0 || state.history_v == 0 ||
@@ -292,6 +303,8 @@ glm_device_kda_head_graph_with_slots(stream<Int>, kda_module<Int>, bf16_module<I
     padded<Int> = rows
     if (padded < 4) { padded = 4 }
     partials<Int> = scratch + padded * channels * 4
+    overlap<Bool> = rows > 1 && fork.stream != 0
+    aux_partials<Int> = scratch + glm_device_kda_head_workspace_bytes(rows, heads)
     q<Int> = partials + rows * 8 * channels * 4
     gate<Int> = q + 4 * vectors
     normalized<Int> = gate + vectors
@@ -311,7 +324,9 @@ glm_device_kda_head_graph_with_slots(stream<Int>, kda_module<Int>, bf16_module<I
         weights.decay_b, weights.gate_b, weights.output]
     outputs<[Int;8]> = [q, q + vectors, q + 2 * vectors, decay_low, gate_low, q + 3 * vectors, gate, output]
     for (i in 0..7) {
-        device_bf16_params_rows(host + projection_offset + i * 160, scratch, matrices[i], partials,
+        destination<Int> = partials
+        if (overlap && (i == 3 || i == 4)) { destination = aux_partials }
+        device_bf16_params_rows(host + projection_offset + i * 160, scratch, matrices[i], destination,
             outputs[i], in_width[i], out_width[i], rows)
         if (packed != 0 && i < 3) {
             freedom { at(from<loc<Int>>(host + projection_offset + i * 160 + 48)) = weights.packed_base }
@@ -364,18 +379,31 @@ glm_device_kda_head_graph_with_slots(stream<Int>, kda_module<Int>, bf16_module<I
     pinned_free(host)
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
     rc = launch1_on(stream, cast, rows * 16, 256, params) as Int
+    // The two narrow projections and staged beta are independent of
+    // Q/K/V. They use private partials and join before scratch reuse.
+    if (overlap && rc == 0) {
+        rc = cuda_dependency_record(stream, fork.activation_ready)
+        if (rc == 0) { rc = cuda_stream_wait_event(fork.stream, fork.activation_ready) }
+    }
     for (i in 0..4) {
         function<Int> = project
+        project_stream<Int> = stream
+        if (overlap && i >= 3) { project_stream = fork.stream }
         if (packed != 0 && i < 3) { function = packed }
-        if (rc == 0) { rc = device_bf16_enqueue_rows(stream, function, reduce,
+        if (rc == 0) { rc = device_bf16_enqueue_rows(project_stream, function, reduce,
             params + projection_offset + i * 160, out_width[i], rows) }
+    }
+    if (overlap && rc == 0) {
+        if (batch_beta) { rc = launch1_on(fork.stream, beta, rows * (heads / 4), 128, params + beta_args) as Int }
+        if (rc == 0) { rc = cuda_dependency_record(fork.stream, fork.projections_ready) }
+        if (rc == 0) { rc = cuda_stream_wait_event(stream, fork.projections_ready) }
     }
     for (i in 0..1) {
         if (rc == 0) { rc = launch1_on(stream, cast, (rows + 1) / 2, 256, params + (i + 1) * 80) as Int }
         if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce,
             params + projection_offset + (5 + i) * 160, channels, rows) }
     }
-    if (rc == 0 && batch_beta) {
+    if (rc == 0 && batch_beta && !overlap) {
         rc = launch1_on(stream, beta, rows * (heads / 4), 128, params + beta_args) as Int
     }
     for (row in 0..rows - 1) {
