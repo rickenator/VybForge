@@ -1,0 +1,95 @@
+// Exact fused unpack and matvec for the cyclic EXL3 layout. One lane
+// owns one output and an eight-element split, with no decoded weight
+// slab between unpacking and the ordered multiply-add chain.
+decode_weight(tile<Int>, row<Int>, col_offset<Int>)<Float32> -> {
+    first<Int> = (col_offset - (row / 2) * 8 - (row & 1)) & 255
+    word<Int> = (0 - first / 8) & 31
+    low<Int> = ld_shared_u32(tile + word * 4) as Int
+    high<Int> = ld_shared_u32(tile + ((word + 31) & 31) * 4) as Int
+    code<UInt32> = (((low | (high << 32)) >> ((first & 7) * 4)) & 65535) as UInt32
+    bits<UInt32> = ((code * (3417055213 as UInt32)) & (2415890431 as UInt32)) ^ (996162400 as UInt32)
+    return h_lo(bits) + h_hi(bits)
+}
+
+share(all)
+routed_trellis_dot(p<Int>, grouped<Bool>, tiles<Int>) -> {
+    columns<Int> = ld_i64(p + 24)
+    blocks_per_expert<Int> = ld_i64(p + 200) / (2 * tiles)
+    expert<Int> = blk_x() / blocks_per_expert
+    task<Int> = blk_x() % blocks_per_expert
+    ids<Int> = ld_i64(p + 208)
+    id<Int> = ld_u32(ids + expert * 4) as Int
+    if (id == 4294967295) { return }
+
+    col_blocks<Int> = columns / 128
+    first_tile<Int> = task / col_blocks * tiles
+    col_block<Int> = task % col_blocks
+    if (tiles == 1) {
+        // Keep the original matched launch order for the narrow probe.
+        first_tile = task / (4 * col_blocks) * 4 + task % 4
+        col_block = task / 4 % col_blocks
+    }
+    table<Int> = ld_i64(p + 40)
+    weight<Int> = ld_i64(table + id * 8)
+    thread<Int> = tid_x()
+    item<Int> = thread
+    while (item < tiles * 64) {
+        group<Int> = item / 64
+        within<Int> = item % 64
+        tile<Int> = (first_tile + group) * (columns / 16) + col_block * 8 + within / 8
+        global<Int> = weight + tile * 128 + (within % 8) * 16
+        // One padding word avoids aliasing adjacent tiles at the same bank.
+        shared<Int> = group * 1056 + within / 8 * 132 + (within % 8) * 16
+        st_shared_u32(shared, ld_v4_u32(global, 0))
+        st_shared_u32(shared + 4, ld_v4_u32(global, 1))
+        st_shared_u32(shared + 8, ld_v4_u32(global, 2))
+        st_shared_u32(shared + 12, ld_v4_u32(global, 3))
+        item = item + dim_x()
+    }
+    kernel_barrier()
+
+    d<Int> = thread % 128
+    chunk<Int> = thread / 128
+    col<Int> = col_block * 128 + d
+    col_offset<Int> = 7 - chunk * 2 - (d & 7) * 32 - ((d / 8) & 1) * 4
+    activations<Int> = ld_i64(p + 8)
+    width<Int> = ld_i64(p + 176)
+    partials<Int> = ld_i64(p + 184)
+    splits<Int> = ld_i64(p + 32)
+    batches<Int> = ld_i64(p + 168)
+    start<Int> = expert * batches
+    if (grouped) {
+        offsets<Int> = ld_i64(p + 216)
+        start = ld_u32(offsets + expert * 4) as Int
+        batches = (ld_u32(offsets + (expert + 1) * 4) as Int) - start
+    }
+    // Each CTA stages several adjacent K strips. Write the same partial
+    // slots so the following reduction retains its exact split order.
+    for (tile in 0..tiles - 1) {
+        split<Int> = (first_tile + tile) * 2 + chunk
+        shared_tile<Int> = tile * 1056 + (d / 16) * 132
+        weight0<Float32> = decode_weight(shared_tile, 0, col_offset)
+        weight1<Float32> = decode_weight(shared_tile, 1, col_offset)
+        weight2<Float32> = decode_weight(shared_tile, 2, col_offset)
+        weight3<Float32> = decode_weight(shared_tile, 3, col_offset)
+        weight4<Float32> = decode_weight(shared_tile, 4, col_offset)
+        weight5<Float32> = decode_weight(shared_tile, 5, col_offset)
+        weight6<Float32> = decode_weight(shared_tile, 6, col_offset)
+        weight7<Float32> = decode_weight(shared_tile, 7, col_offset)
+        for (b in 0..batches - 1) {
+            x<Int> = activations + ((start + b) * width + split * 8) * 4
+            sum<Float32> = 0.0
+            sum = sum + weight0 * ld_f32n(x)
+            sum = sum + weight1 * ld_f32n(x + 4)
+            sum = sum + weight2 * ld_f32n(x + 8)
+            sum = sum + weight3 * ld_f32n(x + 12)
+            sum = sum + weight4 * ld_f32n(x + 16)
+            sum = sum + weight5 * ld_f32n(x + 20)
+            sum = sum + weight6 * ld_f32n(x + 24)
+            sum = sum + weight7 * ld_f32n(x + 28)
+            slot<Int> = (expert * splits + split) * batches + b
+            if (grouped) { slot = (start + b) * splits + split }
+            st_f32(partials + (slot * columns + col) * 4, sum)
+        }
+    }
+}
