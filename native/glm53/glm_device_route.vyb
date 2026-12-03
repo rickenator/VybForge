@@ -11,9 +11,23 @@ struct GlmDeviceRoute {
 
 share(all)
 glm_device_route_create(cuda_module<Int>, compute<Int>, hidden<Int>, gate<Int>, bias<Int>, rank_table<Int>)<GlmDeviceRoute> -> {
+    return glm_device_route_create_layout(cuda_module, compute, hidden, gate, bias, rank_table, false)
+}
+
+share(all)
+glm_device_route_create_layout(cuda_module<Int>, compute<Int>, hidden<Int>, gate<Int>, bias<Int>,
+                               rank_table<Int>, coalesced<Bool>)<GlmDeviceRoute> -> {
     empty<GlmDeviceRoute> = GlmDeviceRoute { graph = 0, stream = 0, arena = 0, pairs = 0, ids = 0, weights = 0, status = 0 }
     if (cuda_module == 0 || compute == 0 || hidden == 0 || gate == 0 || bias == 0 || rank_table == 0) { return empty }
-    project<Int> = module_func(cuda_module, "glm_route_project")
+    project_name<String> = "glm_route_project"
+    blocks<Int> = 2
+    threads<Int> = 256
+    if (coalesced) {
+        project_name = "glm_route_project_coalesced"
+        blocks = 18
+        threads = 32
+    }
+    project<Int> = module_func(cuda_module, project_name)
     select_fn<Int> = module_func(cuda_module, "glm_route_select")
     pack<Int> = module_func(cuda_module, "glm_route_rank_pack")
     if (project == 0 || select_fn == 0 || pack == 0) {
@@ -42,7 +56,7 @@ glm_device_route_create(cuda_module<Int>, compute<Int>, hidden<Int>, gate<Int>, 
     ready<Int> = cuda_stream_sync(compute)
     pinned_free(host)
     if (upload != 0 || ready != 0 || cuda_graph_begin_on(compute) != 0) { dev_free(arena); return empty }
-    submitted<Int> = launch1_on(compute, project, 2, 256, arena) as Int
+    submitted<Int> = launch1_on(compute, project, blocks, threads, arena) as Int
     if (submitted == 0) { submitted = launch1_on(compute, select_fn, 1, 256, arena + 32) as Int }
     if (submitted == 0) { submitted = launch1_on(compute, pack, 1, 256, arena + 64) as Int }
     graph<Int> = cuda_graph_end(compute, submitted)
@@ -74,12 +88,20 @@ struct GlmDeviceBatchRoute {
 
 share(all)
 glm_device_batch_route_create(cuda_module<Int>, compute<Int>, hidden<Int>, gate<Int>, bias<Int>,
-                              table<Int>, rows<Int>)<GlmDeviceBatchRoute> -> {
+                              table<Int>, rows<Int>, coalesced<Bool>)<GlmDeviceBatchRoute> -> {
     empty<GlmDeviceBatchRoute> = GlmDeviceBatchRoute { graph = 0, stream = 0, arena = 0, rows = 0, groups = 0,
         offsets = 0, assignments = 0, input_rows = 0, row_map = 0, weights = 0, status = 0 }
     if (rows < 2 || rows > 8 || cuda_module == 0 || compute == 0 ||
         hidden == 0 || gate == 0 || bias == 0 || table == 0) { return empty }
-    project<Int> = module_func(cuda_module, "glm_route_project")
+    project_name<String> = "glm_route_project"
+    blocks<Int> = (rows * 288 + 255) / 256
+    threads<Int> = 256
+    if (coalesced) {
+        project_name = "glm_route_project_coalesced"
+        blocks = rows * 18
+        threads = 32
+    }
+    project<Int> = module_func(cuda_module, project_name)
     select_fn<Int> = module_func(cuda_module, "glm_route_select")
     group<Int> = module_func(cuda_module, "glm_route_group_batch")
     if (project == 0 || select_fn == 0 || group == 0) { return empty }
@@ -108,7 +130,7 @@ glm_device_batch_route_create(cuda_module<Int>, compute<Int>, hidden<Int>, gate<
     ready<Int> = cuda_stream_sync(compute)
     pinned_free(host)
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(compute) != 0) { dev_free(arena); return empty }
-    rc = launch1_on(compute, project, (rows * 288 + 255) / 256, 256, arena) as Int
+    rc = launch1_on(compute, project, blocks, threads, arena) as Int
     if (rc == 0) { rc = launch1_on(compute, select_fn, rows, 256, arena + 32) as Int }
     if (rc == 0) { rc = launch1_on(compute, group, 1, 32, arena + 64) as Int }
     graph<Int> = cuda_graph_end(compute, rc)
