@@ -101,6 +101,8 @@ fi
 route_traffic=${VYBFORGE_DEVICE_ROUTE_TRAFFIC:-0}
 hc_balance=${VYBFORGE_DEVICE_HC_BALANCE:-serial}
 hc_shared_norm=${VYBFORGE_DEVICE_HC_SHARED_NORM:-0}
+dense_shards=${VYBFORGE_DEVICE_DENSE_SHARDS:-0}
+case "$dense_shards" in 0|1) ;; *) exit 2 ;; esac
 hc_pair=${VYBFORGE_DEVICE_HC_PAIR:-0}
 case "$hc_pair:$hc_shared_norm" in
     0:*|1:0) ;;
@@ -195,6 +197,7 @@ printf "%s\n" "$exl3_warp_load" >"$artifacts/exl3-warp-load"
 printf "%s\n" "$ffn_k4" >"$artifacts/ffn-k4"
 printf "%s\n" "$attn_k4" >"$artifacts/attn-k4"
 printf "%s\n" "$hc_pair" >"$artifacts/hc-pair"
+printf "%s\n" "$dense_shards" >"$artifacts/dense-shards"
 printf "%s\n" "$kda_rotate" >"$artifacts/kda-rotate"
 printf "%s\n" "$kda_recompute" >"$artifacts/kda-recompute"
 printf "%s\n" "$kda_packed" >"$artifacts/kda-packed"
@@ -277,6 +280,7 @@ rank_env=(
     "VYBFORGE_DEVICE_HC_BALANCE=$hc_balance"
     "VYBFORGE_DEVICE_HC_SHARED_NORM=$hc_shared_norm"
     "VYBFORGE_DEVICE_HC_PAIR=$hc_pair"
+    "VYBFORGE_DEVICE_DENSE_SHARDS=$dense_shards"
     "VYBFORGE_DEVICE_PROFILE=${VYBFORGE_DEVICE_PROFILE:-0}"
     "VYBFORGE_DEVICE_NSYS=$trace"
     "VYBFORGE_DEVICE_HTTP=$http"

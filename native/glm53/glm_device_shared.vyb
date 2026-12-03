@@ -117,9 +117,11 @@ device_ffn_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared_modul
     if (plain) { residual_name = "glm_shared_plain_apply" }
     residual<Int> = module_func(shared_module, residual_name)
     if (cast == 0 || project == 0 || reduce == 0 || swiglu == 0 || residual == 0) { return empty }
+    dense_shard<Bool> = exchange != 0 && reduced == 0
     unpack<Int> = 0
     if (exchange != 0) {
-        unpack = module_func(shared_module, "glm_shared_exchange_unpack")
+        if (dense_shard) { unpack = reduce }
+        else { unpack = module_func(shared_module, "glm_shared_exchange_unpack") }
         if (unpack == 0) { return empty }
     }
     bytes<Int> = 800
@@ -146,10 +148,13 @@ device_ffn_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared_modul
     device_bf16_params_rows(host + 560, cast_input, down_weight, partials, ffn_out, intermediate, 4096, rows)
     if (split_output) {
         split_dst<Int> = ffn_out
-        if (exchange != 0) { split_dst = exchange + rows * 4096 * 8 }
+        if (exchange != 0) { split_dst = exchange }
+        if (exchange != 0 && !dense_shard) { split_dst = split_dst + rows * 4096 * 8 }
         device_parameter_block(host + 560, [cast_input, down_weight, split_dst, rows, 4096, intermediate, 0, 4, 1])
     }
-    if (exchange != 0) {
+    if (dense_shard) {
+        device_parameter_block(host + 800, [exchange + rows * 4096 * 16, ffn_out, rows, 4096, 0, 0, 8, 0, 0])
+    } else if (exchange != 0) {
         device_parameter_block(host + 800, [exchange + rows * 4096 * 24, reduced, ffn_out, rows * 4096, 0, 0, 0, 0, 0])
     }
     first<Int> = reduced
@@ -201,14 +206,26 @@ glm_device_shared_exchange_create_layout(stream<Int>, bf16<Int>, layer<Int>, sha
         ffn_out, reduced, streams, coefficients, output, 1024, 10.0, rows, false, true, exchange, k4)
 }
 
+// The rank payload contains the original contiguous four down splits.
+share(all)
+glm_device_dense_exchange_create(stream<Int>, bf16<Int>, layer<Int>, shared<Int>, scratch<Int>,
+                                 hidden<Int>, gate<Int>, up<Int>, down<Int>, ffn_out<Int>,
+                                 streams<Int>, coefficients<Int>, output<Int>, rows<Int>,
+                                 exchange<Int>, k4<Bool>)<GlmDeviceShared> -> {
+    return device_ffn_create(stream, bf16, layer, shared, scratch, hidden, gate, up, down,
+        ffn_out, 0, streams, coefficients, output, 6144, 0.0, rows, false, true, exchange, k4)
+}
+
 share(all)
 glm_device_shared_exchange_enqueue(shared<their<GlmDeviceShared> const>, comm<Int>)<Int> -> {
     if (shared.exchange == 0 || comm == 0 || shared.unpack == 0) { return -1 }
     elements<Int> = shared.rows * 4096
+    words<Int> = elements * 6
+    if (shared.reduced == 0) { words = elements * 4 }
     rc<Int> = -1
     freedom {
-        rc = ncclAllGather(shared.exchange, shared.exchange + elements * 24,
-            elements * 6, 7, comm, shared.stream) as Int
+        rc = ncclAllGather(shared.exchange, shared.exchange + words * 4,
+            words, 7, comm, shared.stream) as Int
     }
     if (rc != 0) { return rc }
     return launch1_on(shared.stream, shared.unpack, elements / 256, 256, shared.params + 800) as Int

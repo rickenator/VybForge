@@ -28,7 +28,7 @@ import glm_device_expert_load::{GlmExpertWeightImage, GlmExpertPlan, glm_device_
     glm_device_expert_load_pipelined}
 import glm_device_shared::{GlmDeviceShared, glm_device_dense_workspace_bytes, glm_device_dense_create,
     glm_device_shared_create, glm_device_ffn_batch_workspace_bytes, glm_device_ffn_batch_create_layout,
-    glm_device_shared_enqueue, glm_device_residual_enqueue, glm_device_shared_exchange_create_layout}
+    glm_device_shared_enqueue, glm_device_residual_enqueue, glm_device_shared_exchange_create_layout, glm_device_dense_exchange_create, glm_device_shared_exchange_enqueue}
 import glm_device_collective::{GlmDeviceCollective}
 import glm_device_moe::{glm_device_moe_enqueue, glm_device_moe_batch_enqueue}
 import glm_device_profile::{GlmDeviceLayerProfile, glm_device_profile_mark}
@@ -48,7 +48,7 @@ struct GlmStackKdaPrefix {
 }
 
 struct GlmStackModules {
-    kda<Int>, dsa<Int>, layer<Int>, hc<Int>, router<Int>, bf16<Int>, exl<Int>, grouped<Int>, grouped_tiles<Int>, lut<Int>, ffn_k4<Bool>
+    kda<Int>, dsa<Int>, layer<Int>, hc<Int>, router<Int>, bf16<Int>, exl<Int>, grouped<Int>, grouped_tiles<Int>, lut<Int>, ffn_k4<Bool>, dense_shards<Bool>
 }
 
 struct GlmStackWorkspace {
@@ -356,7 +356,11 @@ stack_capture_layer(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> 
             shared = ffn_rows + span
             reduce = ffn_rows + 2 * span
         }
-        if (layer < 3 || work.exchange == 0) {
+        if (layer < 3 && modules.dense_shards) {
+            ffn = glm_device_dense_exchange_create(stream, modules.bf16, modules.layer, modules.hc, work.ffn,
+                ffn_input, weights.gate, weights.up, weights.down, shared, middle, ffn_input + span,
+                destination, rows, work.exchange, modules.ffn_k4)
+        } else if (layer < 3 || work.exchange == 0) {
             ffn = glm_device_ffn_batch_create_layout(stream, modules.bf16, modules.layer, modules.hc, work.ffn,
                 ffn_input, weights.gate, weights.up, weights.down, shared, reduce, middle,
                 ffn_input + span, destination, rows, modules.ffn_k4)
@@ -523,8 +527,11 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     setup_params<Int> = stack_alloc(stack, 32)
     if (stack.state_base == 0 || expert_work == 0 || map == 0 || had == 0 || lut == 0 || setup_params == 0) { return false }
     if (!glm_expert_basis_init(load, setup, map, had, setup_params, pinned) || glm_expert_lut_init(exl_module, load, lut) != 0) { return false }
+    dense_shards<Bool> = (env_get("VYBFORGE_DEVICE_DENSE_SHARDS") else "0") == "1"
+    if (dense_shards && (depth <= 3 || batch_rows < 2 || scalar_view || stack.kda_heads != 32 ||
+        (env_get("VYBFORGE_DEVICE_SHARED_SHARDS") else "0") != "1")) { return false }
     modules<GlmStackModules> = GlmStackModules { kda = kda_module, dsa = dsa_module, layer = layer_module,
-        hc = hc_module, router = router_module, bf16 = bf16_module, exl = exl_module, grouped = stage_module, grouped_tiles = grouped_tiles, lut = lut, ffn_k4 = ffn_k4 }
+        hc = hc_module, router = router_module, bf16 = bf16_module, exl = exl_module, grouped = stage_module, grouped_tiles = grouped_tiles, lut = lut, ffn_k4 = ffn_k4, dense_shards = dense_shards }
     experts<GlmExpertWorkspace> = glm_expert_workspace(exl_module, stream, expert_work, had, map, map + 4112)
     shared_shards<Bool> = depth > 3 && (env_get("VYBFORGE_DEVICE_SHARED_SHARDS") else "0") == "1"
     if (shared_shards && bf16_layout.transpose == 0) { return false }
@@ -558,7 +565,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     for (layer in 0..depth - 1) {
         dense_start<Int> = time_mono_millis()
         ffn_rank<Int> = -1
-        if (shared_shards && layer >= 3) { ffn_rank = rank }
+        if (shared_shards && (layer >= 3 || dense_shards)) { ffn_rank = rank }
         ffn_weights<GlmFfnLayerImage> = glm_ffn_layer_load_stack(
             borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout, ffn_rank, ffn_transpose)
         if (!stack_track(stack, ffn_weights.arena)) { return false }
@@ -818,6 +825,9 @@ stack_submit_sharded_kda(layer<their<GlmStackLayer> const>,
     if (rc != 0) { return rc }
     if (i < 3) {
         rc = glm_device_shared_enqueue(borrow(layer.ffn))
+        if (rc == 0 && layer.ffn.exchange != 0) {
+            rc = glm_device_shared_exchange_enqueue(borrow(layer.ffn), collective.comm)
+        }
         if (rc != 0) { return rc }
         return glm_device_residual_enqueue(borrow(layer.ffn))
     }
