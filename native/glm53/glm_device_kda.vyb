@@ -10,7 +10,7 @@ import device_bf16::{device_parameter_block, device_bf16_params, device_bf16_enq
 share(all)
 struct GlmKdaWeights {
     query<Int>, key<Int>, value<Int>, decay_a<Int>, decay_b<Int>, beta<Int>,
-    gate_a<Int>, gate_b<Int>, norm<Int>, output<Int>, conv_decay<Int>, packed_base<Int>
+    gate_a<Int>, gate_b<Int>, norm<Int>, output<Int>, conv_decay<Int>, packed_base<Int>, packed_output<Bool>
 }
 
 share(all)
@@ -323,8 +323,10 @@ glm_device_kda_head_graph_with_slots(stream<Int>, kda_module<Int>, bf16_module<I
         }
     }
     if (heads == 32) {
+        output_base<Int> = 0
+        if (weights.packed_output) { output_base = weights.packed_base }
         device_parameter_block(host + projection_offset + 7 * 160,
-            [scratch, weights.output, output, rows, 4096, channels, 0, 4, 1])
+            [scratch, weights.output, output, rows, 4096, channels, output_base, 4, 1])
     }
     for (row in 0..rows - 1) {
         prior<GlmKdaState> = GlmKdaState { state = state.state, history_q = state.history_q, history_k = state.history_k, history_v = state.history_v }
@@ -407,8 +409,11 @@ glm_device_kda_head_graph_with_slots(stream<Int>, kda_module<Int>, bf16_module<I
     if (rc == 0) { rc = launch1_on(stream, cast, rows * (channels / 256), 256, params + 240) as Int }
     if (rc == 0) {
         out_args<Int> = params + projection_offset + 7 * 160
-        if (heads == 32) { rc = launch1_on(stream, project, 4 * (4096 / 256), 256, out_args) as Int }
-        else { rc = device_bf16_enqueue_rows(stream, project, reduce, out_args, 4096, rows) }
+        if (heads == 32) {
+            output_project<Int> = project
+            if (weights.packed_output) { output_project = packed }
+            rc = launch1_on(stream, output_project, 4 * (4096 / 256), 256, out_args) as Int
+        } else { rc = device_bf16_enqueue_rows(stream, project, reduce, out_args, 4096, rows) }
     }
     graph<Int> = cuda_graph_end(stream, rc)
     if (graph == 0) { dev_free(params); return empty }

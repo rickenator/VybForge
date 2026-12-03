@@ -318,8 +318,8 @@ stack_capture_layer(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> 
 }
 
 stack_kda_weights(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>,
-                   load<Int>, pinned<Int>, layout<GlmBf16Layout>, rank<Int>, heads<Int>, packed<Bool>)<GlmKdaWeightImage> -> {
-    if (packed) { return glm_kda_load_head_packed(catalog, dir, shards, layer, rank, load, pinned, layout) }
+                   load<Int>, pinned<Int>, layout<GlmBf16Layout>, rank<Int>, heads<Int>, packed<Bool>, pack_output<Bool>)<GlmKdaWeightImage> -> {
+    if (packed) { return glm_kda_load_head_packed(catalog, dir, shards, layer, rank, load, pinned, layout, pack_output) }
     if (heads == 32) { return glm_kda_load_head_shard(catalog, dir, shards, layer, rank, load, pinned, layout) }
     return glm_kda_load_weights_from(catalog, dir, shards, layer, load, pinned, layout)
 }
@@ -332,6 +332,8 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     cap<Int> = stack.capacity
     batch_rows<Int> = stack.batch_rows
     packed_kda<Bool> = (env_get("VYBFORGE_DEVICE_KDA_PACKED") else "0") == "1"
+    pack_kda_output<Bool> = (env_get("VYBFORGE_DEVICE_KDA_PACK_OUT") else "0") == "1"
+    if (pack_kda_output && !packed_kda) { return false }
     if (packed_kda && ((batch_rows != 2 && batch_rows != 4) || stack.kda_heads != 32 || scalar_view)) { return false }
     empty_catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
     plan<GlmExpertPlan> = GlmExpertPlan { depth = 0, rank = rank, shards = shards,
@@ -502,7 +504,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
             }
             state_ptr = state_ptr + cache_bytes
         } else {
-            kda<GlmKdaWeightImage> = stack_kda_weights(borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout, rank, stack.kda_heads, packed_kda)
+            kda<GlmKdaWeightImage> = stack_kda_weights(borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout, rank, stack.kda_heads, packed_kda, pack_kda_output)
             if (!stack_track(stack, kda.arena)) { return false }
             packed_bytes = packed_bytes + kda.packed_bytes
             attention = stack_capture_kda(stack, borrow(primary), modules, borrow(kda.weights), state_ptr, saved)
@@ -559,7 +561,9 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         stack.two_layers = two_layers
     }
     if (packed_kda) {
-        println("GLM_DEVICE_KDA_PACKING rank=" + rank.to_string() + " resident_qkv_bytes=" + packed_bytes.to_string())
+        label<String> = " resident_qkv_bytes="
+        if (pack_kda_output) { label = " resident_qkvo_bytes=" }
+        println("GLM_DEVICE_KDA_PACKING rank=" + rank.to_string() + label + packed_bytes.to_string())
     }
     println("GLM_DEVICE_EXPERT_LOAD rank=" + rank.to_string() + " wall_ms=" + expert_ms.to_string())
     println("GLM_DEVICE_STACK_LOAD rank=" + rank.to_string() + " plan_ms=" + plan_ms.to_string() +
@@ -629,7 +633,8 @@ stack_load(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
     else if (dsa_layout != "replicated") { return stack }
     scratch_bytes<Int> = glm_dsa_load_scratch_bytes()
     if ((env_get("VYBFORGE_DEVICE_KDA_PACKED") else "0") == "1") {
-        packed_scratch<Int> = glm_kda_packed_load_scratch_bytes()
+        pack_output<Bool> = (env_get("VYBFORGE_DEVICE_KDA_PACK_OUT") else "0") == "1"
+        packed_scratch<Int> = glm_kda_packed_load_scratch_bytes(pack_output)
         if (packed_scratch > scratch_bytes) { scratch_bytes = packed_scratch }
     }
     host<Int> = pinned_alloc(scratch_bytes + 72)
