@@ -1,0 +1,78 @@
+// The parallel Sinkhorn pass must preserve every normalization sum.
+import env::{env_get}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime}
+import tensor::{tensor_init, module_load_path, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import glm_device_ffn_load::{GlmFfnLayerImage, glm_ffn_layer_load, glm_ffn_layer_scratch_bytes}
+import glm_device_kda_load::{glm_device_read_slice}
+import glm_device_hc::{GlmDeviceHc, glm_device_hc_create_balanced, glm_device_hc_enqueue}
+
+measure(graph<their<GlmDeviceHc> const>, first<Int>, last<Int>)<Float> -> {
+    stream<Int> = graph.stream
+    freedom { if (cuEventRecord(first, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    for (i in 1..96) {
+        if (glm_device_hc_enqueue(graph) != 0) { return -1.0 }
+    }
+    freedom { if (cuEventRecord(last, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    if (cuda_stream_sync(stream) != 0) { return -1.0 }
+    freedom {
+        ms<Float32> = 0.0 as Float32
+        if (cuEventElapsedTime(loc(ms), first, last) != 0) { return -1.0 }
+        return (ms as Float) / 96.0
+    }
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    fixture<String> = env_get("VYBFORGE_HC_BALANCE_FIXTURE") else ""
+    rank<Int> = (env_get("RANK") else "0").to_int()
+    rows<Int> = (env_get("VYBFORGE_HC_BALANCE_ROWS") else "1").to_int()
+    if (fixture == "" || rows < 1 || rows > 4 || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    hc<Int> = module_load_path("native/build/glm_shared_ffn.ptx")
+    host<Int> = pinned_alloc(glm_ffn_layer_scratch_bytes())
+    if (stream == 0 || hc == 0 || host == 0) { return 2 }
+    layer<GlmFfnLayerImage> = glm_ffn_layer_load(checkpoint, 83, 0, stream, host)
+    if (layer.arena == 0) { return 3 }
+    input_bytes<Int> = rows * 16384 * 8
+    plane<Int> = rows * 24 * 8
+    prepared<Int> = rows * 4116 * 8
+    input<Int> = dev_alloc(input_bytes + plane + 2 * prepared)
+    if (input == 0 || !glm_device_read_slice(fixture, 0, host, input_bytes) ||
+        tensor_upload_on(stream, input, host, input_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 4 }
+    proj<Int> = input + input_bytes
+    wanted<Int> = proj + plane
+    got<Int> = wanted + prepared
+    serial<GlmDeviceHc> = glm_device_hc_create_balanced(stream, hc, input, layer.attn_hc,
+        layer.attn_constants, proj, wanted, 0, 0, rows, false)
+    parallel<GlmDeviceHc> = glm_device_hc_create_balanced(stream, hc, input, layer.attn_hc,
+        layer.attn_constants, proj, got, 0, 0, rows, true)
+    if (serial.graph == 0 || parallel.graph == 0 || glm_device_hc_enqueue(borrow(serial)) != 0 ||
+        glm_device_hc_enqueue(borrow(parallel)) != 0 ||
+        tensor_download_on(stream, host, wanted, prepared) != 0 ||
+        tensor_download_on(stream, host + prepared, got, prepared) != 0 || cuda_stream_sync(stream) != 0) { return 5 }
+    freedom {
+        for (i in 0..prepared / 8 - 1) {
+            a<Int> = at(from<loc<Int>>(host + i * 8))
+            b<Int> = at(from<loc<Int>>(host + prepared + i * 8))
+            if (a != b) { println("GLM_HC_BALANCE_FAIL rank=" + rank.to_string() + " coordinate=" + i.to_string()); return 6 }
+        }
+    }
+    println("GLM_HC_BALANCE_EXACT rank=" + rank.to_string() + " rows=" + rows.to_string() +
+        " f64_values=" + (prepared / 8).to_string())
+    first<Int> = 0
+    last<Int> = 0
+    freedom { if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 7 } }
+    for (trial in 0..3) {
+        ms<Float> = 0.0
+        name<String> = "serial"
+        if (trial == 1 || trial == 2) {
+            ms = measure(borrow(parallel), first, last)
+            name = "parallel"
+        } else { ms = measure(borrow(serial), first, last) }
+        if (ms <= 0.0) { return 8 }
+        println("GLM_HC_BALANCE_TIME rank=" + rank.to_string() + " rows=" + rows.to_string() + " mode=" + name +
+            " trial=" + trial.to_string() + " gpu_ms=" + ms.to_string_precise())
+    }
+    return 0
+}

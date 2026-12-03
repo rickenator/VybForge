@@ -18,6 +18,13 @@ git status --short >"$artifacts/source-status"
 layout=${VYBFORGE_DEVICE_BF16_LAYOUT:-checkpoint}
 case "$layout" in checkpoint|coalesced) ;; *) printf 'Invalid BF16 layout: %s\n' "$layout" >&2; exit 2 ;; esac
 
+route_traffic=${VYBFORGE_DEVICE_ROUTE_TRAFFIC:-0}
+hc_balance=${VYBFORGE_DEVICE_HC_BALANCE:-serial}
+case "$route_traffic:$hc_balance" in
+    0:serial|0:parallel|1:serial|1:parallel) ;;
+    *) printf "Invalid diagnostics or hyperconnection mode\n" >&2; exit 2 ;;
+esac
+
 exl3_stage=${VYBFORGE_DEVICE_EXL3_STAGE:-default}
 case "$exl3_stage" in default|dedicated|paired-fixed|paired-trellis) ;; *) printf 'Invalid routed EXL3 stage: %s\n' "$exl3_stage" >&2; exit 2 ;; esac
 rows=${VYBFORGE_DEVICE_GATE_ROWS:-1}
@@ -61,7 +68,7 @@ done
 pids=()
 for rank in 0 1; do
     ssh -o ConnectTimeout=5 "${nodes[rank]}" \
-        "cd $stage && timeout -k 30s 1800s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_BF16_LAYOUT=$layout VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage VYBFORGE_DEVICE_ROUTE_TRAFFIC=${VYBFORGE_DEVICE_ROUTE_TRAFFIC:-0} VYBFORGE_DEVICE_GATE_ROWS=$rows VYBFORGE_DEVICE_GATE_ROLLBACK=$rollback VYBFORGE_DEVICE_GATE_CAPTURE=$stage/rank$rank.numeric RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda $test_source" \
+        "cd $stage && timeout -k 30s 1800s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_BF16_LAYOUT=$layout VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage VYBFORGE_DEVICE_ROUTE_TRAFFIC=$route_traffic VYBFORGE_DEVICE_HC_BALANCE=$hc_balance VYBFORGE_DEVICE_GATE_ROWS=$rows VYBFORGE_DEVICE_GATE_ROLLBACK=$rollback VYBFORGE_DEVICE_GATE_CAPTURE=$stage/rank$rank.numeric RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda $test_source" \
         >"$artifacts/rank$rank.log" 2>&1 &
     pids+=("$!")
     if [[ $rank == 0 ]]; then sleep 4; fi

@@ -1,5 +1,6 @@
 // Device-side hyperconnection collapse, normalization and residual expansion.
 // prepared is [4096 values, 4 post coefficients, 16 mixing coefficients].
+import env::{env_get}
 import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
 import device_bf16::{device_parameter_block}
@@ -21,13 +22,23 @@ glm_device_hc_create(stream<Int>, hc_module<Int>, streams<Int>, weights<Int>, co
 share(all)
 glm_device_hc_create_rows(stream<Int>, hc_module<Int>, streams<Int>, weights<Int>, constants<Int>, projection<Int>,
                           prepared<Int>, attn_output<Int>, residual_out<Int>, rows<Int>)<GlmDeviceHc> -> {
+    parallel<Bool> = (env_get("VYBFORGE_DEVICE_HC_BALANCE") else "serial") == "parallel"
+    return glm_device_hc_create_balanced(stream, hc_module, streams, weights, constants,
+        projection, prepared, attn_output, residual_out, rows, parallel)
+}
+
+share(all)
+glm_device_hc_create_balanced(stream<Int>, hc_module<Int>, streams<Int>, weights<Int>, constants<Int>, projection<Int>,
+                              prepared<Int>, attn_output<Int>, residual_out<Int>, rows<Int>, parallel<Bool>)<GlmDeviceHc> -> {
     empty<GlmDeviceHc> = GlmDeviceHc {
         graph = 0, stream = 0, params = 0, prepared = 0, residual = 0, residual_out = 0, rows = 0
     }
     if (stream == 0 || hc_module == 0 || streams == 0 || weights == 0 || constants == 0 || projection == 0 ||
         prepared == 0 || rows < 1 || rows > 8 || ((attn_output == 0) != (residual_out == 0))) { return empty }
     project<Int> = module_func(hc_module, "glm_hc_packed_project")
-    prepare<Int> = module_func(hc_module, "glm_hc_prepare")
+    prepare_name<String> = "glm_hc_prepare"
+    if (parallel) { prepare_name = "glm_hc_prepare_parallel" }
+    prepare<Int> = module_func(hc_module, prepare_name)
     residual<Int> = module_func(hc_module, "glm_shared_hc_apply")
     if (project == 0 || prepare == 0 || residual == 0) { return empty }
     bytes<Int> = 240
