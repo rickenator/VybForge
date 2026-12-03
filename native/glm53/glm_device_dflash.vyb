@@ -26,21 +26,21 @@ struct GlmDeviceDflash {
 
 share(all)
 glm_device_dflash_create(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<GlmDeviceToken> const>,
-                          lm<Int>, anchor<Int>, capture_logits<Bool>)<GlmDeviceDflash> -> {
+                          lm<Int>, anchor<Int>, capture_logits<Bool>, lookahead<Bool>)<GlmDeviceDflash> -> {
     model<GlmDeviceDflash> = GlmDeviceDflash { stream = stack.stream, arena = 0, rope = 0, cursor = 0,
         kept = 0, params = 0, embed = 0, norm = 0, advance = 0,
         taps = GlmDraftTaps { data = 0, params = 0, contract = 0, width = 0, target_input = 0, layers = Vec() },
         context = GlmDflashContext { arena = 0, graph = 0, stream = 0, output = 0 },
         head = glm_device_head_empty(), selector = glm_dflash_selector_empty(), tokens = 0, weights = Vec(), layers = Vec() }
     if (stack.batch_rows < 2 || stack.batch_rows > 8 || anchor == 0 || checkpoint == "") { return model }
-    if (!dflash_open(borrow(model), checkpoint, stack, target, lm, anchor, capture_logits)) {
+    if (!dflash_open(borrow(model), checkpoint, stack, target, lm, anchor, capture_logits, lookahead)) {
         glm_device_dflash_destroy(borrow(model))
     }
     return model
 }
 
 dflash_open(model<their<GlmDeviceDflash>>, checkpoint<String>, stack<their<GlmDeviceStack> const>,
-             target<their<GlmDeviceToken> const>, lm<Int>, anchor<Int>, capture_logits<Bool>)<Bool> -> {
+             target<their<GlmDeviceToken> const>, lm<Int>, anchor<Int>, capture_logits<Bool>, lookahead<Bool>)<Bool> -> {
     bf16<Int> = module_load_path("native/build/glm_bf16_row.ptx")
     layer_module<Int> = module_load_path("native/build/layer.ptx")
     ffn<Int> = module_load_path("native/build/glm_shared_ffn.ptx")
@@ -120,7 +120,9 @@ dflash_open(model<their<GlmDeviceDflash>>, checkpoint<String>, stack<their<GlmDe
     // target verification width can consume.
     use_selector<Bool> = (env_get("VYBFORGE_DFLASH2_SELECTOR") else "0") == "1"
     proposals<Int> = normalized + width * 8
-    model.head = glm_device_head_normalized_rows_create(target, lm, proposals, stack.batch_rows - 1, use_selector || capture_logits)
+    proposal_rows<Int> = stack.batch_rows - 1
+    if (lookahead) { proposal_rows = 7 }
+    model.head = glm_device_head_normalized_rows_create(target, lm, proposals, proposal_rows, use_selector || capture_logits)
     if (model.head.arena == 0) { return false }
     model.tokens = model.head.tokens
     if (use_selector) {

@@ -245,14 +245,14 @@ mtp_propose(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> c
 
 draft_accept_read(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
                   collective<their<GlmDeviceCollective> const>, accept<Int>, args<Int>, report<Int>,
-                  host<Int>, wanted<Int>, copy_after<Int>, copy_args<Int>)<GlmVerifiedTokens> -> {
+                  host<Int>, wanted<Int>, postcheck<Int>, post_args<Int>)<GlmVerifiedTokens> -> {
     bad<GlmVerifiedTokens> = GlmVerifiedTokens { emitted = Vec(), committed_rows = 0, stopped = true }
     stream<Int> = stack.stream
     if (glm_device_head_batch_enqueue(borrow(verifier.head), collective.comm) != 0 ||
         launch1_on(stream, accept, 1, 1, args) != 0) { return bad }
     words<Int> = 4 + stack.batch_rows
-    if (copy_after != 0) {
-        if (launch1_on(stream, copy_after, 1, 256, copy_args) != 0) { return bad }
+    if (postcheck != 0) {
+        if (launch1_on(stream, postcheck, 1, 256, post_args) != 0) { return bad }
         words = words + 1
     }
     if (tensor_download_on(stream, host, report, words * 8) != 0 ||
@@ -632,8 +632,12 @@ struct DflashNarrow {
     taps<GlmDraftTaps>, args<Int>
 }
 
+struct DflashLookahead {
+    check<Int>, args<Int>, pack<Int>
+}
+
 struct DflashServing {
-    model<GlmDeviceDflash>, pack<Int>, accept<Int>, params<Int>, count<Int>, report<Int>, anchor<Int>, copy<DflashCopy>, tree<DflashTree>, narrow<DflashNarrow>
+    model<GlmDeviceDflash>, pack<Int>, accept<Int>, params<Int>, count<Int>, report<Int>, anchor<Int>, copy<DflashCopy>, tree<DflashTree>, narrow<DflashNarrow>, lookahead<DflashLookahead>
 }
 
 dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<GlmDeviceToken> const>,
@@ -645,15 +649,17 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
         accept = module_func(lm, "glm_mtp_accept_tree_live")
     }
     adaptive<Bool> = stack.batch_rows < prefill.batch_rows
-    if ((stack.tree.active || adaptive) && (env_get("VYBFORGE_DFLASH2_COPY") else "0") != "0") { return DflashServing?() }
-    if (stack.tree.active && (env_get("VYBFORGE_DFLASH2_SELECTOR") else "0") != "0") { return DflashServing?() }
+    history<Bool> = (env_get("VYBFORGE_DFLASH2_COPY") else "0") == "1"
+    cache<Bool> = (env_get("VYBFORGE_DFLASH2_LOOKAHEAD") else "0") == "1"
+    if ((stack.tree.active || adaptive) && history) { return DflashServing?() }
+    if (cache && (stack.tree.active || adaptive || history || prefill.batch_rows != 4)) { return DflashServing?() }
+    if ((stack.tree.active || cache) && (env_get("VYBFORGE_DFLASH2_SELECTOR") else "0") != "0") { return DflashServing?() }
     if (pack == 0 || accept == 0) { return DflashServing?() }
     anchor<Int> = prefill_verifier.memory
     head_tokens<Int> = prefill_verifier.head.tokens
     if (stack.tree.active) { anchor = verifier.memory; head_tokens = verifier.head.tokens }
-    model<GlmDeviceDflash> = glm_device_dflash_create(checkpoint, prefill, target, lm, anchor, stack.tree.active)
+    model<GlmDeviceDflash> = glm_device_dflash_create(checkpoint, prefill, target, lm, anchor, stack.tree.active, cache)
     if (model.arena == 0) { return DflashServing?() }
-    history<Bool> = (env_get("VYBFORGE_DFLASH2_COPY") else "0") == "1"
     probe<Int> = 0
     append<Int> = 0
     if (history) {
@@ -674,6 +680,7 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
     }
     if (stack.tree.active) { bytes = bytes + 272; host_bytes = 320 }
     if (adaptive) { bytes = bytes + 160; host_bytes = 320 }
+    if (cache) { bytes = bytes + 168; host_bytes = 320 }
     params<Int> = dev_alloc(bytes)
     host<Int> = pinned_alloc(host_bytes)
     if (params == 0 || host == 0) {
@@ -738,6 +745,19 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
             width, stack.capacity, 0, 0, 0])
         rc = tensor_upload_on(stack.stream, copy.pack, host + 160, 160)
     }
+    lookahead<DflashLookahead> = DflashLookahead { check = 0, args = 0, pack = 0 }
+    if (rc == 0 && cache) {
+        module_handle<Int> = module_load_path("native/build/glm_dflash_block.ptx")
+        lookahead.check = module_func(module_handle, "glm_dflash_confirm_lookahead")
+        lookahead.pack = report + (5 + width) * 8
+        lookahead.args = lookahead.pack + 80
+        if (lookahead.check == 0) { rc = -1 }
+        if (rc == 0) {
+            device_parameter_block(host + 160, [anchor, model.tokens + 32, count, width, 0, 0, 0, 0, 0])
+            device_parameter_block(host + 240, [report, model.tokens, 0, 0, 0, 0, 0, 0, 0])
+            rc = tensor_upload_on(stack.stream, lookahead.pack, host + 160, 160)
+        }
+    }
     ready<Int> = cuda_stream_sync(stack.stream)
     pinned_free(host)
     if (rc != 0 || ready != 0) {
@@ -748,7 +768,7 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
         return DflashServing?()
     }
     return DflashServing?(DflashServing { model = model, pack = pack, accept = accept, params = params, count = count,
-        report = report, anchor = anchor, copy = copy, tree = tree, narrow = narrow })
+        report = report, anchor = anchor, copy = copy, tree = tree, narrow = narrow, lookahead = lookahead })
 }
 
 dflash_serving_close(draft<their<DflashServing>>) -> {
@@ -823,6 +843,8 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
     accepted<Int> = 0
     copy_rounds<Int> = 0
     narrow_rounds<Int> = 0
+    lookahead_rounds<Int> = 0
+    reuse_lookahead<Bool> = false
     branch_hits<Int> = 0
     accepted_histogram<[Int;8]> = [0, 0, 0, 0, 0, 0, 0, 0]
     narrow_next<Bool> = false
@@ -850,6 +872,8 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
             tensor_upload_on(stack.stream, draft.count, counts, 8) != 0) { return -1 }
         if (narrow && cuda_copy_on(stack.stream, verifier.memory, draft.anchor, 8) != 0) { return -1 }
         pack_args<Int> = draft.params
+        postcheck<Int> = draft.copy.append
+        post_args<Int> = draft.copy.plan
         if (wanted > 0) {
             use_copy<Bool> = false
             if (draft.copy.probe != 0) {
@@ -858,8 +882,18 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
             if (use_copy) {
                 pack_args = draft.copy.pack
                 copy_rounds = copy_rounds + 1
-            } else if (glm_device_dflash_propose(borrow(draft.model), collective.comm) != 0) { return -1 }
+            } else if (reuse_lookahead) {
+                pack_args = draft.lookahead.pack
+                lookahead_rounds = lookahead_rounds + 1
+            } else {
+                if (glm_device_dflash_propose(borrow(draft.model), collective.comm) != 0) { return -1 }
+                if (wanted == width - 1 && draft.lookahead.check != 0) {
+                    postcheck = draft.lookahead.check
+                    post_args = draft.lookahead.args
+                }
+            }
         }
+        reuse_lookahead = false
         verified<GlmVerifiedTokens> = GlmVerifiedTokens { emitted = Vec(), committed_rows = 0, stopped = true }
         if (stack.tree.active) {
             if (wanted >= 2) {
@@ -882,7 +916,10 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
             if (launch1_on(stack.stream, draft.pack, 1, 1, pack_args) != 0 ||
                 !dflash_target_window(prefill, prefill_verifier, collective, borrow(draft.model.taps))) { return -1 }
             verified = draft_accept_read(prefill, prefill_verifier, collective, draft.accept,
-                draft.params + 80, draft.report, report, wanted, draft.copy.append, draft.copy.plan)
+                draft.params + 80, draft.report, report, wanted, postcheck, post_args)
+            if (postcheck != 0 && postcheck == draft.lookahead.check) {
+                freedom { reuse_lookahead = at(from<loc<Int>>(copy_flag)) == 1 }
+            }
         }
         if (verified.committed_rows < 1 || verified.committed_rows > window_width) { return -1 }
         rounds = rounds + 1
@@ -936,7 +973,7 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
     println("GLM_DEVICE_DFLASH rank=" + rank.to_string() + " emitted=" + emitted.to_string() +
         " rounds=" + rounds.to_string() + " accepted=" + accepted.to_string() + " window_rows=" + width.to_string() +
         " copy_rounds=" + copy_rounds.to_string() + " narrow_rounds=" + narrow_rounds.to_string() +
-        " first_alternate_accepted=" + branch_hits.to_string())
+        " lookahead_rounds=" + lookahead_rounds.to_string() + " first_alternate_accepted=" + branch_hits.to_string())
     histogram<String> = ""
     for (i in 0..width - 1) {
         if (i > 0) { histogram = histogram + "," }

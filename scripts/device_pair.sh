@@ -89,6 +89,12 @@ case "$dflash_selector" in
     1) [[ $spec_mode == dflash* ]] || exit 2 ;;
     *) exit 2 ;;
 esac
+draft_lookahead=${VYBFORGE_DFLASH2_LOOKAHEAD:-0}
+case "$draft_lookahead:$spec_mode" in
+    0:*) ;;
+    1:dflash) [[ $dflash_copy == 0 && $dflash_selector == 0 ]] || exit 2 ;;
+    *) exit 2 ;;
+esac
 if [[ $spec_mode == dflash* ]]; then
     dflash_checkpoint=${VYBFORGE_DFLASH2_CHECKPOINT:-}
     if [[ ! $dflash_checkpoint =~ ^/[A-Za-z0-9_./-]+$ ]]; then
@@ -210,6 +216,7 @@ if [[ -n $dflash_checkpoint ]]; then
     printf '%s\n' "$dflash_selector" >"$artifacts/draft-selector"
     printf '%s\n' "$dflash_mma" >"$artifacts/draft-mma"
     printf '%s\n' "$dflash_copy" >"$artifacts/draft-copy"
+    printf '%s\n' "$draft_lookahead" >"$artifacts/draft-lookahead"
 fi
 
 kernels=(kda_decode dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 lm_head)
@@ -272,6 +279,7 @@ rank_env=(
     "VYBFORGE_DFLASH2_SELECTOR=$dflash_selector"
     "VYBFORGE_DFLASH2_MMA=$dflash_mma"
     "VYBFORGE_DFLASH2_COPY=$dflash_copy"
+    "VYBFORGE_DFLASH2_LOOKAHEAD=$draft_lookahead"
     "VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage"
     "VYBFORGE_DEVICE_EXL3_PREFETCH=$exl3_prefetch"
     "VYBFORGE_DEVICE_EXL3_WARP_LOAD=$exl3_warp_load"
