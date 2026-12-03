@@ -107,7 +107,10 @@ glm_route_project_staged_two(p<Int>) -> {
 
 // The full CTA computes exact FP64 products. Eight consumers replay
 // the same left-to-right sums, one per row and expert, after staging.
-glm_route_project_products(p<Int>) -> {
+glm_route_project_products(p<Int>) -> { route_project_products(p, false) }
+glm_route_project_products_interleaved(p<Int>) -> { route_project_products(p, true) }
+
+route_project_products(p<Int>, interleaved<Bool>) -> {
     hidden<Int> = ld_i64(p)
     weights<Int> = ld_i64(p + 8)
     logits<Int> = ld_i64(p + 16)
@@ -125,13 +128,35 @@ glm_route_project_products(p<Int>) -> {
             index<Int> = t + j * 256
             k<Int> = offset + index / 4
             weight<Float> = ld_bf16(weights + (k * 288 + expert + index % 4) * 2)
-            st_shared_f64(index, ld_f64(hidden + k * 8) * weight)
-            st_shared_f64(512 + index, ld_f64(hidden + (4096 + k) * 8) * weight)
+            first<Int> = index
+            second<Int> = 512 + index
+            if (interleaved) {
+                first = index / 4 * 8 + index % 4
+                second = first + 4
+            }
+            st_shared_f64(first, ld_f64(hidden + k * 8) * weight)
+            st_shared_f64(second, ld_f64(hidden + (4096 + k) * 8) * weight)
         }
         kernel_barrier()
         if (t < 8) {
-            for (i in 0..127) {
-                sum = sum + ld_shared_f64(row * 512 + i * 4 + lane)
+            if (interleaved) {
+                // The eight consumers access consecutive shared words.
+                // Hoist loads in groups while adding in original K order.
+                for (i in 0..31) {
+                    first<Int> = i * 32 + t
+                    p0<Float> = ld_shared_f64(first)
+                    p1<Float> = ld_shared_f64(first + 8)
+                    p2<Float> = ld_shared_f64(first + 16)
+                    p3<Float> = ld_shared_f64(first + 24)
+                    sum = sum + p0
+                    sum = sum + p1
+                    sum = sum + p2
+                    sum = sum + p3
+                }
+            } else {
+                for (i in 0..127) {
+                    sum = sum + ld_shared_f64(row * 512 + i * 4 + lane)
+                }
             }
         }
         kernel_barrier()
