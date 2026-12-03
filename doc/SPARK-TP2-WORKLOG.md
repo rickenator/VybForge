@@ -3509,3 +3509,25 @@ normalization on the Vyb stream. 7a35d5c implements dynamic two-tap
 convolution and noncausal draft-block attention over committed context.
 The feature, actual checkpoint projection and block controls are queued.
 There is no measured DFlash2 serving throughput yet.
+
+The combined four-row tree, beta and warp configuration at 7a35d5c
+completed all eight exact greedy comparisons at 11.9472 code and
+12.4042 math. The longer code and math prompts reached 12.9136 and
+11.4431 accepted tokens/s. The eight-row linear MTP run at 04d535b
+also passed the exact target gate and all eight caller comparisons,
+but its medians were 7.74485 and 8.54093. Higher physical verification
+width did not pay for the serial draft steps.
+[Raw paired reports and commands](benchmarks/2026-12-03-spark-combined-tree/).
+
+Both Sparks checked the five tapped residuals against independently
+downloaded target layer outputs, 16,384 real draft projection values
+against direct checkpoint columns, and the convolution and noncausal
+GQA block kernels. 98db2ad adds a full draft-layer reference fixture.
+The initial absolute error gate failed on its wide-range synthetic
+output, whose largest reference magnitude was about 23 million. The
+squared relative error was 8.61e-13 on each rank. 030b5eb uses a
+scale-relative maximum plus the relative squared check for this draft
+diagnostic. It also connects the five native draft layers to the
+single-stream target verifier, stages the pinned draft by digest,
+and formats the launcher arguments one per line. The draft layer
+recheck and HTTP benchmark are running from a clean build.
