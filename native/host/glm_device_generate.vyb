@@ -26,7 +26,7 @@ import glm_device_dsa_load::{glm_dsa_load_scratch_bytes}
 import glm_device_mtp_input::{GlmDeviceMtpInput, glm_device_mtp_input_create, glm_device_mtp_input_enqueue, glm_device_mtp_input_destroy}
 import glm_device_mtp_attention::{GlmDeviceMtpAttention, glm_device_mtp_attention_create, glm_device_mtp_attention_enqueue,
     glm_device_mtp_attention_reset, glm_device_mtp_attention_destroy}
-import glm_device_mtp_output::{GlmDeviceMtpOutput, glm_device_mtp_output_create, glm_device_mtp_output_enqueue, glm_device_mtp_output_destroy}
+import glm_device_mtp_output::{GlmDeviceMtpOutput, glm_device_mtp_output_create, glm_device_mtp_output_activate, glm_device_mtp_output_enqueue, glm_device_mtp_output_destroy}
 import glm_device_stack::{GlmDeviceStack, glm_device_stack_load, glm_device_stack_load_verify, glm_device_stack_load_hybrid, glm_device_stack_enqueue_scalar, glm_device_stack_retain_prefix, glm_device_stack_enqueue, glm_device_stack_reset, glm_device_stack_destroy, glm_device_stack_enqueue_profiled, glm_device_stack_report_experts, glm_device_stack_load_mixed, glm_device_stack_two_row_view,
     glm_device_stack_load_tree, glm_device_stack_tree_view, glm_device_stack_commit_tree}
 import glm_device_profile::{GlmDeviceLayerProfile, glm_device_profile_open, glm_device_profile_close, glm_device_profile_report}
@@ -141,7 +141,7 @@ struct MtpBridge {
     hidden<Int>, seed<Int>, normalize_target<Int>, proposals<Int>, committed_cursor<Int>,
     count<Int>, pack<Int>, pack_args<Int>, rank_scores<Int>,
     accept<Int>, accept_args<Int>, accept_report<Int>,
-    runner<Int>, runner_args<Int>, runner_local<Int>, probe<Bool>
+    runner<Int>, runner_args<Int>, runner_local<Int>, root_pick<Int>, root_args<Int>, probe<Bool>
 }
 
 struct DeviceMtp {
@@ -210,6 +210,22 @@ mtp_best_rank_pair(p<Int>)<Int> -> {
     return -1
 }
 
+// Exchange both local candidates together for the first tree proposal.
+mtp_root_propose(draft<their<GlmDeviceMtpOutput> const>, collective<their<GlmDeviceCollective> const>,
+                 bridge<MtpBridge>)<Bool> -> {
+    if (bridge.root_pick == 0) {
+        return glm_device_mtp_output_enqueue(draft, collective) == 0 &&
+            mtp_record_rank_scores(draft, bridge, collective.comm, 0)
+    }
+    stream<Int> = draft.stream
+    if (glm_device_mtp_output_activate(draft, collective) != 0 ||
+        cuda_graph_enqueue(draft.head.graph, stream) != 0 ||
+        cuda_copy_on(stream, bridge.runner_local, draft.head.candidates, 16) != 0 ||
+        launch1_on(stream, bridge.runner, 1, 256, bridge.runner_args) != 0) { return false }
+    freedom { if (ncclAllGather(bridge.runner_local, bridge.rank_scores, 4, 8, collective.comm, stream) != 0) { return false } }
+    return launch1_on(stream, bridge.root_pick, 1, 32, bridge.root_args) == 0
+}
+
 mtp_propose(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
             collective<their<GlmDeviceCollective> const>, input<their<GlmDeviceMtpInput> const>,
             attention<their<GlmDeviceMtpAttention> const>, draft<their<GlmDeviceMtpOutput> const>,
@@ -218,10 +234,9 @@ mtp_propose(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> c
     stream<Int> = stack.stream
     if (cuda_copy_on(stream, bridge.seed, verifier.memory, 8) != 0 ||
         !mtp_context_append(stack, verifier, input, attention, bridge, predecessor) ||
-        glm_device_mtp_output_enqueue(draft, collective) != 0 ||
+        !mtp_root_propose(draft, collective, bridge) ||
         cuda_copy_on(stream, bridge.proposals, draft.head.tokens, 8) != 0 ||
         cuda_copy_on(stream, bridge.committed_cursor, attention.cursor, 8) != 0) { return false }
-    if (!mtp_record_rank_scores(draft, bridge, collective.comm, 0)) { return false }
     if (count > 1) {
         for (i in 1..count - 1) {
             if (cuda_copy_on(stream, bridge.hidden, draft.activation, 4096 * 8) != 0 ||
@@ -511,6 +526,13 @@ mtp_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<Gl
         if (runner == 0) { dev_free(layout.scratch); pinned_free(pinned); return DeviceMtp?() }
         bytes = bytes + 72 + 16
     }
+    root_pick<Int> = 0
+    root_offset<Int> = bytes
+    if (stack.tree.active) {
+        root_pick = module_func(lm, "glm_mtp_pick_root")
+        if (root_pick == 0) { dev_free(layout.scratch); pinned_free(pinned); return DeviceMtp?() }
+        bytes = bytes + 16 + 72
+    }
     accept<Int> = 0
     accept_offset<Int> = bytes
     if ((env_get("VYBFORGE_DEVICE_MTP_VERIFY_GPU") else "0") == "1") {
@@ -530,7 +552,7 @@ mtp_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<Gl
         count = memory + (4096 + stack.batch_rows + 1) * 8, pack = pack,
         pack_args = memory + (4096 + stack.batch_rows + 2) * 8, rank_scores = 0,
         accept = accept, accept_args = 0, accept_report = 0,
-        runner = runner, runner_args = 0, runner_local = 0, probe = probe }
+        runner = runner, runner_args = 0, runner_local = 0, root_pick = root_pick, root_args = 0, probe = probe }
     if (scores) { bridge.rank_scores = memory + bridge_bytes }
     remaining<Int> = 0
     if (stack.tree.active) { remaining = memory + accept_offset + 72 }
@@ -565,8 +587,21 @@ mtp_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<Gl
     if (draft.arena != 0 && scores) {
         bridge.runner_args = memory + runner_offset
         bridge.runner_local = bridge.runner_args + 72
-        device_parameter_block(pinned, [draft.head.logits, draft.head.tokens, bridge.runner_local, target.first_vocab, 77440, 0, 0, 0, 0])
-        probe_ready = tensor_upload_on(stack.stream, bridge.runner_args, pinned, 72) == 0 &&
+        selected<Int> = draft.head.tokens
+        result<Int> = bridge.runner_local
+        local_candidate<Int> = 0
+        if (stack.tree.active) {
+            // The two rank-local candidates occupy adjacent pairs.
+            bridge.runner_local = memory + root_offset - 16
+            bridge.root_args = memory + root_offset + 16
+            selected = draft.head.candidates
+            result = bridge.runner_local + 16
+            local_candidate = 1
+            device_parameter_block(pinned + 72, [bridge.rank_scores, draft.head.tokens, 1, 0, 0, 0, 0, 0, 0])
+            probe_ready = tensor_upload_on(stack.stream, bridge.root_args, pinned + 72, 72) == 0
+        }
+        device_parameter_block(pinned, [draft.head.logits, selected, result, target.first_vocab, 77440, local_candidate, 0, 0, 0])
+        probe_ready = probe_ready && tensor_upload_on(stack.stream, bridge.runner_args, pinned, 72) == 0 &&
             cuda_stream_sync(stack.stream) == 0
     }
     dev_free(layout.scratch)

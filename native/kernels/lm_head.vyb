@@ -353,6 +353,7 @@ glm_mtp_pack_drafts(p<Int>) -> {
 // physical padding rows remain valid for the fixed-width target graph.
 glm_mtp_pack_tree(p<Int>) -> {
     ids<Int> = ld_i64(p)
+    drafts<Int> = ld_i64(p + 8)
     count_ptr<Int> = ld_i64(p + 16)
     width<Int> = ld_i64(p + 24)
     parents<Int> = ld_i64(p + 32)
@@ -369,17 +370,22 @@ glm_mtp_pack_tree(p<Int>) -> {
     }
     if (requested < 2 || kept < 1) { return }
 
-    first<Float> = ld_f64(scores + 8)
-    if (ld_f64(scores + 24) > first) { first = ld_f64(scores + 24) }
-    second<Int> = scores + 32
-    id0<Float> = ld_f64(second)
-    id1<Float> = ld_f64(second + 16)
-    a<Float> = ld_f64(second + 8)
-    b<Float> = ld_f64(second + 24)
-    if (id0 < 0.0 || (id1 >= 0.0 && (b > a || (b == a && id1 < id0)))) { second = second + 16 }
-    token<Int> = ld_f64(second) as Int
+    winner<Float> = ld_i64(drafts) as Float
+    first<Float> = 0.0
+    runner<Float> = -2.0
+    score<Float> = 0.0
+    for (i in 0..3) {
+        candidate<Float> = ld_f64(scores + i * 16)
+        logit<Float> = ld_f64(scores + i * 16 + 8)
+        if (candidate == winner) { first = logit }
+        else if (pick_head_pair(candidate, logit, runner, score)) {
+            runner = candidate
+            score = logit
+        }
+    }
+    token<Int> = runner as Int
     if (token < 0 || token >= 154880 || token == 154820 || token == 154827 ||
-        token == 154829 || token == ld_i64(ids + 8) || first - ld_f64(second + 8) > 1.0) { return }
+        token == 154829 || first - score > 1.0) { return }
 
     if (requested >= 3 && kept >= 2) {
         st_i64(ids + 24, ld_i64(ids + 16))
@@ -527,7 +533,10 @@ glm_head_normalize_one(p<Int>) -> {
 // logits once more, excluding that ID, to measure the true runner-up.
 glm_head_probe_runner_up(p<Int>) -> {
     logits<Int> = ld_i64(p)
-    chosen<Int> = ld_i64(ld_i64(p + 8))
+    selection<Int> = ld_i64(p + 8)
+    chosen<Int> = -1
+    if (ld_i64(p + 40) != 0) { chosen = ld_f64(selection) as Int }
+    else { chosen = ld_i64(selection) }
     pair<Int> = ld_i64(p + 16)
     first<Int> = ld_i64(p + 24)
     count<Int> = ld_i64(p + 32)
@@ -569,13 +578,16 @@ glm_head_probe_runner_up(p<Int>) -> {
     }
 }
 
-glm_head_pick_rank_pair(p<Int>) -> {
+glm_head_pick_rank_pair(p<Int>) -> { head_pick_rank_pair(p, 16) }
+glm_mtp_pick_root(p<Int>) -> { head_pick_rank_pair(p, 32) }
+
+head_pick_rank_pair(p<Int>, stride<Int>) -> {
     if (tid_x() != 0) { return }
     pairs<Int> = ld_i64(p)
     output<Int> = ld_i64(p + 8) + blk_x() * 8
     rows<Int> = ld_i64(p + 16)
     first_row<Int> = pairs + blk_x() * 16
-    second_row<Int> = first_row + rows * 16
+    second_row<Int> = first_row + rows * stride
     first<Float> = ld_f64(first_row)
     second<Float> = ld_f64(second_row)
     a<Float> = ld_f64(first_row + 8)
