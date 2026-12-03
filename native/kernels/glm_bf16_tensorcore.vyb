@@ -29,8 +29,7 @@ weight_pair(weight<Int>, stride<Int>, row<Int>, k<Int>)<UInt32> -> {
 }
 
 store_partial(partial<Int>, split<Int>, columns<Int>, row<Int>, column<Int>,
-              high<Float32>, middle<Float32>, low<Float32>) -> {
-    sum<Float> = (high as Float) + (middle as Float) + (low as Float)
+              sum<Float>) -> {
     st_f32(partial + ((split * 8 + row) * columns + column) * 4, sum as Float32)
 }
 
@@ -67,6 +66,12 @@ glm_bf16_mma8_p(p<Int>) -> {
         lo1<Float32> = 0.0
         lo2<Float32> = 0.0
         lo3<Float32> = 0.0
+        // Bound the FP32 dependency chain. Widen the three limb sums
+        // at each boundary before converting to one split-K partial.
+        sum0<Float> = 0.0
+        sum1<Float> = 0.0
+        sum2<Float> = 0.0
+        sum3<Float> = 0.0
         while (tile < end) {
             k<Int> = tile + pair
             a0<UInt32> = weight_pair(weight, columns, column, k)
@@ -105,10 +110,28 @@ glm_bf16_mma8_p(p<Int>) -> {
             lo2 = lo_next2
             lo3 = lo_next3
             tile = tile + 16
+            if (tile % 64 == 0 || tile == end) {
+                sum0 = sum0 + (hi0 as Float) + (mid0 as Float) + (lo0 as Float)
+                hi0 = 0.0
+                mid0 = 0.0
+                lo0 = 0.0
+                sum1 = sum1 + (hi1 as Float) + (mid1 as Float) + (lo1 as Float)
+                hi1 = 0.0
+                mid1 = 0.0
+                lo1 = 0.0
+                sum2 = sum2 + (hi2 as Float) + (mid2 as Float) + (lo2 as Float)
+                hi2 = 0.0
+                mid2 = 0.0
+                lo2 = 0.0
+                sum3 = sum3 + (hi3 as Float) + (mid3 as Float) + (lo3 as Float)
+                hi3 = 0.0
+                mid3 = 0.0
+                lo3 = 0.0
+            }
         }
-        store_partial(partial, split, columns, pair, column, hi0, mid0, lo0)
-        store_partial(partial, split, columns, pair + 1, column, hi1, mid1, lo1)
-        store_partial(partial, split, columns, pair, column + 8, hi2, mid2, lo2)
-        store_partial(partial, split, columns, pair + 1, column + 8, hi3, mid3, lo3)
+        store_partial(partial, split, columns, pair, column, sum0)
+        store_partial(partial, split, columns, pair + 1, column, sum1)
+        store_partial(partial, split, columns, pair, column + 8, sum2)
+        store_partial(partial, split, columns, pair + 1, column + 8, sum3)
     }
 }
