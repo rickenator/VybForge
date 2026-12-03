@@ -409,11 +409,13 @@ glm_bf16_transpose_k4(p<Int>) -> {
     st_i64(dst, ld_i64(src))
 }
 
-glm_bf16_batch_four_k4(p<Int>) -> { glm_bf16_batch_k4(p, 4) }
-glm_bf16_batch_six_k4(p<Int>) -> { glm_bf16_batch_k4(p, 6) }
-glm_bf16_batch_eight_k4(p<Int>) -> { glm_bf16_batch_k4(p, 8) }
+glm_bf16_batch_four_k4(p<Int>) -> { glm_bf16_batch_k4(p, 4, false) }
+glm_bf16_batch_six_k4(p<Int>) -> { glm_bf16_batch_k4(p, 6, false) }
+glm_bf16_batch_eight_k4(p<Int>) -> { glm_bf16_batch_k4(p, 8, false) }
 
-glm_bf16_batch_k4(p<Int>, rows<Int>) -> {
+glm_bf16_batch_four_k4_vector(p<Int>) -> { glm_bf16_batch_k4(p, 4, true) }
+
+glm_bf16_batch_k4(p<Int>, rows<Int>, vector_load<Bool>) -> {
     activations<Int> = ld_i64(p)
     weights<Int> = ld_i64(p + 8)
     partials<Int> = ld_i64(p + 16)
@@ -452,19 +454,19 @@ glm_bf16_batch_k4(p<Int>, rows<Int>) -> {
         c1<Float32> = f32_from_bits(low & (4294901760 as UInt32))
         c2<Float32> = f32_from_bits(high << 16)
         c3<Float32> = f32_from_bits(high & (4294901760 as UInt32))
-        acc0 = bf16_accumulate_k4(acc0, x0, c0, c1, c2, c3)
-        acc1 = bf16_accumulate_k4(acc1, x1, c0, c1, c2, c3)
-        acc2 = bf16_accumulate_k4(acc2, x2, c0, c1, c2, c3)
-        acc3 = bf16_accumulate_k4(acc3, x3, c0, c1, c2, c3)
+        acc0 = bf16_accumulate_k4(acc0, x0, c0, c1, c2, c3, vector_load)
+        acc1 = bf16_accumulate_k4(acc1, x1, c0, c1, c2, c3, vector_load)
+        acc2 = bf16_accumulate_k4(acc2, x2, c0, c1, c2, c3, vector_load)
+        acc3 = bf16_accumulate_k4(acc3, x3, c0, c1, c2, c3, vector_load)
         if (rows >= 6) {
-            acc4 = bf16_accumulate_k4(acc4, x4, c0, c1, c2, c3)
-            acc5 = bf16_accumulate_k4(acc5, x5, c0, c1, c2, c3)
+            acc4 = bf16_accumulate_k4(acc4, x4, c0, c1, c2, c3, vector_load)
+            acc5 = bf16_accumulate_k4(acc5, x5, c0, c1, c2, c3, vector_load)
             x4 = x4 + 16
             x5 = x5 + 16
         }
         if (rows == 8) {
-            acc6 = bf16_accumulate_k4(acc6, x6, c0, c1, c2, c3)
-            acc7 = bf16_accumulate_k4(acc7, x7, c0, c1, c2, c3)
+            acc6 = bf16_accumulate_k4(acc6, x6, c0, c1, c2, c3, vector_load)
+            acc7 = bf16_accumulate_k4(acc7, x7, c0, c1, c2, c3, vector_load)
             x6 = x6 + 16
             x7 = x7 + 16
         }
@@ -490,7 +492,19 @@ glm_bf16_batch_k4(p<Int>, rows<Int>) -> {
     }
 }
 
-bf16_accumulate_k4(acc<Float32>, x<Int>, a<Float32>, b<Float32>, c<Float32>, d<Float32>)<Float32> -> {
+bf16_accumulate_k4(acc<Float32>, x<Int>, a<Float32>, b<Float32>, c<Float32>, d<Float32>, vector_load<Bool>)<Float32> -> {
+    // Every split and K4 tile starts at a 16-byte activation boundary.
+    // Load the four values together while keeping the scalar sum order.
+    if (vector_load) {
+        aa<Float32> = f32_from_bits(ld_v4_u32(x, 0))
+        bb<Float32> = f32_from_bits(ld_v4_u32(x, 1))
+        cc<Float32> = f32_from_bits(ld_v4_u32(x, 2))
+        dd<Float32> = f32_from_bits(ld_v4_u32(x, 3))
+        sum<Float32> = acc + aa * a
+        sum = sum + bb * b
+        sum = sum + cc * c
+        return sum + dd * d
+    }
     sum<Float32> = acc + ld_f32n(x) * a
     sum = sum + ld_f32n(x + 4) * b
     sum = sum + ld_f32n(x + 8) * c

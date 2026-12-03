@@ -27,13 +27,14 @@ main()<Int> -> {
     fixture<String> = env_get("VYBFORGE_BF16_PAIRS_FIXTURE") else ""
     lossless<Bool> = (env_get("VYBFORGE_BF16_PROBE_LOSSLESS") else "0") == "1"
     k4<Bool> = (env_get("VYBFORGE_BF16_PROBE_K4") else "0") == "1"
+    vector_load<Bool> = (env_get("VYBFORGE_BF16_PROBE_K4_VECTOR") else "0") == "1"
     unroll<Bool> = (env_get("VYBFORGE_BF16_PROBE_UNROLL") else "0") == "1"
     rank<Int> = (env_get("RANK") else "0").to_int()
     rows<Int> = (env_get("VYBFORGE_BF16_PAIRS_ROWS") else "2").to_int()
     columns<Int> = (env_get("VYBFORGE_BF16_PAIRS_COLUMNS") else "4096").to_int()
     splits<Int> = (env_get("VYBFORGE_BF16_PAIRS_SPLITS") else "8").to_int()
     tile<Int> = (env_get("VYBFORGE_BF16_PROBE_THREADS") else "256").to_int()
-    if (fixture == "" || (rows != 1 && rows != 2 && ((!lossless && !k4) || rows != 4)) || rank < 0 || rank > 1 ||
+    if ((vector_load && (!k4 || tile != 256)) || fixture == "" || (rows != 1 && rows != 2 && ((!lossless && !k4) || rows != 4)) || rank < 0 || rank > 1 ||
         ((unroll || lossless || k4) && (tile != 32 && tile != 64 && tile != 128 && tile != 256)) ||
         (unroll && rows != 2) || (k4 && (rows != 4 || lossless)) || (lossless && rows < 2) || columns < 32 || columns > 4096 || columns % 32 != 0 ||
         (splits != 4 && splits != 8) || tensor_init() != 0) { return 1 }
@@ -87,12 +88,14 @@ main()<Int> -> {
     got<Int> = wanted + partial_bytes
     args<Int> = got + partial_bytes
     params<Int> = x32 + input_bytes
+    if (vector_load) { weights = packed_weights }
     device_parameter_block(params, [data, weights, wanted, rows, columns, width, 0, splits, 1])
     device_parameter_block(params + 72, [data, packed_weights, got, rows, columns, width, exponent_base, splits, 1])
     if (tensor_upload_on(stream, data, x32, input_bytes) != 0 ||
         tensor_upload_on(stream, args, params, 144) != 0 || cuda_stream_sync(stream) != 0) { return 4 }
     control_name<String> = "bfgemm_p"
     if (rows > 1) { control_name = "glm_bf16_batch_p" }
+    if (vector_load) { control_name = "glm_bf16_batch_four_k4" }
     reference<Int> = module_func(module_handle, control_name)
     candidate_name<String> = "pairs"
     entry<String> = "glm_bf16_batch_pairs_p"
@@ -114,6 +117,10 @@ main()<Int> -> {
     if (k4) {
         candidate_name = "k4"
         entry = "glm_bf16_batch_four_k4"
+        if (vector_load) {
+            candidate_name = "k4_vector"
+            entry = "glm_bf16_batch_four_k4_vector"
+        }
         threads = tile
         tile_columns = tile
     }
@@ -144,6 +151,7 @@ main()<Int> -> {
     for (trial in 0..3) {
         graph<Int> = control
         name<String> = "original"
+        if (vector_load) { name = "k4" }
         if (trial == 1 || trial == 2) { graph = candidate; name = candidate_name }
         ms<Float> = measure(graph, stream, first, last)
         if (ms <= 0.0) { return 9 }
