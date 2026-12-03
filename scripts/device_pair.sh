@@ -72,6 +72,12 @@ fi
 dflash_checkpoint=
 dflash_sha=
 dflash_selector=${VYBFORGE_DFLASH2_SELECTOR:-0}
+dflash_mma=${VYBFORGE_DFLASH2_MMA:-0}
+case "$dflash_mma" in
+    0) ;;
+    1) [[ $spec_mode == dflash* ]] || exit 2 ;;
+    *) exit 2 ;;
+esac
 case "$dflash_selector" in
     0) ;;
     1) [[ $spec_mode == dflash* ]] || exit 2 ;;
@@ -165,11 +171,15 @@ printf '%s\n' "$exl3_warp_hadamard" >"$artifacts/exl3-warp-hadamard"
 if [[ -n $dflash_checkpoint ]]; then
     printf '%s  %s\n' "$dflash_sha" "$dflash_checkpoint" >"$artifacts/draft.sha256"
     printf '%s\n' "$dflash_selector" >"$artifacts/draft-selector"
+    printf '%s\n' "$dflash_mma" >"$artifacts/draft-mma"
 fi
 
 kernels=(kda_decode dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 lm_head)
 if [[ -n $dflash_checkpoint ]]; then
     kernels+=(glm_dflash_block)
+    if [[ $dflash_mma == 1 ]]; then
+        kernels+=(glm_dflash_mma)
+    fi
 fi
 ptx=()
 for kernel in "${kernels[@]}"; do ptx+=("native/build/$kernel.ptx"); done
@@ -219,6 +229,7 @@ rank_env=(
     "VYBFORGE_DEVICE_MTP_VERIFY_GPU=$mtp_gpu_verify"
     "VYBFORGE_DFLASH2_CHECKPOINT=$dflash_checkpoint"
     "VYBFORGE_DFLASH2_SELECTOR=$dflash_selector"
+    "VYBFORGE_DFLASH2_MMA=$dflash_mma"
     "VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage"
     "VYBFORGE_DEVICE_EXL3_WARP_HADAMARD=$exl3_warp_hadamard"
     "VYBFORGE_DEVICE_ROUTE_TRAFFIC=$route_traffic"

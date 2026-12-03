@@ -67,7 +67,7 @@ glm_dflash_load_layer(index<their<StIndex> const>, layer<Int>, stream<Int>,
 
 share(all)
 struct GlmDflashLayerInput {
-    stream<Int>, block_module<Int>, bf16<Int>, layer_module<Int>, ffn<Int>,
+    stream<Int>, block_module<Int>, mma_module<Int>, bf16<Int>, layer_module<Int>, ffn<Int>,
     hidden<Int>, context<Int>, cursor<Int>, kept<Int>, rope<Int>,
     workspace<Int>, output<Int>, context_rows<Int>, capacity<Int>
 }
@@ -79,12 +79,13 @@ struct GlmDflashLayer {
 
 struct DflashCommands {
     staging<Int>, params<Int>, cast<Int>, project<Int>, reduce<Int>,
-    casts<Int>, partials<Int>, used<Int>, functions<Vec<Int>>, blocks<Vec<Int>>, threads<Vec<Int>>
+    casts<Int>, partials<Int>, cast_tile<Int>, project_tile<Int>, used<Int>,
+    functions<Vec<Int>>, blocks<Vec<Int>>, threads<Vec<Int>>
 }
 
 dflash_commands(staging<Int>, params<Int>, cast<Int>, project<Int>, reduce<Int>, workspace<Int>)<DflashCommands> -> {
     return DflashCommands { staging = staging, params = params, cast = cast, project = project, reduce = reduce,
-        casts = workspace, partials = workspace + 8 * 12288 * 4, used = 0, functions = Vec(), blocks = Vec(), threads = Vec() }
+        casts = workspace, partials = workspace + 8 * 12288 * 4, cast_tile = 256, project_tile = 256, used = 0, functions = Vec(), blocks = Vec(), threads = Vec() }
 }
 
 dflash_command(commands<their<DflashCommands>>, function<Int>, blocks<Int>, threads<Int>, words<[Int;9]>) -> {
@@ -96,11 +97,11 @@ dflash_command(commands<their<DflashCommands>>, function<Int>, blocks<Int>, thre
 }
 
 dflash_cast(commands<their<DflashCommands>>, input<Int>, count<Int>) -> {
-    dflash_command(commands, commands.cast, count / 256, 256, [input, commands.casts, count, 0, 0, 0, 0, 0, 0])
+    dflash_command(commands, commands.cast, count / commands.cast_tile, 256, [input, commands.casts, count, 0, 0, 0, 0, 0, 0])
 }
 
 dflash_project(commands<their<DflashCommands>>, weights<Int>, output<Int>, width<Int>, columns<Int>, rows<Int>) -> {
-    dflash_command(commands, commands.project, columns / 256 * 8, 256,
+    dflash_command(commands, commands.project, columns / commands.project_tile * 8, 256,
         [commands.casts, weights, commands.partials, rows, columns, width, 0, 8, 1])
     dflash_command(commands, commands.reduce, rows * columns / 256, 256,
         [commands.partials, output, rows, columns, 0, 0, 8, 0, 0])
@@ -197,6 +198,12 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
     add<Int> = module_func(input.block_module, "glm_dflash_add_residual")
 
     draft<DflashCommands> = dflash_commands(staging, params, cast, project, reduce, input.workspace)
+    if (input.mma_module != 0) {
+        draft.cast = module_func(input.block_module, "glm_dflash_cast_bf16")
+        draft.project = module_func(input.mma_module, "glm_dflash_mma8")
+        draft.cast_tile = 512
+        draft.project_tile = 128
+    }
     dflash_command(borrow(draft), norm, rows, 256, [input.hidden, 0, weights.input_norm, residual, normalized, 0, 0, 0, 0])
     dflash_cast(borrow(draft), normalized, rows * width)
     dflash_project(borrow(draft), weights.attention_conv, coefficients, width, kv_width, rows)

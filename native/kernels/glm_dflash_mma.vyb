@@ -1,0 +1,53 @@
+// Draft-only BF16 tensor-core projection with the existing split-K layout.
+dflash_mma_weights(weights<Int>, columns<Int>, col<Int>, k<Int>)<UInt32> -> {
+    offset<Int> = (k * columns + col) * 2
+    low<UInt32> = ld_u16(weights + offset) as UInt32
+    high<UInt32> = ld_u16(weights + offset + columns * 2) as UInt32
+    return low | (high << 16)
+}
+
+glm_dflash_mma8(p<Int>) -> {
+    input<Int> = ld_i64(p)
+    weights<Int> = ld_i64(p + 8)
+    partial<Int> = ld_i64(p + 16)
+    columns<Int> = ld_i64(p + 32)
+    width<Int> = ld_i64(p + 40)
+    blocks<Int> = columns / 128
+    split<Int> = blk_x() / blocks
+    column_base<Int> = (blk_x() % blocks) * 128 + (tid_x() / 32) * 16
+    lane<Int> = tid_x() % 32
+    group<Int> = lane / 4
+    pair<Int> = (lane % 4) * 2
+    column<Int> = column_base + group
+    span<Int> = width / 8
+    k_start<Int> = split * span
+    tile<Int> = k_start
+    c0<Float32> = 0.0
+    c1<Float32> = 0.0
+    c2<Float32> = 0.0
+    c3<Float32> = 0.0
+    while (tile < k_start + span) {
+        k<Int> = tile + pair
+        a0<UInt32> = dflash_mma_weights(weights, columns, column, k)
+        a1<UInt32> = dflash_mma_weights(weights, columns, column + 8, k)
+        a2<UInt32> = dflash_mma_weights(weights, columns, column, k + 8)
+        a3<UInt32> = dflash_mma_weights(weights, columns, column + 8, k + 8)
+        b<Int> = input + (group * width + k) * 2
+        b0<UInt32> = ld_u32(b)
+        b1<UInt32> = ld_u32(b + 16)
+        next0<Float32> = mma_16816_bf16(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3, 0)
+        next1<Float32> = mma_16816_bf16(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3, 1)
+        next2<Float32> = mma_16816_bf16(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3, 2)
+        next3<Float32> = mma_16816_bf16(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3, 3)
+        c0 = next0
+        c1 = next1
+        c2 = next2
+        c3 = next3
+        tile = tile + 16
+    }
+    dst<Int> = partial + ((split * 8 + pair) * columns + column) * 4
+    st_f32(dst, c0)
+    st_f32(dst + columns * 4, c1)
+    st_f32(dst + 32, c2)
+    st_f32(dst + (columns + 8) * 4, c3)
+}

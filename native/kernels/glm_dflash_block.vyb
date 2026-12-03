@@ -419,3 +419,22 @@ glm_dflash_select_path(p<Int>) -> {
         kernel_barrier()
     }
 }
+
+// The trained draft consumes BF16 activations. The target verifier uses
+// separate projection kernels and is unaffected by this draft layout.
+dflash_bf16_bits(value<Float32>)<UInt32> -> {
+    bits<UInt32> = f32_bits(value)
+    return (bits + 32767 + ((bits >> 16) & 1)) >> 16
+}
+
+glm_dflash_cast_bf16(p<Int>) -> {
+    source<Int> = ld_i64(p)
+    output<Int> = ld_i64(p + 8)
+    count<Int> = ld_i64(p + 16)
+    pair<Int> = blk_x() * 256 + tid_x()
+    if (pair * 2 < count) {
+        low<UInt32> = dflash_bf16_bits(ld_f64(source + pair * 16) as Float32)
+        high<UInt32> = dflash_bf16_bits(ld_f64(source + pair * 16 + 8) as Float32)
+        st_u32(output + pair * 4, low | (high << 16))
+    }
+}
