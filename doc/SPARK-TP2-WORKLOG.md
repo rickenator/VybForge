@@ -3395,3 +3395,21 @@ serving trial is running. The four-row vocabulary candidate also matched
 its logits but overlapped baseline timing, so it remains a probe.
 07e90eb queues a four-row exact BF16 microbenchmark and a mixed-width
 gate with the compact KDA image.
+
+
+### Shared-state prefill and verification widths
+
+da28e6b passed the mixed-width gate on both Sparks and matched every
+token in all eight HTTP requests. It kept the first-token time of
+four-row prefill and the steadier p95 arrival gap of two-row decode.
+The two-row decode medians for that build were 9.64178 and 9.54464,
+with code first-token time around 3.5 seconds and math around 5.0.
+[Mixed-width caller and numerical receipts](benchmarks/2026-12-03-spark-mixed-width/).
+
+The four-row lossless BF16 isolated test at 07e90eb matched 131,072
+FP32 split values per rank. Its packed timing was 0.132–0.139 ms
+on Lefty and 0.151–0.186 ms on Righty. The original kernel took
+about 0.165 ms and 0.193–0.206 ms respectively. The paired mixed-width
+gate with compact weights is running. 80cd5d7 also queues the KDA
+projection fork and joins before scratch reuse. Both variants use
+frozen feature-branch commits.
