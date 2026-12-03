@@ -1,0 +1,61 @@
+// Compare the streaming offset reader with the generic safetensors index.
+import env::{env_get}
+import time::{time_mono_millis}
+import gx::{gx_shard_path}
+import st_offsets::{StOffsets, st_open_offsets, st_open_offsets_reference}
+
+extern "C" {
+    malloc(bytes<Int>)<loc<CVoid>>
+    free(memory<loc<CVoid>>)
+}
+
+same(left<their<StOffsets> const>, right<their<StOffsets> const>)<Bool> -> {
+    if (left.n == 0 || left.n != right.n || left.data_base != right.data_base) { return false }
+    for (i in 0..left.n - 1) {
+        if (left.names.get(i) != right.names.get(i) || left.dtypes.get(i) != right.dtypes.get(i) ||
+            left.doff.get(i) != right.doff.get(i) || left.dlen.get(i) != right.dlen.get(i)) {
+            println("ST_OFFSETS_MISMATCH tensor=" + left.names.get(i))
+            return false
+        }
+    }
+    return true
+}
+
+main()<Int> -> {
+    dir<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    first<Int> = (env_get("VYBFORGE_ST_FIRST") else "1").to_int()
+    last<Int> = (env_get("VYBFORGE_ST_LAST") else "83").to_int()
+    if (first < 1 || last > 83 || first > last) { return 1 }
+    cap<Int> = 8388608
+    buffer<Int> = 0
+    freedom {
+        storage<loc<CVoid>> = malloc(cap)
+        buffer = addr(storage)
+    }
+    if (buffer == 0) { return 1 }
+    fast_ms<Int> = 0
+    reference_ms<Int> = 0
+    tensors<Int> = 0
+    fast_count<Int> = 0
+    for (shard in first..last) {
+        path<String> = gx_shard_path(dir, shard, 83)
+        start<Int> = time_mono_millis()
+        candidate<StOffsets> = st_open_offsets(path, buffer, cap)
+        fast_ms = fast_ms + time_mono_millis() - start
+        start = time_mono_millis()
+        reference<StOffsets> = st_open_offsets_reference(path)
+        reference_ms = reference_ms + time_mono_millis() - start
+        if (!same(borrow(candidate), borrow(reference))) {
+            println("ST_OFFSETS_MISMATCH shard=" + shard.to_string())
+            freedom { free(from<loc<CVoid>>(buffer)) }
+            return 2
+        }
+        if (candidate.fast) { fast_count = fast_count + 1 }
+        tensors = tensors + candidate.n
+    }
+    freedom { free(from<loc<CVoid>>(buffer)) }
+    println("ST_OFFSETS_EXACT shards=" + (last - first + 1).to_string() + " tensors=" + tensors.to_string() +
+        " streaming_shards=" + fast_count.to_string() + " streaming_ms=" + fast_ms.to_string() +
+        " generic_ms=" + reference_ms.to_string())
+    return 0
+}

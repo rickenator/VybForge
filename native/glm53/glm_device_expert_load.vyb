@@ -3,7 +3,7 @@
 import io::{File, open_read, close}
 import cuda_binding::{cuEventCreate, cuEventRecord, cuEventSynchronize, cuEventDestroy_v2}
 import gx::{GxLoc, gx_expert_window, gx_resolve_win, gx_shard_path}
-import safetensors::{StIndex, st_open}
+import st_offsets::{StOffsets, st_open_offsets}
 import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
 import tensor::{dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on}
 import cuda_graph::{cuda_stream_sync}
@@ -130,6 +130,11 @@ expert_manifest_entry(name<String>, depth<Int>, rank<Int>)<Int> -> {
 
 share(all)
 glm_device_expert_plan(dir<String>, shards<Int>, depth<Int>, rank<Int>)<GlmExpertPlan> -> {
+    return glm_device_expert_plan_scratch(dir, shards, depth, rank, 0)
+}
+
+share(all)
+glm_device_expert_plan_scratch(dir<String>, shards<Int>, depth<Int>, rank<Int>, scratch<Int>)<GlmExpertPlan> -> {
     catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
     plan<GlmExpertPlan> = GlmExpertPlan { depth = 0, rank = rank, shards = shards,
         shard = Vec(), offsets = Vec(), small = catalog }
@@ -138,8 +143,10 @@ glm_device_expert_plan(dir<String>, shards<Int>, depth<Int>, rank<Int>)<GlmExper
     for (i in 0..slots - 1) { plan.shard.push(0); plan.offsets.push(0) }
     bytes<[Int;9]> = [4194304, 8192, 4096, 4194304, 8192, 4096, 4194304, 4096, 8192]
     found<Int> = 0
+    fast_shards<Int> = 0
     for (sh in 1..shards) {
-        header<StIndex> = st_open(gx_shard_path(dir, sh, shards))
+        header<StOffsets> = st_open_offsets(gx_shard_path(dir, sh, shards), scratch, 8388608)
+        if (header.fast) { fast_shards = fast_shards + 1 }
         if (header.n == 0) { return plan }
         for (i in 0..header.n - 1) {
             name<String> = header.names.get(i)
@@ -166,6 +173,10 @@ glm_device_expert_plan(dir<String>, shards<Int>, depth<Int>, rank<Int>)<GlmExper
         }
     }
     if (found != slots) { println("GLM_DEVICE_EXPERT_PLAN_FAIL missing=" + (slots - found).to_string()); return plan }
+    if (scratch != 0) {
+        println("GLM_DEVICE_OFFSET_SCAN rank=" + rank.to_string() + " fast_shards=" + fast_shards.to_string() +
+            " total_shards=" + shards.to_string())
+    }
     plan.depth = depth
     return plan
 }

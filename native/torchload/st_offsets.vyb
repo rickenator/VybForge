@@ -1,0 +1,204 @@
+// Fast safetensors offset indexing for the standard writer's field order.
+// Unsupported header forms use the generic reader.
+import io::{open_read, close}
+import safetensors::{StIndex, st_open}
+
+share(all)
+vyb_pread_into(fd<Int>, offset<Int>, dst<Int>, bytes<Int>)<Int>
+
+// Retain partial progress if the storage backend completes a short read.
+// The runtime returns negative errno values for interrupted reads.
+share(all)
+st_read_fd(fd<Int>, offset<Int>, dst<Int>, bytes<Int>)<Bool> -> {
+    if (fd < 0 || offset < 0 || dst == 0 || bytes <= 0) { return false }
+    done<Int> = 0
+    while (done < bytes) {
+        actual<Int> = -1
+        freedom { actual = vyb_pread_into(fd, offset + done, dst + done, bytes - done) }
+        if (actual == -4) { continue }
+        if (actual <= 0 || actual > bytes - done) { return false }
+        done = done + actual
+    }
+    return true
+}
+
+share(all)
+struct StOffsets {
+    n<Int>, names<Vec<String>>, dtypes<Vec<String>>, doff<Vec<Int>>, dlen<Vec<Int>>, data_base<Int>, fast<Bool>
+}
+
+struct HeaderCursor { data<Int>, pos<Int>, limit<Int> }
+
+empty_offsets()<StOffsets> -> {
+    return StOffsets { n = 0, names = Vec(), dtypes = Vec(), doff = Vec(), dlen = Vec(), data_base = 0, fast = false }
+}
+
+share(all)
+st_open_offsets_reference(path<String>)<StOffsets> -> {
+    index<StIndex> = st_open(path)
+    return StOffsets { n = index.n, names = index.names, dtypes = index.dtypes,
+        doff = index.doff, dlen = index.dlen, data_base = index.data_base, fast = false }
+}
+
+byte_at(address<Int>)<Int> -> {
+    freedom { return at(from<loc<UInt8>>(address)) as Int }
+}
+
+skip_space(cursor<their<HeaderCursor>>) -> {
+    while (cursor.pos < cursor.limit) {
+        c<Int> = byte_at(cursor.data + cursor.pos)
+        if (c != 32 && c != 9 && c != 10 && c != 13) { break }
+        cursor.pos = cursor.pos + 1
+    }
+}
+
+take(cursor<their<HeaderCursor>>, wanted<Int>)<Bool> -> {
+    skip_space(cursor)
+    if (cursor.pos >= cursor.limit || byte_at(cursor.data + cursor.pos) != wanted) { return false }
+    cursor.pos = cursor.pos + 1
+    return true
+}
+
+read_text(cursor<their<HeaderCursor>>)<String?> -> {
+    if (!take(cursor, 34)) { return String?() }
+    start<Int> = cursor.pos
+    while (cursor.pos < cursor.limit) {
+        c<Int> = byte_at(cursor.data + cursor.pos)
+        if (c == 34) {
+            end<Int> = cursor.pos
+            cursor.pos = cursor.pos + 1
+            freedom { return String?(String::from_bytes(from<loc<CVoid>>(cursor.data + start), end - start)) }
+        }
+        if (c == 92 || c < 32) { return String?() }
+        cursor.pos = cursor.pos + 1
+    }
+    return String?()
+}
+
+key_is(cursor<their<HeaderCursor>>, expected<String>)<Bool> -> {
+    match (read_text(cursor)) {
+        key -> { return key == expected && take(cursor, 58) }
+        ? -> { return false }
+    }
+    return false
+}
+
+read_natural(cursor<their<HeaderCursor>>)<Int> -> {
+    skip_space(cursor)
+    if (cursor.pos >= cursor.limit) { return -1 }
+    start<Int> = cursor.pos
+    value<Int> = 0
+    while (cursor.pos < cursor.limit) {
+        digit<Int> = byte_at(cursor.data + cursor.pos) - 48
+        if (digit < 0 || digit > 9) { break }
+        if (value > (9223372036854775807 - digit) / 10) { return -1 }
+        if (cursor.pos > start && value == 0) { return -1 }
+        value = value * 10 + digit
+        cursor.pos = cursor.pos + 1
+    }
+    if (cursor.pos == start) { return -1 }
+    return value
+}
+
+skip_shape(cursor<their<HeaderCursor>>)<Bool> -> {
+    if (!take(cursor, 91)) { return false }
+    if (take(cursor, 93)) { return true }
+    while (read_natural(cursor) >= 0) {
+        if (take(cursor, 93)) { return true }
+        if (!take(cursor, 44)) { return false }
+    }
+    return false
+}
+
+skip_metadata(cursor<their<HeaderCursor>>)<Bool> -> {
+    if (!take(cursor, 123)) { return false }
+    if (take(cursor, 125)) { return true }
+    while (cursor.pos < cursor.limit) {
+        match (read_text(cursor)) {
+            key -> { }
+            ? -> { return false }
+        }
+        if (!take(cursor, 58)) { return false }
+        match (read_text(cursor)) {
+            value -> { }
+            ? -> { return false }
+        }
+        if (take(cursor, 125)) { return true }
+        if (!take(cursor, 44)) { return false }
+    }
+    return false
+}
+
+tensor_offsets(cursor<their<HeaderCursor>>, offsets<their<StOffsets>>, name<String>)<Bool> -> {
+    if (!take(cursor, 123) || !key_is(cursor, "dtype")) { return false }
+    match (read_text(cursor)) {
+        dtype -> {
+            if (!take(cursor, 44) || !key_is(cursor, "shape") || !skip_shape(cursor) ||
+                !take(cursor, 44) || !key_is(cursor, "data_offsets") || !take(cursor, 91)) { return false }
+            first<Int> = read_natural(cursor)
+            if (first < 0 || !take(cursor, 44)) { return false }
+            last<Int> = read_natural(cursor)
+            if (last < first || last > 9223372036854775799 - cursor.limit || !take(cursor, 93) || !take(cursor, 125)) { return false }
+            offsets.names.push(name)
+            offsets.dtypes.push(dtype)
+            offsets.doff.push(first)
+            offsets.dlen.push(last - first)
+            return true
+        }
+        ? -> { return false }
+    }
+    return false
+}
+
+parse_offsets(data<Int>, hlen<Int>)<StOffsets> -> {
+    ix<StOffsets> = empty_offsets()
+    cursor<HeaderCursor> = HeaderCursor { data = data, pos = 0, limit = hlen }
+    if (!take(borrow(cursor), 123)) { return ix }
+    while (cursor.pos < cursor.limit) {
+        complete<Bool> = false
+        match (read_text(borrow(cursor))) {
+            name -> {
+                if (!take(borrow(cursor), 58)) { return ix }
+                if (name == "__metadata__") { complete = skip_metadata(borrow(cursor)) }
+                else { complete = tensor_offsets(borrow(cursor), borrow(ix), name) }
+            }
+            ? -> { return ix }
+        }
+        if (!complete) { return ix }
+        if (take(borrow(cursor), 125)) {
+            skip_space(borrow(cursor))
+            if (cursor.pos != cursor.limit) { return ix }
+            ix.n = ix.names.len()
+            ix.data_base = hlen + 8
+            ix.fast = true
+            return ix
+        }
+        if (!take(borrow(cursor), 44)) { return ix }
+    }
+    return ix
+}
+
+scan_offsets(path<String>, buffer<Int>, capacity<Int>)<StOffsets> -> {
+    match (open_read(path)) {
+        fd -> {
+            hlen<Int> = 0
+            if (st_read_fd(fd.fd, 0, buffer, 8)) {
+                for (i in 0..7) { hlen = hlen | (byte_at(buffer + i) << (8 * i)) }
+            }
+            ok<Bool> = hlen > 0 && hlen <= capacity && st_read_fd(fd.fd, 8, buffer, hlen)
+            close(fd)
+            if (ok) { return parse_offsets(buffer, hlen) }
+        }
+        ? -> { }
+    }
+    return empty_offsets()
+}
+
+share(all)
+st_open_offsets(path<String>, buffer<Int>, capacity<Int>)<StOffsets> -> {
+    if (buffer != 0 && capacity >= 8) {
+        fast<StOffsets> = scan_offsets(path, buffer, capacity)
+        if (fast.n > 0) { return fast }
+    }
+    return st_open_offsets_reference(path)
+}
