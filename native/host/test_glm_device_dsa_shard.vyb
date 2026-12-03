@@ -1,13 +1,14 @@
 // Compare complete head-sharded DSA, including its final rank exchange.
 import env::{env_get}
 import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime}
-import tensor::{tensor_init, module_load_path, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on}
+import tensor::{tensor_init, module_load_path, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on, module_func, launch1_on}
 import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
 import glm_device_kda_load::{glm_device_read_slice}
-import device_bf16::{GlmBf16Layout, device_bf16_layout_create}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_parameter_block}
 import glm_device_rank::{glm_device_comm_create}
 import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
-import glm_device_dsa::{GlmDsaInputs, GlmDsaCache, GlmDeviceDsa, glm_device_dsa_workspace_bytes, glm_device_dsa_create_heads}
+import glm_device_dsa::{GlmDsaInputs, GlmDsaCache, GlmDsaWeights, GlmDeviceDsa, GlmDsaTreeRow,
+    glm_device_dsa_workspace_bytes, glm_device_dsa_create_heads, glm_device_dsa_create_tree, glm_device_dsa_enqueue}
 import glm_device_dsa_projection::{GlmDeviceDsaProjection, glm_device_dsa_projection_workspace_bytes,
     glm_device_dsa_projection_create_heads, glm_device_dsa_attention_enqueue}
 import glm_device_dsa_load::{GlmDsaLayerImage, glm_dsa_load_scratch_bytes, glm_dsa_load_weights_from, glm_dsa_load_head_shard}
@@ -62,6 +63,111 @@ measure(control<their<DsaCheckPath> const>, shard<their<DsaCheckPath> const>, jo
     }
 }
 
+tree_value(row<Int>, field<Int>)<Float> -> {
+    return ((row * 23 + field * 17) % 71) as Float / 100.0
+}
+
+fill_context(host<Int>, capacity<Int>, rows<Int>) -> {
+    candidates<[Int;3]> = [0, 2, 3]
+    freedom {
+        for (row in 0..capacity - 1) {
+            for (field in 0..767) {
+                value<Float> = 0.0
+                if (row < 5) { value = tree_value(row + 10, field) }
+                else if (row < rows) { value = tree_value(candidates[row - 5], field) }
+                offset<Int> = row * 512 + field
+                if (field >= 640) { offset = capacity * 640 + row * 128 + field - 640 }
+                else if (field >= 512) { offset = capacity * 512 + row * 128 + field - 512 }
+                at(from<loc<Float>>(host + offset * 8)) = value
+            }
+        }
+    }
+}
+
+same_tree_bytes(stream<Int>, host<Int>, left<Int>, right<Int>, bytes<Int>)<Bool> -> {
+    if (tensor_download_on(stream, host, left, bytes) != 0 ||
+        tensor_download_on(stream, host + bytes, right, bytes) != 0 || cuda_stream_sync(stream) != 0) { return false }
+    freedom {
+        for (i in 0..bytes / 8 - 1) {
+            if (at(from<loc<Int>>(host + i * 8)) != at(from<loc<Int>>(host + bytes + i * 8))) { return false }
+        }
+    }
+    return true
+}
+
+tree_probe(stream<Int>, dsa<Int>, host<Int>, weights<their<GlmDsaWeights> const>)<Bool> -> {
+    capacity<Int> = 16
+    nodes<Int> = 4
+    row_bytes<Int> = 768 * 8
+    cache_bytes<Int> = capacity * row_bytes
+    query_values<Int> = 32 * 256
+    input_values<Int> = query_values + 4096 + 32
+    tree_cache<Int> = dev_alloc(cache_bytes)
+    ref_cache<Int> = dev_alloc(cache_bytes)
+    candidates<Int> = dev_alloc(nodes * row_bytes + input_values * 8)
+    work<Int> = dev_alloc(glm_device_dsa_workspace_bytes(capacity))
+    output<Int> = dev_alloc(2 * query_values * 8)
+    plan<Int> = dev_alloc(416)
+    if (tree_cache == 0 || ref_cache == 0 || candidates == 0 || work == 0 || output == 0 || plan == 0) { return false }
+    fill_context(host, capacity, 5)
+    if (tensor_upload_on(stream, tree_cache, host, cache_bytes) != 0 || cuda_stream_sync(stream) != 0) { return false }
+    fill_context(host, capacity, 7)
+    if (tensor_upload_on(stream, ref_cache, host, cache_bytes) != 0 || cuda_stream_sync(stream) != 0) { return false }
+    freedom {
+        for (row in 0..nodes - 1) {
+            for (field in 0..767) { at(from<loc<Float>>(host + (row * 768 + field) * 8)) = tree_value(row, field) }
+        }
+        for (i in 0..input_values - 1) {
+            at(from<loc<Float>>(host + (nodes * 768 + i) * 8)) = tree_value(5, i)
+        }
+    }
+    if (tensor_upload_on(stream, candidates, host, nodes * row_bytes + input_values * 8) != 0 ||
+        cuda_stream_sync(stream) != 0) { return false }
+    past<Int> = plan
+    ref_count<Int> = plan + 8
+    parents<Int> = plan + 16
+    cursors<Int> = parents + 32
+    ancestry<Int> = cursors + 32
+    plan_args<Int> = ancestry + 128
+    commit_args<Int> = plan_args + 72
+    report<Int> = commit_args + 72
+    prepare<Int> = module_func(dsa, "dsa_tree_plan")
+    commit_rows<Int> = module_func(dsa, "dsa_tree_commit_rows")
+    commit_cursor<Int> = module_func(dsa, "dsa_tree_commit_cursor")
+    if (prepare == 0 || commit_rows == 0 || commit_cursor == 0) { return false }
+    descriptor<[Int;6]> = [5, 8, -1, 0, 0, 2]
+    freedom { for (i in 0..5) { at(from<loc<Int>>(host + i * 8)) = descriptor[i] } }
+    device_parameter_block(host + 48, [past, parents, ancestry, cursors, nodes, capacity, 0, 0, 0])
+    if (tensor_upload_on(stream, plan, host, 48) != 0 ||
+        tensor_upload_on(stream, plan_args, host + 48, 72) != 0 ||
+        launch1_on(stream, prepare, 1, 32, plan_args) != 0 || cuda_stream_sync(stream) != 0) { return false }
+
+    query<Int> = candidates + nodes * row_bytes
+    inputs<GlmDsaInputs> = GlmDsaInputs { new_cache_row = candidates + 3 * row_bytes,
+        query = query, index_query = query + query_values * 8, index_weights = query + (query_values + 4096) * 8 }
+    reference_cache<GlmDsaCache> = GlmDsaCache { latent = ref_cache, keys = ref_cache + capacity * 512 * 8,
+        gates = ref_cache + capacity * 640 * 8, row_count = ref_count, capacity = capacity }
+    branch<GlmDsaCache> = GlmDsaCache { latent = tree_cache, keys = tree_cache + capacity * 512 * 8,
+        gates = tree_cache + capacity * 640 * 8, row_count = cursors + 3 * 8, capacity = capacity }
+    row<GlmDsaTreeRow> = GlmDsaTreeRow { past = past, candidates = candidates, ancestry = ancestry + 3 * nodes * 8 }
+    control<GlmDeviceDsa> = glm_device_dsa_create_heads(stream, dsa, work, output, borrow(inputs), weights, borrow(reference_cache), 32)
+    tree<GlmDeviceDsa> = glm_device_dsa_create_tree(stream, dsa, work, output + query_values * 8,
+        borrow(inputs), weights, borrow(branch), 32, row)
+    if (control.graph == 0 || tree.graph == 0 || glm_device_dsa_enqueue(borrow(control)) != 0 ||
+        glm_device_dsa_enqueue(borrow(tree)) != 0 ||
+        !same_tree_bytes(stream, host, output, output + query_values * 8, query_values * 8)) { return false }
+    report_values<[Int;8]> = [3, 3, 3, 0, 0, 2, 3, 0]
+    device_parameter_block(host, [branch.latent, branch.keys, branch.gates, past, candidates, report, nodes, capacity, 0])
+    freedom { for (i in 0..7) { at(from<loc<Int>>(host + 72 + i * 8)) = report_values[i] } }
+    if (tensor_upload_on(stream, commit_args, host, 136) != 0 ||
+        launch1_on(stream, commit_rows, nodes * 3, 256, commit_args) != 0 ||
+        launch1_on(stream, commit_cursor, 1, 1, commit_args) != 0 ||
+        !same_tree_bytes(stream, host, tree_cache, ref_cache, cache_bytes) ||
+        !same_tree_bytes(stream, host, past, ref_count, 8)) { return false }
+    println("GLM_DSA_TREE_CACHE_OK latent_rows=8 attention_values=8192")
+    return true
+}
+
 main()<Int> -> {
     checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
     fixture<String> = env_get("VYBFORGE_DSA_SHARD_FIXTURE") else ""
@@ -113,6 +219,8 @@ main()<Int> -> {
         }
     }
     println("GLM_DSA_SHARD_EXACT rank=" + rank.to_string() + " rows=5 f64_values=20480")
+    if ((env_get("VYBFORGE_DSA_TREE_PROBE") else "0") == "1" &&
+        !tree_probe(stream, dsa, host, borrow(part.mla))) { return 10 }
     first<Int> = 0
     last<Int> = 0
     freedom { if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 8 } }

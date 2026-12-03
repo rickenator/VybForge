@@ -20,6 +20,11 @@ struct GlmDsaCache {
 }
 
 share(all)
+struct GlmDsaTreeRow {
+    past<Int>, candidates<Int>, ancestry<Int>
+}
+
+share(all)
 struct GlmDeviceDsa {
     graph<Int>, stream<Int>, params<Int>, output<Int>
 }
@@ -43,6 +48,14 @@ share(all)
 glm_device_dsa_create_heads(stream<Int>, dsa_module<Int>, scratch<Int>, output<Int>,
                             inputs<their<GlmDsaInputs> const>, weights<their<GlmDsaWeights> const>,
                             cache<their<GlmDsaCache> const>, heads<Int>)<GlmDeviceDsa> -> {
+    return glm_device_dsa_create_tree(stream, dsa_module, scratch, output,
+        inputs, weights, cache, heads, GlmDsaTreeRow { past = 0, candidates = 0, ancestry = 0 })
+}
+
+share(all)
+glm_device_dsa_create_tree(stream<Int>, dsa_module<Int>, scratch<Int>, output<Int>,
+                           inputs<their<GlmDsaInputs> const>, weights<their<GlmDsaWeights> const>,
+                           cache<their<GlmDsaCache> const>, heads<Int>, tree<GlmDsaTreeRow>)<GlmDeviceDsa> -> {
     empty<GlmDeviceDsa> = GlmDeviceDsa { graph = 0, stream = 0, params = 0, output = 0 }
     if ((heads != 64 && heads != 32) || stream == 0 || dsa_module == 0 || scratch == 0 || output == 0 || cache.capacity < 1 || cache.capacity > 512 ||
         cache.latent == 0 || cache.keys == 0 || cache.gates == 0 || cache.row_count == 0 ||
@@ -53,12 +66,19 @@ glm_device_dsa_create_heads(stream<Int>, dsa_module<Int>, scratch<Int>, output<I
     absorb<Int> = module_func(dsa_module, "dsa_mla_absorb")
     mix<Int> = module_func(dsa_module, "dsa_mla_mix_live")
     value<Int> = module_func(dsa_module, "dsa_mla_value")
+    branched<Bool> = tree.candidates != 0
+    if (branched) {
+        if (tree.past == 0 || tree.ancestry == 0) { return empty }
+        rank_mask = module_func(dsa_module, "dsa_mla_mask_tree")
+        mix = module_func(dsa_module, "dsa_mla_mix_tree")
+    }
     if (weights.packed_kv) {
         absorb = module_func(dsa_module, "dsa_mla_absorb_packed")
         value = module_func(dsa_module, "dsa_mla_value_packed")
     }
     if (append == 0 || rank_mask == 0 || absorb == 0 || mix == 0 || value == 0) { return empty }
     bytes<Int> = 400
+    if (branched) { bytes = bytes + 72 }
     params<Int> = dev_alloc(bytes)
     if (params == 0) { return empty }
     host<Int> = pinned_alloc(bytes)
@@ -74,6 +94,13 @@ glm_device_dsa_create_heads(stream<Int>, dsa_module<Int>, scratch<Int>, output<I
     device_parameter_block(host + 160, [inputs.query, weights.key_absorb, q_abs, heads, 256, 512, 0, 0, 0])
     device_parameter_block(host + 240, [q_abs, cache.latent, mask, mixed, cache.row_count, 512, 0, cache.capacity, 0])
     device_parameter_block(host + 320, [mixed, weights.value_expand, output, heads, 256, 512, 0, 0, 0])
+    if (branched) {
+        device_parameter_block(host + 400, [tree.past, tree.candidates, tree.ancestry, 0, 0, 0, 0, 0, 0])
+        freedom {
+            at(from<loc<Int>>(host + 152)) = params + 400
+            at(from<loc<Int>>(host + 304)) = params + 400
+        }
+    }
     freedom {
         at(from<loc<Float>>(host + 136)) = weights.index_scale
         at(from<loc<Float>>(host + 288)) = weights.attention_scale
@@ -82,7 +109,8 @@ glm_device_dsa_create_heads(stream<Int>, dsa_module<Int>, scratch<Int>, output<I
     ready<Int> = cuda_stream_sync(stream)
     pinned_free(host)
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
-    rc = launch1_on(stream, append, 3, 256, params) as Int
+    rc = 0
+    if (!branched) { rc = launch1_on(stream, append, 3, 256, params) as Int }
     if (rc == 0) { rc = launch1_on(stream, rank_mask, (cache.capacity + 3) / 4, 256, params + 80) as Int }
     if (rc == 0) { rc = launch1_on(stream, absorb, heads * 64, 256, params + 160) as Int }
     if (rc == 0) { rc = launch1_on(stream, mix, heads, 256, params + 240) as Int }

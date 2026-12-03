@@ -36,10 +36,24 @@ dsa_mla_absorb_core(p<Int>, packed<Bool>) -> {
     }
 }
 
+// In a tree window the historical prefix remains in its normal cache
+// and the visible ancestors index independent candidate rows.
+dsa_tree_row(live<Int>, width<Int>, position<Int>, tree<Int>, field<Int>)<Int> -> {
+    if (tree != 0) {
+        past<Int> = ld_i64(ld_i64(tree))
+        if (position >= past) {
+            ancestry<Int> = ld_i64(tree + 16)
+            node<Int> = ld_i64(ancestry + (position - past) * 8)
+            return ld_i64(tree + 8) + (node * 768 + field) * 8
+        }
+    }
+    return live + position * width * 8
+}
+
 // absorbed[head, latent], ckv[rows, latent], mask[rows],
 // mix[head, latent], rows, latent width, scale (f64).
 // One CTA per head, using scores in shared memory (up to 512 rows).
-dsa_mla_mix_rows(p<Int>, rows<Int>) -> {
+dsa_mla_mix_rows(p<Int>, rows<Int>, tree<Int>) -> {
     q<Int> = ld_i64(p)
     ckv<Int> = ld_i64(p + 8)
     mask<Int> = ld_i64(p + 16)
@@ -53,7 +67,7 @@ dsa_mla_mix_rows(p<Int>, rows<Int>) -> {
     while (pos < rows) {
         if (ld_f64(mask + pos * 8) != 0.0) {
             qs<Int> = q + head * latent * 8
-            ks<Int> = ckv + pos * latent * 8
+            ks<Int> = dsa_tree_row(ckv, latent, pos, tree, 0)
             dot<Float> = 0.0
             d<Int> = lane
             while (d < latent) {
@@ -111,7 +125,7 @@ dsa_mla_mix_rows(p<Int>, rows<Int>) -> {
             r<Int> = 0
             while (r < rows) {
                 w<Float> = ld_shared_f64(r)
-                if (w != 0.0) { value = value + w * ld_f64(ckv + (r * latent + comp) * 8) }
+                if (w != 0.0) { value = value + w * ld_f64(dsa_tree_row(ckv, latent, r, tree, 0) + comp * 8) }
                 r = r + 1
             }
         }
@@ -151,7 +165,7 @@ dsa_mla_value_core(p<Int>, packed<Bool>) -> {
 // admits every four-row pool in this range, so only score eligibility
 // matters. Incomplete tail rows are visible independently of pool scores.
 // APE, index keys and gates have 128 channels; queries have 32 heads.
-dsa_mla_mask_rows(p<Int>, rows<Int>) -> {
+dsa_mla_mask_rows(p<Int>, rows<Int>, tree<Int>) -> {
     keys<Int> = ld_i64(p)
     gates<Int> = ld_i64(p + 8)
     ape<Int> = ld_i64(p + 16)
@@ -169,14 +183,14 @@ dsa_mla_mask_rows(p<Int>, rows<Int>) -> {
         mx<Float> = -1e30
         part<Int> = 0
         while (part < 4) {
-            x<Float> = ld_f64(gates + ((start + part) * 128 + tid) * 8) + ld_f64(ape + (part * 128 + tid) * 8)
+            x<Float> = ld_f64(dsa_tree_row(gates, 128, start + part, tree, 640) + tid * 8) + ld_f64(ape + (part * 128 + tid) * 8)
             if (x > mx) { mx = x }
             part = part + 1
         }
         denom<Float> = 0.0
         part = 0
         while (part < 4) {
-            x2<Float> = ld_f64(gates + ((start + part) * 128 + tid) * 8) + ld_f64(ape + (part * 128 + tid) * 8)
+            x2<Float> = ld_f64(dsa_tree_row(gates, 128, start + part, tree, 640) + tid * 8) + ld_f64(ape + (part * 128 + tid) * 8)
             prob<Float> = vexp(x2 - mx)
             st_shared_f64(128 + part * 128 + tid, prob)
             denom = denom + prob
@@ -186,7 +200,7 @@ dsa_mla_mask_rows(p<Int>, rows<Int>) -> {
         part = 0
         while (part < 4) {
             w<Float> = ld_shared_f64(128 + part * 128 + tid) / denom
-            pooled = pooled + w * ld_f64(keys + ((start + part) * 128 + tid) * 8)
+            pooled = pooled + w * ld_f64(dsa_tree_row(keys, 128, start + part, tree, 512) + tid * 8)
             part = part + 1
         }
         st_shared_f64(tid, pooled)
@@ -226,8 +240,8 @@ dsa_mla_mask_rows(p<Int>, rows<Int>) -> {
 }
 
 // The reference path supplies a fixed row count in the parameter image.
-dsa_mla_mix(p<Int>) -> { dsa_mla_mix_rows(p, ld_i64(p + 32)) }
-dsa_mla_index_mask(p<Int>) -> { dsa_mla_mask_rows(p, ld_i64(p + 48)) }
+dsa_mla_mix(p<Int>) -> { dsa_mla_mix_rows(p, ld_i64(p + 32), 0) }
+dsa_mla_index_mask(p<Int>) -> { dsa_mla_mask_rows(p, ld_i64(p + 48), 0) }
 
 // The resident path loads a request-wide row count. Each replay appends
 // exactly one latent, key and gate row before scoring. The three source
@@ -253,13 +267,92 @@ dsa_mla_append(p<Int>) -> {
 
 dsa_mla_mix_live(p<Int>) -> {
     rows<Int> = ld_i64(ld_i64(p + 32))
-    if (rows >= 1 && rows <= ld_i64(p + 56)) { dsa_mla_mix_rows(p, rows) }
+    if (rows >= 1 && rows <= ld_i64(p + 56)) { dsa_mla_mix_rows(p, rows, 0) }
 }
 
 dsa_mla_mask_live(p<Int>) -> {
     rows<Int> = ld_i64(ld_i64(p + 48))
-    if (rows >= 1 && rows <= ld_i64(p + 64)) { dsa_mla_mask_rows(p, rows) }
+    if (rows >= 1 && rows <= ld_i64(p + 64)) { dsa_mla_mask_rows(p, rows, 0) }
 }
+dsa_mla_mix_tree(p<Int>) -> {
+    rows<Int> = ld_i64(ld_i64(p + 32))
+    if (rows >= 1 && rows <= ld_i64(p + 56)) { dsa_mla_mix_rows(p, rows, ld_i64(p + 64)) }
+}
+
+dsa_mla_mask_tree(p<Int>) -> {
+    rows<Int> = ld_i64(ld_i64(p + 48))
+    if (rows >= 1 && rows <= ld_i64(p + 64)) { dsa_mla_mask_rows(p, rows, ld_i64(p + 72)) }
+}
+
+// Materialize only each node's ancestry indices and causal length.
+dsa_tree_plan(p<Int>) -> {
+    live<Int> = ld_i64(ld_i64(p))
+    parents<Int> = ld_i64(p + 8)
+    ancestry<Int> = ld_i64(p + 16)
+    cursors<Int> = ld_i64(p + 24)
+    nodes<Int> = ld_i64(p + 32)
+    capacity<Int> = ld_i64(p + 40)
+    row<Int> = tid_x()
+    if (row >= nodes || nodes > 64) { return }
+    node<Int> = row
+    length<Int> = 0
+    while (node >= 0) {
+        length = length + 1
+        parent<Int> = ld_i64(parents + node * 8)
+        if (parent < -1 || parent >= node || (parent == -1 && node != 0)) {
+            st_i64(cursors + row * 8, 0)
+            return
+        }
+        node = parent
+    }
+    if (live < 0 || live + length > capacity) {
+        st_i64(cursors + row * 8, 0)
+        return
+    }
+    st_i64(cursors + row * 8, live + length)
+    path<Int> = ancestry + row * nodes * 8
+    node = row
+    while (length > 0) {
+        length = length - 1
+        st_i64(path + length * 8, node)
+        node = ld_i64(parents + node * 8)
+    }
+}
+
+// Commit the accepted path to the existing latent/key/gate arrays. A
+// separate cursor update follows this kernel so all CTAs read one base.
+dsa_tree_commit_rows(p<Int>) -> {
+    latent<Int> = ld_i64(p)
+    key<Int> = ld_i64(p + 8)
+    gate<Int> = ld_i64(p + 16)
+    live<Int> = ld_i64(ld_i64(p + 24))
+    candidates<Int> = ld_i64(p + 32)
+    report<Int> = ld_i64(p + 40)
+    nodes<Int> = ld_i64(p + 48)
+    capacity<Int> = ld_i64(p + 56)
+    kept<Int> = ld_i64(report + 8)
+    i<Int> = blk_x() * dim_x() + tid_x()
+    if (kept < 1 || kept > nodes || live < 0 || live + kept > capacity || i >= kept * 768) { return }
+    path_row<Int> = i / 768
+    field<Int> = i % 768
+    node<Int> = ld_i64(report + 32 + path_row * 8)
+    if (node < 0 || node >= nodes) { return }
+    row<Int> = live + path_row
+    x<Float> = ld_f64(candidates + (node * 768 + field) * 8)
+    if (field < 512) { st_f64(latent + (row * 512 + field) * 8, x) }
+    else if (field < 640) { st_f64(key + (row * 128 + field - 512) * 8, x) }
+    else { st_f64(gate + (row * 128 + field - 640) * 8, x) }
+}
+
+dsa_tree_commit_cursor(p<Int>) -> {
+    cursor<Int> = ld_i64(p + 24)
+    live<Int> = ld_i64(cursor)
+    kept<Int> = ld_i64(ld_i64(p + 40) + 8)
+    if (kept >= 1 && kept <= ld_i64(p + 48) && live >= 0 && live + kept <= ld_i64(p + 56)) {
+        st_i64(cursor, live + kept)
+    }
+}
+
 // Preserve the reference normalization's left-to-right sums.
 
 dsa_decode_norm(p<Int>) -> {
