@@ -40,12 +40,12 @@ case "$layout" in checkpoint|coalesced) ;; *) printf 'Invalid BF16 layout: %s\n'
 spec_mode=${VYBFORGE_DEVICE_SPEC_MODE:-off}
 case "$spec_mode" in
     off) ;;
-    lookup|lookup-hybrid|mtp)
+    lookup|lookup-hybrid|mtp|mtp-wide)
         if [[ $layout != coalesced || $trace != 0 ]]; then
             printf 'Speculative verification requires coalesced BF16 and trace disabled\n' >&2
             exit 2
         fi
-        if [[ $spec_mode == mtp && $http == 1 ]]; then
+        if [[ $spec_mode == mtp* && $http == 1 ]]; then
             printf 'MTP probes emit from the native CLI\n' >&2
             exit 2
         fi ;;

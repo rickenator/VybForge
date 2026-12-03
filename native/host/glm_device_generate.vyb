@@ -114,7 +114,7 @@ verify_read(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> c
         tensor_download_on(stack.stream, output, verifier.head.tokens, stack.batch_rows * 8) == 0 && cuda_stream_sync(stack.stream) == 0
 }
 
-struct MtpBridge { hidden<Int>, seed<Int>, normalize_target<Int> }
+struct MtpBridge { hidden<Int>, seed<Int>, normalize_target<Int>, proposals<Int>, committed_cursor<Int> }
 
 mtp_context_append(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
                    input<their<GlmDeviceMtpInput> const>, attention<their<GlmDeviceMtpAttention> const>,
@@ -127,37 +127,64 @@ mtp_context_append(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVeri
 mtp_prefill(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
             collective<their<GlmDeviceCollective> const>, input<their<GlmDeviceMtpInput> const>,
             attention<their<GlmDeviceMtpAttention> const>, bridge<MtpBridge>, host<Int>, rows<Int>)<Bool> -> {
-    windows<Int> = (rows + 1) / 2
+    width<Int> = stack.batch_rows
+    windows<Int> = (rows + width - 1) / width
+    last<Int> = (rows - 1) % width
+    output<Int> = host + (stack.capacity + width) * 8
     for (window in 0..windows - 1) {
-        if (!verify_submit(stack, collective, verifier, host + window * 16)) { return false }
-        if (window < windows - 1 &&
-            launch1_on(stack.stream, bridge.normalize_target, 2, 256, verifier.head.params) != 0) { return false }
-        if (window < windows - 1) {
-            for (row in 0..1) {
-                next<Int> = window * 2 + row + 1
-                if (tensor_upload_on(stack.stream, bridge.seed, host + next * 8, 8) != 0 ||
+        origin<Int> = window * width
+        if (!verify_submit(stack, collective, verifier, host + origin * 8)) { return false }
+        transitions<Int> = width
+        if (window == windows - 1) {
+            if (glm_device_stack_retain_prefix(stack, last + 1) != 0 ||
+                !verify_read(stack, verifier, collective.comm, output)) { return false }
+            transitions = last
+        } else if (launch1_on(stack.stream, bridge.normalize_target, width, 256, verifier.head.params) != 0) { return false }
+        if (transitions > 0) {
+            for (row in 0..transitions - 1) {
+                if (tensor_upload_on(stack.stream, bridge.seed, host + (origin + row + 1) * 8, 8) != 0 ||
                     !mtp_context_append(stack, verifier, input, attention, bridge, row)) { return false }
             }
         }
     }
-    last<Int> = (rows - 1) % 2
-    output<Int> = host + stack.capacity * 8 + 32
-    if (glm_device_stack_retain_prefix(stack, last + 1) != 0 ||
-        !verify_read(stack, verifier, collective.comm, output)) { return false }
-    if (last == 1) {
-        if (tensor_upload_on(stack.stream, bridge.seed, host + (rows - 1) * 8, 8) != 0 ||
-            !mtp_context_append(stack, verifier, input, attention, bridge, 0)) { return false }
-    }
     return true
+}
+
+mtp_propose(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
+            collective<their<GlmDeviceCollective> const>, input<their<GlmDeviceMtpInput> const>,
+            attention<their<GlmDeviceMtpAttention> const>, draft<their<GlmDeviceMtpOutput> const>,
+            bridge<MtpBridge>, predecessor<Int>, ids<Int>, proposals<Int>, count<Int>)<Bool> -> {
+    if (count < 1 || count >= stack.batch_rows) { return false }
+    stream<Int> = stack.stream
+    if (tensor_upload_on(stream, bridge.seed, ids, 8) != 0 ||
+        !mtp_context_append(stack, verifier, input, attention, bridge, predecessor) ||
+        glm_device_mtp_output_enqueue(draft, collective) != 0 ||
+        cuda_copy_on(stream, bridge.proposals, draft.head.tokens, 8) != 0 ||
+        cuda_copy_on(stream, bridge.committed_cursor, attention.cursor, 8) != 0) { return false }
+    if (count > 1) {
+        for (i in 1..count - 1) {
+            if (cuda_copy_on(stream, bridge.hidden, draft.activation, 4096 * 8) != 0 ||
+                cuda_copy_on(stream, bridge.seed, draft.head.tokens, 8) != 0 ||
+                glm_device_mtp_input_enqueue(input) != 0 || glm_device_mtp_attention_enqueue(attention) != 0 ||
+                glm_device_mtp_output_enqueue(draft, collective) != 0 ||
+                cuda_copy_on(stream, bridge.proposals + i * 8, draft.head.tokens, 8) != 0) { return false }
+        }
+        // Keep the cache entry formed with an actual target hidden state.
+        // Later entries are rebuilt from the target for accepted proposals.
+        if (cuda_copy_on(stream, attention.cursor, bridge.committed_cursor, 8) != 0) { return false }
+    }
+    return tensor_download_on(stream, proposals, bridge.proposals, count * 8) == 0 &&
+        cuda_stream_sync(stream) == 0
 }
 
 generate_mtp(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
              collective<their<GlmDeviceCollective> const>, input<their<GlmDeviceMtpInput> const>,
              attention<their<GlmDeviceMtpAttention> const>, draft<their<GlmDeviceMtpOutput> const>,
              bridge<MtpBridge>, ids<their<Vec<Int> const>>, host<Int>, limit<Int>, rank<Int>)<Int> -> {
-    if (stack.batch_rows != 2 || ids.len() == 0 || limit < 1 || ids.len() + limit + 1 > stack.capacity ||
+    width<Int> = stack.batch_rows
+    if (width < 2 || ids.len() == 0 || limit < 1 || ids.len() + limit + width - 1 > stack.capacity ||
         glm_device_stack_reset(stack) != 0 || glm_device_mtp_attention_reset(attention) != 0) { return -1 }
-    prompt_size<Int> = (ids.len() + 1) / 2 * 2
+    prompt_size<Int> = (ids.len() + width - 1) / width * width
     for (i in 0..prompt_size - 1) {
         id<Int> = 0
         if (i < ids.len()) { id = ids.get(i) }
@@ -170,8 +197,8 @@ generate_mtp(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> 
     }
     if (!mtp_prefill(stack, verifier, collective, input, attention, bridge, host, ids.len())) { return -1 }
     input_ids<Int> = host + stack.capacity * 8
-    outputs<Int> = input_ids + 32
-    predecessor<Int> = (ids.len() - 1) % 2
+    outputs<Int> = input_ids + width * 8
+    predecessor<Int> = (ids.len() - 1) % width
     seed<Int> = -1
     freedom { seed = at(from<loc<Int>>(outputs + predecessor * 8)) }
     if (seed < 0 || seed >= 154880) { return -1 }
@@ -185,21 +212,28 @@ generate_mtp(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> 
     while (emitted < limit) {
         remaining<Int> = limit - emitted
         drafts<Vec<Int>> = Vec()
-        candidate<Int> = 0
+        wanted<Int> = width - 1
+        if (remaining < width) { wanted = remaining - 1 }
         freedom { at(from<loc<Int>>(input_ids)) = seed }
-        if (remaining > 1) {
+        if (wanted > 0) {
             began<Int> = time_mono_millis()
-            if (tensor_upload_on(stack.stream, bridge.seed, input_ids, 8) != 0 ||
-                !mtp_context_append(stack, verifier, input, attention, bridge, predecessor) ||
-                glm_device_mtp_output_enqueue(draft, collective) != 0 ||
-                tensor_download_on(stack.stream, outputs, draft.head.tokens, 8) != 0 || cuda_stream_sync(stack.stream) != 0) { return -1 }
-            freedom { candidate = at(from<loc<Int>>(outputs)) }
-            if (candidate < 0 || candidate >= 154880) { return -1 }
-            if (!glm_eos(candidate)) { drafts.push(candidate) }
-            else { candidate = 0 }
+            if (!mtp_propose(stack, verifier, collective, input, attention, draft, bridge,
+                predecessor, input_ids, outputs, wanted)) { return -1 }
             draft_ms = draft_ms + time_mono_millis() - began
+            for (i in 0..wanted - 1) {
+                candidate<Int> = -1
+                freedom { candidate = at(from<loc<Int>>(outputs + i * 8)) }
+                if (candidate < 0 || candidate >= 154880 || glm_eos(candidate)) { break }
+                drafts.push(candidate)
+            }
         }
-        freedom { at(from<loc<Int>>(input_ids + 8)) = candidate }
+        freedom {
+            for (i in 0..width - 2) {
+                candidate2<Int> = 0
+                if (i < drafts.len()) { candidate2 = drafts.get(i) }
+                at(from<loc<Int>>(input_ids + (i + 1) * 8)) = candidate2
+            }
+        }
         if (!verify_submit(stack, collective, verifier, input_ids) ||
             !verify_read(stack, verifier, collective.comm, outputs)) { return -1 }
         predicted<Vec<Int>> = Vec()
@@ -215,9 +249,12 @@ generate_mtp(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> 
             if (glm_device_stack_retain_prefix(stack, verified.committed_rows) != 0) { return -1 }
             // An accepted proposal also advances MTP context. The target
             // head still holds the normalized state of its predecessor.
-            if (verified.committed_rows == 2 &&
-                (cuda_copy_on(stack.stream, bridge.seed, verifier.memory + 8, 8) != 0 ||
-                    !mtp_context_append(stack, verifier, input, attention, bridge, 0))) { return -1 }
+            if (verified.committed_rows > 1) {
+                for (row in 1..verified.committed_rows - 1) {
+                    if (cuda_copy_on(stack.stream, bridge.seed, verifier.memory + row * 8, 8) != 0 ||
+                        !mtp_context_append(stack, verifier, input, attention, bridge, row - 1)) { return -1 }
+                }
+            }
         }
         rounds = rounds + 1
         proposed = proposed + drafts.len()
@@ -253,9 +290,10 @@ run_mtp(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<Glm
     if (pinned == 0) { return -1 }
     layout<GlmBf16Layout> = device_bf16_layout_create(bf16, 4096 * 16384 * 2, pinned + staging)
     if (layout.transpose == 0) { pinned_free(pinned); return -1 }
-    memory<Int> = dev_alloc(4096 * 8 + 8)
+    memory<Int> = dev_alloc(4096 * 8 + (stack.batch_rows + 1) * 8)
     if (memory == 0) { dev_free(layout.scratch); pinned_free(pinned); return -1 }
-    bridge<MtpBridge> = MtpBridge { hidden = memory, seed = memory + 4096 * 8, normalize_target = norm }
+    bridge<MtpBridge> = MtpBridge { hidden = memory, seed = memory + 4096 * 8, normalize_target = norm,
+        proposals = memory + (4096 + 1) * 8, committed_cursor = memory + (4096 + stack.batch_rows) * 8 }
     input<GlmDeviceMtpInput> = glm_device_mtp_input_create(checkpoint, 83, stack.stream, lm, bf16, layer,
         layout, pinned, bridge.hidden, target.arena, bridge.seed)
     attention<GlmDeviceMtpAttention> = glm_device_mtp_attention_create(checkpoint, 83, stack.capacity,
@@ -573,6 +611,7 @@ load_generation_stack(checkpoint<String>, rank<Int>, capacity<Int>, compute<Int>
                       mode<String>)<GlmDeviceStack> -> {
     if (mode == "lookup-hybrid") { return glm_device_stack_load_hybrid(checkpoint, 83, 45, rank, capacity, compute, transfer) }
     if (mode == "mtp") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 2) }
+    if (mode == "mtp-wide") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 8) }
     if (mode == "lookup") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 4) }
     return glm_device_stack_load(checkpoint, 83, 45, rank, capacity, compute, transfer)
 }
@@ -585,7 +624,7 @@ main()<Int> -> {
     ids<Vec<Int>> = prompt_ids(glm53_benchmark_ids(workload))
     capacity<Int> = 512
     mode<String> = env_get("VYBFORGE_DEVICE_SPEC_MODE") else "off"
-    if (mode != "off" && mode != "lookup" && mode != "lookup-hybrid" && mode != "mtp") { return 1 }
+    if (mode != "off" && mode != "lookup" && mode != "lookup-hybrid" && mode != "mtp" && mode != "mtp-wide") { return 1 }
     rank<Int> = 0
     if ((env_get("RANK") else "0") == "1") { rank = 1 }
     peer<String> = env_get("PEER_IP") else "192.168.192.1"
@@ -606,7 +645,7 @@ main()<Int> -> {
     token<GlmDeviceToken> = glm_device_token_create(checkpoint, 83, rank, compute, transfer, lm,
         input, output, stack.row_count)
     server<Bool> = (env_get("VYBFORGE_DEVICE_HTTP") else "0") == "1"
-    host<Int> = pinned_alloc((capacity + 9) * 8)
+    host<Int> = pinned_alloc((capacity + 17) * 8)
     if (token.arena == 0 || host == 0) { return 4 }
     verifier<DeviceVerifier> = verifier_create(borrow(stack), borrow(token), lm, host)
     if (mode != "off" && verifier.memory == 0) { return 4 }
@@ -614,7 +653,7 @@ main()<Int> -> {
     println("GLM_DEVICE_GENERATE_READY rank=" + rank.to_string() + " workload=" + workload + " layers=45")
     emitted<Int> = 0
     server_rc<Int> = 0
-    if (mode == "mtp") {
+    if (mode == "mtp" || mode == "mtp-wide") {
         if (server) { return 1 }
         emitted = run_mtp(checkpoint, borrow(stack), borrow(token), borrow(verifier), borrow(collective),
             lm, borrow(ids), host, limit, rank)
