@@ -3192,3 +3192,45 @@ checkpoint shards once and overlaps CPU reads with CUDA transfers via
 two pinned slots. ad2c55c queues the shared BF16 expert and routed
 experts on independent streams, joining both before residual updates.
 The standalone loader and overlap 45-layer gates are queued.
+
+### EXL3 reduction in one GPU block
+
+bb73a49 removes the global intermediate array between trellis matvec
+and reduction. Its four-row checkpoint MoE test matched 65,536 values
+on each Spark. The fused kernel measured 2.10–2.41 ms per layer across
+the two ranks in that fixture. The paired fixed-point control measured
+6.10–6.19 ms. The full scalar gate matched each 138-tensor numerical
+capture exactly. The [paired CLI coding pilot](benchmarks/2026-12-02-spark-fused-reduce-pilot/)
+emitted 160 tokens, matched every greedy ID and sustained 7.50704
+accepted tokens/s over the last 144 caller-observed arrivals.
+The two-row pilot accepted 70 of 88 drafts over 89 rounds.
+
+The prior eight-strip fused kernel also passed the full four-row
+checkpoint comparison and rollback at all three shorter prefixes.
+The warmed four-row verification means were 365.10–368.06 ms for
+five windows per trial. Both versions of that gate used the shared
+physical checkpoint and rank-local KDA and DSA heads. The code and
+math HTTP suites for both fused kernel variants are running from
+detached snapshots with the recorded compiler.
+
+Running launchers from the mutable development worktree allowed
+Bash to resume at a changed byte offset after the pair lock. The
+reruns use frozen worktrees. Renaming numerical captures after a
+complete transfer prevents downstream comparisons from consuming
+partially copied files. The pipelined loader matched the full
+numerical captures. Its recorded expert-load times were 92.71 s on
+Lefty and 58.92 s on Righty in the first isolated run.
+
+The router warp reduction at a10fc3f produced identical routing
+IDs and FP64 weights and reduced two-row selection from 0.031–0.033
+ms to 0.019–0.020 ms. The staged projection was also exact, helped
+one row, and produced overlapping times for four rows. The KDA beta
+batch initially failed the retained-prefix gate because convolution
+normalized the shared scratch beta instead of the matching row.
+84185ce passes the row pointer into that normalization and retains the
+original kernel entry for legacy callers. A paired retry is queued.
+
+Vyb commit 913535a8 fixes fixed-array indexing on borrowed struct
+fields and array values returned by functions. The repro passed both
+object compilation and JIT, and the native Vyb array suite passed
+10 of 10 tests.
