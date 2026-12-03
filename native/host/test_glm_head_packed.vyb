@@ -33,14 +33,14 @@ main()<Int> -> {
     width<Int> = 4096
     words<Int> = 77440
     weight_bytes<Int> = width * words * 2
-    activation_bytes<Int> = 2 * width * 8
-    logits_bytes<Int> = 2 * words * 8
+    activation_bytes<Int> = 4 * width * 8
+    logits_bytes<Int> = 4 * words * 8
     blocks<Int> = words / 8
     packed_blocks<Int> = words / 16
     chunk<Int> = 32 * 1048576
     host<Int> = pinned_alloc(chunk)
     weights<Int> = dev_alloc(weight_bytes)
-    data<Int> = dev_alloc(activation_bytes + 2 * logits_bytes + blocks * 64 + 64 + 288)
+    data<Int> = dev_alloc(activation_bytes + 2 * logits_bytes + blocks * 128 + 128 + 288)
     if (host == 0 || weights == 0 || data == 0) { return 2 }
     names<Vec<String>> = Vec()
     names.push("lm_head.weight")
@@ -61,23 +61,25 @@ main()<Int> -> {
     wanted<Int> = data + activation_bytes
     got<Int> = wanted + logits_bytes
     candidates<Int> = got + logits_bytes
-    winners<Int> = candidates + blocks * 64
-    args<Int> = winners + 64
+    winners<Int> = candidates + blocks * 128
+    args<Int> = winners + 128
     reference<Int> = module_func(lm, "glm_head_project")
     pick<Int> = module_func(lm, "glm_head_pick")
     first<Int> = 0
     last<Int> = 0
     freedom { if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 5 } }
     if (reference == 0 || pick == 0) { return 5 }
-    for (rows in 1..2) {
+    for (rows in 1..4) {
+        if (rows == 3) { continue }
         entry<String> = "glm_head_project_packed_one"
         if (rows == 2) { entry = "glm_head_project_packed_two" }
+        if (rows == 4) { entry = "glm_head_project_packed_four" }
         packed<Int> = module_func(lm, entry)
         if (packed == 0) { return 5 }
         device_parameter_block(host, [data, weights, candidates, width, words, rank * words, wanted, rows, 0])
         device_parameter_block(host + 72, [candidates, winners, blocks, 0, 0, 0, 0, 0, 0])
-        device_parameter_block(host + 144, [data, weights, candidates + blocks * 32, width, words, rank * words, got, rows, 0])
-        device_parameter_block(host + 216, [candidates + blocks * 32, winners + 32, packed_blocks, 0, 0, 0, 0, 0, 0])
+        device_parameter_block(host + 144, [data, weights, candidates + blocks * 64, width, words, rank * words, got, rows, 0])
+        device_parameter_block(host + 216, [candidates + blocks * 64, winners + 64, packed_blocks, 0, 0, 0, 0, 0, 0])
         if (tensor_upload_on(stream, args, host, 288) != 0 || cuda_stream_sync(stream) != 0 ||
             cuda_graph_begin_on(stream) != 0) { return 6 }
         rc<Int> = launch1_on(stream, reference, blocks, 256, args) as Int
@@ -91,7 +93,7 @@ main()<Int> -> {
         if (candidate == 0 || cuda_graph_enqueue(control, stream) != 0 || cuda_graph_enqueue(candidate, stream) != 0 ||
             tensor_download_on(stream, host, wanted, span) != 0 ||
             tensor_download_on(stream, host + span, got, span) != 0 ||
-            tensor_download_on(stream, host + 2 * span, winners, 64) != 0 ||
+            tensor_download_on(stream, host + 2 * span, winners, 128) != 0 ||
             cuda_stream_sync(stream) != 0) { return 7 }
         freedom {
             for (i in 0..span / 8 - 1) {
@@ -101,7 +103,7 @@ main()<Int> -> {
                 }
             }
             for (i in 0..rows * 2 - 1) {
-                if (at(from<loc<Int>>(host + 2 * span + i * 8)) != at(from<loc<Int>>(host + 2 * span + 32 + i * 8))) { return 9 }
+                if (at(from<loc<Int>>(host + 2 * span + i * 8)) != at(from<loc<Int>>(host + 2 * span + 64 + i * 8))) { return 9 }
             }
         }
         println("GLM_HEAD_PACKED_EXACT rank=" + rank.to_string() + " rows=" + rows.to_string() +
