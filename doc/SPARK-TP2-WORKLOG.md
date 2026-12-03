@@ -3241,3 +3241,30 @@ math measured 6.66667 and 6.15595. Both ranks completed eight requests
 and every emitted token matched greedy. The scalar and batched
 captures matched all 138 tensors, including all three rollback
 prefixes. [HTTP receipts](benchmarks/2026-12-02-spark-fused-wide-http/).
+
+The fused-reduction HTTP suite reached 7.51056 and 7.42230 accepted
+tokens/s median for code and math. The extended workloads measured
+7.62147 and 7.04467. Every request matched all 160 greedy token IDs.
+The [repeated caller receipts](benchmarks/2026-12-02-spark-fused-reduce-http/)
+include the raw events and both rank logs. The four-row CLI pilot
+accepted 98 of 178 proposals, reached 7.40588 tok/s with exact
+greedy parity, and reported 5.567 seconds to its first output.
+The faster two-row CLI pilot accepted 70 of 88.
+
+The first fused-reduction speculative Nsight capture used a19c39a.
+On Lefty it recorded 226.575 ms of CUDA span, 74.718 ms of BF16
+and FFN, 38.034 ms of KDA, 33.074 ms of routed EXL3, 26.193 ms of
+routing and 18.304 ms of hyperconnections. GPU gaps totaled 3.008
+ms. Righty's first AllReduce spent 57.667 ms waiting and dominated
+its 283.989 ms trace. A synchronized-start capture is needed before
+using that rank wait as a serving estimate. The nominal routed
+checkpoint reads for this two-row window were 3.975 GB on Lefty and
+3.685 GB on Righty. The raw Nsight reports are in the Godzilla
+artifact directory `device-fused-reduce-native-profile-v1`.
+[Trace accounting](benchmarks/2026-12-02-spark-fused-reduce-http/critical-path.log).
+
+The GPU draft handoff and acceptance report passed all twelve
+edge cases on both Sparks. The KDA beta retry passed all three
+retained prefixes, attention outputs and final state on both ranks.
+The reduced two-row EXL3 shared arena also passed the fixture and
+measured about 1.78 ms versus 1.93–1.98 ms with the larger arena.
