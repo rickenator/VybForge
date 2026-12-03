@@ -45,8 +45,8 @@ case "$spec_mode" in
             printf 'Speculative verification requires coalesced BF16\n' >&2
             exit 2
         fi
-        if [[ $trace == 1 && ($spec_mode != mtp* || $limit -lt 32) ]]; then
-            printf 'Speculative traces require native MTP and at least 32 output tokens\n' >&2
+        if [[ $trace == 1 && (($spec_mode != mtp* && $spec_mode != dflash*) || $limit -lt 32) ]]; then
+            printf 'Speculative traces require a native drafter and at least 32 output tokens\n' >&2
             exit 2
         fi
         ;;

@@ -720,7 +720,16 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
     emitted<Int> = 1
     rounds<Int> = 0
     accepted<Int> = 0
+    nsys<Bool> = (env_get("VYBFORGE_DEVICE_NSYS") else "0") == "1"
     while (emitted < limit) {
+        capture<Bool> = nsys && rounds == 3
+        if (capture) {
+            if (cuda_stream_sync(stack.stream) != 0) { return -1 }
+            freedom { if (cuProfilerStart() != 0) { return -1 } }
+            if (cuda_memset_zero_on(stack.stream, draft.count, 8) != 0 ||
+                glm_device_reduce_enqueue(collective, draft.count, draft.count, 1) != 0 ||
+                glm_device_reduce_join(collective) != 0 || cuda_stream_sync(stack.stream) != 0) { return -1 }
+        }
         wanted<Int> = width - 1
         if (limit - emitted < width) { wanted = limit - emitted - 1 }
         freedom {
@@ -741,6 +750,12 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
             if (glm_device_stack_retain_prefix(stack, verified.committed_rows) != 0 ||
                 cuda_copy_on(stack.stream, draft.model.kept, draft.report + 8, 8) != 0 ||
                 glm_device_dflash_append(borrow(draft.model)) != 0) { return -1 }
+        }
+        if (capture) {
+            if (cuda_stream_sync(stack.stream) != 0) { return -1 }
+            freedom { if (cuProfilerStop() != 0) { return -1 } }
+            println("GLM_DEVICE_DFLASH_PROFILE rank=" + rank.to_string() + " round=3 rows=" +
+                width.to_string() + " emitted=" + verified.emitted.len().to_string())
         }
         if (verified.emitted.len() > 0) {
             for (row in 0..verified.emitted.len() - 1) {
