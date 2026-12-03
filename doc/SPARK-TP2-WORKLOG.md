@@ -2915,3 +2915,95 @@ OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 \
   "$artifact_root/live-metadata-borrow-gate-01" \
   "$artifact_root/live-routed-eager-gate-01"
 ```
+
+### Four-row target verification on Lefty and Righty
+
+The completed coalesced single-stream serving run at 766d3bc emitted
+160 tokens per request with 144 measured. The longer coding and math
+prompts delivered 1.65979 and 1.65935 tokens/s. Both had p95 decode
+latency of 620 ms. Coding time to first token was 109,169 ms and math
+was 119,218 ms. Every longer-context token ID matched the prior resident
+run. The three-trial medians at shorter contexts remain 1.68228 and
+1.66786 tokens/s.
+
+The earlier TensorFold diagnostic control used the identical 60-token
+coding and 82-token math prompts on this pair. Its runtime reported
+160 output tokens in 3.3105 and 3.7228 seconds of decode, or 48.33 and
+42.98 tokens/s. That is a single run per workload using TensorFold
+timers. It reported 3.058 and 2.565 output tokens per round. At those
+acceptance rates a 100 tokens/s engine needs roughly 31 and 26 ms per
+complete round. The control uses its own serving and arithmetic paths.
+
+The coalesced Nsight capture includes one warmed coding token. Kernel
+duration sums overlap between streams. The active GPU span and idle
+gaps are unions over kernels and copies.
+
+| Measure | Lefty (ms) | Righty (ms) |
+|---|---:|---:|
+| GPU span | 540.187 | 578.807 |
+| Gaps between GPU operations | 2.175 | 2.282 |
+| Routed EXL3 projections and transforms | 321.070 | 225.335 |
+| BF16 projections and FFN activation | 81.066 | 85.975 |
+| NCCL execution and rank waits | 44.823 | 171.931 |
+| Expert routing | 25.484 | 26.473 |
+| Host graph launch API sum | 5.853 | 5.937 |
+
+The rank duration skew makes per-layer synchronization expensive.
+The next EXL3 experiment targets both packed staging and CTA count
+before trying additional host-side changes.
+
+Paired checkpoint sublayer tests were bit-exact. A four-row dense
+FFN took roughly 1.9–2.3 ms batched and 7.1–7.6 ms sequential.
+KDA took roughly 4.1–4.5 ms batched and 8.4–9.0 ms sequential.
+The real first three layers took about 20–21 ms batched and
+55–56 ms sequential. The alternate KDA beta launch preserved
+64 head sums but increased its isolated Righty time from 0.269
+ms to 0.297 ms. Keep the default.
+
+The layer-3 grouped MoE test at 652333e matched all 65,536 residuals on
+each rank. Each rank handled 16 assignments, grouped into 8 experts on
+Lefty and 7 on Righty. Grouped wall-clock GPU events recorded about
+33.0 ms for four rows against 73.3–73.6 ms for four sequential passes.
+The fixture includes repeated activations. It measures a sublayer.
+
+The first full-stack four-row architecture at 313e8f9 and the version
+with shared DSA projections at b0f200f both match the 138-tensor
+scalar capture on each rank byte for byte. The DSA-batched width-four
+target windows took 1,307–1,314 ms per window across three trials of
+five timed windows. These checkpoint rows are teacher-forced. Even
+four accepted tokens per window would cap that path at about 3.1
+tokens/s before MTP and caller costs.
+
+The KDA prefix probe at 3181488 matched every byte of the 8,978,432-byte
+recurrence and convolution state for accepted lengths one, two and
+three. Commit 0b30bda tests complete trunk rollback using deliberate
+wrong suffixes. Commit 24b9852 connects the native lookup proposal
+control to the real generator with four-row target verification.
+The MTP draft layer remains separate work. Commit 8256fd5 adds the
+EXL3 candidate that shares a packed 16-row tile across two existing
+K splits while retaining the two original FP32 partial sums.
+
+```bash
+# Build each worktree with the pinned native Vyb compiler.
+make -f native/Makefile VYB="$VYB" glm53-ptx
+
+# Capture the four-row gate on the paired nodes.
+VYBFORGE_DEVICE_BF16_LAYOUT=coalesced VYBFORGE_DEVICE_GATE_ROWS=4 \
+  bash scripts/device_gate_pair.sh RUN_NAME "$artifact_root/RUN_NAME"
+
+# Exercise state rollback in the same fixture.
+VYBFORGE_DEVICE_BF16_LAYOUT=coalesced VYBFORGE_DEVICE_GATE_ROWS=4 \
+  VYBFORGE_DEVICE_GATE_ROLLBACK=1 \
+  bash scripts/device_gate_pair.sh ROLLBACK_RUN "$artifact_root/ROLLBACK_RUN"
+
+# Execute native lookup proposals as a draft diagnostic.
+VYBFORGE_DEVICE_BF16_LAYOUT=coalesced VYBFORGE_DEVICE_SPEC_MODE=lookup \
+  bash scripts/device_pair.sh code 160 LOOKUP_RUN
+```
+
+Diagnostic receipts and capture checksums are under
+[the paired window benchmark](benchmarks/2026-12-02-spark-window/).
+The raw numeric files and Nsight reports are on Godzilla under
+`artifacts/tp2/native-diagnostics-20261201` in the main VybForge checkout.
+The next paired experiments compare EXL3 with identical grouped routes
+and check the 160 emitted lookup IDs against the saved greedy output.
