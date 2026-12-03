@@ -3325,3 +3325,27 @@ VYBFORGE_DEVICE_HEAD_PACKED=1. It is running the repeated paired suite.
 dc49d22 queues a two-row BF16 load-pipelining probe with unchanged
 split boundaries and arithmetic.
 [Gate and trace receipts](benchmarks/2026-12-03-spark-startup-and-exchange/).
+
+
+### Packed vocabulary integrated serving
+
+55f04df ran on both Sparks after a clean detached build. Both ranks
+matched all 138 captures and passed all three rollback prefixes.
+All eight HTTP requests matched all 160 emitted greedy tokens.
+The medians were 9.52255 accepted tok/s on code and 9.46310 on math.
+Extended workloads reached 9.60640 and 8.89383. The packed vocabulary
+path stays behind VYBFORGE_DEVICE_HEAD_PACKED for these measurements.
+[Paired serving receipts](benchmarks/2026-12-03-spark-packed-head-http/).
+
+The first two-row BF16 unroll failed exact comparison. Its inline
+ld_f32 calls widened intermediate arithmetic. The corrected 5ebfad5
+uses ld_f32n and the compiled kernel uses FP32 multiplies and adds.
+The paired checks cover 4,096 columns and a 128-column group shaped
+like KDA decay and gate projections. The aligned trace recorded
+101 eight-block BF16 launches totaling 12.051 ms on Lefty.
+
+596bac2 starts the shared expert before router projection, with both
+graphs waiting on the normalized hidden state. The detached paired gate
+and repeated serving check are queued. Router weight reuse across
+two rows and column-local EXL3 trellis layouts are separate timing
+experiments, each requiring exact output comparison first.
