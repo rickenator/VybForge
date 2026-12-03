@@ -418,6 +418,52 @@ glm_head_normalize_one(p<Int>) -> {
     }
 }
 
+// The existing greedy pick supplies the winner. Scan the captured
+// logits once more, excluding that ID, to measure the true runner-up.
+glm_head_probe_runner_up(p<Int>) -> {
+    logits<Int> = ld_i64(p)
+    chosen<Int> = ld_i64(ld_i64(p + 8))
+    pair<Int> = ld_i64(p + 16)
+    first<Int> = ld_i64(p + 24)
+    count<Int> = ld_i64(p + 32)
+    t<Int> = tid_x()
+    best<Float> = -2.0
+    best_score<Float> = 0.0
+    i<Int> = t
+    while (i < count) {
+        token<Int> = first + i
+        if (token != chosen) {
+            score<Float> = ld_f64(logits + i * 8)
+            id<Float> = token as Float
+            if (score - score != 0.0) { id = -1.0 }
+            if (pick_head_pair(id, score, best, best_score)) { best = id; best_score = score }
+        }
+        i = i + 256
+    }
+    st_shared_f64(t * 2, best)
+    st_shared_f64(t * 2 + 1, best_score)
+    kernel_barrier()
+    stride<Int> = 128
+    while (stride > 0) {
+        if (t < stride) {
+            id<Float> = ld_shared_f64((t + stride) * 2)
+            score<Float> = ld_shared_f64((t + stride) * 2 + 1)
+            if (pick_head_pair(id, score, best, best_score)) {
+                best = id
+                best_score = score
+                st_shared_f64(t * 2, best)
+                st_shared_f64(t * 2 + 1, best_score)
+            }
+        }
+        kernel_barrier()
+        stride = stride / 2
+    }
+    if (t == 0) {
+        st_f64(pair, best)
+        st_f64(pair + 8, best_score)
+    }
+}
+
 glm_head_pick_rank_pair(p<Int>) -> {
     if (tid_x() != 0) { return }
     pairs<Int> = ld_i64(p)

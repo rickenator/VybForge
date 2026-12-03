@@ -30,7 +30,7 @@ import glm_device_mtp_output::{GlmDeviceMtpOutput, glm_device_mtp_output_create,
 import glm_device_stack::{GlmDeviceStack, glm_device_stack_load, glm_device_stack_load_verify, glm_device_stack_load_hybrid, glm_device_stack_enqueue_scalar, glm_device_stack_retain_prefix, glm_device_stack_enqueue, glm_device_stack_reset, glm_device_stack_destroy, glm_device_stack_enqueue_profiled, glm_device_stack_report_experts, glm_device_stack_load_mixed, glm_device_stack_two_row_view}
 import glm_device_profile::{GlmDeviceLayerProfile, glm_device_profile_open, glm_device_profile_close, glm_device_profile_report}
 import glm_device_token::{GlmDeviceToken, glm_device_token_create, glm_device_embed_enqueue, glm_device_token_enqueue, glm_device_token_destroy,
-    GlmDeviceHeadBatch, glm_device_head_batch_create, glm_device_head_batch_enqueue, glm_device_head_batch_destroy}
+    GlmDeviceHeadBatch, glm_device_head_batch_create, glm_device_head_batch_enqueue, glm_device_head_batch_destroy, ncclAllGather}
 
 struct DeviceVerifier {
     memory<Int>, embedding<Int>, replay<Int>, head<GlmDeviceHeadBatch>
@@ -139,7 +139,8 @@ verify_read(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> c
 struct MtpBridge {
     hidden<Int>, seed<Int>, normalize_target<Int>, proposals<Int>, committed_cursor<Int>,
     count<Int>, pack<Int>, pack_args<Int>, rank_scores<Int>,
-    accept<Int>, accept_args<Int>, accept_report<Int>
+    accept<Int>, accept_args<Int>, accept_report<Int>,
+    runner<Int>, runner_args<Int>, runner_local<Int>
 }
 
 struct DeviceMtp {
@@ -180,6 +181,31 @@ mtp_prefill(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> c
     return true
 }
 
+// Enabled only for diagnostic requests. Both ranks collect the
+// local scores and the best candidate other than the global winner.
+mtp_record_rank_scores(draft<their<GlmDeviceMtpOutput> const>, bridge<MtpBridge>, comm<Int>, depth<Int>)<Bool> -> {
+    if (bridge.rank_scores == 0) { return true }
+    stream<Int> = draft.stream
+    dst<Int> = bridge.rank_scores + depth * 64
+    if (cuda_copy_on(stream, dst, draft.head.gathered, 32) != 0 ||
+        launch1_on(stream, bridge.runner, 1, 256, bridge.runner_args) != 0) { return false }
+    freedom { return ncclAllGather(bridge.runner_local, dst + 32, 2, 8, comm, stream) == 0 }
+    return false
+}
+
+mtp_best_rank_pair(p<Int>)<Int> -> {
+    freedom {
+        id0<Float> = at(from<loc<Float>>(p))
+        a<Float> = at(from<loc<Float>>(p + 8))
+        id1<Float> = at(from<loc<Float>>(p + 16))
+        b<Float> = at(from<loc<Float>>(p + 24))
+        if (id0 < 0.0 || id1 < 0.0) { return -1 }
+        if (b > a || (b == a && id1 < id0)) { return p + 16 }
+        return p
+    }
+    return -1
+}
+
 mtp_propose(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
             collective<their<GlmDeviceCollective> const>, input<their<GlmDeviceMtpInput> const>,
             attention<their<GlmDeviceMtpAttention> const>, draft<their<GlmDeviceMtpOutput> const>,
@@ -191,7 +217,7 @@ mtp_propose(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> c
         glm_device_mtp_output_enqueue(draft, collective) != 0 ||
         cuda_copy_on(stream, bridge.proposals, draft.head.tokens, 8) != 0 ||
         cuda_copy_on(stream, bridge.committed_cursor, attention.cursor, 8) != 0) { return false }
-    if (bridge.rank_scores != 0 && cuda_copy_on(stream, bridge.rank_scores, draft.head.gathered, 32) != 0) { return false }
+    if (!mtp_record_rank_scores(draft, bridge, collective.comm, 0)) { return false }
     if (count > 1) {
         for (i in 1..count - 1) {
             if (cuda_copy_on(stream, bridge.hidden, draft.activation, 4096 * 8) != 0 ||
@@ -199,8 +225,7 @@ mtp_propose(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> c
                 glm_device_mtp_input_enqueue(input) != 0 || glm_device_mtp_attention_enqueue(attention) != 0 ||
                 glm_device_mtp_output_enqueue(draft, collective) != 0 ||
                 cuda_copy_on(stream, bridge.proposals + i * 8, draft.head.tokens, 8) != 0) { return false }
-            if (bridge.rank_scores != 0 &&
-                cuda_copy_on(stream, bridge.rank_scores + i * 32, draft.head.gathered, 32) != 0) { return false }
+            if (!mtp_record_rank_scores(draft, bridge, collective.comm, i)) { return false }
         }
         // Keep the cache entry formed with an actual target hidden state.
         // Later entries are rebuilt from the target for accepted proposals.
@@ -287,7 +312,7 @@ generate_mtp(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> 
     count_host<Int> = outputs + width * 8
     scores_host<Int> = count_host + 8
     accepted_host<Int> = scores_host
-    if (bridge.rank_scores != 0) { accepted_host = scores_host + (width - 1) * 32 }
+    if (bridge.rank_scores != 0) { accepted_host = scores_host + (width - 1) * 64 }
     nsys<Bool> = (env_get("VYBFORGE_DEVICE_NSYS") else "0") == "1"
     traffic<Bool> = (env_get("VYBFORGE_DEVICE_ROUTE_TRAFFIC") else "0") == "1"
     while (emitted < limit) {
@@ -312,7 +337,7 @@ generate_mtp(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> 
         if (wanted > 0 && !mtp_propose(stack, verifier, collective, input, attention, draft,
             bridge, predecessor, wanted)) { return -1 }
         if (bridge.rank_scores != 0 && wanted > 0 &&
-            tensor_download_on(stack.stream, scores_host, bridge.rank_scores, wanted * 32) != 0) { return -1 }
+            tensor_download_on(stack.stream, scores_host, bridge.rank_scores, wanted * 64) != 0) { return -1 }
         if (launch1_on(stack.stream, bridge.pack, 1, 1, bridge.pack_args) != 0 ||
             !verify_submit_device(stack, collective, verifier)) { return -1 }
         count<Int> = -1
@@ -346,19 +371,25 @@ generate_mtp(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> 
         predecessor = verified.committed_rows - 1
         if (rank == 0 && bridge.rank_scores != 0 && count > 0) {
             for (i in 0..count - 1) {
-                a<Float> = 0.0
-                b<Float> = 0.0
+                first<Int> = mtp_best_rank_pair(scores_host + i * 64)
+                second<Int> = mtp_best_rank_pair(scores_host + i * 64 + 32)
+                if (first < 0 || second < 0) { return -1 }
+                winner<Int> = -1
+                runner<Int> = -1
+                score_gap<Float> = 0.0
                 freedom {
-                    a = at(from<loc<Float>>(scores_host + i * 32 + 8))
-                    b = at(from<loc<Float>>(scores_host + i * 32 + 24))
+                    winner = at(from<loc<Float>>(first)) as Int
+                    runner = at(from<loc<Float>>(second)) as Int
+                    score_gap = at(from<loc<Float>>(first + 8)) - at(from<loc<Float>>(second + 8))
                 }
-                gap<Float> = a - b
-                if (gap < 0.0) { gap = -gap }
                 outcome<String> = "unreached"
+                target<Int> = -1
+                if (i <= predecessor && i < verified.emitted.len()) { target = verified.emitted.get(i) }
                 if (i < predecessor) { outcome = "accepted" }
                 if (i == predecessor) { outcome = "rejected" }
                 println("GLM_DEVICE_MTP_DEPTH round=" + rounds.to_string() + " depth=" + (i + 1).to_string() +
-                    " cross_rank_gap=" + gap.to_string_precise() + " outcome=" + outcome)
+                    " winner=" + winner.to_string() + " runner_up=" + runner.to_string() +
+                    " target=" + target.to_string() + " top2_gap=" + score_gap.to_string_precise() + " outcome=" + outcome)
             }
         }
         if (!verified.stopped && emitted + verified.emitted.len() < limit) {
@@ -417,7 +448,14 @@ mtp_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<Gl
     bridge_bytes<Int> = (4096 + stack.batch_rows + 2) * 8 + 72
     probe<Bool> = (env_get("VYBFORGE_DEVICE_MTP_PROBE") else "0") == "1"
     bytes<Int> = bridge_bytes
-    if (probe) { bytes = bytes + (stack.batch_rows - 1) * 32 }
+    if (probe) { bytes = bytes + (stack.batch_rows - 1) * 64 }
+    runner_offset<Int> = bytes
+    runner<Int> = 0
+    if (probe) {
+        runner = module_func(lm, "glm_head_probe_runner_up")
+        if (runner == 0) { dev_free(layout.scratch); pinned_free(pinned); return DeviceMtp?() }
+        bytes = bytes + 72 + 16
+    }
     accept<Int> = 0
     accept_offset<Int> = bytes
     if ((env_get("VYBFORGE_DEVICE_MTP_VERIFY_GPU") else "0") == "1") {
@@ -435,7 +473,8 @@ mtp_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<Gl
         proposals = memory + (4096 + 1) * 8, committed_cursor = memory + (4096 + stack.batch_rows) * 8,
         count = memory + (4096 + stack.batch_rows + 1) * 8, pack = pack,
         pack_args = memory + (4096 + stack.batch_rows + 2) * 8, rank_scores = 0,
-        accept = accept, accept_args = 0, accept_report = 0 }
+        accept = accept, accept_args = 0, accept_report = 0,
+        runner = runner, runner_args = 0, runner_local = 0 }
     if (probe) { bridge.rank_scores = memory + bridge_bytes }
     device_parameter_block(pinned, [verifier.memory, bridge.proposals, bridge.count, stack.batch_rows, 0, 0, 0, 0, 0])
     rc<Int> = tensor_upload_on(stack.stream, bridge.pack_args, pinned, 72)
@@ -458,10 +497,18 @@ mtp_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<Gl
     attention<GlmDeviceMtpAttention> = glm_device_mtp_attention_create(checkpoint, 83, stack.capacity,
         stack.stream, lm, bf16, layer, dsa, layout, pinned, input.output)
     draft<GlmDeviceMtpOutput> = glm_device_mtp_output_create(checkpoint, 83, rank, lm, bf16, layer,
-        layout, target, borrow(attention), pinned, false)
+        layout, target, borrow(attention), pinned, probe)
+    probe_ready<Bool> = true
+    if (draft.arena != 0 && probe) {
+        bridge.runner_args = memory + runner_offset
+        bridge.runner_local = bridge.runner_args + 72
+        device_parameter_block(pinned, [draft.head.logits, draft.head.tokens, bridge.runner_local, target.first_vocab, 77440, 0, 0, 0, 0])
+        probe_ready = tensor_upload_on(stack.stream, bridge.runner_args, pinned, 72) == 0 &&
+            cuda_stream_sync(stack.stream) == 0
+    }
     dev_free(layout.scratch)
     pinned_free(pinned)
-    if (draft.arena != 0) {
+    if (draft.arena != 0 && probe_ready) {
         device_memory(rank, "mtp_ready")
         return DeviceMtp?(DeviceMtp { bridge = bridge, input = input, attention = attention, draft = draft })
     }
@@ -838,7 +885,7 @@ main()<Int> -> {
     server<Bool> = (env_get("VYBFORGE_DEVICE_HTTP") else "0") == "1"
     host_bytes<Int> = (capacity + 17) * 8
     if (mtp_mode && (env_get("VYBFORGE_DEVICE_MTP_PROBE") else "0") == "1") {
-        host_bytes = host_bytes + (stack.batch_rows - 1) * 32
+        host_bytes = host_bytes + (stack.batch_rows - 1) * 64
     }
     if (mtp_mode && (env_get("VYBFORGE_DEVICE_MTP_VERIFY_GPU") else "0") == "1") {
         host_bytes = host_bytes + (4 + stack.batch_rows) * 8
