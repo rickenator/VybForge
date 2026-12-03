@@ -133,6 +133,61 @@ glm_bf16_batch_core(p<Int>, wide<Bool>) -> {
     }
 }
 
+// Pipeline four consecutive weights per lane for two live rows. The
+// dependent FP32 additions advance in the same order within each split.
+glm_bf16_batch_two_unrolled_p(p<Int>) -> {
+    activations<Int> = ld_i64(p)
+    weight<Int> = ld_i64(p + 8)
+    partial<Int> = ld_i64(p + 16)
+    columns<Int> = ld_i64(p + 32)
+    width<Int> = ld_i64(p + 40)
+    splits<Int> = ld_i64(p + 56)
+    blocks<Int> = (columns + 255) / 256
+    split<Int> = blk_x() / blocks
+    column<Int> = blk_x() % blocks * 256 + tid_x()
+    if (column >= columns) { return }
+    span<Int> = (width + splits - 1) / splits
+    begin<Int> = split * span
+    end<Int> = begin + span
+    if (end > width) { end = width }
+    x<Int> = activations + begin * 4
+    y<Int> = x + width * 4
+    stride<Int> = columns * 2
+    w<Int> = weight + begin * stride + column * 2
+    sum0<Float32> = 0.0
+    sum1<Float32> = 0.0
+    while (begin + 4 <= end) {
+        c0<Float32> = ld_bf16(w) as Float32
+        c1<Float32> = ld_bf16(w + stride) as Float32
+        c2<Float32> = ld_bf16(w + 2 * stride) as Float32
+        c3<Float32> = ld_bf16(w + 3 * stride) as Float32
+        sum0 = sum0 + ld_f32(x) * c0
+        sum1 = sum1 + ld_f32(y) * c0
+        sum0 = sum0 + ld_f32(x + 4) * c1
+        sum1 = sum1 + ld_f32(y + 4) * c1
+        sum0 = sum0 + ld_f32(x + 8) * c2
+        sum1 = sum1 + ld_f32(y + 8) * c2
+        sum0 = sum0 + ld_f32(x + 12) * c3
+        sum1 = sum1 + ld_f32(y + 12) * c3
+        x = x + 16
+        y = y + 16
+        w = w + 4 * stride
+        begin = begin + 4
+    }
+    while (begin < end) {
+        coef<Float32> = ld_bf16(w) as Float32
+        sum0 = sum0 + ld_f32(x) * coef
+        sum1 = sum1 + ld_f32(y) * coef
+        x = x + 4
+        y = y + 4
+        w = w + stride
+        begin = begin + 1
+    }
+    dst<Int> = partial + (split * 2 * columns + column) * 4
+    st_f32(dst, sum0)
+    st_f32(dst + columns * 4, sum1)
+}
+
 // NCCL gathers both column shards rank-major. Restore the target row layout.
 glm_bf16_join_rank_columns(p<Int>) -> {
     gathered<Int> = ld_i64(p)
