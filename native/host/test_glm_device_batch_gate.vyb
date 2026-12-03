@@ -1,0 +1,82 @@
+// Capture the same prefill-20/decode-2 fixture in four-row causal windows.
+import env::{env_get}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, pinned_alloc, launch1_on, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import device_bf16::{device_parameter_block}
+import glm_numerical_trace::{glm_gate_begin, glm_gate_write_ptr}
+import glm_device_rank::{glm_device_comm_create}
+import glm_device_collective::{GlmDeviceCollective, glm_device_collective_create}
+import glm_device_stack::{GlmDeviceStack, glm_device_stack_load_rows, glm_device_stack_reset, glm_device_stack_gate_enqueue_rows}
+import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_token_create, glm_device_head_batch_create, glm_device_head_batch_enqueue}
+
+struct GateEmbedding { function<Int>, params<Int>, tokens<Int> }
+
+gate_window(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
+            embedding<GateEmbedding>, ids<Int>, output<Int>, output_rows<Int>, at_row<Int>, count<Int>)<Bool> -> {
+    return tensor_upload_on(stack.stream, embedding.tokens, ids, 32) == 0 &&
+        launch1_on(stack.stream, embedding.function, 64, 256, embedding.params) == 0 &&
+        glm_device_stack_gate_enqueue_rows(stack, collective, output, output_rows, at_row, count) == 0
+}
+
+gate_logits(stack<their<GlmDeviceStack> const>, head<their<GlmDeviceHeadBatch> const>, comm<Int>,
+            output<Int>, row<Int>, count<Int>)<Bool> -> {
+    bytes<Int> = 77440 * 8
+    return glm_device_head_batch_enqueue(head, comm) == 0 &&
+        tensor_download_on(stack.stream, output, head.logits + row * bytes, count * bytes) == 0 &&
+        cuda_stream_sync(stack.stream) == 0
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    path<String> = env_get("VYBFORGE_DEVICE_GATE_CAPTURE") else ""
+    rank<Int> = (env_get("RANK") else "0").to_int()
+    peer<String> = env_get("PEER_IP") else "192.168.192.1"
+    port<Int> = (env_get("PORT") else "18446").to_int()
+    if (path == "" || tensor_init() != 0) { return 1 }
+    compute<Int> = cuda_stream_nonblocking()
+    transfer<Int> = cuda_stream_nonblocking()
+    communication<Int> = cuda_stream_nonblocking()
+    comm<Int> = glm_device_comm_create(rank, peer, port)
+    collective<GlmDeviceCollective> = glm_device_collective_create(compute, communication, comm)
+    if (collective.comm == 0 || transfer == 0) { return 2 }
+    stack<GlmDeviceStack> = glm_device_stack_load_rows(checkpoint, 83, 45, rank, 32, compute, transfer, 4)
+    if (stack.input == 0 || stack.layers.len() != 45) { return 3 }
+    lm<Int> = module_load_path("native/build/lm_head.ptx")
+    token<GlmDeviceToken> = glm_device_token_create(checkpoint, 83, rank, compute, transfer, lm,
+        stack.input, stack.output, stack.row_count)
+    head<GlmDeviceHeadBatch> = glm_device_head_batch_create(borrow(token), lm, stack.output, 4, true)
+    embed_fn<Int> = module_func(lm, "glm_embed_rows")
+    device<Int> = dev_alloc(32 + 72)
+    row_bytes<Int> = 4 * 4096 * 8
+    span<Int> = 45 * row_bytes
+    logits_bytes<Int> = 77440 * 8
+    prefill_bytes<Int> = 20 * span + logits_bytes
+    host<Int> = pinned_alloc(prefill_bytes + 24 * 8 + 72)
+    if (head.logits == 0 || embed_fn == 0 || device == 0 || host == 0 ||
+        glm_device_stack_reset(borrow(stack)) != 0 || !glm_gate_begin(path, rank)) { return 4 }
+    ids<Int> = host + prefill_bytes
+    fixture<[Int;24]> = [785, 1234, 4321, 111, 222, 333, 444, 555, 666, 777, 888, 999,
+        1010, 1111, 1212, 1313, 1414, 1515, 1616, 1717, 1818, 1919, 2020, 2121]
+    freedom {
+        i<Int> = 0
+        while (i < 24) { at(from<loc<Int>>(ids + i * 8)) = fixture[i]; i = i + 1 }
+    }
+    embedding<GateEmbedding> = GateEmbedding { function = embed_fn, params = device + 32, tokens = device }
+    device_parameter_block(ids + 24 * 8, [token.arena, embedding.tokens, stack.input, 0, 0, 0, 0, 0, 0])
+    if (tensor_upload_on(compute, embedding.params, ids + 24 * 8, 72) != 0) { return 5 }
+    for (row in 0..4) {
+        if (!gate_window(borrow(stack), borrow(collective), embedding, ids + row * 32, host, 20, row * 4, 4)) { return 5 }
+    }
+    if (!gate_logits(borrow(stack), borrow(head), comm, host + 20 * span, 3, 1) ||
+        !glm_gate_write_ptr(path, host, prefill_bytes)) { return 5 }
+    if (!gate_window(borrow(stack), borrow(collective), embedding, ids + 20 * 8, host, 2, 0, 2) ||
+        !gate_logits(borrow(stack), borrow(head), comm, host + 2 * span, 0, 2)) { return 6 }
+    for (row in 0..1) {
+        for (layer in 0..44) {
+            if (!glm_gate_write_ptr(path, host + (layer * 2 + row) * row_bytes, row_bytes)) { return 6 }
+        }
+        if (!glm_gate_write_ptr(path, host + 2 * span + row * logits_bytes, logits_bytes)) { return 6 }
+    }
+    println("GLM_DEVICE_GATE_CAPTURE_OK rank=" + rank.to_string() + " tensors=138")
+    return 0
+}

@@ -20,6 +20,13 @@ case "$layout" in checkpoint|coalesced) ;; *) printf 'Invalid BF16 layout: %s\n'
 
 exl3_stage=${VYBFORGE_DEVICE_EXL3_STAGE:-default}
 case "$exl3_stage" in default|dedicated) ;; *) printf 'Invalid routed EXL3 stage: %s\n' "$exl3_stage" >&2; exit 2 ;; esac
+rows=${VYBFORGE_DEVICE_GATE_ROWS:-1}
+case "$rows" in
+    1) test_source=native/host/test_glm_device_gate.vyb ;;
+    4) test_source=native/host/test_glm_device_batch_gate.vyb ;;
+    *) printf 'Invalid gate width: %s\n' "$rows" >&2; exit 2 ;;
+esac
+printf '%s\n' "$rows" >"$artifacts/rows"
 stage="/tmp/vybforge-device-gate-$run"
 toolchain=${TP_VYB_DIR:-/srv/models/vybforge/toolchains/vyb-d78b0f69}
 toolchain_hash=${TP_VYB_SHA256:-6784618e01b581af52cbcdbc42a6569e564ba500b96be542fc6510747f12d99f}
@@ -28,7 +35,7 @@ peer=${TP_LEFTY_PEER_IP:-192.168.192.1}
 port=${TP_DEVICE_PORT:-18446}
 ptx=(native/build/{kda_decode,dsa_mla,bfgemm,glm_bf16_row,layer,glm_shared_ffn,glm_route_select,exl3,exl3mv,glm_exl3_stage,lm_head}.ptx)
 bundle=$(mktemp "/tmp/vybforge-device-gate-$run.XXXXXXXX.tar")
-tar -cf "$bundle" native/{tensor,glm53,torchload,json}/*.vyb native/host/test_glm_device_gate.vyb native/exl3/map.bin "${ptx[@]}"
+tar -cf "$bundle" native/{tensor,glm53,torchload,json}/*.vyb "$test_source" native/exl3/map.bin "${ptx[@]}"
 sha256sum "$bundle" "${ptx[@]}" >"$artifacts/input.sha256"
 
 exec 8>/tmp/vybforge_tppair.lock
@@ -47,7 +54,7 @@ done
 pids=()
 for rank in 0 1; do
     ssh -o ConnectTimeout=5 "${nodes[rank]}" \
-        "cd $stage && timeout -k 30s 1800s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_BF16_LAYOUT=$layout VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage VYBFORGE_DEVICE_GATE_CAPTURE=$stage/rank$rank.numeric RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda native/host/test_glm_device_gate.vyb" \
+        "cd $stage && timeout -k 30s 1800s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_BF16_LAYOUT=$layout VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage VYBFORGE_DEVICE_GATE_CAPTURE=$stage/rank$rank.numeric RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda $test_source" \
         >"$artifacts/rank$rank.log" 2>&1 &
     pids+=("$!")
     if [[ $rank == 0 ]]; then sleep 4; fi
