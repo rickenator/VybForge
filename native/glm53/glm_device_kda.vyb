@@ -17,6 +17,17 @@ struct GlmKdaState {
     state<Int>, history_q<Int>, history_k<Int>, history_v<Int>
 }
 
+// Keep one KDA layer's recurrence and convolution history together.
+share(all)
+glm_device_kda_state_bytes()<Int> -> { return (64 * 128 * 128 + 9 * 8192) * 8 }
+
+share(all)
+glm_device_kda_state_at(base<Int>)<GlmKdaState> -> {
+    ring<Int> = base + 64 * 128 * 128 * 8
+    return GlmKdaState { state = base, history_q = ring,
+        history_k = ring + 3 * 8192 * 8, history_v = ring + 6 * 8192 * 8 }
+}
+
 share(all)
 struct GlmDeviceKda {
     graph<Int>, stream<Int>, params<Int>, output<Int>
@@ -154,6 +165,16 @@ share(all)
 glm_device_kda_batch_create(stream<Int>, kda_module<Int>, bf16_module<Int>, layer_module<Int>, scratch<Int>,
                              input<Int>, output<Int>, weights<their<GlmKdaWeights> const>,
                              state<their<GlmKdaState> const>, rows<Int>)<GlmDeviceKda> -> {
+    return glm_device_kda_verify_create(stream, kda_module, bf16_module, layer_module, scratch,
+        input, output, weights, state, rows, 0)
+}
+
+// Every trial row reads its predecessor. In verification mode the first
+// rows write candidate states and only the last trial writes the live slot.
+share(all)
+glm_device_kda_verify_create(stream<Int>, kda_module<Int>, bf16_module<Int>, layer_module<Int>, scratch<Int>,
+                             input<Int>, output<Int>, weights<their<GlmKdaWeights> const>,
+                             state<their<GlmKdaState> const>, rows<Int>, prefixes<Int>)<GlmDeviceKda> -> {
     empty<GlmDeviceKda> = GlmDeviceKda { graph = 0, stream = 0, params = 0, output = 0 }
     if (rows < 2 || rows > 4 || stream == 0 || scratch == 0 || input == 0 || output == 0 ||
         state.state == 0 || state.history_q == 0 || state.history_k == 0 || state.history_v == 0 ||
@@ -212,22 +233,26 @@ glm_device_kda_batch_create(stream<Int>, kda_module<Int>, bf16_module<Int>, laye
             outputs[i], in_width[i], out_width[i], rows)
     }
     for (row in 0..rows - 1) {
+        prior<GlmKdaState> = GlmKdaState { state = state.state, history_q = state.history_q, history_k = state.history_k, history_v = state.history_v }
+        next<GlmKdaState> = prior
+        if (prefixes != 0 && row > 0) { prior = glm_device_kda_state_at(prefixes + (row - 1) * glm_device_kda_state_bytes()) }
+        if (prefixes != 0 && row + 1 < rows) { next = glm_device_kda_state_at(prefixes + row * glm_device_kda_state_bytes()) }
         p<Int> = host + step_offset + row * row_stride
         device_parameter_block(p, [q, step, row, 4, rows, 0, 0, 0, 0])
         device_parameter_block(p + 80, [input + row * 4096 * 8, weights.beta, step + 5 * span, 0, 0, 0, 0, 0, 0])
-        device_parameter_block(p + 160, [step, state.history_q, state.history_k, state.history_v,
+        device_parameter_block(p + 160, [step, prior.history_q, prior.history_k, prior.history_v,
             weights.conv_decay, 64, 128, 4, 0])
         freedom {
             at(from<loc<Float>>(p + 224)) = 0.08838834764831843
             at(from<loc<Float>>(p + 232)) = 1e-6
             at(from<loc<Float>>(p + 240)) = -5.0
-            at(from<loc<Int>>(p + 248)) = state.history_q
-            at(from<loc<Int>>(p + 256)) = state.history_k
-            at(from<loc<Int>>(p + 264)) = state.history_v
+            at(from<loc<Int>>(p + 248)) = next.history_q
+            at(from<loc<Int>>(p + 256)) = next.history_k
+            at(from<loc<Int>>(p + 264)) = next.history_v
         }
-        device_parameter_block(p + 288, [state.state, step, step + span, step + 2 * span, step + 3 * span,
+        device_parameter_block(p + 288, [prior.state, step, step + span, step + 2 * span, step + 3 * span,
             step + 5 * span, step + 4 * span, 64, 128])
-        freedom { at(from<loc<Int>>(p + 360)) = state.state }
+        freedom { at(from<loc<Int>>(p + 360)) = next.state }
         device_parameter_block(p + 368, [step + 4 * span, gate + row * span, weights.norm,
             normalized + row * span, 0, 0, 0, 0, 0])
         freedom { at(from<loc<Float>>(p + 400)) = 1e-5 }

@@ -7,13 +7,8 @@ import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
 import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_parameter_block}
 import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
 import glm_device_kda_load::{GlmKdaWeightImage, glm_kda_load_weights_from, glm_kda_load_scratch_bytes, glm_device_read_slice}
-import glm_device_kda::{GlmKdaState, GlmDeviceKda, glm_device_kda_create, glm_device_kda_batch_create,
+import glm_device_kda::{GlmKdaState, GlmDeviceKda, glm_device_kda_create, glm_device_kda_verify_create, glm_device_kda_state_at, glm_device_kda_state_bytes,
     glm_device_kda_batch_workspace_bytes, glm_device_kda_enqueue}
-
-state_at(base<Int>)<GlmKdaState> -> {
-    ring<Int> = base + 64 * 128 * 128 * 8
-    return GlmKdaState { state = base, history_q = ring, history_k = ring + 3 * 8192 * 8, history_v = ring + 6 * 8192 * 8 }
-}
 
 compare(stream<Int>, host<Int>, left<Int>, right<Int>, bytes<Int>, label<String>)<Bool> -> {
     if (tensor_download_on(stream, host, left, bytes) != 0 ||
@@ -111,13 +106,14 @@ main()<Int> -> {
     rows<Int> = 4
     row_bytes<Int> = 4096 * 8
     span<Int> = rows * row_bytes
-    state_bytes<Int> = (64 * 128 * 128 + 9 * 8192) * 8
-    data<Int> = dev_alloc(2 * state_bytes + 3 * span)
+    state_bytes<Int> = glm_device_kda_state_bytes()
+    data<Int> = dev_alloc((rows + 1) * state_bytes + 3 * span)
     scratch<Int> = dev_alloc(glm_device_kda_batch_workspace_bytes(rows))
     if (data == 0 || scratch == 0) { return 5 }
-    serial_state<GlmKdaState> = state_at(data)
-    batch_state<GlmKdaState> = state_at(data + state_bytes)
-    input<Int> = data + 2 * state_bytes
+    serial_state<GlmKdaState> = glm_device_kda_state_at(data)
+    batch_state<GlmKdaState> = glm_device_kda_state_at(data + state_bytes)
+    prefixes<Int> = data + 2 * state_bytes
+    input<Int> = prefixes + (rows - 1) * state_bytes
     output<Int> = input + span
     batch_out<Int> = output + span
     if (!glm_device_read_slice(fixture + "/start.bin", 0, host, state_bytes) ||
@@ -139,12 +135,19 @@ main()<Int> -> {
         serial.push(graph)
     }
     batched<Vec<GlmDeviceKda>> = Vec()
-    graph<GlmDeviceKda> = glm_device_kda_batch_create(stream, kda_module, bf16, layer_module, scratch,
-        input, batch_out, borrow(weights.weights), borrow(batch_state), rows)
+    graph<GlmDeviceKda> = glm_device_kda_verify_create(stream, kda_module, bf16, layer_module, scratch,
+        input, batch_out, borrow(weights.weights), borrow(batch_state), rows, prefixes)
     if (graph.graph == 0) { return 9 }
     batched.push(graph)
-    if (!replay(borrow(serial)) || !replay(borrow(batched)) ||
-        !compare(stream, host, output, batch_out, span, "attention") ||
+    if (!replay(borrow(batched))) { return 10 }
+    for (row in 0..rows - 1) {
+        step<GlmDeviceKda> = serial.get(row)
+        if (glm_device_kda_enqueue(borrow(step)) != 0) { return 10 }
+        if (row + 1 < rows && !compare(stream, host, serial_state.state,
+            prefixes + row * state_bytes, state_bytes, "candidate_prefix_" + (row + 1).to_string())) { return 10 }
+    }
+    println("GLM_DEVICE_KDA_PREFIX_EXACT prefixes=1,2,3 state_bytes=" + state_bytes.to_string())
+    if (!compare(stream, host, output, batch_out, span, "attention") ||
         !compare(stream, host, serial_state.state, batch_state.state, state_bytes, "state_and_history")) { return 10 }
     println("GLM_DEVICE_KDA_BATCH_EXACT rows=4 attention_values=16384 state_bytes=" + state_bytes.to_string())
     first<Int> = 0
