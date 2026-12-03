@@ -40,7 +40,7 @@ case "$layout" in checkpoint|coalesced) ;; *) printf 'Invalid BF16 layout: %s\n'
 spec_mode=${VYBFORGE_DEVICE_SPEC_MODE:-off}
 case "$spec_mode" in
     off) ;;
-    lookup|lookup-hybrid|mtp|mtp-four|mtp-wide|mtp-mixed|mtp-tree)
+    lookup|lookup-hybrid|mtp|mtp-four|mtp-wide|mtp-mixed|mtp-tree|dflash|dflash-wide)
         if [[ $layout != coalesced ]]; then
             printf 'Speculative verification requires coalesced BF16\n' >&2
             exit 2
@@ -54,7 +54,7 @@ case "$spec_mode" in
 esac
 
 mtp_gpu_verify=${VYBFORGE_DEVICE_MTP_VERIFY_GPU:-0}
-case "$mtp_gpu_verify:$spec_mode" in 0:*|1:mtp*) ;; *) exit 2 ;; esac
+case "$mtp_gpu_verify:$spec_mode" in 0:*|1:mtp*|1:dflash*) ;; *) exit 2 ;; esac
 mtp_probe=${VYBFORGE_DEVICE_MTP_PROBE:-0}
 case "$mtp_probe:$spec_mode:$http" in
     0:*|1:mtp*:0) ;;
@@ -66,7 +66,19 @@ if [[ $spec_mode == mtp-tree && ($mtp_gpu_verify != 1 || $mtp_probe != 0 ||
     exit 2
 fi
 bench_mode=greedy
-if [[ $spec_mode == mtp* ]]; then bench_mode=speculative; fi
+if [[ $spec_mode == mtp* || $spec_mode == dflash* ]]; then
+    bench_mode=speculative
+fi
+dflash_checkpoint=
+dflash_sha=
+if [[ $spec_mode == dflash* ]]; then
+    dflash_checkpoint=${VYBFORGE_DFLASH2_CHECKPOINT:-}
+    if [[ ! $dflash_checkpoint =~ ^/[A-Za-z0-9_./-]+$ ]]; then
+        printf 'DFlash requires the path to the pinned draft checkpoint on both ranks\n' >&2
+        exit 2
+    fi
+    dflash_sha=8931dc522be0aa31760a7463f8d2f8044fa3e6d40be2e87aa08e9fd17bfd6683
+fi
 
 route_traffic=${VYBFORGE_DEVICE_ROUTE_TRAFFIC:-0}
 hc_balance=${VYBFORGE_DEVICE_HC_BALANCE:-serial}
@@ -143,8 +155,15 @@ printf "%s\n" "$kda_packed" >"$artifacts/kda-packed"
 printf "%s\n" "$kda_pack_out" >"$artifacts/kda-pack-out"
 printf "%s\n" "$kda_overlap" >"$artifacts/kda-overlap"
 printf '%s\n' "$spec_mode" >"$artifacts/spec-mode"
+printf '%s\n' "$exl3_warp_hadamard" >"$artifacts/exl3-warp-hadamard"
+if [[ -n $dflash_checkpoint ]]; then
+    printf '%s  %s\n' "$dflash_sha" "$dflash_checkpoint" >"$artifacts/draft.sha256"
+fi
 
 kernels=(kda_decode dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 lm_head)
+if [[ -n $dflash_checkpoint ]]; then
+    kernels+=(glm_dflash_block)
+fi
 ptx=()
 for kernel in "${kernels[@]}"; do ptx+=("native/build/$kernel.ptx"); done
 bundle=$(mktemp "/tmp/vybforge-device-$run.XXXXXXXX.tar")
@@ -159,19 +178,83 @@ for node in "$rank0" "$rank1"; do
         printf 'Compiler digest mismatch on %s\n' "$node" >&2
         exit 3
     fi
+    if [[ -n $dflash_checkpoint ]]; then
+        actual=$(ssh -o ConnectTimeout=5 "$node" "sha256sum $dflash_checkpoint")
+        [[ ${actual%% *} == "$dflash_sha" ]] || exit 3
+    fi
     ssh -o ConnectTimeout=5 "$node" "mkdir -p $stage"
     scp -q "$bundle" "$node:$stage/input.tar"
     ssh -o ConnectTimeout=5 "$node" "cd $stage && tar -xf input.tar"
 done
 
+rank_env=(
+    "VYB_STDLIB=$toolchain/stdlib"
+    "VYBFORGE_DEVICE_BF16_LAYOUT=$layout"
+    "VYBFORGE_DEVICE_KDA_LAYOUT=$kda_layout"
+    "VYBFORGE_DEVICE_DSA_LAYOUT=$dsa_layout"
+    "VYBFORGE_DEVICE_DSA_OVERLAP=$dsa_overlap"
+    "VYBFORGE_DEVICE_LOAD_PIPELINE=$load_pipeline"
+    "VYBFORGE_DEVICE_FAST_PLAN=$fast_plan"
+    "VYBFORGE_DEVICE_STACK_REPLAY=$stack_replay"
+    "VYBFORGE_DEVICE_HEAD_PACKED=$head_packed"
+    "VYBFORGE_DEVICE_SHARED_OVERLAP=$shared_overlap"
+    "VYBFORGE_DEVICE_SHARED_SHARDS=$shared_shards"
+    "VYBFORGE_DEVICE_ROUTER_STAGE=$router_stage"
+    "VYBFORGE_DEVICE_ROUTER_PRODUCTS=$router_products"
+    "VYBFORGE_DEVICE_ROUTER_WARPS=$router_warps"
+    "VYBFORGE_DEVICE_KDA_BETA_STAGE=$kda_beta_stage"
+    "VYBFORGE_DEVICE_KDA_ROTATE=$kda_rotate"
+    "VYBFORGE_DEVICE_KDA_PACKED=$kda_packed"
+    "VYBFORGE_DEVICE_KDA_PACK_OUT=$kda_pack_out"
+    "VYBFORGE_DEVICE_KDA_OVERLAP=$kda_overlap"
+    "VYBFORGE_DEVICE_SPEC_MODE=$spec_mode"
+    "VYBFORGE_DEVICE_MTP_PROBE=$mtp_probe"
+    "VYBFORGE_DEVICE_MTP_VERIFY_GPU=$mtp_gpu_verify"
+    "VYBFORGE_DFLASH2_CHECKPOINT=$dflash_checkpoint"
+    "VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage"
+    "VYBFORGE_DEVICE_EXL3_WARP_HADAMARD=$exl3_warp_hadamard"
+    "VYBFORGE_DEVICE_ROUTE_TRAFFIC=$route_traffic"
+    "VYBFORGE_DEVICE_HC_BALANCE=$hc_balance"
+    "VYBFORGE_DEVICE_HC_SHARED_NORM=$hc_shared_norm"
+    "VYBFORGE_DEVICE_PROFILE=${VYBFORGE_DEVICE_PROFILE:-0}"
+    "VYBFORGE_DEVICE_NSYS=$trace"
+    "VYBFORGE_DEVICE_HTTP=$http"
+    "VYBFORGE_DEVICE_HTTP_REQUESTS=$request_budget"
+    "VYBFORGE_DEVICE_HTTP_PORT=$http_port"
+    "VYBFORGE_DEVICE_PEER_PORT=$peer_port"
+    "VYBFORGE_DEVICE_RIGHT_ADDRESS=$right_address"
+    "VYBFORGE_DEVICE_WORKLOAD=$workload"
+    "VYBFORGE_DEVICE_GENERATE_TOKENS=$limit"
+    "PORT=$port"
+    "PEER_IP=$peer"
+    "NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0"
+    "NCCL_SOCKET_IFNAME=enp1s0f0np0"
+)
+rank_program=(
+    "$toolchain/build/vyb"
+    --module-path native/glm53
+    --module-path native/tensor
+    --module-path native/torchload
+    --module-path native/json
+    --module-path native/tokenizer
+    --module-path "$toolchain/stdlib/network"
+    --module-path "$toolchain/bindings/cuda"
+    native/host/glm_device_generate.vyb
+)
+
 rank=0
 pids=()
 for node in "$rank0" "$rank1"; do
-    profile_cmd=
+    profile_cmd=()
     if [[ $trace == 1 ]]; then
-        profile_cmd="nsys profile --trace=cuda --sample=none --cpuctxsw=none --cuda-graph-trace=node --capture-range=cudaProfilerApi --capture-range-end=stop --output=$stage/rank$rank"
+        profile_cmd=(
+            nsys profile --trace=cuda --sample=none --cpuctxsw=none --cuda-graph-trace=node
+            --capture-range=cudaProfilerApi --capture-range-end=stop "--output=$stage/rank$rank"
+        )
     fi
-    ssh -o ConnectTimeout=5 "$node"         "cd $stage && timeout -k 30s 2400s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_BF16_LAYOUT=$layout VYBFORGE_DEVICE_KDA_LAYOUT=$kda_layout VYBFORGE_DEVICE_DSA_LAYOUT=$dsa_layout VYBFORGE_DEVICE_DSA_OVERLAP=$dsa_overlap VYBFORGE_DEVICE_LOAD_PIPELINE=$load_pipeline VYBFORGE_DEVICE_FAST_PLAN=$fast_plan VYBFORGE_DEVICE_STACK_REPLAY=$stack_replay VYBFORGE_DEVICE_HEAD_PACKED=$head_packed VYBFORGE_DEVICE_SHARED_OVERLAP=$shared_overlap VYBFORGE_DEVICE_SHARED_SHARDS=$shared_shards VYBFORGE_DEVICE_ROUTER_STAGE=$router_stage VYBFORGE_DEVICE_ROUTER_PRODUCTS=$router_products VYBFORGE_DEVICE_ROUTER_WARPS=$router_warps VYBFORGE_DEVICE_KDA_BETA_STAGE=$kda_beta_stage VYBFORGE_DEVICE_KDA_ROTATE=$kda_rotate VYBFORGE_DEVICE_KDA_PACKED=$kda_packed VYBFORGE_DEVICE_KDA_PACK_OUT=$kda_pack_out VYBFORGE_DEVICE_KDA_OVERLAP=$kda_overlap VYBFORGE_DEVICE_SPEC_MODE=$spec_mode VYBFORGE_DEVICE_MTP_PROBE=$mtp_probe VYBFORGE_DEVICE_MTP_VERIFY_GPU=$mtp_gpu_verify VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage VYBFORGE_DEVICE_EXL3_WARP_HADAMARD=$exl3_warp_hadamard VYBFORGE_DEVICE_ROUTE_TRAFFIC=$route_traffic VYBFORGE_DEVICE_HC_BALANCE=$hc_balance VYBFORGE_DEVICE_HC_SHARED_NORM=$hc_shared_norm VYBFORGE_DEVICE_PROFILE=${VYBFORGE_DEVICE_PROFILE:-0} VYBFORGE_DEVICE_NSYS=$trace VYBFORGE_DEVICE_HTTP=$http VYBFORGE_DEVICE_HTTP_REQUESTS=$request_budget VYBFORGE_DEVICE_HTTP_PORT=$http_port VYBFORGE_DEVICE_PEER_PORT=$peer_port VYBFORGE_DEVICE_RIGHT_ADDRESS=$right_address VYBFORGE_DEVICE_WORKLOAD=$workload VYBFORGE_DEVICE_GENERATE_TOKENS=$limit RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $profile_cmd $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path native/tokenizer --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda native/host/glm_device_generate.vyb"         >"$artifacts/rank$rank.log" 2>&1 &
+    printf -v launch '%q ' timeout -k 30s 2400s env "${rank_env[@]}" "RANK=$rank" "${profile_cmd[@]}" "${rank_program[@]}"
+    printf -v remote_stage '%q' "$stage"
+    ssh -o ConnectTimeout=5 "$node" "cd $remote_stage && $launch" >"$artifacts/rank$rank.log" 2>&1 &
     pids+=("$!")
     if [[ $rank == 0 ]]; then sleep 4; fi
     rank=$((rank + 1))

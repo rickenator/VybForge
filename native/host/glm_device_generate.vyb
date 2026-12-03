@@ -28,7 +28,9 @@ import glm_device_mtp_attention::{GlmDeviceMtpAttention, glm_device_mtp_attentio
     glm_device_mtp_attention_reset, glm_device_mtp_attention_destroy}
 import glm_device_mtp_output::{GlmDeviceMtpOutput, glm_device_mtp_output_create, glm_device_mtp_output_activate, glm_device_mtp_output_enqueue, glm_device_mtp_output_destroy}
 import glm_device_stack::{GlmDeviceStack, glm_device_stack_load, glm_device_stack_load_verify, glm_device_stack_load_hybrid, glm_device_stack_enqueue_scalar, glm_device_stack_retain_prefix, glm_device_stack_enqueue, glm_device_stack_reset, glm_device_stack_destroy, glm_device_stack_enqueue_profiled, glm_device_stack_report_experts, glm_device_stack_load_mixed, glm_device_stack_two_row_view,
-    glm_device_stack_load_tree, glm_device_stack_tree_view, glm_device_stack_commit_tree}
+    glm_device_stack_load_tree, glm_device_stack_tree_view, glm_device_stack_commit_tree, glm_device_stack_enqueue_tapped}
+import glm_device_dflash::{GlmDeviceDflash, glm_device_dflash_create, glm_device_dflash_destroy,
+    glm_device_dflash_reset, glm_device_dflash_propose, glm_device_dflash_append}
 import glm_device_profile::{GlmDeviceLayerProfile, glm_device_profile_open, glm_device_profile_close, glm_device_profile_report}
 import glm_device_token::{GlmDeviceToken, glm_device_token_create, glm_device_embed_enqueue, glm_device_token_enqueue, glm_device_token_destroy,
     GlmDeviceHeadBatch, glm_device_head_batch_create, glm_device_head_batch_enqueue, glm_device_head_batch_destroy, ncclAllGather}
@@ -253,14 +255,14 @@ mtp_propose(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> c
     return true
 }
 
-mtp_accept_read(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
-                collective<their<GlmDeviceCollective> const>, bridge<MtpBridge>, host<Int>,
-                wanted<Int>)<GlmVerifiedTokens> -> {
+draft_accept_read(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
+                  collective<their<GlmDeviceCollective> const>, accept<Int>, args<Int>, report<Int>,
+                  host<Int>, wanted<Int>)<GlmVerifiedTokens> -> {
     bad<GlmVerifiedTokens> = GlmVerifiedTokens { emitted = Vec(), committed_rows = 0, stopped = true }
     stream<Int> = stack.stream
     if (glm_device_head_batch_enqueue(borrow(verifier.head), collective.comm) != 0 ||
-        launch1_on(stream, bridge.accept, 1, 1, bridge.accept_args) != 0 ||
-        tensor_download_on(stream, host, bridge.accept_report, (4 + stack.batch_rows) * 8) != 0 ||
+        launch1_on(stream, accept, 1, 1, args) != 0 ||
+        tensor_download_on(stream, host, report, (4 + stack.batch_rows) * 8) != 0 ||
         cuda_stream_sync(stream) != 0) { return bad }
     proposed<Int> = 0
     committed<Int> = 0
@@ -398,7 +400,8 @@ generate_mtp(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> 
             verified = mtp_tree_read(stack, verifier, collective, bridge, accepted_host, count_host)
             freedom { count = at(from<loc<Int>>(count_host)) }
         } else if (bridge.accept != 0) {
-            verified = mtp_accept_read(stack, verifier, collective, bridge, accepted_host, wanted)
+            verified = draft_accept_read(stack, verifier, collective, bridge.accept, bridge.accept_args,
+                bridge.accept_report, accepted_host, wanted)
             freedom { count = at(from<loc<Int>>(accepted_host)) }
         } else {
             if (tensor_download_on(stack.stream, input_ids, verifier.memory, width * 8) != 0 ||
@@ -622,6 +625,138 @@ mtp_close(mtp<their<DeviceMtp>>) -> {
     glm_device_mtp_attention_destroy(borrow(mtp.attention))
     glm_device_mtp_input_destroy(borrow(mtp.input))
     dev_free(mtp.bridge.hidden)
+}
+
+
+struct DflashServing {
+    model<GlmDeviceDflash>, pack<Int>, accept<Int>, params<Int>, count<Int>, report<Int>
+}
+
+dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<GlmDeviceToken> const>,
+                     verifier<their<DeviceVerifier> const>, lm<Int>)<DflashServing?> -> {
+    pack<Int> = module_func(lm, "glm_mtp_pack_drafts")
+    accept<Int> = module_func(lm, "glm_mtp_accept_greedy")
+    if (pack == 0 || accept == 0) { return DflashServing?() }
+    model<GlmDeviceDflash> = glm_device_dflash_create(checkpoint, stack, target, lm, verifier.memory)
+    if (model.arena == 0) { return DflashServing?() }
+    params<Int> = dev_alloc(168 + (4 + stack.batch_rows) * 8)
+    host<Int> = pinned_alloc(160)
+    if (params == 0 || host == 0) {
+        if (params != 0) { dev_free(params) }
+        if (host != 0) { pinned_free(host) }
+        glm_device_dflash_destroy(borrow(model))
+        return DflashServing?()
+    }
+    count<Int> = params + 160
+    report<Int> = count + 8
+    device_parameter_block(host, [verifier.memory, model.head.tokens, count, stack.batch_rows, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 80, [verifier.memory, verifier.head.tokens, count,
+        stack.batch_rows, report, 0, 0, 0, 0])
+    rc<Int> = tensor_upload_on(stack.stream, params, host, 160)
+    ready<Int> = cuda_stream_sync(stack.stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0) {
+        dev_free(params)
+        glm_device_dflash_destroy(borrow(model))
+        return DflashServing?()
+    }
+    return DflashServing?(DflashServing { model = model, pack = pack, accept = accept, params = params, count = count, report = report })
+}
+
+dflash_serving_close(draft<their<DflashServing>>) -> {
+    glm_device_dflash_destroy(borrow(draft.model))
+    dev_free(draft.params)
+}
+
+dflash_target_window(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
+                      collective<their<GlmDeviceCollective> const>, draft<their<DflashServing> const>)<Bool> -> {
+    return launch1_on(stack.stream, verifier.embedding, stack.batch_rows * 16, 256,
+        verifier.memory + stack.batch_rows * 8) == 0 &&
+        glm_device_stack_enqueue_tapped(stack, collective, borrow(draft.model.taps)) == 0
+}
+
+generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
+                 collective<their<GlmDeviceCollective> const>, draft<their<DflashServing> const>,
+                 ids<their<Vec<Int> const>>, host<Int>, limit<Int>, rank<Int>, client<Int>)<Int> -> {
+    width<Int> = stack.batch_rows
+    if (width < 2 || ids.len() == 0 || limit < 1 || ids.len() + limit + width - 1 > stack.capacity ||
+        glm_device_stack_reset(stack) != 0 || glm_device_dflash_reset(borrow(draft.model)) != 0) { return -1 }
+    windows<Int> = (ids.len() + width - 1) / width
+    for (i in 0..windows * width - 1) {
+        id<Int> = 0
+        if (i < ids.len()) { id = ids.get(i) }
+        if (id < 0 || id >= 154880) { return -1 }
+        freedom { at(from<loc<Int>>(host + i * 8)) = id }
+    }
+    input_ids<Int> = host + stack.capacity * 8
+    outputs<Int> = input_ids + width * 8
+    counts<Int> = outputs + width * 8
+    report<Int> = counts + 16
+    last<Int> = (ids.len() - 1) % width
+    freedom {
+        at(from<loc<Int>>(counts)) = width
+        at(from<loc<Int>>(counts + 8)) = last + 1
+    }
+    device_memory(rank, "request_start")
+    if (rank == 0) {
+        println("GLM_DEVICE_CALL started_ms=" + time_mono_millis().to_string() + " prompt_tokens=" + ids.len().to_string())
+    }
+    for (window in 0..windows - 1) {
+        kept<Int> = width
+        source<Int> = counts
+        if (window == windows - 1) { kept = last + 1; source = counts + 8 }
+        if (tensor_upload_on(stack.stream, verifier.memory, host + window * width * 8, width * 8) != 0 ||
+            !dflash_target_window(stack, verifier, collective, draft) ||
+            glm_device_stack_retain_prefix(stack, kept) != 0 ||
+            tensor_upload_on(stack.stream, draft.model.kept, source, 8) != 0 ||
+            glm_device_dflash_append(borrow(draft.model)) != 0) { return -1 }
+    }
+    if (!verify_read(stack, verifier, collective.comm, outputs)) { return -1 }
+    seed<Int> = -1
+    freedom { seed = at(from<loc<Int>>(outputs + last * 8)) }
+    if (seed < 0 || seed >= 154880) { return -1 }
+    if (glm_eos(seed)) { return 0 }
+    socket<Int> = emit_token(rank, client, client, seed)
+    emitted<Int> = 1
+    rounds<Int> = 0
+    accepted<Int> = 0
+    while (emitted < limit) {
+        wanted<Int> = width - 1
+        if (limit - emitted < width) { wanted = limit - emitted - 1 }
+        freedom {
+            at(from<loc<Int>>(input_ids)) = seed
+            at(from<loc<Int>>(counts)) = wanted
+        }
+        if (tensor_upload_on(stack.stream, verifier.memory, input_ids, 8) != 0 ||
+            tensor_upload_on(stack.stream, draft.count, counts, 8) != 0) { return -1 }
+        if (wanted > 0 && glm_device_dflash_propose(borrow(draft.model), collective.comm) != 0) { return -1 }
+        if (launch1_on(stack.stream, draft.pack, 1, 1, draft.params) != 0 ||
+            !dflash_target_window(stack, verifier, collective, draft)) { return -1 }
+        verified<GlmVerifiedTokens> = draft_accept_read(stack, verifier, collective, draft.accept,
+            draft.params + 80, draft.report, report, wanted)
+        if (verified.committed_rows < 1) { return -1 }
+        rounds = rounds + 1
+        accepted = accepted + verified.committed_rows - 1
+        if (!verified.stopped && emitted + verified.emitted.len() < limit) {
+            if (glm_device_stack_retain_prefix(stack, verified.committed_rows) != 0 ||
+                cuda_copy_on(stack.stream, draft.model.kept, draft.report + 8, 8) != 0 ||
+                glm_device_dflash_append(borrow(draft.model)) != 0) { return -1 }
+        }
+        if (verified.emitted.len() > 0) {
+            for (row in 0..verified.emitted.len() - 1) {
+                seed = verified.emitted.get(row)
+                socket = emit_token(rank, socket, client, seed)
+                emitted = emitted + 1
+                if (emitted % 32 == 0) { device_memory(rank, "emitted_" + emitted.to_string()) }
+            }
+        }
+        if (verified.stopped) { break }
+    }
+    if (cuda_stream_sync(stack.stream) != 0) { return -1 }
+    println("GLM_DEVICE_DFLASH rank=" + rank.to_string() + " emitted=" + emitted.to_string() +
+        " rounds=" + rounds.to_string() + " accepted=" + accepted.to_string() + " window_rows=" + width.to_string())
+    device_memory(rank, "request_done")
+    return emitted
 }
 
 
@@ -851,7 +986,7 @@ device_open_peer(peer<String>, port<Int>, request<String>)<Int> -> {
 }
 
 serve_device(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> const>,
-             verifier<their<DeviceVerifier> const>, mtp<DeviceMtp?>, prefill_stack<their<GlmDeviceStack> const>,
+             verifier<their<DeviceVerifier> const>, mtp<DeviceMtp?>, dflash<DflashServing?>, prefill_stack<their<GlmDeviceStack> const>,
              prefill_verifier<their<DeviceVerifier> const>, collective<their<GlmDeviceCollective> const>, host<Int>, rank<Int>, port<Int>,
              peer_address<String>, peer_port<Int>, budget<Int>)<Int> -> {
     if (port < 1 || port > 65535 || peer_port < 1 || peer_port > 65535 || budget < 0) { return 7 }
@@ -876,6 +1011,10 @@ serve_device(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> con
     capacity<Int> = stack.capacity - (prefill_stack.batch_rows - 1)
     mode<String> = "greedy"
     match (mtp) {
+        loaded -> { mode = "speculative" }
+        ? -> { }
+    }
+    match (dflash) {
         loaded -> { mode = "speculative" }
         ? -> { }
     }
@@ -910,8 +1049,16 @@ serve_device(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> con
                     borrow(model.draft), model.bridge, borrow(request.ids), host, request.count, rank, fd)
             }
             ? -> {
-                delivered = generate(stack, token, verifier, collective, borrow(request.ids), host,
-                    request.count, rank, fd, borrow(profile))
+                match (dflash) {
+                    draft -> {
+                        delivered = generate_dflash(stack, verifier, collective, borrow(draft), borrow(request.ids),
+                            host, request.count, rank, fd)
+                    }
+                    ? -> {
+                        delivered = generate(stack, token, verifier, collective, borrow(request.ids), host,
+                            request.count, rank, fd, borrow(profile))
+                    }
+                }
             }
         }
         complete<Bool> = delivered >= 0
@@ -938,8 +1085,8 @@ load_generation_stack(checkpoint<String>, rank<Int>, capacity<Int>, compute<Int>
     if (mode == "mtp-tree") { return glm_device_stack_load_tree(checkpoint, 83, 45, rank, capacity, compute, transfer) }
     if (mode == "mtp-mixed") { return glm_device_stack_load_mixed(checkpoint, 83, 45, rank, capacity, compute, transfer) }
     if (mode == "mtp") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 2) }
-    if (mode == "mtp-wide") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 8) }
-    if (mode == "mtp-four") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 4) }
+    if (mode == "mtp-wide" || mode == "dflash-wide") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 8) }
+    if (mode == "mtp-four" || mode == "dflash") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 4) }
     if (mode == "lookup") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 4) }
     return glm_device_stack_load(checkpoint, 83, 45, rank, capacity, compute, transfer)
 }
@@ -958,7 +1105,8 @@ main()<Int> -> {
     if (tree && (replay || (env_get("VYBFORGE_DEVICE_MTP_VERIFY_GPU") else "0") != "1" ||
         (env_get("VYBFORGE_DEVICE_MTP_PROBE") else "0") != "0")) { return 1 }
     mtp_mode<Bool> = mixed || mode == "mtp" || mode == "mtp-four" || mode == "mtp-wide"
-    if (mode != "off" && mode != "lookup" && mode != "lookup-hybrid" && !mtp_mode) { return 1 }
+    dflash_mode<Bool> = mode == "dflash" || mode == "dflash-wide"
+    if (mode != "off" && mode != "lookup" && mode != "lookup-hybrid" && !mtp_mode && !dflash_mode) { return 1 }
     rank<Int> = 0
     if ((env_get("RANK") else "0") == "1") { rank = 1 }
     peer<String> = env_get("PEER_IP") else "192.168.192.1"
@@ -994,6 +1142,7 @@ main()<Int> -> {
         host_bytes = host_bytes + (4 + stack.batch_rows) * 8
         if (tree) { host_bytes = host_bytes + stack.batch_rows * 8 }
     }
+    if (dflash_mode) { host_bytes = (capacity + 3 * stack.batch_rows + 6) * 8 }
     host<Int> = pinned_alloc(host_bytes)
     if (token.arena == 0 || host == 0) { return 4 }
     verifier<DeviceVerifier> = verifier_create(borrow(stack), borrow(token), lm, host)
@@ -1024,6 +1173,15 @@ main()<Int> -> {
             ? -> { return 4 }
         }
     }
+    dflash<DflashServing?> = DflashServing?()
+    if (dflash_mode) {
+        path<String> = env_get("VYBFORGE_DFLASH2_CHECKPOINT") else ""
+        dflash = dflash_serving_open(path, borrow(stack), borrow(token), borrow(verifier), lm)
+        match (dflash) {
+            loaded -> { device_memory(rank, "dflash_ready") }
+            ? -> { return 4 }
+        }
+    }
     device_memory(rank, "ready")
     println("GLM_DEVICE_GENERATE_READY rank=" + rank.to_string() + " workload=" + workload + " layers=45")
     emitted<Int> = 0
@@ -1033,7 +1191,7 @@ main()<Int> -> {
         right_cfg<String> = env_get("VYBFORGE_DEVICE_RIGHT_ADDRESS") else "192.168.192.2"
         peer_cfg<String> = env_get("VYBFORGE_DEVICE_PEER_PORT") else "18671"
         budget_cfg<String> = env_get("VYBFORGE_DEVICE_HTTP_REQUESTS") else "0"
-        server_rc = serve_device(borrow(stack), borrow(token), borrow(verifier), mtp, borrow(owner), borrow(prefill_verifier), borrow(collective), host,
+        server_rc = serve_device(borrow(stack), borrow(token), borrow(verifier), mtp, dflash, borrow(owner), borrow(prefill_verifier), borrow(collective), host,
             rank, port_cfg.to_int(), right_cfg, peer_cfg.to_int(), budget_cfg.to_int())
     } else {
         match (mtp) {
@@ -1043,15 +1201,27 @@ main()<Int> -> {
                     borrow(model.attention), borrow(model.draft), model.bridge, borrow(ids), host, limit, rank, -1)
             }
             ? -> {
-                profile<GlmDeviceLayerProfile> = GlmDeviceLayerProfile { events = Vec() }
-                if ((env_get("VYBFORGE_DEVICE_PROFILE") else "0") == "1") { profile = glm_device_profile_open(stack.layers.len()) }
-                emitted = generate(borrow(stack), borrow(token), borrow(verifier), borrow(collective), borrow(ids), host, limit, rank, -1, borrow(profile))
-                glm_device_profile_close(borrow(profile))
+                match (dflash) {
+                    draft -> {
+                        emitted = generate_dflash(borrow(stack), borrow(verifier), borrow(collective), borrow(draft),
+                            borrow(ids), host, limit, rank, -1)
+                    }
+                    ? -> {
+                        profile<GlmDeviceLayerProfile> = GlmDeviceLayerProfile { events = Vec() }
+                        if ((env_get("VYBFORGE_DEVICE_PROFILE") else "0") == "1") { profile = glm_device_profile_open(stack.layers.len()) }
+                        emitted = generate(borrow(stack), borrow(token), borrow(verifier), borrow(collective), borrow(ids), host, limit, rank, -1, borrow(profile))
+                        glm_device_profile_close(borrow(profile))
+                    }
+                }
             }
         }
     }
     match (mtp) {
         model -> { mtp_close(borrow(model)) }
+        ? -> { }
+    }
+    match (dflash) {
+        draft -> { dflash_serving_close(borrow(draft)) }
         ? -> { }
     }
     if (mixed) {
