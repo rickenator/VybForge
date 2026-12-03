@@ -21,7 +21,7 @@ import glm_device_split_k_output::{GlmDeviceSplitKOutput, glm_device_split_k_out
 import glm_device_ffn_load::{GlmFfnLayerImage, glm_ffn_layer_load_from}
 import glm_device_route::{GlmDeviceRoute, glm_device_route_create_layout, GlmDeviceBatchRoute, glm_device_batch_route_create}
 import glm_device_experts::{GlmExpertWorkspace, GlmDeviceExperts, glm_expert_workspace, glm_expert_workspace_bytes,
-    glm_device_experts_create, glm_expert_lut_init, glm_expert_basis_init, glm_expert_batch_workspace_bytes, glm_device_experts_batch_create_tiles}
+    glm_device_experts_create, glm_expert_lut_init, glm_expert_basis_init, glm_expert_batch_workspace_bytes, glm_expert_fused_workspace_bytes, glm_device_experts_batch_create_tiles}
 import glm_device_expert_load::{GlmExpertWeightImage, GlmExpertPlan, glm_device_expert_plan, glm_device_expert_load_planned,
     GlmExpertTransfer, glm_device_expert_transfer_empty, glm_device_expert_transfer_open, glm_device_expert_transfer_close,
     glm_device_expert_load_pipelined}
@@ -342,9 +342,9 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     if (stack.row_count == 0) { return false }
     stage_module<Int> = 0
     grouped_tiles<Int> = 0
+    stage_layout<String> = env_get("VYBFORGE_DEVICE_EXL3_STAGE") else "default"
     if (batch_rows > 1) {
         stage_path<String> = base + "glm_exl3_stage.ptx"
-        stage_layout<String> = env_get("VYBFORGE_DEVICE_EXL3_STAGE") else "default"
         if (stage_layout == "paired-fixed") {
             stage_path = base + "glm_exl3_stage_pair.ptx"
             grouped_tiles = 2
@@ -363,6 +363,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         }
         if (stage_layout == "paired-fused-reduce") {
             stage_path = base + "glm_exl3_stage_fused_reduce.ptx"
+            if (batch_rows == 2) { stage_path = base + "glm_exl3_stage_fused_reduce2.ptx" }
             grouped_tiles = 7
         }
         stage_module = module_load_path(stage_path)
@@ -374,6 +375,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     }
     expert_size<Int> = glm_expert_workspace_bytes()
     if (batch_rows > 1 && depth > 3) { expert_size = glm_expert_batch_workspace_bytes(batch_rows) }
+    if (stage_layout == "paired-fused-reduce") { expert_size = glm_expert_fused_workspace_bytes(batch_rows) }
     expert_work<Int> = stack_alloc(stack, expert_size)
     map<Int> = stack_alloc(stack, 8192)
     had<Int> = stack_alloc(stack, 128 * 128 * 4)

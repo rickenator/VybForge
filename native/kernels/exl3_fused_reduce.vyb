@@ -1,0 +1,71 @@
+// One CTA per sixteen outputs of each routed expert. Keep the entire
+// original FP32 split reduction local. Every eight-term partial and
+// its position in the sum match the separate matvec and reduce kernels.
+import exl3_stage_trellis_dot::{decode_weight, trellis_dot8}
+
+share(all)
+fused_k_reduce(p<Int>, grouped<Bool>) -> {
+    columns<Int> = ld_i64(p + 24)
+    width<Int> = ld_i64(p + 176)
+    col_tiles<Int> = columns / 16
+    group<Int> = blk_x() / col_tiles
+    col_tile<Int> = blk_x() % col_tiles
+    ids<Int> = ld_i64(p + 208)
+    id<Int> = ld_u32(ids + group * 4) as Int
+    if (id == 4294967295) { return }
+
+    weight<Int> = ld_i64(ld_i64(p + 40) + id * 8)
+    input<Int> = ld_i64(p + 8)
+    output<Int> = ld_i64(p)
+    rows<Int> = ld_i64(p + 168)
+    origin<Int> = group * rows
+    if (grouped) {
+        offsets<Int> = ld_i64(p + 216)
+        origin = ld_u32(offsets + group * 4) as Int
+        rows = (ld_u32(offsets + (group + 1) * 4) as Int) - origin
+    }
+    thread<Int> = tid_x()
+    col<Int> = thread % 16
+    output_row<Int> = thread / 16
+    running<Float32> = 0.0
+    for (block in 0..width / 256 - 1) {
+        if (thread < 128) {
+            tile<Int> = (block * 16 + thread / 8) * col_tiles + col_tile
+            src<Int> = weight + tile * 128 + (thread % 8) * 16
+            dst<Int> = (thread / 8) * 132 + (thread % 8) * 16
+            st_shared_u32(dst, ld_v4_u32(src, 0))
+            st_shared_u32(dst + 4, ld_v4_u32(src, 1))
+            st_shared_u32(dst + 8, ld_v4_u32(src, 2))
+            st_shared_u32(dst + 12, ld_v4_u32(src, 3))
+        }
+        kernel_barrier()
+        for (half in 0..1) {
+            split<Int> = thread / 16 + half * 16
+            packed<Int> = split / 2 * 132
+            col_offset<Int> = 7 - (split & 1) * 2 - (col & 7) * 32 - (col / 8) * 4
+            w0<Float32> = decode_weight(packed, 0, col_offset)
+            w1<Float32> = decode_weight(packed, 1, col_offset)
+            w2<Float32> = decode_weight(packed, 2, col_offset)
+            w3<Float32> = decode_weight(packed, 3, col_offset)
+            w4<Float32> = decode_weight(packed, 4, col_offset)
+            w5<Float32> = decode_weight(packed, 5, col_offset)
+            w6<Float32> = decode_weight(packed, 6, col_offset)
+            w7<Float32> = decode_weight(packed, 7, col_offset)
+            for (row in 0..rows - 1) {
+                x<Int> = input + ((origin + row) * width + (block * 32 + split) * 8) * 4
+                partial<Float32> = trellis_dot8(x, w0, w1, w2, w3, w4, w5, w6, w7)
+                st_shared_f32(2112 + ((row * 32 + split) * 16 + col) * 4, partial)
+            }
+        }
+        kernel_barrier()
+        if (output_row < rows) {
+            for (i in 0..31) {
+                running = running + ld_shared_f32(2112 + ((output_row * 32 + i) * 16 + col) * 4)
+            }
+        }
+        kernel_barrier()
+    }
+    if (output_row < rows) {
+        st_f32(output + ((origin + output_row) * columns + col_tile * 16 + col) * 4, running)
+    }
+}

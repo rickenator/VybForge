@@ -84,7 +84,10 @@ main()<Int> -> {
     packed<GlmExpertWeightImage> = glm_device_expert_load(checkpoint, gx_read_index(checkpoint), 83, 3, 2, rank, stream, host)
     if (ffn.arena == 0 || packed.arena == 0) { return 4 }
 
+    probe_type<Int> = (env_get("VYBFORGE_MOE_PAIR_PROBE") else "0").to_int()
     rows<Int> = 4
+    if (probe_type == 8) { rows = 2 }
+    slots<Int> = rows * 8
     hidden_bytes<Int> = rows * 4096 * 8
     residual_bytes<Int> = rows * 16384 * 8
     coeff_bytes<Int> = rows * 20 * 8
@@ -125,7 +128,7 @@ main()<Int> -> {
     if (tensor_upload_on(stream, base, host, seed_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 6 }
     work<GlmExpertWorkspace> = glm_expert_workspace(exl, stream, scratch, had, map, map + 4112)
     serial<Vec<SerialMoe>> = Vec()
-    for (row in 0..3) {
+    for (row in 0..rows - 1) {
         input<Int> = base + row * 4096 * 8
         route<GlmDeviceRoute> = glm_device_route_create_layout(router, stream, input, ffn.router, ffn.router_bias, packed.table, ffn.router_coalesced)
         expert<GlmDeviceExperts> = glm_device_experts_create(borrow(work), borrow(route), input, packed.table, lut, local_out)
@@ -144,23 +147,23 @@ main()<Int> -> {
         glm_device_moe_batch_enqueue(borrow(route4), borrow(expert4), borrow(shared4), borrow(collective)) != 0 ||
         tensor_download_on(stream, host, want, residual_bytes) != 0 ||
         tensor_download_on(stream, host + residual_bytes, got, residual_bytes) != 0 ||
-        tensor_download_on(stream, host + 2 * residual_bytes, route4.groups, 32 * 4) != 0 ||
-        tensor_download_on(stream, host + 2 * residual_bytes + 128, route4.assignments, 32 * 4) != 0 ||
+        tensor_download_on(stream, host + 2 * residual_bytes, route4.groups, slots * 4) != 0 ||
+        tensor_download_on(stream, host + 2 * residual_bytes + 128, route4.assignments, slots * 4) != 0 ||
         cuda_stream_sync(stream) != 0) { return 9 }
     if (!same_residual(host, residual_bytes)) { return 10 }
     freedom {
         groups<Int> = 0
         assignments<Int> = 0
-        for (i in 0..31) {
+        for (i in 0..slots - 1) {
             if ((at(from<loc<UInt32>>(host + 2 * residual_bytes + i * 4)) as Int) != 4294967295) { groups = groups + 1 }
             if ((at(from<loc<UInt32>>(host + 2 * residual_bytes + 128 + i * 4)) as Int) != 4294967295) { assignments = assignments + 1 }
         }
         if (groups > assignments || assignments == 0) { return 10 }
-        println("GLM_DEVICE_MOE_BATCH_EXACT rank=" + rank.to_string() + " rows=4 residuals=65536 groups=" +
+        println("GLM_DEVICE_MOE_BATCH_EXACT rank=" + rank.to_string() + " rows=" + rows.to_string() + " residuals=" +
+            (rows * 16384).to_string() + " groups=" +
             groups.to_string() + " assignments=" + assignments.to_string())
     }
-    probe_type<Int> = (env_get("VYBFORGE_MOE_PAIR_PROBE") else "0").to_int()
-    pair_probe<Bool> = probe_type >= 1 && probe_type <= 7
+    pair_probe<Bool> = probe_type >= 1 && probe_type <= 8
     pair<GlmDeviceExperts> = expert4
     control<GlmDeviceExperts> = expert4
     if (pair_probe) {
@@ -174,13 +177,22 @@ main()<Int> -> {
             if (probe_type == 6) { pair_module = module_load_path("native/build/glm_exl3_stage_fused_wide.ptx") }
             if (probe_type == 7) { pair_module = module_load_path("native/build/glm_exl3_stage_fused_reduce.ptx") }
         }
+        selected_tile<Int> = probe_type
+        if (probe_type == 8) {
+            selected_tile = 7
+            full_module<Int> = module_load_path("native/build/glm_exl3_stage_fused_reduce.ptx")
+            control = glm_device_experts_batch_create_tiles(borrow(work), borrow(route4), exl, full_module,
+                base, packed.table, lut, local_out, selected_tile)
+            if (control.graph == 0) { return 13 }
+            pair_module = module_load_path("native/build/glm_exl3_stage_fused_reduce2.ptx")
+        }
         pair = glm_device_experts_batch_create_tiles(borrow(work), borrow(route4), exl, pair_module,
-            base, packed.table, lut, local_out, probe_type)
+            base, packed.table, lut, local_out, selected_tile)
         if (pair.graph == 0 ||
             glm_device_moe_batch_enqueue(borrow(route4), borrow(pair), borrow(shared4), borrow(collective)) != 0 ||
             tensor_download_on(stream, host + residual_bytes, got, residual_bytes) != 0 ||
             cuda_stream_sync(stream) != 0 || !same_residual(host, residual_bytes)) { return 13 }
-        println("GLM_DEVICE_MOE_TILE_EXACT rank=" + rank.to_string() + " residuals=65536")
+        println("GLM_DEVICE_MOE_TILE_EXACT rank=" + rank.to_string() + " residuals=" + (rows * 16384).to_string())
     }
     first<Int> = 0
     last<Int> = 0
@@ -205,6 +217,7 @@ main()<Int> -> {
             if (pair_probe) {
                 label = "grouped"
                 if (probe_type >= 4) { label = "paired_fixed" }
+                if (probe_type == 8) { label = "fused_reduce_full_shared" }
                 if (batched) {
                     label = "paired"
                     if (probe_type == 2) { label = "paired_fixed" }
@@ -213,6 +226,7 @@ main()<Int> -> {
                     if (probe_type == 5) { label = "fused_trellis" }
                     if (probe_type == 6) { label = "fused_trellis_wide" }
                     if (probe_type == 7) { label = "fused_trellis_reduce" }
+                    if (probe_type == 8) { label = "fused_reduce_2row_shared" }
                 }
             }
             println("GLM_DEVICE_MOE_BATCH_TIME mode=" + label + " trial=" + trial.to_string() +
