@@ -74,6 +74,37 @@ glm_route_project_staged(p<Int>) -> {
     if (t < 4) { st_f64(logits + (row * 288 + expert + t) * 8, sum) }
 }
 
+// Reuse each staged weight across two proposal rows. Each of the
+// eight consumers still evaluates one complete ordered FP64 dot.
+glm_route_project_staged_two(p<Int>) -> {
+    hidden<Int> = ld_i64(p)
+    weights<Int> = ld_i64(p + 8)
+    logits<Int> = ld_i64(p + 16)
+    expert<Int> = blk_x() * 4
+    t<Int> = tid_x()
+    row<Int> = t / 4
+    lane<Int> = t % 4
+    sum<Float> = 0.0
+    for (tile in 0..31) {
+        offset<Int> = tile * 128
+        input_index<Int> = t % 128 + t / 128 * 4096
+        st_shared_f64(t, ld_f64(hidden + (input_index + offset) * 8))
+        for (j in 0..1) {
+            index<Int> = t + j * 256
+            weight<Int> = (offset + index / 4) * 288 + expert + index % 4
+            st_shared_f64(256 + index, ld_bf16(weights + weight * 2))
+        }
+        kernel_barrier()
+        if (t < 8) {
+            for (i in 0..127) {
+                sum = sum + ld_shared_f64(row * 128 + i) * ld_shared_f64(256 + i * 4 + lane)
+            }
+        }
+        kernel_barrier()
+    }
+    if (t < 8) { st_f64(logits + (row * 288 + expert + lane) * 8, sum) }
+}
+
 route_score(x<Float>)<Float> -> { return 1.0 / (1.0 + vexp(0.0 - x)) }
 
 route_better(score<Float>, id<Int>, best<Float>, best_id<Int>)<Bool> -> {

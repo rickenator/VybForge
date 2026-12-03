@@ -26,8 +26,9 @@ main()<Int> -> {
     checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
     fixture<String> = env_get("VYBFORGE_ROUTER_FIXTURE") else ""
     rows<Int> = (env_get("VYBFORGE_ROUTER_ROWS") else "1").to_int()
+    paired<Bool> = (env_get("VYBFORGE_ROUTER_PROBE_PAIRED") else "0") == "1"
     rank<Int> = (env_get("RANK") else "0").to_int()
-    if (fixture == "" || rows < 1 || rows > 4 || tensor_init() != 0) { return 1 }
+    if (fixture == "" || rows < 1 || rows > 4 || (paired && rows != 2) || tensor_init() != 0) { return 1 }
     stream<Int> = cuda_stream_nonblocking()
     bf16<Int> = module_load_path("native/build/glm_bf16_row.ptx")
     router<Int> = module_load_path("native/build/glm_route_select.ptx")
@@ -57,12 +58,28 @@ main()<Int> -> {
     device_parameter_block(host + hidden_bytes + 72, [data, weights, got, rows, 0, 0, 0, 0, 0])
     if (tensor_upload_on(stream, data, host, hidden_bytes) != 0 ||
         tensor_upload_on(stream, args, host + hidden_bytes, 144) != 0 || cuda_stream_sync(stream) != 0) { return 5 }
-    old<Int> = module_func(router, "glm_route_project_coalesced")
-    staged<Int> = module_func(router, "glm_route_project_staged")
+    original_name<String> = "coalesced"
+    candidate_name<String> = "staged"
+    original_entry<String> = "glm_route_project_coalesced"
+    candidate_entry<String> = "glm_route_project_staged"
+    original_blocks<Int> = rows * 18
+    original_threads<Int> = 32
+    candidate_blocks<Int> = rows * 72
+    if (paired) {
+        original_name = "staged"
+        candidate_name = "paired"
+        original_entry = "glm_route_project_staged"
+        candidate_entry = "glm_route_project_staged_two"
+        original_blocks = rows * 72
+        original_threads = 256
+        candidate_blocks = 72
+    }
+    old<Int> = module_func(router, original_entry)
+    staged<Int> = module_func(router, candidate_entry)
     if (old == 0 || staged == 0 || cuda_graph_begin_on(stream) != 0) { return 5 }
-    control<Int> = cuda_graph_end(stream, launch1_on(stream, old, rows * 18, 32, args) as Int)
+    control<Int> = cuda_graph_end(stream, launch1_on(stream, old, original_blocks, original_threads, args) as Int)
     if (control == 0 || cuda_graph_begin_on(stream) != 0) { return 5 }
-    candidate<Int> = cuda_graph_end(stream, launch1_on(stream, staged, rows * 72, 256, args + 72) as Int)
+    candidate<Int> = cuda_graph_end(stream, launch1_on(stream, staged, candidate_blocks, 256, args + 72) as Int)
     if (candidate == 0 || cuda_graph_enqueue(control, stream) != 0 || cuda_graph_enqueue(candidate, stream) != 0 ||
         tensor_download_on(stream, host, wanted, logit_bytes) != 0 ||
         tensor_download_on(stream, host + logit_bytes, got, logit_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 6 }
@@ -79,9 +96,9 @@ main()<Int> -> {
     last<Int> = 0
     freedom { if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 8 } }
     for (trial in 0..3) {
-        name<String> = "coalesced"
+        name<String> = original_name
         graph<Int> = control
-        if (trial == 1 || trial == 2) { name = "staged"; graph = candidate }
+        if (trial == 1 || trial == 2) { name = candidate_name; graph = candidate }
         ms<Float> = measure(graph, stream, first, last)
         if (ms <= 0.0) { return 9 }
         println("GLM_ROUTER_STAGE_TIME rank=" + rank.to_string() + " rows=" + rows.to_string() +
