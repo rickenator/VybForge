@@ -3234,3 +3234,10 @@ Vyb commit 913535a8 fixes fixed-array indexing on borrowed struct
 fields and array values returned by functions. The repro passed both
 object compilation and JIT, and the native Vyb array suite passed
 10 of 10 tests.
+
+The eight-strip kernel at bb73a49 delivered paired HTTP medians of
+6.52115 accepted tok/s on code and 6.45248 on math. Extended code and
+math measured 6.66667 and 6.15595. Both ranks completed eight requests
+and every emitted token matched greedy. The scalar and batched
+captures matched all 138 tensors, including all three rollback
+prefixes. [HTTP receipts](benchmarks/2026-12-02-spark-fused-wide-http/).
