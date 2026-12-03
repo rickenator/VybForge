@@ -45,6 +45,11 @@ glm_device_hc_create_variant(stream<Int>, hc_module<Int>, streams<Int>, weights<
     if (stream == 0 || hc_module == 0 || streams == 0 || weights == 0 || constants == 0 || projection == 0 ||
         prepared == 0 || rows < 1 || rows > 8 || ((attn_output == 0) != (residual_out == 0))) { return empty }
     project_name<String> = "glm_hc_packed_project"
+    blocks<Int> = rows * 24
+    if (!shared_norm && rows % 2 == 0 && (env_get("VYBFORGE_DEVICE_HC_PAIR") else "0") == "1") {
+        project_name = "glm_hc_packed_project_pair"
+        blocks = blocks / 2
+    }
     denominator<Int> = 0
     if (shared_norm) {
         project_name = "glm_hc_packed_project_with_norm"
@@ -75,7 +80,7 @@ glm_device_hc_create_variant(stream<Int>, hc_module<Int>, streams<Int>, weights<
     pinned_free(host)
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
     if (shared_norm) { rc = launch1_on(stream, denominator, rows, 32, params) as Int }
-    if (rc == 0) { rc = launch1_on(stream, project, rows * 24, 32, params) as Int }
+    if (rc == 0) { rc = launch1_on(stream, project, blocks, 32, params) as Int }
     if (rc == 0) { rc = launch1_on(stream, prepare, rows, 256, params + 80) as Int }
     graph<Int> = cuda_graph_end(stream, rc)
     if (graph == 0) { dev_free(params); return empty }

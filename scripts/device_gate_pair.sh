@@ -21,6 +21,11 @@ case "$layout" in checkpoint|coalesced) ;; *) printf 'Invalid BF16 layout: %s\n'
 route_traffic=${VYBFORGE_DEVICE_ROUTE_TRAFFIC:-0}
 hc_balance=${VYBFORGE_DEVICE_HC_BALANCE:-serial}
 hc_shared_norm=${VYBFORGE_DEVICE_HC_SHARED_NORM:-0}
+hc_pair=${VYBFORGE_DEVICE_HC_PAIR:-0}
+case "$hc_pair:$hc_shared_norm" in
+    0:*|1:0) ;;
+    *) exit 2 ;;
+esac
 case "$hc_shared_norm" in 0|1) ;; *) exit 2 ;; esac
 case "$route_traffic:$hc_balance" in
     0:serial|0:parallel|1:serial|1:parallel) ;;
@@ -88,6 +93,7 @@ printf "%s\n" "$router_products" >"$artifacts/router-products"
 printf "%s\n" "$kda_beta_stage" >"$artifacts/kda-beta-stage"
 printf "%s\n" "$ffn_k4" >"$artifacts/ffn-k4"
 printf "%s\n" "$attn_k4" >"$artifacts/attn-k4"
+printf "%s\n" "$hc_pair" >"$artifacts/hc-pair"
 printf "%s\n" "$kda_rotate" >"$artifacts/kda-rotate"
 printf "%s\n" "$kda_recompute" >"$artifacts/kda-recompute"
 printf "%s\n" "$kda_packed" >"$artifacts/kda-packed"
@@ -189,6 +195,7 @@ gate_env=(
     "VYBFORGE_DEVICE_ROUTE_TRAFFIC=$route_traffic"
     "VYBFORGE_DEVICE_HC_BALANCE=$hc_balance"
     "VYBFORGE_DEVICE_HC_SHARED_NORM=$hc_shared_norm"
+    "VYBFORGE_DEVICE_HC_PAIR=$hc_pair"
     "VYBFORGE_DEVICE_GATE_ROWS=$rows"
     "VYBFORGE_DEVICE_GATE_ROLLBACK=$rollback"
     "VYBFORGE_DEVICE_GATE_MIXED=$mixed"

@@ -129,6 +129,49 @@ glm_hc_packed_project_core(p<Int>, shared_norm<Bool>) -> {
     }
 }
 
+// The two rows share the BF16 load and keep their original FP64 lane sums.
+glm_hc_packed_project_pair(p<Int>) -> {
+    hidden<Int> = ld_i64(p)
+    packed<Int> = ld_i64(p + 8)
+    output<Int> = ld_i64(p + 16)
+    eps<Float> = ld_f64(p + 24)
+    item<Int> = blk_x()
+    pair<Int> = item / 24
+    column<Int> = item % 24
+    lane<Int> = tid_x()
+    first<Int> = hidden + pair * 2 * 16384 * 8
+    second<Int> = first + 16384 * 8
+    weights<Int> = packed + column * 16384 * 2
+    dot0<Float> = 0.0
+    dot1<Float> = 0.0
+    squares0<Float> = 0.0
+    squares1<Float> = 0.0
+    k<Int> = lane
+    while (k < 16384) {
+        w<Float> = ld_bf16(weights + k * 2)
+        x<Float> = ld_f64(first + k * 8)
+        y<Float> = ld_f64(second + k * 8)
+        dot0 = dot0 + x * w
+        dot1 = dot1 + y * w
+        squares0 = squares0 + x * x
+        squares1 = squares1 + y * y
+        k = k + 32
+    }
+    shift<Int> = 16
+    while (shift > 0) {
+        dot0 = dot0 + shfl_down_f64(dot0, shift)
+        dot1 = dot1 + shfl_down_f64(dot1, shift)
+        squares0 = squares0 + shfl_down_f64(squares0, shift)
+        squares1 = squares1 + shfl_down_f64(squares1, shift)
+        shift = shift / 2
+    }
+    if (lane == 0) {
+        dest<Int> = output + (pair * 48 + column) * 8
+        st_f64(dest, dot0 / vsqrt(squares0 / 16384.0 + eps, 40))
+        st_f64(dest + 24 * 8, dot1 / vsqrt(squares1 / 16384.0 + eps, 40))
+    }
+}
+
 glm_hc_balance(start<Int>, stride<Int>, eps<Float>) -> {
     sum<Float> = 0.0
     i<Int> = 0
