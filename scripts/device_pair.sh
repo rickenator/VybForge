@@ -108,6 +108,11 @@ case "$kda_layout" in
     *) exit 2 ;;
 esac
 kda_rotate=${VYBFORGE_DEVICE_KDA_ROTATE:-0}
+kda_recompute=${VYBFORGE_DEVICE_KDA_RECOMPUTE:-0}
+case "$kda_recompute:$kda_rotate" in
+    0:*|1:1) ;;
+    *) exit 2 ;;
+esac
 kda_packed=${VYBFORGE_DEVICE_KDA_PACKED:-0}
 kda_pack_out=${VYBFORGE_DEVICE_KDA_PACK_OUT:-0}
 kda_overlap=${VYBFORGE_DEVICE_KDA_OVERLAP:-0}
@@ -163,6 +168,7 @@ printf "%s:%s\n" "$router_stage" "$router_warps" >"$artifacts/router-mode"
 printf "%s\n" "$router_products" >"$artifacts/router-products"
 printf "%s\n" "$kda_beta_stage" >"$artifacts/kda-beta-stage"
 printf "%s\n" "$kda_rotate" >"$artifacts/kda-rotate"
+printf "%s\n" "$kda_recompute" >"$artifacts/kda-recompute"
 printf "%s\n" "$kda_packed" >"$artifacts/kda-packed"
 printf "%s\n" "$kda_pack_out" >"$artifacts/kda-pack-out"
 printf "%s\n" "$kda_overlap" >"$artifacts/kda-overlap"
@@ -221,6 +227,7 @@ rank_env=(
     "VYBFORGE_DEVICE_ROUTER_WARPS=$router_warps"
     "VYBFORGE_DEVICE_KDA_BETA_STAGE=$kda_beta_stage"
     "VYBFORGE_DEVICE_KDA_ROTATE=$kda_rotate"
+    "VYBFORGE_DEVICE_KDA_RECOMPUTE=$kda_recompute"
     "VYBFORGE_DEVICE_KDA_PACKED=$kda_packed"
     "VYBFORGE_DEVICE_KDA_PACK_OUT=$kda_pack_out"
     "VYBFORGE_DEVICE_KDA_OVERLAP=$kda_overlap"

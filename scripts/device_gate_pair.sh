@@ -34,6 +34,11 @@ case "$kda_layout" in
     *) exit 2 ;;
 esac
 kda_rotate=${VYBFORGE_DEVICE_KDA_ROTATE:-0}
+kda_recompute=${VYBFORGE_DEVICE_KDA_RECOMPUTE:-0}
+case "$kda_recompute:$kda_rotate" in
+    0:*|1:1) ;;
+    *) exit 2 ;;
+esac
 kda_packed=${VYBFORGE_DEVICE_KDA_PACKED:-0}
 kda_pack_out=${VYBFORGE_DEVICE_KDA_PACK_OUT:-0}
 kda_overlap=${VYBFORGE_DEVICE_KDA_OVERLAP:-0}
@@ -76,6 +81,7 @@ printf "%s:%s\n" "$router_stage" "$router_warps" >"$artifacts/router-mode"
 printf "%s\n" "$router_products" >"$artifacts/router-products"
 printf "%s\n" "$kda_beta_stage" >"$artifacts/kda-beta-stage"
 printf "%s\n" "$kda_rotate" >"$artifacts/kda-rotate"
+printf "%s\n" "$kda_recompute" >"$artifacts/kda-recompute"
 printf "%s\n" "$kda_packed" >"$artifacts/kda-packed"
 printf "%s\n" "$kda_pack_out" >"$artifacts/kda-pack-out"
 printf "%s\n" "$kda_overlap" >"$artifacts/kda-overlap"
@@ -138,10 +144,58 @@ for node in "${nodes[@]}"; do
     ssh -o ConnectTimeout=5 "$node" "cd $stage && tar -xf input.tar"
 done
 
+gate_env=(
+    "VYB_STDLIB=$toolchain/stdlib"
+    "VYBFORGE_DEVICE_BF16_LAYOUT=$layout"
+    "VYBFORGE_DEVICE_KDA_LAYOUT=$kda_layout"
+    "VYBFORGE_DEVICE_DSA_LAYOUT=$dsa_layout"
+    "VYBFORGE_DEVICE_DSA_OVERLAP=$dsa_overlap"
+    "VYBFORGE_DEVICE_LOAD_PIPELINE=$load_pipeline"
+    "VYBFORGE_DEVICE_FAST_PLAN=$fast_plan"
+    "VYBFORGE_DEVICE_STACK_REPLAY=$stack_replay"
+    "VYBFORGE_DEVICE_SHARED_OVERLAP=$shared_overlap"
+    "VYBFORGE_DEVICE_SHARED_SHARDS=$shared_shards"
+    "VYBFORGE_DEVICE_ROUTER_STAGE=$router_stage"
+    "VYBFORGE_DEVICE_ROUTER_PRODUCTS=$router_products"
+    "VYBFORGE_DEVICE_ROUTER_WARPS=$router_warps"
+    "VYBFORGE_DEVICE_KDA_BETA_STAGE=$kda_beta_stage"
+    "VYBFORGE_DEVICE_KDA_ROTATE=$kda_rotate"
+    "VYBFORGE_DEVICE_KDA_RECOMPUTE=$kda_recompute"
+    "VYBFORGE_DEVICE_KDA_PACKED=$kda_packed"
+    "VYBFORGE_DEVICE_KDA_PACK_OUT=$kda_pack_out"
+    "VYBFORGE_DEVICE_KDA_OVERLAP=$kda_overlap"
+    "VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage"
+    "VYBFORGE_DEVICE_EXL3_WARP_HADAMARD=$exl3_warp_hadamard"
+    "VYBFORGE_DEVICE_ROUTE_TRAFFIC=$route_traffic"
+    "VYBFORGE_DEVICE_HC_BALANCE=$hc_balance"
+    "VYBFORGE_DEVICE_HC_SHARED_NORM=$hc_shared_norm"
+    "VYBFORGE_DEVICE_GATE_ROWS=$rows"
+    "VYBFORGE_DEVICE_GATE_ROLLBACK=$rollback"
+    "VYBFORGE_DEVICE_GATE_MIXED=$mixed"
+    "VYBFORGE_DEVICE_GATE_TREE=$tree"
+    "VYBFORGE_DEVICE_GATE_DRAFT_TAPS=$draft_taps"
+    "PORT=$port"
+    "PEER_IP=$peer"
+    "NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0"
+    "NCCL_SOCKET_IFNAME=enp1s0f0np0"
+)
+gate_program=(
+    "$toolchain/build/vyb"
+    --module-path native/glm53
+    --module-path native/tensor
+    --module-path native/torchload
+    --module-path native/json
+    --module-path "$toolchain/stdlib/network"
+    --module-path "$toolchain/bindings/cuda"
+    "$test_source"
+)
+
 pids=()
+printf -v remote_stage '%q' "$stage"
 for rank in 0 1; do
-    ssh -o ConnectTimeout=5 "${nodes[rank]}" \
-        "cd $stage && timeout -k 30s 1800s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_BF16_LAYOUT=$layout VYBFORGE_DEVICE_KDA_LAYOUT=$kda_layout VYBFORGE_DEVICE_DSA_LAYOUT=$dsa_layout VYBFORGE_DEVICE_DSA_OVERLAP=$dsa_overlap VYBFORGE_DEVICE_LOAD_PIPELINE=$load_pipeline VYBFORGE_DEVICE_FAST_PLAN=$fast_plan VYBFORGE_DEVICE_STACK_REPLAY=$stack_replay VYBFORGE_DEVICE_SHARED_OVERLAP=$shared_overlap VYBFORGE_DEVICE_SHARED_SHARDS=$shared_shards VYBFORGE_DEVICE_ROUTER_STAGE=$router_stage VYBFORGE_DEVICE_ROUTER_PRODUCTS=$router_products VYBFORGE_DEVICE_ROUTER_WARPS=$router_warps VYBFORGE_DEVICE_KDA_BETA_STAGE=$kda_beta_stage VYBFORGE_DEVICE_KDA_ROTATE=$kda_rotate VYBFORGE_DEVICE_KDA_PACKED=$kda_packed VYBFORGE_DEVICE_KDA_PACK_OUT=$kda_pack_out VYBFORGE_DEVICE_KDA_OVERLAP=$kda_overlap VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage VYBFORGE_DEVICE_EXL3_WARP_HADAMARD=$exl3_warp_hadamard VYBFORGE_DEVICE_ROUTE_TRAFFIC=$route_traffic VYBFORGE_DEVICE_HC_BALANCE=$hc_balance VYBFORGE_DEVICE_HC_SHARED_NORM=$hc_shared_norm VYBFORGE_DEVICE_GATE_ROWS=$rows VYBFORGE_DEVICE_GATE_ROLLBACK=$rollback VYBFORGE_DEVICE_GATE_MIXED=$mixed VYBFORGE_DEVICE_GATE_TREE=$tree VYBFORGE_DEVICE_GATE_DRAFT_TAPS=$draft_taps VYBFORGE_DEVICE_GATE_CAPTURE=$stage/rank$rank.numeric RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda $test_source" \
+    printf -v launch '%q ' timeout -k 30s 1800s env "${gate_env[@]}" \
+        "VYBFORGE_DEVICE_GATE_CAPTURE=$stage/rank$rank.numeric" "RANK=$rank" "${gate_program[@]}"
+    ssh -o ConnectTimeout=5 "${nodes[rank]}" "cd $remote_stage && $launch" \
         >"$artifacts/rank$rank.log" 2>&1 &
     pids+=("$!")
     if [[ $rank == 0 ]]; then sleep 4; fi
