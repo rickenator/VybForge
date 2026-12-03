@@ -75,3 +75,17 @@ bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-six.sh 23fffa1
 bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-branch.sh 3213669
 bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-route-profile.sh bccea22
 ```
+
+The four-row proposal tree at 3213669 matched all 138 captured tensors
+per rank and all 1,280 caller token IDs. Its short workload medians were
+14.503 code and 14.0173 math. Longer context throughput was 13.8129 code
+and 13.2122 math. Math required 56 rounds instead of 57 in short runs
+and 56 instead of 60 in the longer run. Coding still required 54 rounds
+in all three short runs.
+
+The Vyb rank verifier also reports summarized sampled device usage and
+process RSS high water from the raw logs. The bccea22 serving suite had
+58 device samples per rank and finished eight requests per rank. Sampled
+device use peaked at 129,533,018,112 bytes on Lefty and 129,778,855,936 on
+Righty. Peak process RSS was 2,292,152 and 2,294,412 KiB respectively.
+Device usage includes the unified-memory system's other allocations.

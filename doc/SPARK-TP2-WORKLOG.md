@@ -3627,3 +3627,27 @@ out launch gaps as the main cost on that trace. ac83602 queues an exact
 real-weight router control with interleaved shared products to reduce
 the cost of the left-to-right FP64 reduction. [Detailed timings and
 receipts](benchmarks/2026-12-03-spark-target-layout/).
+
+The branch-aware DFlash2 candidate 3213669 passed the full target gate
+and all eight exact greedy sequence comparisons. It measured 14.503
+code and 14.0173 math on the three-trial suites, and 13.8129 and 13.2122
+at the longer contexts. The four-row linear build remains fractionally
+faster on short code. The ordered activation vector probe matched all
+131,072 FP32 partials per rank but took 0.134–0.145 ms against
+0.106–0.114 ms for the scalar-load K4 control. It stays a probe.
+
+The dense rank split and two/four-row transitions matched all 138
+captured tensors on each rank. 2818bd4 adds accepted-draft histograms
+and reads rank peak memory and long-context timing in the Vyb verifier.
+The updated verifier reproduced the reported baseline timings and found
+58 memory snapshots and eight completed requests per rank. dac1e98
+adds memory snapshots as the loader allocates layers and before it
+releases its staging workspace. 31041a3 queues a K4 microbenchmark
+that double-buffers weight strips with CUDA's asynchronous copies.
+
+9eec563 uses the extra draft positions already computed by the native
+eight-position draft block. If the first four draft tokens match the
+actual target emissions, the next round can verify the remaining three
+draft positions without rerunning the draft network. Both ranks retain
+the exact target context. The host and PTX compile and the paired
+caller suite is queued. [Branch, residency, and timing receipts](benchmarks/2026-12-03-spark-target-layout/).
