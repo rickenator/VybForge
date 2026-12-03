@@ -94,14 +94,16 @@ expert_projection_params_for(p<Int>, work<their<GlmExpertWorkspace> const>, src<
 }
 
 expert_projection_enqueue(work<their<GlmExpertWorkspace> const>, params<Int>, width<Int>, channels<Int>)<Int> -> {
-    return expert_projection_enqueue_slots(work, params, width, channels, 8, work.matvec, 1)
+    return expert_projection_enqueue_slots(work, params, width, channels, 8, work.matvec, 1, 0)
 }
 
 expert_projection_enqueue_slots(work<their<GlmExpertWorkspace> const>, params<Int>,
-                                width<Int>, channels<Int>, slots<Int>, matvec<Int>, halves<Int>)<Int> -> {
+                                width<Int>, channels<Int>, slots<Int>, matvec<Int>, halves<Int>, workers<Int>)<Int> -> {
     stream<Int> = work.stream
+    blocks<Int> = slots * (width / (8 * halves)) * (channels / 128)
+    if (workers > 0) { blocks = workers }
     if (launch1_on(stream, work.xhat, slots * (width / 128), 256, params) != 0 ||
-        launch1_on(stream, matvec, slots * (width / (8 * halves)) * (channels / 128), 256, params + 256) != 0 ||
+        launch1_on(stream, matvec, blocks, 256, params + 256) != 0 ||
         launch1_on(stream, work.reduce, slots * (channels / 256), 256, params + 512) != 0) { return -1 }
     return launch1_on(stream, work.yhat, slots * (channels / 128), 256, params + 768) as Int
 }
@@ -229,6 +231,8 @@ glm_device_experts_batch_create_tiles(work<their<GlmExpertWorkspace> const>, rou
     halves<Int> = 1
     if (tile_mode > 0) { matvec_name = "mvnodB_det_grouped_pair"; halves = 2 }
     if (tile_mode == 2) { matvec_name = "mvnodB_det_grouped_pair_fixed" }
+    workers<Int> = 0
+    if (tile_mode == 3) { matvec_name = "mvnodB_det_grouped_pair_worker"; workers = 1536 }
     matvec<Int> = module_func(stage_module, matvec_name)
     if (gather == 0 || combine == 0 || matvec == 0) { return empty }
 
@@ -277,10 +281,10 @@ glm_device_experts_batch_create_tiles(work<their<GlmExpertWorkspace> const>, rou
     pinned_free(host)
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
     rc = launch1_on(stream, gather, slots * 16, 256, params + 3584) as Int
-    if (rc == 0) { rc = expert_projection_enqueue_slots(work, params, 4096, 2048, slots, matvec, halves) }
-    if (rc == 0) { rc = expert_projection_enqueue_slots(work, params + 1024, 4096, 2048, slots, matvec, halves) }
+    if (rc == 0) { rc = expert_projection_enqueue_slots(work, params, 4096, 2048, slots, matvec, halves, workers) }
+    if (rc == 0) { rc = expert_projection_enqueue_slots(work, params + 1024, 4096, 2048, slots, matvec, halves, workers) }
     if (rc == 0) { rc = launch1_on(stream, work.activate, slots * 8, 256, params + 3072) as Int }
-    if (rc == 0) { rc = expert_projection_enqueue_slots(work, params + 2048, 2048, 4096, slots, matvec, halves) }
+    if (rc == 0) { rc = expert_projection_enqueue_slots(work, params + 2048, 2048, 4096, slots, matvec, halves, workers) }
     if (rc == 0) { rc = launch1_on(stream, combine, route.rows * 16, 256, params + 3328) as Int }
     graph<Int> = cuda_graph_end(stream, rc)
     if (graph == 0) { dev_free(params); return empty }
