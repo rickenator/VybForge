@@ -4,7 +4,7 @@ import env::{env_get}
 import device_bf16::{GlmBf16Layout, device_bf16_checkpoint_layout, device_bf16_layout_create, device_parameter_block}
 import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
 import tensor::{module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on, launch1_on}
-import cuda_graph::{cuda_graph_release, cuda_graph_enqueue, cuda_stream_sync, cuda_memset_zero_on}
+import cuda_graph::{cuda_graph_release, cuda_graph_enqueue, cuda_stream_sync, cuda_memset_zero_on, cuda_copy_on}
 import glm_device_hc::{GlmDeviceHc, glm_device_hc_create_rows, glm_device_hc_enqueue, glm_device_hc_attention_enqueue}
 import glm_device_kda::{GlmDeviceKda, GlmKdaState, GlmKdaWeights, glm_device_kda_workspace_bytes, glm_device_kda_create,
     glm_device_kda_batch_workspace_bytes, glm_device_kda_verify_create, glm_device_kda_enqueue,
@@ -24,10 +24,6 @@ import glm_device_collective::{GlmDeviceCollective}
 import glm_device_moe::{glm_device_moe_batch_enqueue}
 import glm_device_profile::{GlmDeviceLayerProfile, glm_device_profile_mark}
 import glm_device_layer::{glm_device_kda_layer_enqueue, glm_device_kda_dense_layer_enqueue, glm_device_dsa_layer_enqueue}
-
-extern "C" {
-    cuMemcpyDtoDAsync_v2(dst<Int>, src<Int>, bytes<Int>, stream<Int>)<CInt>
-}
 
 struct GlmStackAttention {
     kda<GlmDeviceKda>, dsa<Vec<GlmDeviceDsa>>, dsa_projection<GlmDeviceDsaProjection>
@@ -530,15 +526,10 @@ glm_device_stack_retain_prefix(stack<their<GlmDeviceStack> const>, kept<Int>)<In
     bytes<Int> = glm_device_kda_state_bytes()
     for (i in 0..stack.prefixes.len() - 1) {
         entry<GlmStackKdaPrefix> = stack.prefixes.get(i)
-        freedom {
-            rc<Int> = cuMemcpyDtoDAsync_v2(entry.current, entry.candidates + (kept - 1) * bytes,
-                bytes, stack.stream) as Int
-            if (rc != 0) { return rc }
-        }
+        rc<Int> = cuda_copy_on(stack.stream, entry.current, entry.candidates + (kept - 1) * bytes, bytes)
+        if (rc != 0) { return rc }
     }
-    freedom {
-        return cuMemcpyDtoDAsync_v2(stack.row_count, stack.row_count + kept * 8, 8, stack.stream) as Int
-    }
+    return cuda_copy_on(stack.stream, stack.row_count, stack.row_count + kept * 8, 8)
 }
 
 share(all)
