@@ -3294,3 +3294,34 @@ replicated projection. The four-row values were 0.340–0.365 ms and
 about 0.38 ms. Sharing the exact hyperconnection norm reduced
 duplicate arithmetic but slowed the isolated four-row fixture, so
 the integrated caller benchmark kept the established projection.
+
+
+### Streaming checkpoint plan and single MoE exchange
+
+The paired 45-layer gate read all 83 shards with the streaming offset
+scanner and matched 138 tensors byte for byte on each Spark. All three
+rollback lengths passed. Checkpoint planning was 1.375 seconds on
+Lefty and 1.292 seconds on Righty. Total stack startup was 90.244 and
+57.256 seconds, with expert load and DMA dominating.
+
+The aligned two-row speculative trace spans 193.12 ms on each rank
+after excluding the profiler rendezvous. BF16 and FFN occupy 57.51–61.10
+ms exclusively and overlap routed EXL3 another 21.90–22.72 ms. CUDA gaps
+are under 2.5 ms per rank. The paired-column BF16 candidate preserves
+the result but regresses isolated one- and two-row timing.
+
+76ab142 combines routed FP64 output and ordered shared-expert FP32 partials
+in a single paired gather. A clean build passed the 45-layer numerical
+and rollback gates on both Sparks. Four-row verification averaged
+226.8–232.1 ms per trial against 228.2–234.6 ms in the replicated control
+gate. Its repeated HTTP benchmark reached 9.16322 accepted tok/s on code
+and 9.09895 on math. Every request matched all 160 greedy token IDs.
+
+The packed vocabulary probe at 8153471 matched every logit and both
+local candidates for one-row and two-row inputs on each rank. The
+A/B/B/A GPU times were 2.97–3.31 ms packed versus 6.07–6.60 ms
+for the original. 55f04df enables packed vocabulary graphs with
+VYBFORGE_DEVICE_HEAD_PACKED=1. It is running the repeated paired suite.
+dc49d22 queues a two-row BF16 load-pipelining probe with unchanged
+split boundaries and arithmetic.
+[Gate and trace receipts](benchmarks/2026-12-03-spark-startup-and-exchange/).
