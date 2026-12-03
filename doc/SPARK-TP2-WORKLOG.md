@@ -3549,3 +3549,24 @@ and both 138-tensor byte comparisons. Its caller benchmark is queued.
 93ba211 adds a four-weight lossless layout probe against the same split
 partial order on each rank.
 [Draft, selector and per-phase receipts](benchmarks/2026-12-03-spark-dflash/).
+
+### Ordered target projections
+
+The reformatted launchers passed both the draft block probe and exact
+tree gate. KDA recomputation reached 13.8782 and 13.1844 accepted
+tokens/s on code and math. The four-weight BF16 tile passed 131,072
+exact partial comparisons on both ranks and took 0.107–0.120 ms versus
+0.157–0.169 ms across the 256-thread isolated runs. ad37b17 used it
+in the target FFN and reached 14.1121 and 13.337 in exact caller runs.
+bccea22 also applied the layout to DSA and unpacked KDA projections
+and passed both complete byte comparisons and tree rollback. Its
+caller suite is queued alongside the native copy and six-row trials.
+
+The warmed four-row route inventory counted 6.146/6.108 GB of
+unique expert weights and scale words on Lefty/Righty. Adding
+the actual dense, KDA, DSA and vocabulary shapes gives about
+14.22/14.18 GB per rank. One read at the previously measured
+226.051 GB/s would consume about 63 ms per verification window,
+requiring a change in weight traversal or acceptance width to
+reach 100 accepted tokens/s.
+[Raw target logs, calculation and reproduction](benchmarks/2026-12-03-spark-target-layout/).

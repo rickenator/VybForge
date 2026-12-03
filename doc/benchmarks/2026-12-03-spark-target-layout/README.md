@@ -1,0 +1,60 @@
+# Paired target layout and weight traffic
+
+The formatted launcher reproduced the draft block controls on both Sparks.
+Rotating KDA recomputation matched the 45-layer branch and rollback fixture
+byte-for-byte. Its DFlash2 HTTP run reached 13.8782 accepted tokens/s on
+coding and 13.1844 on math. It matched all 1,280 greedy token IDs.
+
+The four-weight layout preserved all 131,072 split partials per rank.
+The 256-thread projection took 0.107–0.115 ms on Lefty and 0.113–0.120 ms
+on Righty. The corresponding controls took 0.157–0.162 and
+0.165–0.169 ms. The full FFN layout matched both 138-tensor tree captures
+and all eight greedy streams. It reached 14.1121 code and 13.337 math.
+Extending the layout to KDA and DSA matched both tree captures, including
+the next-token comparisons after branch commit.
+
+## Weight traffic in one warmed four-row verification round
+
+The measured routed descriptor inventory was 487 unique groups on Lefty
+and 484 on Righty. The count includes the packed trellis and scale words.
+The remaining rows below derive from the loaded checkpoint shapes and the
+actual rank split. This is an inventory of weight bytes visited by the
+projections and routed path. GPU DRAM counters were unavailable to the
+benchmark account, so the inventory does not measure physical reads.
+
+| Weight group | Lefty bytes | Righty bytes |
+|---|---:|---:|
+| Routed experts and scales | 6,145,830,912 | 6,107,971,584 |
+| Packed KDA QKV | 2,643,729,728 | 2,642,420,608 |
+| Other KDA dense projections | 1,283,457,024 | 1,283,457,024 |
+| DSA projections | 1,548,484,608 | 1,548,484,608 |
+| Dense and rank-local shared FFN | 1,962,934,272 | 1,962,934,272 |
+| Rank-local vocabulary head | 634,388,480 | 634,388,480 |
+| Subtotal | 14,218,825,024 | 14,179,656,576 |
+
+The KDA subtotal counts 34 output projections of 4,096 × 4,096
+and 34 sets of four 4,096 × 128 or 128 × 4,096 matrices. The DSA
+subtotal counts 11 projection groups with the actual half-width
+query, output and latent-value shards. The FFN subtotal counts three
+replicated 12,288-wide layers and 42 rank-local 1,024-wide shared
+experts. The inventory excludes router and hyperconnection weights,
+draft weights, activation reads, recurrence state and NCCL.
+
+At the previously measured 226.051 GB/s streaming rate, one read of
+these weights per window would take 62.90 ms on Lefty. A four-row
+window would then top out at about 63.6 accepted tokens/s even when
+all four rows succeeded and all other work was free. This conditional
+roofline applies to the measured weight set and access strategy.
+Cache reuse, different route overlap, and a verification strategy that
+amortizes the bytes across more outputs can change it.
+
+Run on Godzilla using fresh artifact tags. The main work log records the
+hardware probe and frozen toolchain.
+
+```bash
+bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-bf16-probe.sh 93ba211
+bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-recurrence.sh b45b0fa
+bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-ffn.sh ad37b17
+bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-target.sh bccea22
+bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-route-profile.sh bccea22
+```
