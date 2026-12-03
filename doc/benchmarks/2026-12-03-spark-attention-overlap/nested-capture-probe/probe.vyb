@@ -1,0 +1,31 @@
+import tensor::{tensor_init, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_graph_begin_on, cuda_graph_end,
+    cuda_graph_enqueue, cuda_copy_on}
+
+main()<Int> -> {
+    if (tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    memory<Int> = dev_alloc(24)
+    host<Int> = pinned_alloc(8)
+    if (stream == 0 || memory == 0 || host == 0 || cuda_graph_begin_on(stream) != 0) { return 2 }
+    child<Int> = cuda_graph_end(stream, cuda_copy_on(stream, memory + 8, memory, 8))
+    if (child == 0 || cuda_graph_begin_on(stream) != 0) { return 3 }
+    enqueue_rc<Int> = cuda_graph_enqueue(child, stream)
+    rc<Int> = enqueue_rc
+    if (rc == 0) { rc = cuda_copy_on(stream, memory + 16, memory + 8, 8) }
+    parent<Int> = cuda_graph_end(stream, rc)
+    println("NESTED_ENQUEUE rc=" + enqueue_rc.to_string() + " followed_rc=" + rc.to_string() +
+        " parent=" + (parent != 0).to_string())
+    if (parent == 0) { return 4 }
+    for (trial in 1..2) {
+        expected<Int> = 47 * trial
+        freedom { at(from<loc<Int>>(host)) = expected }
+        if (tensor_upload_on(stream, memory, host, 8) != 0 || cuda_graph_enqueue(parent, stream) != 0 ||
+            tensor_download_on(stream, host, memory + 16, 8) != 0 || cuda_stream_sync(stream) != 0) { return 5 }
+        got<Int> = 0
+        freedom { got = at(from<loc<Int>>(host)) }
+        if (got != expected) { return 6 }
+    }
+    println("NESTED_CAPTURE_EXACT")
+    return 0
+}

@@ -3413,3 +3413,20 @@ about 0.165 ms and 0.193–0.206 ms respectively. The paired mixed-width
 gate with compact weights is running. 80cd5d7 also queues the KDA
 projection fork and joins before scratch reuse. Both variants use
 frozen feature-branch commits.
+
+
+### Attention projection overlap and parent replay
+
+The mixed-width compact control at 07e90eb measured 9.75478 accepted
+tok/s on code and 9.64889 on math. KDA overlap at 80cd5d7 reached
+9.90167 and 9.79126. DSA overlap at efc63ef reached 9.96333 and 9.87519.
+All three paired numerical gates passed and every request matched
+all 160 greedy tokens. [Detailed receipts](benchmarks/2026-12-03-spark-attention-overlap/).
+
+The native executable-inside-capture probe returned CUDA error 900 on
+both Sparks. Raw child-node insertion with the capture dependency set
+passed repeated reads on both. dc37385 uses this to compose native
+layer kernels and inter-rank NCCL operations into one target graph per
+width. A clean build has the composed numerical gate and serving
+suite queued. The paired non-composed overlap control uses the same
+source and options with VYBFORGE_DEVICE_STACK_REPLAY=0.
