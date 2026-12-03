@@ -1,0 +1,95 @@
+// Gate the compact rollback representation against the original FP64 ring.
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free,
+    tensor_upload_on, tensor_download_on, launch1_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_stream_destroy, cuda_memset_zero_on}
+import device_bf16::{device_parameter_block}
+
+main()<Int> -> {
+    if (tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    module_handle<Int> = module_load_path("native/build/glm_kda_batch.ptx")
+    reference<Int> = module_func(module_handle, "kda_recur_batch_state")
+    record<Int> = module_func(module_handle, "kda_recur_batch_record")
+    commit<Int> = module_func(module_handle, "kda_commit_recorded_prefix")
+    if (stream == 0 || reference == 0 || record == 0 || commit == 0) { return 2 }
+    heads<Int> = 4
+    rows<Int> = 4
+    span<Int> = heads * 128 * 8
+    state_bytes<Int> = span * 128
+    step_bytes<Int> = rows * 5 * span
+    beta_bytes<Int> = heads * rows * 8
+    state<Int> = dev_alloc(state_bytes * (rows + 1))
+    model<Int> = dev_alloc(state_bytes)
+    recovered<Int> = dev_alloc(state_bytes)
+    step_expected<Int> = dev_alloc(step_bytes)
+    step_actual<Int> = dev_alloc(step_bytes)
+    arena<Int> = dev_alloc(beta_bytes + rows * 3 * span + 248)
+    host<Int> = pinned_alloc(2 * state_bytes)
+    if (state == 0 || model == 0 || recovered == 0 || step_expected == 0 || step_actual == 0 || arena == 0 || host == 0) { return 2 }
+    records<Int> = arena + beta_bytes
+    arguments<Int> = records + rows * 3 * span
+    slot_and_count<Int> = arguments + 232
+    // Nonzero signed states and distinct Q, K, V, decay, and beta values.
+    freedom {
+        for (i in 0..state_bytes / 8 - 1) {
+            at(from<loc<Float>>(host + i * 8)) = (((i * 17) % 251 - 125) as Float) / 2099.0
+        }
+    }
+    if (tensor_upload_on(stream, state, host, state_bytes) != 0 ||
+        tensor_upload_on(stream, model, host, state_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 3 }
+    freedom {
+        for (i in 0..step_bytes / 8 - 1) {
+            value<Float> = (((i * 31) % 307 - 153) as Float) / 4093.0
+            if ((i / (span / 8)) % 5 == 3) { value = 0.82 + value }
+            at(from<loc<Float>>(host + i * 8)) = value
+        }
+        for (i in 0..heads * rows - 1) {
+            at(from<loc<Float>>(host + step_bytes + i * 8)) = 0.31 + (i as Float) / 77.0
+        }
+    }
+    if (tensor_upload_on(stream, step_expected, host, step_bytes) != 0 ||
+        tensor_upload_on(stream, step_actual, host, step_bytes) != 0 ||
+        tensor_upload_on(stream, arena, host + step_bytes, beta_bytes) != 0 ||
+        cuda_memset_zero_on(stream, slot_and_count, 16) != 0 || cuda_stream_sync(stream) != 0) { return 3 }
+    device_parameter_block(host, [state, step_expected, span, arena, heads, rows, slot_and_count, rows + 1, state_bytes])
+    device_parameter_block(host + 80, [model, step_actual, span, arena, heads, rows, slot_and_count, 1, state_bytes])
+    device_parameter_block(host + 160, [model, records, recovered, span, slot_and_count + 8, 0, 0, 0, 0])
+    freedom { at(from<loc<Int>>(host + 152)) = records }
+    if (tensor_upload_on(stream, arguments, host, 232) != 0 ||
+        launch1_on(stream, reference, heads * 4, 128, arguments) != 0 ||
+        launch1_on(stream, record, heads * 4, 128, arguments + 80) != 0 ||
+        tensor_download_on(stream, host, step_expected, step_bytes) != 0 ||
+        tensor_download_on(stream, host + state_bytes, step_actual, step_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 4 }
+    if (!same_words(host, host + state_bytes, step_bytes)) { return 5 }
+    for (kept in 1..rows) {
+        freedom { at(from<loc<Int>>(host)) = kept }
+        if (tensor_upload_on(stream, slot_and_count + 8, host, 8) != 0 ||
+            launch1_on(stream, commit, state_bytes / 8 / 256, 256, arguments + 160) != 0 ||
+            tensor_download_on(stream, host, state + kept * state_bytes, state_bytes) != 0 ||
+            tensor_download_on(stream, host + state_bytes, recovered, state_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 6 }
+        if (!same_words(host, host + state_bytes, state_bytes)) {
+            println("GLM_KDA_ROLLBACK_RECORD_MISMATCH kept=" + kept.to_string())
+            return 7
+        }
+    }
+    println("GLM_KDA_ROLLBACK_RECORD_EXACT rows=" + rows.to_string() + " state_values=" + (state_bytes / 8).to_string() +
+        " record_bytes=" + (rows * 3 * span).to_string() + " ring_bytes=" + (rows * state_bytes).to_string())
+    dev_free(state)
+    dev_free(model)
+    dev_free(recovered)
+    dev_free(step_expected)
+    dev_free(step_actual)
+    dev_free(arena)
+    pinned_free(host)
+    cuda_stream_destroy(stream)
+    return 0
+}
+
+same_words(a<Int>, b<Int>, bytes<Int>)<Bool> -> {
+    freedom {
+        for (i in 0..bytes / 8 - 1) {
+            if (at(from<loc<Int>>(a + i * 8)) != at(from<loc<Int>>(b + i * 8))) { return false }
+        }
+    }
+    return true
+}

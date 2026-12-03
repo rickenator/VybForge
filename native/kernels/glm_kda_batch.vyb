@@ -1,6 +1,9 @@
 // Keep a 128 by 32 state panel on chip for every row of a causal window.
 // Preserve the ordered FP64 reductions and publish every rollback slot.
-kda_recur_batch_state(p<Int>) -> {
+kda_recur_batch_state(p<Int>) -> { kda_recur_batch(p, false) }
+kda_recur_batch_record(p<Int>) -> { kda_recur_batch(p, true) }
+
+kda_recur_batch(p<Int>, record_only<Bool>) -> {
     state<Int> = ld_i64(p)
     steps<Int> = ld_i64(p + 8)
     span<Int> = ld_i64(p + 16)
@@ -10,6 +13,8 @@ kda_recur_batch_state(p<Int>) -> {
     slot<Int> = ld_i64(ld_i64(p + 48))
     slots<Int> = ld_i64(p + 56)
     state_span<Int> = ld_i64(p + 64)
+    records<Int> = 0
+    if (record_only) { records = ld_i64(p + 72) }
     head<Int> = blk_x() / 4
     first<Int> = (blk_x() % 4) * 32
     thread<Int> = tid_x()
@@ -19,6 +24,15 @@ kda_recur_batch_state(p<Int>) -> {
         st_shared_f64(i, ld_f64(original + (i / 32 * 128 + i % 32) * 8))
     }
     kernel_barrier()
+    if (record_only && first == 0) {
+        channel<Int> = head * 128 + thread
+        for (row in 0..rows - 1) {
+            src<Int> = steps + row * 5 * span + channel * 8
+            dst<Int> = records + row * 3 * span + channel * 8
+            st_f64(dst, ld_f64(src + span))
+            st_f64(dst + span, ld_f64(src + 3 * span))
+        }
+    }
     if (thread < 32) {
         b<Int> = first + thread
         head_offset<Int> = head * 128 * 8
@@ -35,6 +49,7 @@ kda_recur_batch_state(p<Int>) -> {
                 accum = accum + scaled * ld_f64(key + k)
             }
             delta<Float> = (ld_f64(values + b * 8) - accum) * ld_f64(betas + (row * heads + head) * 8)
+            if (record_only) { st_f64(records + row * 3 * span + 2 * span + head_offset + b * 8, delta) }
             next_slot<Int> = (slot + row + 1) % slots
             next<Int> = state + next_slot * state_span + (head * 16384 + b) * 8
             value<Float> = 0.0
@@ -44,10 +59,35 @@ kda_recur_batch_state(p<Int>) -> {
                 decayed<Float> = ld_shared_f64(cell) * ld_f64(decay + k)
                 updated<Float> = decayed + ld_f64(key + k) * delta
                 st_shared_f64(cell, updated)
-                st_f64(next + a * 128 * 8, updated)
+                if (!record_only) { st_f64(next + a * 128 * 8, updated) }
                 value = value + updated * ld_f64(query + k)
             }
             st_f64(output + b * 8, value)
         }
     }
+}
+
+
+// Commit only accepted rows using the original ordered scalar updates.
+// Preserve the live state while the verifier considers each proposal.
+kda_commit_recorded_prefix(p<Int>) -> {
+    source<Int> = ld_i64(p)
+    records<Int> = ld_i64(p + 8)
+    result<Int> = ld_i64(p + 16)
+    span<Int> = ld_i64(p + 24)
+    kept<Int> = ld_i64(ld_i64(p + 32))
+    elements<Int> = span / 8 * 128
+    element<Int> = blk_x() * 256 + tid_x()
+    if (element >= elements || kept < 1 || kept > 16) { return }
+    row_element<Int> = element / 128
+    column_element<Int> = element % 128 + row_element / 128 * 128
+    value<Float> = ld_f64(source + element * 8)
+    for (row in 0..kept - 1) {
+        frame<Int> = records + row * 3 * span
+        key<Float> = ld_f64(frame + row_element * 8)
+        decay<Float> = ld_f64(frame + span + row_element * 8)
+        delta<Float> = ld_f64(frame + 2 * span + column_element * 8)
+        value = value * decay + key * delta
+    }
+    st_f64(result + element * 8, value)
 }
