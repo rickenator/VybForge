@@ -3160,3 +3160,35 @@ existing projection. Against the independent FP64 sample oracle,
 its squared error was 3.61e-12 versus 1.64e-12 for the current
 projection, so the probe failed. ba9bbec uses FP64 tile subtotals
 and is queued for a paired retry.
+
+### Head sharding and fused expert computation
+
+The clean 471c7e2 build with exact KDA head sharding, parallel Sinkhorn
+and direct trellis extraction matched both complete numerical captures.
+The [paired HTTP receipt](benchmarks/2026-12-02-spark-sharded-mtp-http/)
+records median 4.56216 accepted tokens/s for code and 4.51397 for math,
+both up about 10% from the first native MTP HTTP suite. Both ranks
+completed all eight requests, and every emitted ID matched the greedy
+receipts. The separate DSA scalar gate at 1f8f231 also matched all
+138 tensors per rank byte for byte.
+
+The BF16 tensor-core retry at ba9bbec passed its accuracy gate on both
+Sparks. Its squared sampled error was 1.21e-13 versus 1.64e-12 for the
+existing projection against independent FP64. Timings were about
+0.43–0.44 ms for MMA and 0.34 ms for the existing scalar batched
+projection. The candidate remains outside serving.
+
+The fused EXL3 trellis kernel at 466f678 uses native half unpacking
+and omits the decoded shared slab. At b6cabc7, one CUDA block loads
+eight K strips and preserves the exact partial positions. Both Sparks
+matched all 65,536 fixture values. The four-row MoE experiment took
+about 3.7 ms with the wider kernel, versus 6.2 ms paired fixed-point.
+The full batched rollback gate is queued.
+
+5f87601 keeps the proposal IDs on the GPU through target submission.
+The new four-row real generation experiment measures acceptance and
+throughput against the frozen 160-ID code trace. c8f1082 opens the
+checkpoint shards once and overlaps CPU reads with CUDA transfers via
+two pinned slots. ad2c55c queues the shared BF16 expert and routed
+experts on independent streams, joining both before residual updates.
+The standalone loader and overlap 45-layer gates are queued.
