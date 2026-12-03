@@ -137,7 +137,7 @@ printf '%s\n' "$rows" >"$artifacts/rows"
 rollback=${VYBFORGE_DEVICE_GATE_ROLLBACK:-0}
 case "$rollback" in
     0) ;;
-    1) [[ $rows == 2 || $rows == 4 ]] || { printf 'Rollback requires two or four rows\n' >&2; exit 2; } ;;
+    1) [[ $rows != 1 ]] || { printf 'Rollback requires a batched target\n' >&2; exit 2; } ;;
     *) printf 'Invalid rollback selection: %s\n' "$rollback" >&2; exit 2 ;;
 esac
 printf '%s\n' "$rollback" >"$artifacts/rollback"
