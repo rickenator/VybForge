@@ -4,7 +4,7 @@
 import exl3_stage_trellis_dot::{decode_weight, decode_trellis_window, trellis_dot8}
 
 share(all)
-fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>, prefetch<Bool>) -> {
+fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>, load_mode<Int>) -> {
     columns<Int> = ld_i64(p + 24)
     width<Int> = ld_i64(p + 176)
     col_tiles<Int> = columns / 16
@@ -28,6 +28,8 @@ fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>, 
     col<Int> = thread % 16
     output_row<Int> = thread / 16
     running<Float32> = 0.0
+    prefetch<Bool> = load_mode == 1
+    warp_load<Bool> = load_mode == 2
     chunks<Int> = width / 256
     word0<UInt32> = 0
     word1<UInt32> = 0
@@ -41,7 +43,7 @@ fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>, 
         word3 = ld_v4_u32(src, 3)
     }
     for (block in 0..chunks - 1) {
-        if (thread < 128) {
+        if (!warp_load && thread < 128) {
             dst<Int> = (thread / 8) * 132 + (thread % 8) * 16
             if (!prefetch) {
                 k_tile<Int> = block * 16 + thread / 8
@@ -58,7 +60,7 @@ fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>, 
             st_shared_u32(dst + 8, word2)
             st_shared_u32(dst + 12, word3)
         }
-        kernel_barrier()
+        if (!warp_load) { kernel_barrier() }
         // Hold the next strip in registers until the current one is reduced.
         if (prefetch && thread < 128 && block + 1 < chunks) {
             k_tile<Int> = (block + 1) * 16 + thread / 8
@@ -80,18 +82,37 @@ fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>, 
             w5<Float32> = 0.0
             w6<Float32> = 0.0
             w7<Float32> = 0.0
-            if (rolling_window) {
+            if (rolling_window || warp_load) {
                 // Adjacent rows take their codes four bits apart. The
                 // next pair advances one word in the cyclic bitstream.
                 first<Int> = col_offset & 255
                 word<Int> = (0 - first / 8) & 31
                 even<Int> = (first & 7) * 4
                 odd<Int> = even - 4
-                before<Int> = ld_shared_u32(packed + ((word + 31) & 31) * 4) as Int
-                a<Int> = ld_shared_u32(packed + word * 4) as Int
-                b<Int> = ld_shared_u32(packed + ((word + 1) & 31) * 4) as Int
-                c<Int> = ld_shared_u32(packed + ((word + 2) & 31) * 4) as Int
-                d<Int> = ld_shared_u32(packed + ((word + 3) & 31) * 4) as Int
+                before<Int> = 0
+                a<Int> = 0
+                b<Int> = 0
+                c<Int> = 0
+                d<Int> = 0
+                if (warp_load) {
+                    // Each warp owns one cycled 16x16 tile. Read one
+                    // adjacent word per lane and fetch the five windows
+                    // without a block-wide shared-memory copy.
+                    k_tile<Int> = block * 16 + split / 2
+                    address<Int> = weight + (k_tile * col_tiles + col_tile) * 128
+                    loaded<UInt32> = ld_u32(address + (thread % 32) * 4)
+                    before = shfl_idx_u32(loaded, (word + 31) & 31) as Int
+                    a = shfl_idx_u32(loaded, word) as Int
+                    b = shfl_idx_u32(loaded, (word + 1) & 31) as Int
+                    c = shfl_idx_u32(loaded, (word + 2) & 31) as Int
+                    d = shfl_idx_u32(loaded, (word + 3) & 31) as Int
+                } else {
+                    before = ld_shared_u32(packed + ((word + 31) & 31) * 4) as Int
+                    a = ld_shared_u32(packed + word * 4) as Int
+                    b = ld_shared_u32(packed + ((word + 1) & 31) * 4) as Int
+                    c = ld_shared_u32(packed + ((word + 2) & 31) * 4) as Int
+                    d = ld_shared_u32(packed + ((word + 3) & 31) * 4) as Int
+                }
                 w0 = decode_trellis_window(a, before, even)
                 w1 = decode_trellis_window(a, before, odd)
                 w2 = decode_trellis_window(b, a, even)
