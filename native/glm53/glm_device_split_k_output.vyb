@@ -1,0 +1,44 @@
+// Join four original FP32 partials from each rank, preserving split order.
+import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_stream_sync}
+import device_bf16::{device_parameter_block}
+import glm_device_token::{ncclAllGather}
+
+share(all)
+struct GlmDeviceSplitKOutput {
+    stream<Int>, local<Int>, gathered<Int>, params<Int>, reduce<Int>, elements<Int>, blocks<Int>
+}
+
+share(all)
+glm_device_split_k_output_create(stream<Int>, layer<Int>, out<Int>, rows<Int>, columns<Int>)<GlmDeviceSplitKOutput> -> {
+    empty<GlmDeviceSplitKOutput> = GlmDeviceSplitKOutput {
+        stream = 0, local = 0, gathered = 0, params = 0, reduce = 0, elements = 0, blocks = 0
+    }
+    if (stream == 0 || layer == 0 || out == 0 || rows < 1 || rows > 8 || columns < 1) { return empty }
+    reduce<Int> = module_func(layer, "gemm32_r")
+    if (reduce == 0) { return empty }
+    elements<Int> = rows * columns * 4
+    span<Int> = elements * 4
+    local<Int> = dev_alloc(3 * span + 72)
+    if (local == 0) { return empty }
+    host<Int> = pinned_alloc(72)
+    if (host == 0) { dev_free(local); return empty }
+    gathered<Int> = local + span
+    params<Int> = gathered + 2 * span
+    device_parameter_block(host, [gathered, out, rows, columns, 0, 0, 8, 0, 0])
+    rc<Int> = tensor_upload_on(stream, params, host, 72)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0) { dev_free(local); return empty }
+    return GlmDeviceSplitKOutput { stream = stream, local = local, gathered = gathered, params = params,
+        reduce = reduce, elements = elements, blocks = (rows * columns + 255) / 256 }
+}
+
+share(all)
+glm_device_split_k_output_enqueue(output<their<GlmDeviceSplitKOutput> const>, comm<Int>)<Int> -> {
+    if (output.local == 0 || comm == 0) { return -1 }
+    rc<Int> = -1
+    freedom { rc = ncclAllGather(output.local, output.gathered, output.elements, 7, comm, output.stream) as Int }
+    if (rc != 0) { return rc }
+    return launch1_on(output.stream, output.reduce, output.blocks, 256, output.params) as Int
+}

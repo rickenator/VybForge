@@ -150,25 +150,27 @@ kda_gated_rms(p<Int>) -> {
 
 // KDA beta is one exact-order f64 dot for each of 64 heads.
 kda_beta_raw(p<Int>) -> {
-    kda_beta_dot(p, tid_x())
+    kda_beta_dot(p, tid_x(), 64)
 }
 
 // The 64 head dots are independent. Spread them across eight SMs while
 // preserving the serial FP64 sum within every head.
 kda_beta_split_heads(p<Int>) -> {
     lane<Int> = tid_x()
-    if (lane < 8) { kda_beta_dot(p, blk_x() * 8 + lane) }
+    if (lane < 8) { kda_beta_dot(p, blk_x() * 8 + lane, 64) }
 }
 
-kda_beta_dot(p<Int>, head<Int>) -> {
+kda_beta_local(p<Int>) -> { kda_beta_dot(p, tid_x(), 32) }
+
+kda_beta_dot(p<Int>, head<Int>, heads<Int>) -> {
     input<Int> = ld_i64(p)
     weight<Int> = ld_i64(p + 8)
     output<Int> = ld_i64(p + 16)
-    if (head < 64) {
+    if (head < heads) {
         acc<Float> = 0.0
         k<Int> = 0
         while (k < 4096) {
-            acc = acc + ld_f64(input + k * 8) * ld_f64(weight + (k * 64 + head) * 8)
+            acc = acc + ld_f64(input + k * 8) * ld_f64(weight + (k * heads + head) * 8)
             k = k + 1
         }
         st_f64(output + head * 8, acc)
@@ -178,24 +180,24 @@ kda_beta_dot(p<Int>, head<Int>) -> {
 // Transfer one row from projection-major [q0,q1,k0,k1,v0,v1,d0,d1]
 // into the existing recurrence workspace.
 kda_stage_projected_row(p<Int>) -> {
-    kda_stage_projection(p, 2)
+    kda_stage_projection(p, 2, 8192)
 }
 
 kda_stage_batched_row(p<Int>) -> {
-    kda_stage_projection(p, ld_i64(p + 32))
+    kda_stage_projection(p, ld_i64(p + 32), ld_i64(p + 40))
 }
 
-kda_stage_projection(p<Int>, rows<Int>) -> {
+kda_stage_projection(p<Int>, rows<Int>, channels<Int>) -> {
     batch<Int> = ld_i64(p)
     work<Int> = ld_i64(p + 8)
     row<Int> = ld_i64(p + 16)
     fields<Int> = ld_i64(p + 24)
     i<Int> = blk_x() * dim_x() + tid_x()
-    if (i < 8192) {
+    if (i < channels) {
         field<Int> = 0
         while (field < fields) {
-            src<Int> = ((field * rows + row) * 8192 + i) * 8
-            dst<Int> = (field * 8192 + i) * 8
+            src<Int> = ((field * rows + row) * channels + i) * 8
+            dst<Int> = (field * channels + i) * 8
             st_f64(work + dst, ld_f64(batch + src))
             field = field + 1
         }
