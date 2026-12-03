@@ -1,0 +1,172 @@
+// Parallel draft block. The unchanged GLM stack verifies every proposal.
+import safetensors::{StIndex, st_open}
+import tensor::{module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_stream_sync, cuda_memset_zero_on}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_parameter_block}
+import glm_device_kda_load::{glm_device_read_slice}
+import glm_device_stack::{GlmDeviceStack, GlmDraftTaps, glm_device_stack_open_taps}
+import glm_device_dflash_context::{GlmDflashContext, glm_dflash_context_create, glm_dflash_context_enqueue,
+    glm_dflash_context_destroy, glm_dflash_tensor_offset}
+import glm_device_dflash_layer::{GlmDflashLayerImage, GlmDflashLayerInput, GlmDflashLayer, glm_dflash_load_layer,
+    glm_dflash_rope_create, glm_dflash_layer_create, glm_dflash_layer_workspace_bytes,
+    glm_dflash_layer_append, glm_dflash_layer_propose, glm_dflash_layer_destroy}
+import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_head_empty, glm_device_head_batch_enqueue,
+    glm_device_head_batch_destroy, glm_device_head_normalized_rows_create}
+
+share(all)
+struct GlmDeviceDflash {
+    stream<Int>, arena<Int>, rope<Int>, cursor<Int>, kept<Int>, params<Int>, embed<Int>, norm<Int>, advance<Int>,
+    taps<GlmDraftTaps>, context<GlmDflashContext>, head<GlmDeviceHeadBatch>,
+    weights<Vec<Int>>, layers<Vec<GlmDflashLayer>>
+}
+
+share(all)
+glm_device_dflash_create(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<GlmDeviceToken> const>,
+                          lm<Int>, anchor<Int>)<GlmDeviceDflash> -> {
+    model<GlmDeviceDflash> = GlmDeviceDflash { stream = stack.stream, arena = 0, rope = 0, cursor = 0,
+        kept = 0, params = 0, embed = 0, norm = 0, advance = 0,
+        taps = GlmDraftTaps { data = 0, params = 0, contract = 0, width = 0, target_input = 0, layers = Vec() },
+        context = GlmDflashContext { arena = 0, graph = 0, stream = 0, output = 0 },
+        head = glm_device_head_empty(), weights = Vec(), layers = Vec() }
+    if (stack.batch_rows < 2 || stack.batch_rows > 8 || anchor == 0 || checkpoint == "") { return model }
+    if (!dflash_open(borrow(model), checkpoint, stack, target, lm, anchor)) {
+        glm_device_dflash_destroy(borrow(model))
+    }
+    return model
+}
+
+dflash_open(model<their<GlmDeviceDflash>>, checkpoint<String>, stack<their<GlmDeviceStack> const>,
+             target<their<GlmDeviceToken> const>, lm<Int>, anchor<Int>)<Bool> -> {
+    bf16<Int> = module_load_path("native/build/glm_bf16_row.ptx")
+    layer_module<Int> = module_load_path("native/build/layer.ptx")
+    ffn<Int> = module_load_path("native/build/glm_shared_ffn.ptx")
+    block_module<Int> = module_load_path("native/build/glm_dflash_block.ptx")
+    if (bf16 == 0 || layer_module == 0 || ffn == 0 || block_module == 0) { return false }
+    model.embed = module_func(block_module, "glm_dflash_embed_block")
+    model.norm = module_func(lm, "glm_draft_context_norm")
+    model.advance = module_func(block_module, "glm_dflash_advance_context")
+    if (model.embed == 0 || model.norm == 0 || model.advance == 0) { return false }
+
+    layers<[Int;5]> = [5, 14, 24, 33, 42]
+    selected<Vec<Int>> = Vec()
+    for (i in 0..4) { selected.push(layers[i]) }
+    model.taps = glm_device_stack_open_taps(stack, lm, borrow(selected))
+    if (model.taps.data == 0) { return false }
+    model.context = glm_dflash_context_create(checkpoint, model.stream, lm, bf16, layer_module, borrow(model.taps))
+    if (model.context.arena == 0) { return false }
+    capacity<Int> = stack.capacity + 8
+    model.rope = glm_dflash_rope_create(block_module, model.stream, capacity)
+    if (model.rope == 0) { return false }
+    width<Int> = 4096
+    block_bytes<Int> = 8 * width * 8
+    work_bytes<Int> = glm_dflash_layer_workspace_bytes()
+    model.arena = dev_alloc(work_bytes + block_bytes * 3 + width * 2 + 16 + 240)
+    if (model.arena == 0) { return false }
+    first<Int> = model.arena + work_bytes
+    second<Int> = first + block_bytes
+    normalized<Int> = second + block_bytes
+    norm_weight<Int> = normalized + block_bytes
+    model.cursor = norm_weight + width * 2
+    model.kept = model.cursor + 8
+    model.params = model.kept + 8
+
+    index<StIndex> = st_open(checkpoint)
+    source<Int> = glm_dflash_tensor_offset(borrow(index), "norm.weight", width, 0, 0)
+    if (source < 0) { return false }
+    weights_bytes<Int> = 12288 * width * 2
+    host<Int> = pinned_alloc(weights_bytes + 72)
+    if (host == 0) { return false }
+    if (!glm_device_read_slice(checkpoint, source, host, width * 2) ||
+        tensor_upload_on(model.stream, norm_weight, host, width * 2) != 0) { pinned_free(host); return false }
+    if (cuda_stream_sync(model.stream) != 0) { pinned_free(host); return false }
+
+    layout<GlmBf16Layout> = device_bf16_layout_create(bf16, weights_bytes, host + weights_bytes)
+    if (layout.transpose == 0) { pinned_free(host); return false }
+    okay<Bool> = true
+    for (i in 0..4) {
+        weights<GlmDflashLayerImage> = glm_dflash_load_layer(borrow(index), i, model.stream, host, layout)
+        if (weights.arena == 0) { okay = false; break }
+        model.weights.push(weights.arena)
+        src<Int> = first
+        dst<Int> = second
+        if (i % 2 != 0) { src = second; dst = first }
+        inputs<GlmDflashLayerInput> = GlmDflashLayerInput { stream = model.stream, block_module = block_module,
+            bf16 = bf16, layer_module = layer_module, ffn = ffn, hidden = src, output = dst, context = model.context.output,
+            cursor = model.cursor, kept = model.kept, rope = model.rope, workspace = model.arena,
+            context_rows = stack.batch_rows, capacity = capacity }
+        graph<GlmDflashLayer> = glm_dflash_layer_create(borrow(inputs), borrow(weights))
+        if (graph.arena == 0) { okay = false; break }
+        model.layers.push(graph)
+    }
+    dev_free(layout.scratch)
+    if (!okay) { pinned_free(host); return false }
+    device_parameter_block(host, [target.arena, anchor, first, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 80, [second, norm_weight, normalized, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 160, [model.cursor, model.kept, capacity, 0, 0, 0, 0, 0, 0])
+    rc<Int> = tensor_upload_on(model.stream, model.params, host, 240)
+    ready<Int> = cuda_stream_sync(model.stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0) { return false }
+    // The anchor prediction is discarded. Read only the proposals the
+    // target verification width can consume.
+    model.head = glm_device_head_normalized_rows_create(target, lm, normalized + width * 8, stack.batch_rows - 1)
+    return model.head.arena != 0
+}
+
+share(all)
+glm_device_dflash_reset(model<their<GlmDeviceDflash> const>)<Int> -> {
+    if (model.cursor == 0) { return -1 }
+    return cuda_memset_zero_on(model.stream, model.cursor, 8)
+}
+
+share(all)
+glm_device_dflash_propose(model<their<GlmDeviceDflash> const>, comm<Int>)<Int> -> {
+    if (model.layers.len() != 5 || comm == 0) { return -1 }
+    rc<Int> = launch1_on(model.stream, model.embed, 8 * 16, 256, model.params) as Int
+    for (i in 0..4) {
+        if (rc != 0) { return rc }
+        layer<GlmDflashLayer> = model.layers.get(i)
+        rc = glm_dflash_layer_propose(borrow(layer))
+    }
+    if (rc != 0) { return rc }
+    rc = launch1_on(model.stream, model.norm, 8, 256, model.params + 80) as Int
+    if (rc != 0) { return rc }
+    return glm_device_head_batch_enqueue(borrow(model.head), comm)
+}
+
+share(all)
+glm_device_dflash_append(model<their<GlmDeviceDflash> const>)<Int> -> {
+    if (model.layers.len() != 5) { return -1 }
+    rc<Int> = glm_dflash_context_enqueue(borrow(model.context))
+    for (i in 0..4) {
+        if (rc != 0) { return rc }
+        layer<GlmDflashLayer> = model.layers.get(i)
+        rc = glm_dflash_layer_append(borrow(layer))
+    }
+    if (rc != 0) { return rc }
+    return launch1_on(model.stream, model.advance, 1, 1, model.params + 160) as Int
+}
+
+share(all)
+glm_device_dflash_destroy(model<their<GlmDeviceDflash>>) -> {
+    cuda_stream_sync(model.stream)
+    glm_device_head_batch_destroy(borrow(model.head))
+    glm_dflash_context_destroy(borrow(model.context))
+    if (model.layers.len() > 0) {
+        for (i in 0..model.layers.len() - 1) {
+            layer<GlmDflashLayer> = model.layers.get(i)
+            glm_dflash_layer_destroy(borrow(layer))
+        }
+    }
+    if (model.weights.len() > 0) {
+        for (i in 0..model.weights.len() - 1) { dev_free(model.weights.get(i)) }
+    }
+    if (model.rope != 0) { dev_free(model.rope) }
+    if (model.arena != 0) { dev_free(model.arena) }
+    if (model.taps.data != 0) { dev_free(model.taps.data) }
+    model.arena = 0
+    model.taps.data = 0
+    model.rope = 0
+    model.weights = Vec()
+    model.layers = Vec()
+}
