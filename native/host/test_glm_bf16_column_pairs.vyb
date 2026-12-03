@@ -32,8 +32,9 @@ main()<Int> -> {
     columns<Int> = (env_get("VYBFORGE_BF16_PAIRS_COLUMNS") else "4096").to_int()
     splits<Int> = (env_get("VYBFORGE_BF16_PAIRS_SPLITS") else "8").to_int()
     tile<Int> = (env_get("VYBFORGE_BF16_PROBE_THREADS") else "256").to_int()
-    if (fixture == "" || (rows != 1 && rows != 2) || rank < 0 || rank > 1 ||
-        ((unroll || lossless) && (rows != 2 || (tile != 32 && tile != 64 && tile != 128 && tile != 256))) || columns < 32 || columns > 4096 || columns % 32 != 0 ||
+    if (fixture == "" || (rows != 1 && rows != 2 && (!lossless || rows != 4)) || rank < 0 || rank > 1 ||
+        ((unroll || lossless) && (tile != 32 && tile != 64 && tile != 128 && tile != 256)) ||
+        (unroll && rows != 2) || (lossless && rows < 2) || columns < 32 || columns > 4096 || columns % 32 != 0 ||
         (splits != 4 && splits != 8) || tensor_init() != 0) { return 1 }
     stream<Int> = cuda_stream_nonblocking()
     module_handle<Int> = module_load_path("native/build/glm_bf16_row.ptx")
@@ -84,7 +85,7 @@ main()<Int> -> {
     if (tensor_upload_on(stream, data, x32, input_bytes) != 0 ||
         tensor_upload_on(stream, args, params, 144) != 0 || cuda_stream_sync(stream) != 0) { return 4 }
     control_name<String> = "bfgemm_p"
-    if (rows == 2) { control_name = "glm_bf16_batch_p" }
+    if (rows > 1) { control_name = "glm_bf16_batch_p" }
     reference<Int> = module_func(module_handle, control_name)
     candidate_name<String> = "pairs"
     entry<String> = "glm_bf16_batch_pairs_p"
@@ -99,6 +100,7 @@ main()<Int> -> {
     if (lossless) {
         candidate_name = "lossless"
         entry = "glm_bf16_batch_two_lossless_p"
+        if (rows == 4) { entry = "glm_bf16_batch_four_lossless_p" }
         threads = tile
         tile_columns = tile
     }

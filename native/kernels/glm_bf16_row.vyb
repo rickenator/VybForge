@@ -199,7 +199,10 @@ bf16_lossless_unpack(mantissa<UInt32>, code<UInt32>, base<UInt32>)<Float32> -> {
 // Read four consecutive K entries for each lane from a 4 x 32 tile.
 // A header selects losslessly packed sign, mantissa and exponent fields
 // or a raw tile when any exponent falls outside the code range.
-glm_bf16_batch_two_lossless_p(p<Int>) -> {
+glm_bf16_batch_two_lossless_p(p<Int>) -> { glm_bf16_batch_lossless(p, false) }
+glm_bf16_batch_four_lossless_p(p<Int>) -> { glm_bf16_batch_lossless(p, true) }
+
+glm_bf16_batch_lossless(p<Int>, four<Bool>) -> {
     activations<Int> = ld_i64(p)
     weight<Int> = ld_i64(p + 8)
     partial<Int> = ld_i64(p + 16)
@@ -218,10 +221,14 @@ glm_bf16_batch_two_lossless_p(p<Int>) -> {
     finish<Int> = begin + span
     x<Int> = activations + begin * 4
     y<Int> = x + width * 4
+    z<Int> = y + width * 4
+    v<Int> = z + width * 4
     header<Int> = weight + ((begin / 4) * tiles + column / 32) * 4
     lane<Int> = column % 32
     sum0<Float32> = 0.0
     sum1<Float32> = 0.0
+    sum2<Float32> = 0.0
+    sum3<Float32> = 0.0
     while (begin < finish) {
         descriptor<UInt32> = ld_u32(header)
         tile<Int> = weight + ((descriptor & (2147483647 as UInt32)) as Int)
@@ -252,14 +259,32 @@ glm_bf16_batch_two_lossless_p(p<Int>) -> {
         sum1 = sum1 + ld_f32n(y + 8) * c2
         sum0 = sum0 + ld_f32n(x + 12) * c3
         sum1 = sum1 + ld_f32n(y + 12) * c3
+        if (four) {
+            sum2 = sum2 + ld_f32n(z) * c0
+            sum3 = sum3 + ld_f32n(v) * c0
+            sum2 = sum2 + ld_f32n(z + 4) * c1
+            sum3 = sum3 + ld_f32n(v + 4) * c1
+            sum2 = sum2 + ld_f32n(z + 8) * c2
+            sum3 = sum3 + ld_f32n(v + 8) * c2
+            sum2 = sum2 + ld_f32n(z + 12) * c3
+            sum3 = sum3 + ld_f32n(v + 12) * c3
+            z = z + 16
+            v = v + 16
+        }
         x = x + 16
         y = y + 16
         begin = begin + 4
         header = header + tiles * 4
     }
-    dst<Int> = partial + (split * 2 * columns + column) * 4
+    rows<Int> = 2
+    if (four) { rows = 4 }
+    dst<Int> = partial + (split * rows * columns + column) * 4
     st_f32(dst, sum0)
     st_f32(dst + columns * 4, sum1)
+    if (four) {
+        st_f32(dst + columns * 8, sum2)
+        st_f32(dst + columns * 12, sum3)
+    }
 }
 
 // NCCL gathers both column shards rank-major. Restore the target row layout.
