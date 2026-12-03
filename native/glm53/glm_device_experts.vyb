@@ -9,7 +9,7 @@ import glm_device_route::{GlmDeviceRoute, GlmDeviceBatchRoute}
 share(all)
 struct GlmExpertWorkspace {
     stream<Int>, scratch<Int>, h<Int>, map<Int>, inverse<Int>,
-    xhat<Int>, matvec<Int>, matvec_halves<Int>, reduce<Int>, yhat<Int>, activate<Int>, combine<Int>, convert<Int>
+    xhat<Int>, matvec<Int>, matvec_halves<Int>, fused_reduce<Bool>, reduce<Int>, yhat<Int>, activate<Int>, combine<Int>, convert<Int>
 }
 
 share(all)
@@ -50,8 +50,13 @@ glm_expert_workspace(cuda_module<Int>, stream<Int>, scratch<Int>, h<Int>, map<In
         if (stage_module != 0) { matvec = module_func(stage_module, "mvnodB_det_scalar_trellis_fused_wide") }
         halves = 16
     }
+    fused_reduce<Bool> = layout == "paired-fused-reduce"
+    if (fused_reduce) {
+        stage_module = module_load_path("native/build/glm_exl3_stage_fused_reduce.ptx")
+        if (stage_module != 0) { matvec = module_func(stage_module, "mvnodB_det_scalar_trellis_fused_reduce") }
+    }
     return GlmExpertWorkspace { stream = stream, scratch = scratch, h = h, map = map, inverse = inverse,
-        xhat = module_func(cuda_module, "exl3xhat_dyn"), matvec = matvec, matvec_halves = halves,
+        xhat = module_func(cuda_module, "exl3xhat_dyn"), matvec = matvec, matvec_halves = halves, fused_reduce = fused_reduce,
         reduce = module_func(cuda_module, "mvnodR_dyn"), yhat = module_func(cuda_module, "exl3yhat_dyn"),
         activate = module_func(cuda_module, "exl3_swiglu32"), combine = module_func(cuda_module, "exl3_combine_ordered_checked"),
         convert = module_func(cuda_module, "exl3_route_input") }
@@ -116,17 +121,18 @@ expert_projection_params_for(p<Int>, work<their<GlmExpertWorkspace> const>, src<
 }
 
 expert_projection_enqueue(work<their<GlmExpertWorkspace> const>, params<Int>, width<Int>, channels<Int>)<Int> -> {
-    return expert_projection_enqueue_slots(work, params, width, channels, 8, work.matvec, work.matvec_halves, 0)
+    return expert_projection_enqueue_slots(work, params, width, channels, 8, work.matvec, work.matvec_halves, 0, work.fused_reduce)
 }
 
 expert_projection_enqueue_slots(work<their<GlmExpertWorkspace> const>, params<Int>,
-                                width<Int>, channels<Int>, slots<Int>, matvec<Int>, halves<Int>, workers<Int>)<Int> -> {
+                                width<Int>, channels<Int>, slots<Int>, matvec<Int>, halves<Int>, workers<Int>, fused_reduce<Bool>)<Int> -> {
     stream<Int> = work.stream
     blocks<Int> = slots * (width / (8 * halves)) * (channels / 128)
     if (workers > 0) { blocks = workers }
+    if (fused_reduce) { blocks = slots * (channels / 16) }
     if (launch1_on(stream, work.xhat, slots * (width / 128), 256, params) != 0 ||
-        launch1_on(stream, matvec, blocks, 256, params + 256) != 0 ||
-        launch1_on(stream, work.reduce, slots * (channels / 256), 256, params + 512) != 0) { return -1 }
+        launch1_on(stream, matvec, blocks, 256, params + 256) != 0) { return -1 }
+    if (!fused_reduce && launch1_on(stream, work.reduce, slots * (channels / 256), 256, params + 512) != 0) { return -1 }
     return launch1_on(stream, work.yhat, slots * (channels / 128), 256, params + 768) as Int
 }
 
@@ -158,7 +164,7 @@ share(all)
 glm_expert_basis_init(stream<Int>, setup<Int>, map<Int>, had<Int>, params<Int>, host<Int>)<Bool> -> {
     if (!glm_device_read_slice("native/exl3/map.bin", 0, host, 4112)) { return false }
     stage<String> = env_get("VYBFORGE_DEVICE_EXL3_STAGE") else "default"
-    if ((stage == "paired-trellis" || stage == "paired-fused" || stage == "paired-fused-wide") &&
+    if ((stage == "paired-trellis" || stage == "paired-fused" || stage == "paired-fused-wide" || stage == "paired-fused-reduce") &&
         !expert_direct_map_valid(host)) {
         println("GLM_DEVICE_EXL3_MAP_FAIL cyclic trellis layout")
         return false
@@ -306,6 +312,8 @@ glm_device_experts_batch_create_tiles(work<their<GlmExpertWorkspace> const>, rou
         matvec_name = "mvnodB_det_grouped_trellis_fused_wide"
         halves = 16
     }
+    fused_reduce<Bool> = tile_mode == 7
+    if (fused_reduce) { matvec_name = "mvnodB_det_grouped_trellis_fused_reduce" }
     matvec<Int> = module_func(stage_module, matvec_name)
     if (gather == 0 || combine == 0 || matvec == 0) { return empty }
 
@@ -354,10 +362,10 @@ glm_device_experts_batch_create_tiles(work<their<GlmExpertWorkspace> const>, rou
     pinned_free(host)
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
     rc = launch1_on(stream, gather, slots * 16, 256, params + 3584) as Int
-    if (rc == 0) { rc = expert_projection_enqueue_slots(work, params, 4096, 2048, slots, matvec, halves, workers) }
-    if (rc == 0) { rc = expert_projection_enqueue_slots(work, params + 1024, 4096, 2048, slots, matvec, halves, workers) }
+    if (rc == 0) { rc = expert_projection_enqueue_slots(work, params, 4096, 2048, slots, matvec, halves, workers, fused_reduce) }
+    if (rc == 0) { rc = expert_projection_enqueue_slots(work, params + 1024, 4096, 2048, slots, matvec, halves, workers, fused_reduce) }
     if (rc == 0) { rc = launch1_on(stream, work.activate, slots * 8, 256, params + 3072) as Int }
-    if (rc == 0) { rc = expert_projection_enqueue_slots(work, params + 2048, 2048, 4096, slots, matvec, halves, workers) }
+    if (rc == 0) { rc = expert_projection_enqueue_slots(work, params + 2048, 2048, 4096, slots, matvec, halves, workers, fused_reduce) }
     if (rc == 0) { rc = launch1_on(stream, combine, route.rows * 16, 256, params + 3328) as Int }
     graph<Int> = cuda_graph_end(stream, rc)
     if (graph == 0) { dev_free(params); return empty }

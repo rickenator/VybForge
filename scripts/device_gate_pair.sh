@@ -48,7 +48,7 @@ printf "%s\n" "$load_pipeline" >"$artifacts/load-pipeline"
 printf "%s\n" "$shared_overlap" >"$artifacts/shared-overlap"
 
 exl3_stage=${VYBFORGE_DEVICE_EXL3_STAGE:-default}
-case "$exl3_stage" in default|dedicated|paired-fixed|paired-trellis|paired-fused|paired-fused-wide) ;; *) printf 'Invalid routed EXL3 stage: %s\n' "$exl3_stage" >&2; exit 2 ;; esac
+case "$exl3_stage" in default|dedicated|paired-fixed|paired-trellis|paired-fused|paired-fused-wide|paired-fused-reduce) ;; *) printf 'Invalid routed EXL3 stage: %s\n' "$exl3_stage" >&2; exit 2 ;; esac
 rows=${VYBFORGE_DEVICE_GATE_ROWS:-1}
 case "$rows" in
     1) test_source=native/host/test_glm_device_gate.vyb ;;
@@ -69,7 +69,7 @@ toolchain_hash=${TP_VYB_SHA256:-6784618e01b581af52cbcdbc42a6569e564ba500b96be542
 nodes=("${TP_LEFTY:-lefty.tail62b3b3.ts.net}" "${TP_RIGHTY:-righty.tail62b3b3.ts.net}")
 peer=${TP_LEFTY_PEER_IP:-192.168.192.1}
 port=${TP_DEVICE_PORT:-18446}
-ptx=(native/build/{kda_decode,dsa_mla,bfgemm,glm_bf16_row,layer,glm_shared_ffn,glm_route_select,exl3,exl3mv,glm_exl3_stage,glm_exl3_stage_pair,glm_exl3_stage_trellis,glm_exl3_stage_fused,glm_exl3_stage_fused_wide,lm_head}.ptx)
+ptx=(native/build/{kda_decode,dsa_mla,bfgemm,glm_bf16_row,layer,glm_shared_ffn,glm_route_select,exl3,exl3mv,glm_exl3_stage,glm_exl3_stage_pair,glm_exl3_stage_trellis,glm_exl3_stage_fused,glm_exl3_stage_fused_wide,glm_exl3_stage_fused_reduce,lm_head}.ptx)
 bundle=$(mktemp "/tmp/vybforge-device-gate-$run.XXXXXXXX.tar")
 tar -cf "$bundle" native/{tensor,glm53,torchload,json}/*.vyb "$test_source" native/exl3/map.bin "${ptx[@]}"
 sha256sum "$bundle" "${ptx[@]}" >"$artifacts/input.sha256"

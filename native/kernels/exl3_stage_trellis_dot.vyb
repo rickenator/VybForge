@@ -1,6 +1,7 @@
 // Exact fused unpack and matvec for the cyclic EXL3 layout. One lane
 // owns one output and an eight-element split, with no decoded weight
 // slab between unpacking and the ordered multiply-add chain.
+share(all)
 decode_weight(tile<Int>, row<Int>, col_offset<Int>)<Float32> -> {
     first<Int> = (col_offset - (row / 2) * 8 - (row & 1)) & 255
     word<Int> = (0 - first / 8) & 31
@@ -9,6 +10,21 @@ decode_weight(tile<Int>, row<Int>, col_offset<Int>)<Float32> -> {
     code<UInt32> = (((low | (high << 32)) >> ((first & 7) * 4)) & 65535) as UInt32
     bits<UInt32> = ((code * (3417055213 as UInt32)) & (2415890431 as UInt32)) ^ (996162400 as UInt32)
     return h_lo(bits) + h_hi(bits)
+}
+
+share(all)
+trellis_dot8(x<Int>, w0<Float32>, w1<Float32>, w2<Float32>, w3<Float32>,
+             w4<Float32>, w5<Float32>, w6<Float32>, w7<Float32>)<Float32> -> {
+    sum<Float32> = 0.0
+    sum = sum + w0 * ld_f32n(x)
+    sum = sum + w1 * ld_f32n(x + 4)
+    sum = sum + w2 * ld_f32n(x + 8)
+    sum = sum + w3 * ld_f32n(x + 12)
+    sum = sum + w4 * ld_f32n(x + 16)
+    sum = sum + w5 * ld_f32n(x + 20)
+    sum = sum + w6 * ld_f32n(x + 24)
+    sum = sum + w7 * ld_f32n(x + 28)
+    return sum
 }
 
 share(all)
@@ -78,15 +94,7 @@ routed_trellis_dot(p<Int>, grouped<Bool>, tiles<Int>) -> {
         weight7<Float32> = decode_weight(shared_tile, 7, col_offset)
         for (b in 0..batches - 1) {
             x<Int> = activations + ((start + b) * width + split * 8) * 4
-            sum<Float32> = 0.0
-            sum = sum + weight0 * ld_f32n(x)
-            sum = sum + weight1 * ld_f32n(x + 4)
-            sum = sum + weight2 * ld_f32n(x + 8)
-            sum = sum + weight3 * ld_f32n(x + 12)
-            sum = sum + weight4 * ld_f32n(x + 16)
-            sum = sum + weight5 * ld_f32n(x + 20)
-            sum = sum + weight6 * ld_f32n(x + 24)
-            sum = sum + weight7 * ld_f32n(x + 28)
+            sum<Float32> = trellis_dot8(x, weight0, weight1, weight2, weight3, weight4, weight5, weight6, weight7)
             slot<Int> = (expert * splits + split) * batches + b
             if (grouped) { slot = (start + b) * splits + split }
             st_f32(partials + (slot * columns + col) * 4, sum)
