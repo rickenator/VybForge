@@ -71,8 +71,25 @@ for rank in 0 1; do
     fi
     ssh -o ConnectTimeout=5 "$node" "cd $stage && tar -xf input.tar"
 done
+probe_program=(
+    "$toolchain/build/vyb"
+    --module-path native/glm53
+    --module-path native/tensor
+    --module-path native/torchload
+    --module-path native/json
+    --module-path "$toolchain/stdlib/network"
+    --module-path "$toolchain/bindings/cuda"
+    "$test_source"
+)
+printf -v remote_stage '%q' "$stage"
 for rank in 0 1; do
-    ssh -o ConnectTimeout=5 "${nodes[rank]}"         "cd $stage && timeout -k 15s 240s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DFLASH2_CHECKPOINT=$stage/model.safetensors VYBFORGE_DFLASH2_FIXTURE=$stage/layer.fixture RANK=$rank $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda $test_source"         >"$out/rank$rank.log" 2>&1 &
+    printf -v launch '%q ' timeout -k 15s 240s env \
+        "VYB_STDLIB=$toolchain/stdlib" \
+        "VYBFORGE_DFLASH2_CHECKPOINT=$stage/model.safetensors" \
+        "VYBFORGE_DFLASH2_FIXTURE=$stage/layer.fixture" \
+        "RANK=$rank" "${probe_program[@]}"
+    ssh -o ConnectTimeout=5 "${nodes[rank]}" "cd $remote_stage && $launch" \
+        >"$out/rank$rank.log" 2>&1 &
     pids+=("$!")
 done
 rc=0
