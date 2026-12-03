@@ -1,0 +1,50 @@
+// Check the checkpoint draft composition against an FP64 fixture.
+import env::{env_get}
+import tensor::{tensor_init, module_load_path, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create}
+import glm_device_kda_load::{glm_device_read_slice}
+import glm_device_mtp_input::{GlmDeviceMtpInput, glm_device_mtp_input_create, glm_device_mtp_input_enqueue, glm_device_mtp_input_destroy}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    fixture<String> = env_get("VYBFORGE_MTP_INPUT_FIXTURE") else ""
+    if (fixture == "" || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    matrix_bytes<Int> = 8192 * 4096 * 2
+    host<Int> = pinned_alloc(matrix_bytes + 72)
+    bf16<Int> = module_load_path("native/build/glm_bf16_row.ptx")
+    layer<Int> = module_load_path("native/build/layer.ptx")
+    lm<Int> = module_load_path("native/build/lm_head.ptx")
+    if (stream == 0 || host == 0 || bf16 == 0 || layer == 0 || lm == 0) { return 2 }
+    layout<GlmBf16Layout> = device_bf16_layout_create(bf16, matrix_bytes, host + matrix_bytes)
+    if (layout.transpose == 0) { return 2 }
+    layout_bytes<Int> = 4096 * (8 + 2) + 8
+    data<Int> = dev_alloc(layout_bytes)
+    if (data == 0 || !glm_device_read_slice(fixture, 0, host, layout_bytes) ||
+        tensor_upload_on(stream, data, host, layout_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 3 }
+    draft<GlmDeviceMtpInput> = glm_device_mtp_input_create(checkpoint, 83, stream, lm, bf16, layer,
+        layout, host, data, data + 4096 * 8, data + 4096 * (8 + 2))
+    row_bytes<Int> = 4096 * 8
+    if (draft.arena == 0 || glm_device_mtp_input_enqueue(borrow(draft)) != 0 ||
+        tensor_download_on(stream, host, draft.output, row_bytes) != 0 || cuda_stream_sync(stream) != 0 ||
+        !glm_device_read_slice(fixture, layout_bytes, host + row_bytes, row_bytes)) { return 4 }
+    error<Float> = 0.0
+    energy<Float> = 0.0
+    freedom {
+        for (i in 0..4095) {
+            got<Float> = at(from<loc<Float>>(host + i * 8))
+            expected<Float> = at(from<loc<Float>>(host + row_bytes + i * 8))
+            diff<Float> = got - expected
+            error = error + diff * diff
+            energy = energy + expected * expected
+        }
+    }
+    glm_device_mtp_input_destroy(borrow(draft))
+    if (!(energy > 0.0 && error / energy <= 1e-10)) {
+        println("GLM_DEVICE_MTP_INPUT_FAIL")
+        return 5
+    }
+    println("GLM_DEVICE_MTP_INPUT_OK values=4096 rel_l2_squared=" + (error / energy).to_string_precise())
+    return 0
+}

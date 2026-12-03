@@ -236,3 +236,44 @@ glm_head_pick_rank_pair(p<Int>) -> {
     }
     st_i64(output, token)
 }
+
+// Construct the draft input in checkpoint order: embedding, then the
+// normalized hidden row already available from the target head.
+glm_mtp_input_prepare(p<Int>) -> {
+    hidden<Int> = ld_i64(p)
+    table<Int> = ld_i64(p + 8)
+    token<Int> = ld_i64(ld_i64(p + 16))
+    enorm<Int> = ld_i64(p + 24)
+    hnorm<Int> = ld_i64(p + 32)
+    output<Int> = ld_i64(p + 40) + blk_x() * 4096 * 4
+    lane<Int> = tid_x()
+    embedding<Bool> = blk_x() == 0
+    if (token < 0 || token >= 154880) { return }
+    source<Int> = hidden
+    weights<Int> = hnorm
+    if (embedding) {
+        source = table + token * 4096 * 2
+        weights = enorm
+    }
+    if (lane == 0) {
+        squares<Float> = 0.0
+        for (i in 0..4095) {
+            x<Float> = 0.0
+            if (embedding) { x = ld_bf16(source + i * 2) }
+            else { x = ld_f64(source + i * 8) }
+            squares = squares + x * x
+        }
+        st_shared_f64(0, 1.0 / vsqrt(squares / 4096.0 + 1e-5, 40))
+    }
+    kernel_barrier()
+    inv<Float> = ld_shared_f64(0)
+    i<Int> = lane
+    while (i < 4096) {
+        x<Float> = 0.0
+        if (embedding) { x = ld_bf16(source + i * 2) }
+        else { x = ld_f64(source + i * 8) }
+        scale<Float> = ld_bf16(weights + i * 2)
+        st_f32(output + i * 4, (x * inv * scale) as Float32)
+        i = i + dim_x()
+    }
+}

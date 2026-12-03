@@ -1,0 +1,77 @@
+// Input projection for the checkpoint next-token prediction layer.
+import tensor::{module_func, dev_alloc, dev_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_stream_sync, cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release}
+import gx::{GxLoc, gx_resolve}
+import device_bf16::{GlmBf16Layout, device_bf16_stage, device_parameter_block, device_bf16_params, device_bf16_enqueue}
+import glm_device_kda_load::{glm_device_read_slice}
+
+share(all)
+struct GlmDeviceMtpInput {
+    arena<Int>, graph<Int>, stream<Int>, combined<Int>, output<Int>
+}
+
+share(all)
+glm_device_mtp_input_create(checkpoint<String>, shards<Int>, stream<Int>, lm<Int>, bf16<Int>, layer<Int>,
+                            layout<GlmBf16Layout>, host<Int>, hidden<Int>, table<Int>, token<Int>)<GlmDeviceMtpInput> -> {
+    missing<GlmDeviceMtpInput> = GlmDeviceMtpInput { arena = 0, graph = 0, stream = 0, combined = 0, output = 0 }
+    if (shards < 1 || stream == 0 || lm == 0 || bf16 == 0 || layer == 0 ||
+        host == 0 || hidden == 0 || table == 0 || token == 0) { return missing }
+    prefix<String> = "model.language_model.layers.45."
+    names<Vec<String>> = Vec()
+    names.push(prefix + "enorm.weight")
+    names.push(prefix + "hnorm.weight")
+    names.push(prefix + "eh_proj.weight")
+    src<GxLoc> = gx_resolve(checkpoint, shards, names)
+    norm_bytes<Int> = 4096 * 2
+    matrix_bytes<Int> = 8192 * 4096 * 2
+    bytes<[Int;3]> = [norm_bytes, norm_bytes, matrix_bytes]
+    for (i in 0..2) {
+        if (src.found.get(i) != 1 || src.dts.get(i) != "BF16" || src.nbytes.get(i) != bytes[i]) { return missing }
+    }
+    prepare<Int> = module_func(lm, "glm_mtp_input_prepare")
+    project<Int> = module_func(bf16, "bfgemm_p")
+    reduce<Int> = module_func(layer, "gemm32_r")
+    if (prepare == 0 || project == 0 || reduce == 0) { return missing }
+
+    arena<Int> = dev_alloc(2 * norm_bytes + matrix_bytes + 8192 * 4 + 8 * 4096 * 4 + 4096 * 8 + 240)
+    if (arena == 0) { return missing }
+    hnorm<Int> = arena + norm_bytes
+    weight<Int> = hnorm + norm_bytes
+    combined<Int> = weight + matrix_bytes
+    partial<Int> = combined + 8192 * 4
+    output<Int> = partial + 8 * 4096 * 4
+    params<Int> = output + 4096 * 8
+    for (i in 0..1) {
+        if (!glm_device_read_slice(src.paths.get(i), src.off.get(i), host, norm_bytes) ||
+            tensor_upload_on(stream, arena + i * norm_bytes, host, norm_bytes) != 0 ||
+            cuda_stream_sync(stream) != 0) { dev_free(arena); return missing }
+    }
+    if (!glm_device_read_slice(src.paths.get(2), src.off.get(2), host, matrix_bytes) ||
+        device_bf16_stage(layout, stream, weight, host, 8192, 4096) != 0) { dev_free(arena); return missing }
+    device_parameter_block(host, [hidden, table, token, arena, hnorm, combined, 0, 0, 0])
+    device_bf16_params(host + 80, combined, weight, partial, output, 8192, 4096)
+    rc<Int> = tensor_upload_on(stream, params, host, 240)
+    ready<Int> = cuda_stream_sync(stream)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(arena); return missing }
+    rc = launch1_on(stream, prepare, 2, 256, params) as Int
+    if (rc == 0) { rc = device_bf16_enqueue(stream, project, reduce, params + 80, 4096) }
+    graph<Int> = cuda_graph_end(stream, rc)
+    if (graph == 0) { dev_free(arena); return missing }
+    return GlmDeviceMtpInput { arena = arena, graph = graph, stream = stream, combined = combined, output = output }
+}
+
+share(all)
+glm_device_mtp_input_enqueue(input<their<GlmDeviceMtpInput> const>)<Int> -> {
+    if (input.graph == 0) { return -1 }
+    return cuda_graph_enqueue(input.graph, input.stream)
+}
+
+share(all)
+glm_device_mtp_input_destroy(input<their<GlmDeviceMtpInput>>) -> {
+    if (input.arena == 0) { return }
+    cuda_stream_sync(input.stream)
+    cuda_graph_release(input.graph, 0)
+    dev_free(input.arena)
+    input.arena = 0
+    input.graph = 0
+}
