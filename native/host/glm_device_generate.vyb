@@ -27,7 +27,8 @@ import glm_device_mtp_input::{GlmDeviceMtpInput, glm_device_mtp_input_create, gl
 import glm_device_mtp_attention::{GlmDeviceMtpAttention, glm_device_mtp_attention_create, glm_device_mtp_attention_enqueue,
     glm_device_mtp_attention_reset, glm_device_mtp_attention_destroy}
 import glm_device_mtp_output::{GlmDeviceMtpOutput, glm_device_mtp_output_create, glm_device_mtp_output_enqueue, glm_device_mtp_output_destroy}
-import glm_device_stack::{GlmDeviceStack, glm_device_stack_load, glm_device_stack_load_verify, glm_device_stack_load_hybrid, glm_device_stack_enqueue_scalar, glm_device_stack_retain_prefix, glm_device_stack_enqueue, glm_device_stack_reset, glm_device_stack_destroy, glm_device_stack_enqueue_profiled, glm_device_stack_report_experts, glm_device_stack_load_mixed, glm_device_stack_two_row_view}
+import glm_device_stack::{GlmDeviceStack, glm_device_stack_load, glm_device_stack_load_verify, glm_device_stack_load_hybrid, glm_device_stack_enqueue_scalar, glm_device_stack_retain_prefix, glm_device_stack_enqueue, glm_device_stack_reset, glm_device_stack_destroy, glm_device_stack_enqueue_profiled, glm_device_stack_report_experts, glm_device_stack_load_mixed, glm_device_stack_two_row_view,
+    glm_device_stack_load_tree, glm_device_stack_tree_view, glm_device_stack_commit_tree}
 import glm_device_profile::{GlmDeviceLayerProfile, glm_device_profile_open, glm_device_profile_close, glm_device_profile_report}
 import glm_device_token::{GlmDeviceToken, glm_device_token_create, glm_device_embed_enqueue, glm_device_token_enqueue, glm_device_token_destroy,
     GlmDeviceHeadBatch, glm_device_head_batch_create, glm_device_head_batch_enqueue, glm_device_head_batch_destroy, ncclAllGather}
@@ -140,7 +141,7 @@ struct MtpBridge {
     hidden<Int>, seed<Int>, normalize_target<Int>, proposals<Int>, committed_cursor<Int>,
     count<Int>, pack<Int>, pack_args<Int>, rank_scores<Int>,
     accept<Int>, accept_args<Int>, accept_report<Int>,
-    runner<Int>, runner_args<Int>, runner_local<Int>
+    runner<Int>, runner_args<Int>, runner_local<Int>, probe<Bool>
 }
 
 struct DeviceMtp {
@@ -170,7 +171,10 @@ mtp_prefill(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> c
             if (glm_device_stack_retain_prefix(stack, last + 1) != 0 ||
                 !verify_read(stack, verifier, collective.comm, output)) { return false }
             transitions = last
-        } else if (launch1_on(stack.stream, bridge.normalize_target, width, 256, verifier.head.params) != 0) { return false }
+        } else {
+            if (stack.state_slots > width && glm_device_stack_retain_prefix(stack, width) != 0) { return false }
+            if (launch1_on(stack.stream, bridge.normalize_target, width, 256, verifier.head.params) != 0) { return false }
+        }
         if (transitions > 0) {
             for (row in 0..transitions - 1) {
                 if (tensor_upload_on(stack.stream, bridge.seed, host + (origin + row + 1) * 8, 8) != 0 ||
@@ -181,7 +185,7 @@ mtp_prefill(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> c
     return true
 }
 
-// Enabled only for diagnostic requests. Both ranks collect the
+// Both ranks collect the
 // local scores and the best candidate other than the global winner.
 mtp_record_rank_scores(draft<their<GlmDeviceMtpOutput> const>, bridge<MtpBridge>, comm<Int>, depth<Int>)<Bool> -> {
     if (bridge.rank_scores == 0) { return true }
@@ -225,7 +229,7 @@ mtp_propose(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> c
                 glm_device_mtp_input_enqueue(input) != 0 || glm_device_mtp_attention_enqueue(attention) != 0 ||
                 glm_device_mtp_output_enqueue(draft, collective) != 0 ||
                 cuda_copy_on(stream, bridge.proposals + i * 8, draft.head.tokens, 8) != 0) { return false }
-            if (!mtp_record_rank_scores(draft, bridge, collective.comm, i)) { return false }
+            if (bridge.probe && !mtp_record_rank_scores(draft, bridge, collective.comm, i)) { return false }
         }
         // Keep the cache entry formed with an actual target hidden state.
         // Later entries are rebuilt from the target for accepted proposals.
@@ -267,6 +271,39 @@ mtp_accept_read(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
 }
 
 
+mtp_tree_read(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
+              collective<their<GlmDeviceCollective> const>, bridge<MtpBridge>, host<Int>,
+              count_host<Int>)<GlmVerifiedTokens> -> {
+    bad<GlmVerifiedTokens> = GlmVerifiedTokens { emitted = Vec(), committed_rows = 0, stopped = true }
+    stream<Int> = stack.stream
+    width<Int> = stack.batch_rows
+    if (glm_device_head_batch_enqueue(borrow(verifier.head), collective.comm) != 0 ||
+        launch1_on(stream, bridge.accept, 1, 1, bridge.accept_args) != 0 ||
+        tensor_download_on(stream, host, stack.tree.report, (4 + 2 * width) * 8) != 0 ||
+        tensor_download_on(stream, count_host, bridge.count, 8) != 0 ||
+        cuda_stream_sync(stream) != 0) { return bad }
+    committed<Int> = 0
+    count<Int> = 0
+    stop<Int> = 0
+    freedom {
+        committed = at(from<loc<Int>>(host + 8))
+        count = at(from<loc<Int>>(host + 16))
+        stop = at(from<loc<Int>>(host + 24))
+    }
+    if (committed < 1 || committed > width || count < 0 || stop < 0 || stop > 1 ||
+        count + stop != committed) { return bad }
+    tokens<Vec<Int>> = Vec()
+    if (count > 0) {
+        for (i in 0..count - 1) {
+            token<Int> = -1
+            freedom { token = at(from<loc<Int>>(host + (4 + width + i) * 8)) }
+            tokens.push(token)
+        }
+    }
+    return GlmVerifiedTokens { emitted = tokens, committed_rows = committed, stopped = stop == 1 }
+}
+
+
 generate_mtp(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
              prefill_stack<their<GlmDeviceStack> const>, prefill_verifier<their<DeviceVerifier> const>,
              collective<their<GlmDeviceCollective> const>, input<their<GlmDeviceMtpInput> const>,
@@ -296,7 +333,7 @@ generate_mtp(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> 
     freedom { seed = at(from<loc<Int>>(prefill_outputs + predecessor * 8)) }
     if (seed < 0 || seed >= 154880) { return -1 }
     if (glm_eos(seed)) { return 0 }
-    if (prefill_width != width) {
+    if (prefill_verifier.head.arena != verifier.head.arena) {
         // Transfer the last accepted normalized prompt row to the
         // decode view. The recurrent state and cache are already shared.
         bytes<Int> = 4096 * 8
@@ -312,7 +349,7 @@ generate_mtp(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> 
     count_host<Int> = outputs + width * 8
     scores_host<Int> = count_host + 8
     accepted_host<Int> = scores_host
-    if (bridge.rank_scores != 0) { accepted_host = scores_host + (width - 1) * 64 }
+    if (bridge.probe) { accepted_host = scores_host + (width - 1) * 64 }
     nsys<Bool> = (env_get("VYBFORGE_DEVICE_NSYS") else "0") == "1"
     traffic<Bool> = (env_get("VYBFORGE_DEVICE_ROUTE_TRAFFIC") else "0") == "1"
     while (emitted < limit) {
@@ -336,13 +373,16 @@ generate_mtp(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> 
             tensor_upload_on(stack.stream, bridge.count, count_host, 8) != 0) { return -1 }
         if (wanted > 0 && !mtp_propose(stack, verifier, collective, input, attention, draft,
             bridge, predecessor, wanted)) { return -1 }
-        if (bridge.rank_scores != 0 && wanted > 0 &&
+        if (bridge.probe && wanted > 0 &&
             tensor_download_on(stack.stream, scores_host, bridge.rank_scores, wanted * 64) != 0) { return -1 }
         if (launch1_on(stack.stream, bridge.pack, 1, 1, bridge.pack_args) != 0 ||
             !verify_submit_device(stack, collective, verifier)) { return -1 }
         count<Int> = -1
         verified<GlmVerifiedTokens> = GlmVerifiedTokens { emitted = Vec(), committed_rows = 0, stopped = true }
-        if (bridge.accept != 0) {
+        if (stack.tree.active) {
+            verified = mtp_tree_read(stack, verifier, collective, bridge, accepted_host, count_host)
+            freedom { count = at(from<loc<Int>>(count_host)) }
+        } else if (bridge.accept != 0) {
             verified = mtp_accept_read(stack, verifier, collective, bridge, accepted_host, wanted)
             freedom { count = at(from<loc<Int>>(accepted_host)) }
         } else {
@@ -367,9 +407,14 @@ generate_mtp(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> 
             }
             verified = glm_verify_drafts(borrow(drafts), borrow(predicted), remaining)
         }
-        if (verified.committed_rows < 1) { return -1 }
-        predecessor = verified.committed_rows - 1
-        if (rank == 0 && bridge.rank_scores != 0 && count > 0) {
+        if (verified.committed_rows < 1 || count < 0 || count > wanted) { return -1 }
+        retained<Int> = verified.committed_rows - 1
+        predecessor = retained
+        if (stack.tree.active) {
+            freedom { predecessor = at(from<loc<Int>>(accepted_host)) }
+            if (predecessor < 0 || predecessor >= width) { return -1 }
+        }
+        if (rank == 0 && bridge.probe && !stack.tree.active && count > 0) {
             for (i in 0..count - 1) {
                 first<Int> = mtp_best_rank_pair(scores_host + i * 64)
                 second<Int> = mtp_best_rank_pair(scores_host + i * 64 + 32)
@@ -393,13 +438,21 @@ generate_mtp(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> 
             }
         }
         if (!verified.stopped && emitted + verified.emitted.len() < limit) {
-            if (glm_device_stack_retain_prefix(stack, verified.committed_rows) != 0) { return -1 }
-            // An accepted proposal also advances MTP context. The target
-            // head still holds the normalized state of its predecessor.
-            if (verified.committed_rows > 1) {
-                for (row in 1..verified.committed_rows - 1) {
+            if (stack.tree.active) {
+                if (glm_device_stack_commit_tree(stack) != 0) { return -1 }
+            } else if (glm_device_stack_retain_prefix(stack, verified.committed_rows) != 0) { return -1 }
+            // Rebuild draft context from the actual target states in path order.
+            parent<Int> = 0
+            if (retained > 0) {
+                for (i in 1..retained) {
+                    row<Int> = i
+                    if (stack.tree.active) {
+                        freedom { row = at(from<loc<Int>>(accepted_host + (4 + i) * 8)) }
+                        if (row <= parent || row >= width) { return -1 }
+                    }
                     if (cuda_copy_on(stack.stream, bridge.seed, verifier.memory + row * 8, 8) != 0 ||
-                        !mtp_context_append(stack, verifier, input, attention, bridge, row - 1)) { return -1 }
+                        !mtp_context_append(stack, verifier, input, attention, bridge, parent)) { return -1 }
+                    parent = row
                 }
             }
         }
@@ -408,12 +461,12 @@ generate_mtp(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> 
             freedom { if (cuProfilerStop() != 0) { return -1 } }
             println("GLM_DEVICE_MTP_PROFILE rank=" + rank.to_string() + " round=" + rounds.to_string() +
                 " rows=" + width.to_string() + " emitted=" + verified.emitted.len().to_string() +
-                " proposed=" + count.to_string() + " accepted=" + predecessor.to_string())
+                " proposed=" + count.to_string() + " accepted=" + retained.to_string())
         }
         if (traffic && rounds == 3 && !glm_device_stack_report_experts(stack, rank)) { return -1 }
         rounds = rounds + 1
         proposed = proposed + count
-        accepted = accepted + predecessor
+        accepted = accepted + retained
         if (verified.emitted.len() > 0) {
             for (row in 0..verified.emitted.len() - 1) {
                 seed = verified.emitted.get(row)
@@ -439,6 +492,7 @@ mtp_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<Gl
     dsa<Int> = module_load_path("native/build/dsa_mla.ptx")
     norm<Int> = module_func(lm, "glm_head_normalize_one")
     pack<Int> = module_func(lm, "glm_mtp_pack_drafts")
+    if (stack.tree.active) { pack = module_func(lm, "glm_mtp_pack_tree") }
     if (bf16 == 0 || layer == 0 || dsa == 0 || norm == 0 || pack == 0 || verifier.memory == 0) { return DeviceMtp?() }
     staging<Int> = glm_dsa_load_scratch_bytes()
     pinned<Int> = pinned_alloc(staging + 72)
@@ -447,11 +501,12 @@ mtp_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<Gl
     if (layout.transpose == 0) { pinned_free(pinned); return DeviceMtp?() }
     bridge_bytes<Int> = (4096 + stack.batch_rows + 2) * 8 + 72
     probe<Bool> = (env_get("VYBFORGE_DEVICE_MTP_PROBE") else "0") == "1"
+    scores<Bool> = probe || stack.tree.active
     bytes<Int> = bridge_bytes
-    if (probe) { bytes = bytes + (stack.batch_rows - 1) * 64 }
+    if (scores) { bytes = bytes + (stack.batch_rows - 1) * 64 }
     runner_offset<Int> = bytes
     runner<Int> = 0
-    if (probe) {
+    if (scores) {
         runner = module_func(lm, "glm_head_probe_runner_up")
         if (runner == 0) { dev_free(layout.scratch); pinned_free(pinned); return DeviceMtp?() }
         bytes = bytes + 72 + 16
@@ -460,6 +515,7 @@ mtp_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<Gl
     accept_offset<Int> = bytes
     if ((env_get("VYBFORGE_DEVICE_MTP_VERIFY_GPU") else "0") == "1") {
         accept = module_func(lm, "glm_mtp_accept_greedy")
+        if (stack.tree.active) { accept = module_func(lm, "glm_mtp_accept_tree_live") }
         if (accept == 0) {
             dev_free(layout.scratch)
             pinned_free(pinned)
@@ -474,15 +530,22 @@ mtp_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<Gl
         count = memory + (4096 + stack.batch_rows + 1) * 8, pack = pack,
         pack_args = memory + (4096 + stack.batch_rows + 2) * 8, rank_scores = 0,
         accept = accept, accept_args = 0, accept_report = 0,
-        runner = runner, runner_args = 0, runner_local = 0 }
-    if (probe) { bridge.rank_scores = memory + bridge_bytes }
-    device_parameter_block(pinned, [verifier.memory, bridge.proposals, bridge.count, stack.batch_rows, 0, 0, 0, 0, 0])
+        runner = runner, runner_args = 0, runner_local = 0, probe = probe }
+    if (scores) { bridge.rank_scores = memory + bridge_bytes }
+    remaining<Int> = 0
+    if (stack.tree.active) { remaining = memory + accept_offset + 72 }
+    device_parameter_block(pinned, [verifier.memory, bridge.proposals, bridge.count, stack.batch_rows,
+        stack.tree.parents, bridge.rank_scores, remaining, 0, 0])
     rc<Int> = tensor_upload_on(stack.stream, bridge.pack_args, pinned, 72)
     if (rc == 0 && accept != 0) {
         bridge.accept_args = memory + accept_offset
         bridge.accept_report = bridge.accept_args + 72
         device_parameter_block(pinned + 72, [verifier.memory, verifier.head.tokens, bridge.count,
             stack.batch_rows, bridge.accept_report, 0, 0, 0, 0])
+        if (stack.tree.active) {
+            device_parameter_block(pinned + 72, [verifier.memory, stack.tree.parents, verifier.head.tokens,
+                bridge.count, remaining, stack.tree.report, stack.batch_rows, 0, 0])
+        }
         rc = tensor_upload_on(stack.stream, bridge.accept_args, pinned + 72, 72)
     }
     ready<Int> = cuda_stream_sync(stack.stream)
@@ -497,9 +560,9 @@ mtp_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<Gl
     attention<GlmDeviceMtpAttention> = glm_device_mtp_attention_create(checkpoint, 83, stack.capacity,
         stack.stream, lm, bf16, layer, dsa, layout, pinned, input.output)
     draft<GlmDeviceMtpOutput> = glm_device_mtp_output_create(checkpoint, 83, rank, lm, bf16, layer,
-        layout, target, borrow(attention), pinned, probe)
+        layout, target, borrow(attention), pinned, scores)
     probe_ready<Bool> = true
-    if (draft.arena != 0 && probe) {
+    if (draft.arena != 0 && scores) {
         bridge.runner_args = memory + runner_offset
         bridge.runner_local = bridge.runner_args + 72
         device_parameter_block(pinned, [draft.head.logits, draft.head.tokens, bridge.runner_local, target.first_vocab, 77440, 0, 0, 0, 0])
@@ -837,6 +900,7 @@ serve_device(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> con
 load_generation_stack(checkpoint<String>, rank<Int>, capacity<Int>, compute<Int>, transfer<Int>,
                       mode<String>)<GlmDeviceStack> -> {
     if (mode == "lookup-hybrid") { return glm_device_stack_load_hybrid(checkpoint, 83, 45, rank, capacity, compute, transfer) }
+    if (mode == "mtp-tree") { return glm_device_stack_load_tree(checkpoint, 83, 45, rank, capacity, compute, transfer) }
     if (mode == "mtp-mixed") { return glm_device_stack_load_mixed(checkpoint, 83, 45, rank, capacity, compute, transfer) }
     if (mode == "mtp") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 2) }
     if (mode == "mtp-wide") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 8) }
@@ -853,8 +917,11 @@ main()<Int> -> {
     ids<Vec<Int>> = prompt_ids(glm53_benchmark_ids(workload))
     capacity<Int> = 512
     mode<String> = env_get("VYBFORGE_DEVICE_SPEC_MODE") else "off"
-    mixed<Bool> = mode == "mtp-mixed"
+    tree<Bool> = mode == "mtp-tree"
+    mixed<Bool> = mode == "mtp-mixed" || tree
     replay<Bool> = (env_get("VYBFORGE_DEVICE_STACK_REPLAY") else "0") == "1"
+    if (tree && (replay || (env_get("VYBFORGE_DEVICE_MTP_VERIFY_GPU") else "0") != "1" ||
+        (env_get("VYBFORGE_DEVICE_MTP_PROBE") else "0") != "0")) { return 1 }
     mtp_mode<Bool> = mixed || mode == "mtp" || mode == "mtp-four" || mode == "mtp-wide"
     if (mode != "off" && mode != "lookup" && mode != "lookup-hybrid" && !mtp_mode) { return 1 }
     rank<Int> = 0
@@ -874,7 +941,8 @@ main()<Int> -> {
     if (collective.comm == 0 || transfer == 0) { return 2 }
     owner<GlmDeviceStack> = load_generation_stack(checkpoint, rank, capacity, compute, transfer, mode)
     stack<GlmDeviceStack> = owner
-    if (mixed) { stack = glm_device_stack_two_row_view(borrow(owner)) }
+    if (tree) { stack = glm_device_stack_tree_view(borrow(owner)) }
+    else if (mixed) { stack = glm_device_stack_two_row_view(borrow(owner)) }
     if (stack.input == 0 || stack.output == 0 || stack.layers.len() != 45) { return 3 }
     lm<Int> = module_load_path("native/build/lm_head.ptx")
     input<Int> = stack.input
@@ -889,6 +957,7 @@ main()<Int> -> {
     }
     if (mtp_mode && (env_get("VYBFORGE_DEVICE_MTP_VERIFY_GPU") else "0") == "1") {
         host_bytes = host_bytes + (4 + stack.batch_rows) * 8
+        if (tree) { host_bytes = host_bytes + stack.batch_rows * 8 }
     }
     host<Int> = pinned_alloc(host_bytes)
     if (token.arena == 0 || host == 0) { return 4 }

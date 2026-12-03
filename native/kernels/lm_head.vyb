@@ -349,6 +349,49 @@ glm_mtp_pack_drafts(p<Int>) -> {
     st_i64(count_ptr, kept)
 }
 
+// Select one sibling when the draft distribution is uncertain. The
+// physical padding rows remain valid for the fixed-width target graph.
+glm_mtp_pack_tree(p<Int>) -> {
+    ids<Int> = ld_i64(p)
+    count_ptr<Int> = ld_i64(p + 16)
+    width<Int> = ld_i64(p + 24)
+    parents<Int> = ld_i64(p + 32)
+    scores<Int> = ld_i64(p + 40)
+    requested<Int> = ld_i64(count_ptr)
+    st_i64(ld_i64(p + 48), requested + 1)
+    glm_mtp_pack_drafts(p)
+    kept<Int> = ld_i64(count_ptr)
+    st_i64(parents, -1)
+    for (i in 1..width - 1) {
+        parent<Int> = 0
+        if (i <= kept) { parent = i - 1 }
+        st_i64(parents + i * 8, parent)
+    }
+    if (requested < 2 || kept < 1) { return }
+
+    first<Float> = ld_f64(scores + 8)
+    if (ld_f64(scores + 24) > first) { first = ld_f64(scores + 24) }
+    second<Int> = scores + 32
+    id0<Float> = ld_f64(second)
+    id1<Float> = ld_f64(second + 16)
+    a<Float> = ld_f64(second + 8)
+    b<Float> = ld_f64(second + 24)
+    if (id0 < 0.0 || (id1 >= 0.0 && (b > a || (b == a && id1 < id0)))) { second = second + 16 }
+    token<Int> = ld_f64(second) as Int
+    if (token < 0 || token >= 154880 || token == 154820 || token == 154827 ||
+        token == 154829 || token == ld_i64(ids + 8) || first - ld_f64(second + 8) > 1.0) { return }
+
+    if (requested >= 3 && kept >= 2) {
+        st_i64(ids + 24, ld_i64(ids + 16))
+        st_i64(parents + 24, 1)
+        st_i64(count_ptr, 3)
+    } else {
+        st_i64(count_ptr, 2)
+    }
+    st_i64(ids + 16, token)
+    st_i64(parents + 16, 0)
+}
+
 // Verify a greedy draft prefix on the target stream. The caller reads
 // the compact report after the target graph finishes.
 glm_mtp_accept_greedy(p<Int>) -> {
@@ -391,11 +434,20 @@ glm_mtp_accept_tree(p<Int>) -> {
     nodes<Int> = ld_i64(p + 24)
     remaining<Int> = ld_i64(p + 32)
     report<Int> = ld_i64(p + 40)
+    mtp_accept_tree(ids, parents, predicted, nodes, remaining, report, nodes)
+}
+
+glm_mtp_accept_tree_live(p<Int>) -> {
+    mtp_accept_tree(ld_i64(p), ld_i64(p + 8), ld_i64(p + 16), ld_i64(ld_i64(p + 24)) + 1,
+        ld_i64(ld_i64(p + 32)), ld_i64(p + 40), ld_i64(p + 48))
+}
+
+mtp_accept_tree(ids<Int>, parents<Int>, predicted<Int>, nodes<Int>, remaining<Int>, report<Int>, width<Int>) -> {
     st_i64(report, -1)
     st_i64(report + 8, 0)
     st_i64(report + 16, 0)
     st_i64(report + 24, 1)
-    if (nodes < 1 || nodes > 64 || remaining < 1 || ld_i64(parents) != -1) { return }
+    if (nodes < 1 || nodes > width || width > 64 || remaining < 1 || ld_i64(parents) != -1) { return }
     for (i in 0..nodes - 1) {
         token<Int> = ld_i64(ids + i * 8)
         if (token < 0 || token >= 154880) { return }
@@ -405,7 +457,7 @@ glm_mtp_accept_tree(p<Int>) -> {
         }
     }
     state_path<Int> = report + 32
-    outputs<Int> = state_path + nodes * 8
+    outputs<Int> = state_path + width * 8
     node<Int> = 0
     kept<Int> = 0
     emitted<Int> = 0
