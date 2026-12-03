@@ -1,0 +1,100 @@
+// Compare replicated and rank-local shared FFN on a checkpoint layer.
+import env::{env_get}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime}
+import tensor::{tensor_init, module_load_path, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create}
+import glm_device_ffn_load::{GlmFfnLayerImage, glm_ffn_layer_load_from, glm_ffn_layer_load_shard, glm_ffn_layer_scratch_bytes}
+import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
+import glm_device_kda_load::{glm_device_read_slice}
+import glm_device_rank::{glm_device_comm_create}
+import glm_device_shared::{GlmDeviceShared, glm_device_shared_create, glm_device_ffn_batch_create,
+    glm_device_shared_shard_create, glm_device_shared_enqueue, glm_device_shared_workspace_bytes, glm_device_ffn_batch_workspace_bytes}
+import glm_device_split_k_output::{GlmDeviceSplitKOutput, glm_device_split_k_output_create, glm_device_split_k_output_enqueue}
+
+measure(graph<their<GlmDeviceShared> const>, join<their<GlmDeviceSplitKOutput> const>, comm<Int>,
+         first<Int>, last<Int>, sharded<Bool>)<Float> -> {
+    stream<Int> = graph.stream
+    freedom { if (cuEventRecord(first, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    for (i in 1..64) {
+        if (glm_device_shared_enqueue(graph) != 0) { return -1.0 }
+        if (sharded && glm_device_split_k_output_enqueue(join, comm) != 0) { return -1.0 }
+    }
+    freedom { if (cuEventRecord(last, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    if (cuda_stream_sync(stream) != 0) { return -1.0 }
+    freedom {
+        ms<Float32> = 0.0 as Float32
+        if (cuEventElapsedTime(loc(ms), first, last) != 0) { return -1.0 }
+        return (ms as Float) / 64.0
+    }
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    fixture<String> = env_get("VYBFORGE_SHARED_SHARD_FIXTURE") else ""
+    rank<Int> = (env_get("RANK") else "0").to_int()
+    port<Int> = (env_get("PORT") else "18533").to_int()
+    rows<Int> = (env_get("VYBFORGE_SHARED_SHARD_ROWS") else "1").to_int()
+    if (fixture == "" || rows < 1 || rows > 4 || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    comm<Int> = glm_device_comm_create(rank, "192.168.192.1", port)
+    bf16<Int> = module_load_path("native/build/glm_bf16_row.ptx")
+    layer<Int> = module_load_path("native/build/layer.ptx")
+    hc<Int> = module_load_path("native/build/glm_shared_ffn.ptx")
+    staging<Int> = glm_ffn_layer_scratch_bytes()
+    host<Int> = pinned_alloc(staging + 72)
+    if (stream == 0 || comm == 0 || bf16 == 0 || layer == 0 || hc == 0 || host == 0) { return 2 }
+    layout<GlmBf16Layout> = device_bf16_layout_create(bf16, 4096 * 2048 * 2, host + staging)
+    if (layout.transpose == 0) { return 2 }
+    catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
+    full<GlmFfnLayerImage> = glm_ffn_layer_load_from(borrow(catalog), checkpoint, 83, 3, stream, host, layout)
+    part<GlmFfnLayerImage> = glm_ffn_layer_load_shard(borrow(catalog), checkpoint, 83, 3, stream, host, layout, rank)
+    if (full.arena == 0 || part.arena == 0) { return 3 }
+    bytes<Int> = rows * 4096 * 8
+    scratch_bytes<Int> = glm_device_shared_workspace_bytes()
+    if (rows > 1) { scratch_bytes = glm_device_ffn_batch_workspace_bytes(rows, false) }
+    data<Int> = dev_alloc(3 * bytes + scratch_bytes)
+    if (data == 0 || !glm_device_read_slice(fixture, 0, host, bytes) ||
+        tensor_upload_on(stream, data, host, bytes) != 0 || cuda_stream_sync(stream) != 0) { return 4 }
+    want<Int> = data + bytes
+    got<Int> = want + bytes
+    scratch<Int> = got + bytes
+    join<GlmDeviceSplitKOutput> = glm_device_split_k_output_create(stream, layer, got, rows, 4096)
+    control<GlmDeviceShared> = glm_device_shared_create(stream, bf16, layer, hc, scratch,
+        data, full.gate, full.up, full.down, want, got, data, got, got)
+    if (rows > 1) {
+        control = glm_device_ffn_batch_create(stream, bf16, layer, hc, scratch,
+            data, full.gate, full.up, full.down, want, got, data, got, got, rows)
+    }
+    shard<GlmDeviceShared> = glm_device_shared_shard_create(stream, bf16, layer, hc, scratch,
+        data, part.gate, part.up, part.down, join.local, rows)
+    if (control.graph == 0 || shard.graph == 0 || glm_device_shared_enqueue(borrow(control)) != 0 ||
+        glm_device_shared_enqueue(borrow(shard)) != 0 || glm_device_split_k_output_enqueue(borrow(join), comm) != 0 ||
+        tensor_download_on(stream, host, want, bytes) != 0 ||
+        tensor_download_on(stream, host + bytes, got, bytes) != 0 || cuda_stream_sync(stream) != 0) { return 5 }
+    freedom {
+        for (i in 0..bytes / 8 - 1) {
+            if (at(from<loc<Int>>(host + i * 8)) != at(from<loc<Int>>(host + bytes + i * 8))) {
+                println("GLM_SHARED_SHARD_MISMATCH rank=" + rank.to_string() + " coordinate=" + i.to_string())
+                return 6
+            }
+        }
+    }
+    println("GLM_SHARED_SHARD_EXACT rank=" + rank.to_string() + " rows=" + rows.to_string() +
+        " f64_values=" + (bytes / 8).to_string())
+    first<Int> = 0
+    last<Int> = 0
+    freedom { if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 7 } }
+    for (trial in 0..3) {
+        name<String> = "replicated"
+        ms<Float> = 0.0
+        if (trial == 1 || trial == 2) {
+            name = "sharded"
+            ms = measure(borrow(shard), borrow(join), comm, first, last, true)
+        } else { ms = measure(borrow(control), borrow(join), comm, first, last, false) }
+        if (ms <= 0.0) { return 8 }
+        println("GLM_SHARED_SHARD_TIME rank=" + rank.to_string() + " rows=" + rows.to_string() +
+            " mode=" + name + " trial=" + trial.to_string() + " gpu_ms=" + ms.to_string_precise())
+    }
+    return 0
+}
