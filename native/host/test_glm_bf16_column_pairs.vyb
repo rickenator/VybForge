@@ -1,0 +1,106 @@
+// Check the paired-column projection against exact split partials.
+import env::{env_get}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, pinned_alloc, tensor_upload_on,
+    tensor_download_on, launch1_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue}
+import gx::{GxLoc, gx_resolve}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_bf16_stage, device_parameter_block}
+import glm_device_kda_load::{glm_device_read_slice}
+
+measure(graph<Int>, stream<Int>, first<Int>, last<Int>)<Float> -> {
+    freedom { if (cuEventRecord(first, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    for (i in 1..96) {
+        if (cuda_graph_enqueue(graph, stream) != 0) { return -1.0 }
+    }
+    freedom { if (cuEventRecord(last, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    if (cuda_stream_sync(stream) != 0) { return -1.0 }
+    freedom {
+        ms<Float32> = 0.0 as Float32
+        if (cuEventElapsedTime(loc(ms), first, last) != 0) { return -1.0 }
+        return (ms as Float) / 96.0
+    }
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    fixture<String> = env_get("VYBFORGE_BF16_PAIRS_FIXTURE") else ""
+    rank<Int> = (env_get("RANK") else "0").to_int()
+    rows<Int> = (env_get("VYBFORGE_BF16_PAIRS_ROWS") else "2").to_int()
+    columns<Int> = (env_get("VYBFORGE_BF16_PAIRS_COLUMNS") else "4096").to_int()
+    splits<Int> = (env_get("VYBFORGE_BF16_PAIRS_SPLITS") else "8").to_int()
+    if (fixture == "" || (rows != 1 && rows != 2) || rank < 0 || rank > 1 ||
+        columns < 32 || columns > 4096 || columns % 32 != 0 ||
+        (splits != 4 && splits != 8) || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    module_handle<Int> = module_load_path("native/build/glm_bf16_row.ptx")
+    if (stream == 0 || module_handle == 0) { return 2 }
+    width<Int> = 4096
+    weight_bytes<Int> = width * columns * 2
+    input_bytes<Int> = rows * width * 4
+    partial_bytes<Int> = rows * columns * splits * 4
+    host<Int> = pinned_alloc(weight_bytes + rows * width * 12 + 2 * partial_bytes + 144)
+    weights<Int> = dev_alloc(weight_bytes)
+    data<Int> = dev_alloc(input_bytes + 2 * partial_bytes + 144)
+    if (host == 0 || weights == 0 || data == 0) { return 2 }
+    layout<GlmBf16Layout> = device_bf16_layout_create(module_handle, weight_bytes, host + weight_bytes)
+    names<Vec<String>> = Vec()
+    names.push("model.language_model.layers.0.self_attn.q_proj.weight")
+    info<GxLoc> = gx_resolve(checkpoint, 83, names)
+    if (layout.transpose == 0 || info.found.get(0) != 1 || info.dts.get(0) != "BF16" ||
+        info.nbytes.get(0) != width * 8192 * 2 ||
+        !glm_device_read_slice(info.paths.get(0), info.off.get(0) + rank * width * 4096 * 2, host, weight_bytes) ||
+        device_bf16_stage(layout, stream, weights, host, width, columns) != 0) { return 3 }
+    if (!glm_device_read_slice(fixture, 0, host, rows * width * 8)) { return 4 }
+    x32<Int> = host + rows * width * 8
+    freedom {
+        for (i in 0..rows * width - 1) {
+            value<Float> = at(from<loc<Float>>(host + i * 8))
+            at(from<loc<Float32>>(x32 + i * 4)) = value as Float32
+        }
+    }
+    wanted<Int> = data + input_bytes
+    got<Int> = wanted + partial_bytes
+    args<Int> = got + partial_bytes
+    params<Int> = x32 + input_bytes
+    device_parameter_block(params, [data, weights, wanted, rows, columns, width, 0, splits, 1])
+    device_parameter_block(params + 72, [data, weights, got, rows, columns, width, 0, splits, 1])
+    if (tensor_upload_on(stream, data, x32, input_bytes) != 0 ||
+        tensor_upload_on(stream, args, params, 144) != 0 || cuda_stream_sync(stream) != 0) { return 4 }
+    control_name<String> = "bfgemm_p"
+    if (rows == 2) { control_name = "glm_bf16_batch_p" }
+    reference<Int> = module_func(module_handle, control_name)
+    pairs<Int> = module_func(module_handle, "glm_bf16_batch_pairs_p")
+    blocks<Int> = (columns + 255) / 256 * splits
+    if (reference == 0 || pairs == 0 || cuda_graph_begin_on(stream) != 0) { return 5 }
+    control<Int> = cuda_graph_end(stream, launch1_on(stream, reference, blocks, 256, args) as Int)
+    if (control == 0 || cuda_graph_begin_on(stream) != 0) { return 5 }
+    candidate<Int> = cuda_graph_end(stream, launch1_on(stream, pairs, blocks, 128, args + 72) as Int)
+    if (candidate == 0 || cuda_graph_enqueue(control, stream) != 0 || cuda_graph_enqueue(candidate, stream) != 0 ||
+        tensor_download_on(stream, host, wanted, partial_bytes) != 0 ||
+        tensor_download_on(stream, host + partial_bytes, got, partial_bytes) != 0 ||
+        cuda_stream_sync(stream) != 0) { return 6 }
+    freedom {
+        for (i in 0..partial_bytes / 4 - 1) {
+            if (at(from<loc<UInt32>>(host + i * 4)) != at(from<loc<UInt32>>(host + partial_bytes + i * 4))) {
+                println("GLM_BF16_PAIRS_MISMATCH rank=" + rank.to_string() + " partial=" + i.to_string())
+                return 7
+            }
+        }
+    }
+    println("GLM_BF16_PAIRS_EXACT rank=" + rank.to_string() + " rows=" + rows.to_string() +
+        " partial_values=" + (partial_bytes / 4).to_string())
+    first<Int> = 0
+    last<Int> = 0
+    freedom { if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 8 } }
+    for (trial in 0..3) {
+        graph<Int> = control
+        name<String> = "original"
+        if (trial == 1 || trial == 2) { graph = candidate; name = "pairs" }
+        ms<Float> = measure(graph, stream, first, last)
+        if (ms <= 0.0) { return 9 }
+        println("GLM_BF16_PAIRS_TIME rank=" + rank.to_string() + " rows=" + rows.to_string() +
+            " mode=" + name + " trial=" + trial.to_string() + " gpu_ms=" + ms.to_string_precise())
+    }
+    return 0
+}

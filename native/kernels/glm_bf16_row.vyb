@@ -147,3 +147,53 @@ glm_bf16_join_rank_columns(p<Int>) -> {
     src<Int> = (rank * rows + row) * half_cols + col % half_cols
     st_f64(output + i * 8, ld_f64(gathered + src * 8))
 }
+
+// Decode one pair of adjacent BF16 columns per lane, sharing the
+// activation load. Each output keeps the original split and MAC order.
+glm_bf16_batch_pairs_p(p<Int>) -> {
+    activations<Int> = ld_i64(p)
+    weight<Int> = ld_i64(p + 8)
+    partial<Int> = ld_i64(p + 16)
+    rows<Int> = ld_i64(p + 24)
+    columns<Int> = ld_i64(p + 32)
+    width<Int> = ld_i64(p + 40)
+    splits<Int> = ld_i64(p + 56)
+    blocks<Int> = (columns + 255) / 256
+    split<Int> = blk_x() / blocks
+    column<Int> = blk_x() % blocks * 256 + tid_x() * 2
+    if (column >= columns || columns % 2 != 0 || tid_x() >= 128 || rows < 1 || rows > 2) { return }
+    span<Int> = (width + splits - 1) / splits
+    begin<Int> = split * span
+    end<Int> = begin + span
+    if (end > width) { end = width }
+    x<Int> = activations + begin * 4
+    w<Int> = weight + (begin * columns + column) * 2
+    row_stride<Int> = width * 4
+    left0<Float32> = 0.0
+    right0<Float32> = 0.0
+    left1<Float32> = 0.0
+    right1<Float32> = 0.0
+    while (begin < end) {
+        pair<UInt32> = ld_u32(w)
+        first<Float32> = f32_from_bits(pair << 16)
+        second<Float32> = f32_from_bits(pair & (4294901760 as UInt32))
+        a<Float32> = ld_f32(x)
+        left0 = left0 + a * first
+        right0 = right0 + a * second
+        if (rows == 2) {
+            b<Float32> = ld_f32(x + row_stride)
+            left1 = left1 + b * first
+            right1 = right1 + b * second
+        }
+        x = x + 4
+        w = w + columns * 2
+        begin = begin + 1
+    }
+    output<Int> = partial + (split * rows * columns + column) * 4
+    st_f32(output, left0)
+    st_f32(output + 4, right0)
+    if (rows == 2) {
+        st_f32(output + columns * 4, left1)
+        st_f32(output + columns * 4 + 4, right1)
+    }
+}
