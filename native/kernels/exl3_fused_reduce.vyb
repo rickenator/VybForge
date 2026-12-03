@@ -1,10 +1,10 @@
 // One CTA per sixteen outputs of each routed expert. Keep the entire
 // original FP32 split reduction local. Every eight-term partial and
 // its position in the sum match the separate matvec and reduce kernels.
-import exl3_stage_trellis_dot::{decode_weight, trellis_dot8}
+import exl3_stage_trellis_dot::{decode_weight, decode_trellis_window, trellis_dot8}
 
 share(all)
-fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>) -> {
+fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>) -> {
     columns<Int> = ld_i64(p + 24)
     width<Int> = ld_i64(p + 176)
     col_tiles<Int> = columns / 16
@@ -45,14 +45,44 @@ fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>) -> {
             split<Int> = thread / 16 + half * 16
             packed<Int> = split / 2 * 132
             col_offset<Int> = 7 - (split & 1) * 2 - (col & 7) * 32 - (col / 8) * 4
-            w0<Float32> = decode_weight(packed, 0, col_offset)
-            w1<Float32> = decode_weight(packed, 1, col_offset)
-            w2<Float32> = decode_weight(packed, 2, col_offset)
-            w3<Float32> = decode_weight(packed, 3, col_offset)
-            w4<Float32> = decode_weight(packed, 4, col_offset)
-            w5<Float32> = decode_weight(packed, 5, col_offset)
-            w6<Float32> = decode_weight(packed, 6, col_offset)
-            w7<Float32> = decode_weight(packed, 7, col_offset)
+            w0<Float32> = 0.0
+            w1<Float32> = 0.0
+            w2<Float32> = 0.0
+            w3<Float32> = 0.0
+            w4<Float32> = 0.0
+            w5<Float32> = 0.0
+            w6<Float32> = 0.0
+            w7<Float32> = 0.0
+            if (rolling_window) {
+                // Adjacent rows take their codes four bits apart. The
+                // next pair advances one word in the cyclic bitstream.
+                first<Int> = col_offset & 255
+                word<Int> = (0 - first / 8) & 31
+                even<Int> = (first & 7) * 4
+                odd<Int> = even - 4
+                before<Int> = ld_shared_u32(packed + ((word + 31) & 31) * 4) as Int
+                a<Int> = ld_shared_u32(packed + word * 4) as Int
+                b<Int> = ld_shared_u32(packed + ((word + 1) & 31) * 4) as Int
+                c<Int> = ld_shared_u32(packed + ((word + 2) & 31) * 4) as Int
+                d<Int> = ld_shared_u32(packed + ((word + 3) & 31) * 4) as Int
+                w0 = decode_trellis_window(a, before, even)
+                w1 = decode_trellis_window(a, before, odd)
+                w2 = decode_trellis_window(b, a, even)
+                w3 = decode_trellis_window(b, a, odd)
+                w4 = decode_trellis_window(c, b, even)
+                w5 = decode_trellis_window(c, b, odd)
+                w6 = decode_trellis_window(d, c, even)
+                w7 = decode_trellis_window(d, c, odd)
+            } else {
+                w0 = decode_weight(packed, 0, col_offset)
+                w1 = decode_weight(packed, 1, col_offset)
+                w2 = decode_weight(packed, 2, col_offset)
+                w3 = decode_weight(packed, 3, col_offset)
+                w4 = decode_weight(packed, 4, col_offset)
+                w5 = decode_weight(packed, 5, col_offset)
+                w6 = decode_weight(packed, 6, col_offset)
+                w7 = decode_weight(packed, 7, col_offset)
+            }
             for (row in 0..rows - 1) {
                 x<Int> = input + ((origin + row) * width + (block * 32 + split) * 8) * 4
                 partial<Float32> = trellis_dot8(x, w0, w1, w2, w3, w4, w5, w6, w7)
