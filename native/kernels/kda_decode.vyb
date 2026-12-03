@@ -62,7 +62,11 @@ kda_conv_next(input<Int>, history<Int>, next_history<Int>, weights<Int>, channel
 }
 
 // One CTA per head. Q/K squares are reduced in the reference channel order.
-kda_prepare_step(p<Int>) -> {
+kda_prepare_step(p<Int>) -> { kda_prepare_step_core(p, false) }
+
+kda_prepare_step_with_beta(p<Int>) -> { kda_prepare_step_core(p, true) }
+
+kda_prepare_step_core(p<Int>, separate_beta<Bool>) -> {
     q<Int> = ld_i64(p)
     ringq<Int> = ld_i64(p + 8)
     ringk<Int> = ld_i64(p + 16)
@@ -82,7 +86,9 @@ kda_prepare_step(p<Int>) -> {
     head<Int> = blk_x()
     tid<Int> = tid_x()
     index<Int> = head * width + tid
-    beta<Int> = q + 5 * lane_bytes + head * 8
+    beta_base<Int> = q + 5 * lane_bytes
+    if (separate_beta) { beta_base = ld_i64(p + 112) }
+    beta<Int> = beta_base + head * 8
     if (tid < width) {
         qval<Float> = kda_conv_next(q, ringq, next_q, weights, channels, index, taps)
         kval<Float> = kda_conv_next(q + lane_bytes, ringk, next_k, weights + taps * lane_bytes, channels, index, taps)
