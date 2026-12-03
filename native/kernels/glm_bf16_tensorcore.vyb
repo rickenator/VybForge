@@ -1,0 +1,114 @@
+// Three BF16 limbs preserve all FP32 input bits for ordinary finite activations.
+glm_bf16_pack_x3(p<Int>) -> {
+    input<Int> = ld_i64(p)
+    packed<Int> = ld_i64(p + 8)
+    invalid<Int> = ld_i64(p + 16)
+    count<Int> = ld_i64(p + 24)
+    pair<Int> = blk_x() * 256 + tid_x()
+    if (pair * 2 < count) {
+        a<Float32> = ld_f32(input + pair * 8)
+        b<Float32> = ld_f32(input + pair * 8 + 4)
+        for (limb in 0..2) {
+            a_bits<UInt32> = f32_bits(a) >> 16
+            b_bits<UInt32> = f32_bits(b) >> 16
+            st_u32(packed + limb * count * 2 + pair * 4, a_bits | (b_bits << 16))
+            a = a - f32_from_bits(a_bits << 16)
+            b = b - f32_from_bits(b_bits << 16)
+        }
+        rejected<UInt32> = 0
+        if ((f32_bits(a) & 2147483647) != 0 || (f32_bits(b) & 2147483647) != 0) { rejected = 1 }
+        st_u32(invalid + pair * 4, rejected)
+    }
+}
+
+weight_pair(weight<Int>, stride<Int>, row<Int>, k<Int>)<UInt32> -> {
+    offset<Int> = (k * stride + row) * 2
+    low<UInt32> = ld_u16(weight + offset) as UInt32
+    high<UInt32> = ld_u16(weight + offset + stride * 2) as UInt32
+    return low | (high << 16)
+}
+
+store_partial(partial<Int>, split<Int>, columns<Int>, row<Int>, column<Int>,
+              high<Float32>, middle<Float32>, low<Float32>) -> {
+    sum<Float> = (high as Float) + (middle as Float) + (low as Float)
+    st_f32(partial + ((split * 8 + row) * columns + column) * 4, sum as Float32)
+}
+
+// Each warp computes sixteen output columns by eight activation rows.
+// Keep the original split-K layout for gemm32_r. Columns must divide by
+// sixteen and the input width by 128.
+glm_bf16_mma8_p(p<Int>) -> {
+    packed<Int> = ld_i64(p)
+    weight<Int> = ld_i64(p + 8)
+    partial<Int> = ld_i64(p + 16)
+    columns<Int> = ld_i64(p + 32)
+    width<Int> = ld_i64(p + 40)
+    blocks<Int> = (columns + 127) / 128
+    split<Int> = blk_x() / blocks
+    column_base<Int> = blk_x() % blocks * 128 + tid_x() / 32 * 16
+    if (column_base < columns) {
+        lane<Int> = tid_x() % 32
+        group<Int> = lane / 4
+        pair<Int> = lane % 4 * 2
+        column<Int> = column_base + group
+        span<Int> = width / 8
+        tile<Int> = split * span
+        end<Int> = tile + span
+        limb_stride<Int> = 8 * width * 2
+        hi0<Float32> = 0.0
+        hi1<Float32> = 0.0
+        hi2<Float32> = 0.0
+        hi3<Float32> = 0.0
+        mid0<Float32> = 0.0
+        mid1<Float32> = 0.0
+        mid2<Float32> = 0.0
+        mid3<Float32> = 0.0
+        lo0<Float32> = 0.0
+        lo1<Float32> = 0.0
+        lo2<Float32> = 0.0
+        lo3<Float32> = 0.0
+        while (tile < end) {
+            k<Int> = tile + pair
+            a0<UInt32> = weight_pair(weight, columns, column, k)
+            a1<UInt32> = weight_pair(weight, columns, column + 8, k)
+            a2<UInt32> = weight_pair(weight, columns, column, k + 8)
+            a3<UInt32> = weight_pair(weight, columns, column + 8, k + 8)
+            b_slot<Int> = packed + (group * width + k) * 2
+            hi_b0<UInt32> = ld_u32(b_slot)
+            hi_b1<UInt32> = ld_u32(b_slot + 16)
+            hi_next0<Float32> = mma_16816_bf16(a0, a1, a2, a3, hi_b0, hi_b1, hi0, hi1, hi2, hi3, 0)
+            hi_next1<Float32> = mma_16816_bf16(a0, a1, a2, a3, hi_b0, hi_b1, hi0, hi1, hi2, hi3, 1)
+            hi_next2<Float32> = mma_16816_bf16(a0, a1, a2, a3, hi_b0, hi_b1, hi0, hi1, hi2, hi3, 2)
+            hi_next3<Float32> = mma_16816_bf16(a0, a1, a2, a3, hi_b0, hi_b1, hi0, hi1, hi2, hi3, 3)
+            hi0 = hi_next0
+            hi1 = hi_next1
+            hi2 = hi_next2
+            hi3 = hi_next3
+            mid_b0<UInt32> = ld_u32(b_slot + 1 * limb_stride)
+            mid_b1<UInt32> = ld_u32(b_slot + 1 * limb_stride + 16)
+            mid_next0<Float32> = mma_16816_bf16(a0, a1, a2, a3, mid_b0, mid_b1, mid0, mid1, mid2, mid3, 0)
+            mid_next1<Float32> = mma_16816_bf16(a0, a1, a2, a3, mid_b0, mid_b1, mid0, mid1, mid2, mid3, 1)
+            mid_next2<Float32> = mma_16816_bf16(a0, a1, a2, a3, mid_b0, mid_b1, mid0, mid1, mid2, mid3, 2)
+            mid_next3<Float32> = mma_16816_bf16(a0, a1, a2, a3, mid_b0, mid_b1, mid0, mid1, mid2, mid3, 3)
+            mid0 = mid_next0
+            mid1 = mid_next1
+            mid2 = mid_next2
+            mid3 = mid_next3
+            lo_b0<UInt32> = ld_u32(b_slot + 2 * limb_stride)
+            lo_b1<UInt32> = ld_u32(b_slot + 2 * limb_stride + 16)
+            lo_next0<Float32> = mma_16816_bf16(a0, a1, a2, a3, lo_b0, lo_b1, lo0, lo1, lo2, lo3, 0)
+            lo_next1<Float32> = mma_16816_bf16(a0, a1, a2, a3, lo_b0, lo_b1, lo0, lo1, lo2, lo3, 1)
+            lo_next2<Float32> = mma_16816_bf16(a0, a1, a2, a3, lo_b0, lo_b1, lo0, lo1, lo2, lo3, 2)
+            lo_next3<Float32> = mma_16816_bf16(a0, a1, a2, a3, lo_b0, lo_b1, lo0, lo1, lo2, lo3, 3)
+            lo0 = lo_next0
+            lo1 = lo_next1
+            lo2 = lo_next2
+            lo3 = lo_next3
+            tile = tile + 16
+        }
+        store_partial(partial, split, columns, pair, column, hi0, mid0, lo0)
+        store_partial(partial, split, columns, pair + 1, column, hi1, mid1, lo1)
+        store_partial(partial, split, columns, pair, column + 8, hi2, mid2, lo2)
+        store_partial(partial, split, columns, pair + 1, column + 8, hi3, mid3, lo3)
+    }
+}

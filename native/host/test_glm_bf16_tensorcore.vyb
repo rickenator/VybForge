@@ -1,0 +1,146 @@
+// Check eight real activation rows against the current split-K projection.
+import env::{env_get}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, pinned_alloc, tensor_upload_on,
+    tensor_download_on, launch1_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue}
+import gx::{GxLoc, gx_resolve}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_bf16_stage, device_parameter_block,
+    device_bf16_params_rows, device_bf16_enqueue_rows}
+import glm_device_kda_load::{glm_device_read_slice}
+
+measure(graph<Int>, stream<Int>, first<Int>, last<Int>)<Float> -> {
+    freedom { if (cuEventRecord(first, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    for (i in 1..48) {
+        if (cuda_graph_enqueue(graph, stream) != 0) { return -1.0 }
+    }
+    freedom { if (cuEventRecord(last, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    if (cuda_stream_sync(stream) != 0) { return -1.0 }
+    freedom {
+        ms<Float32> = 0.0 as Float32
+        if (cuEventElapsedTime(loc(ms), first, last) != 0) { return -1.0 }
+        return (ms as Float) / 48.0
+    }
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    fixture<String> = env_get("VYBFORGE_BF16_MMA_FIXTURE") else ""
+    rank<Int> = (env_get("RANK") else "0").to_int()
+    if (fixture == "" || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    scalar_module<Int> = module_load_path("native/build/glm_bf16_row.ptx")
+    candidate_module<Int> = module_load_path("native/build/glm_bf16_tensorcore.ptx")
+    layer<Int> = module_load_path("native/build/layer.ptx")
+    if (stream == 0 || scalar_module == 0 || candidate_module == 0 || layer == 0) { return 2 }
+    rows<Int> = 8
+    width<Int> = 4096
+    columns<Int> = 8192
+    weight_bytes<Int> = width * columns * 2
+    input_bytes<Int> = rows * width * 4
+    packed_bytes<Int> = rows * width * 3 * 2
+    flags_bytes<Int> = rows * width * 2
+    output_bytes<Int> = rows * columns * 8
+    partial_bytes<Int> = rows * columns * 8 * 4
+    host<Int> = pinned_alloc(weight_bytes + rows * width * 12 + 2 * output_bytes + flags_bytes + 480)
+    weights<Int> = dev_alloc(weight_bytes)
+    data<Int> = dev_alloc(input_bytes + packed_bytes + flags_bytes + partial_bytes + 2 * output_bytes + 480)
+    if (host == 0 || weights == 0 || data == 0) { return 2 }
+    host_args<Int> = host + weight_bytes
+    layout<GlmBf16Layout> = device_bf16_layout_create(scalar_module, weight_bytes, host_args)
+    names<Vec<String>> = Vec()
+    names.push("model.language_model.layers.0.self_attn.q_proj.weight")
+    info<GxLoc> = gx_resolve(checkpoint, 83, names)
+    if (layout.transpose == 0 || info.found.get(0) != 1 || info.dts.get(0) != "BF16" ||
+        info.nbytes.get(0) != weight_bytes ||
+        !glm_device_read_slice(info.paths.get(0), info.off.get(0), host, weight_bytes) ||
+        device_bf16_stage(layout, stream, weights, host, width, columns) != 0) { return 3 }
+    rows_host<Int> = host_args + 480
+    cast_host<Int> = rows_host + rows * width * 8
+    if (!glm_device_read_slice(fixture, 0, rows_host, rows * width * 8)) { return 4 }
+    packed<Int> = data + input_bytes
+    flags<Int> = packed + packed_bytes
+    partials<Int> = flags + flags_bytes
+    wanted<Int> = partials + partial_bytes
+    got<Int> = wanted + output_bytes
+    args<Int> = got + output_bytes
+    freedom {
+        for (i in 0..rows * width - 1) {
+            v<Float> = at(from<loc<Float>>(rows_host + i * 8))
+            at(from<loc<Float32>>(cast_host + i * 4)) = v as Float32
+        }
+    }
+    device_bf16_params_rows(host_args, data, weights, partials, wanted, width, columns, rows)
+    device_bf16_params_rows(host_args + 160, packed, weights, partials, got, width, columns, rows)
+    device_parameter_block(host_args + 320, [data, packed, flags, rows * width, 0, 0, 0, 0, 0])
+    if (tensor_upload_on(stream, data, cast_host, input_bytes) != 0 ||
+        tensor_upload_on(stream, args, host_args, 480) != 0 || cuda_stream_sync(stream) != 0) { return 5 }
+    scalar<Int> = module_func(scalar_module, "glm_bf16_batch_wide_p")
+    pack<Int> = module_func(candidate_module, "glm_bf16_pack_x3")
+    mma<Int> = module_func(candidate_module, "glm_bf16_mma8_p")
+    reduce<Int> = module_func(layer, "gemm32_r")
+    if (scalar == 0 || pack == 0 || mma == 0 || reduce == 0 || cuda_graph_begin_on(stream) != 0) { return 5 }
+    control<Int> = cuda_graph_end(stream, device_bf16_enqueue_rows(stream, scalar, reduce, args, columns, rows))
+    if (control == 0 || cuda_graph_begin_on(stream) != 0) { return 5 }
+    rc<Int> = launch1_on(stream, pack, rows * width / 512, 256, args + 320) as Int
+    if (rc == 0) { rc = launch1_on(stream, mma, columns / 128 * 8, 256, args + 160) as Int }
+    if (rc == 0) { rc = launch1_on(stream, reduce, rows * columns / 256, 256, args + 240) as Int }
+    candidate<Int> = cuda_graph_end(stream, rc)
+    wanted_host<Int> = cast_host + input_bytes
+    got_host<Int> = wanted_host + output_bytes
+    flags_host<Int> = got_host + output_bytes
+    if (candidate == 0 || cuda_graph_enqueue(control, stream) != 0 || cuda_graph_enqueue(candidate, stream) != 0 ||
+        tensor_download_on(stream, wanted_host, wanted, output_bytes) != 0 ||
+        tensor_download_on(stream, got_host, got, output_bytes) != 0 ||
+        tensor_download_on(stream, flags_host, flags, flags_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 6 }
+    delta<Float> = 0.0
+    energy<Float> = 0.0
+    scalar_error<Float> = 0.0
+    candidate_error<Float> = 0.0
+    freedom {
+        for (i in 0..flags_bytes / 4 - 1) {
+            if (at(from<loc<UInt32>>(flags_host + i * 4)) != 0) { return 7 }
+        }
+        for (i in 0..rows * columns - 1) {
+            a<Float> = at(from<loc<Float>>(wanted_host + i * 8))
+            b<Float> = at(from<loc<Float>>(got_host + i * 8))
+            delta = delta + (a - b) * (a - b)
+            energy = energy + a * a
+        }
+        for (r in 0..rows - 1) {
+            for (sample in 0..63) {
+                column<Int> = (sample * 129 + r * 17) % columns
+                oracle<Float> = 0.0
+                for (k in 0..width - 1) {
+                    weight_bits<UInt32> = (at(from<loc<UInt16>>(host + (column * width + k) * 2)) as UInt32) << 16
+                    at(from<loc<UInt32>>(flags_host)) = weight_bits
+                    coefficient<Float32> = at(from<loc<Float32>>(flags_host))
+                    value<Float32> = at(from<loc<Float32>>(cast_host + (r * width + k) * 4))
+                    oracle = oracle + (coefficient as Float) * (value as Float)
+                }
+                a<Float> = at(from<loc<Float>>(wanted_host + (r * columns + column) * 8))
+                b<Float> = at(from<loc<Float>>(got_host + (r * columns + column) * 8))
+                scalar_error = scalar_error + (a - oracle) * (a - oracle)
+                candidate_error = candidate_error + (b - oracle) * (b - oracle)
+            }
+        }
+    }
+    relative<Float> = delta / energy
+    println("GLM_BF16_MMA_ERROR rank=" + rank.to_string() + " relative_l2_squared=" + relative.to_string_precise() +
+        " scalar_sample_squared_error=" + scalar_error.to_string_precise() + " mma_sample_squared_error=" +
+        candidate_error.to_string_precise())
+    if (!(relative <= 0.000001) || !(candidate_error <= scalar_error)) { return 8 }
+    first<Int> = 0
+    last<Int> = 0
+    freedom { if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 9 } }
+    for (trial in 0..3) {
+        name<String> = "scalar"
+        graph<Int> = control
+        if (trial == 1 || trial == 2) { name = "mma"; graph = candidate }
+        ms<Float> = measure(graph, stream, first, last)
+        if (ms <= 0.0) { return 10 }
+        println("GLM_BF16_MMA_TIME rank=" + rank.to_string() + " mode=" + name + " trial=" +
+            trial.to_string() + " gpu_ms=" + ms.to_string_precise())
+    }
+    return 0
+}

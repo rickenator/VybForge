@@ -37,11 +37,13 @@ PTX     := $(addprefix $(ROOT)/native/build/, $(addsuffix .ptx, $(KERNELS)))
 
 GLM53_KERNELS := gemm bf16 exl3 exl3dq exl3mv exl3mv_compact glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis layer rmsnorm_blk bfgemm glm_bf16_row lm_head kda_decode dsa_mla glm_route_select glm_shared_ffn
 
-.PHONY: glm53-ptx ridge-tensors ridge-tensors-check all verify gemm rmsnorm mathprobe layer gguf gguf-real q4k stack tensor decode gdecode ridge-kernels clean
+.PHONY: glm53-ptx glm53-tensorcore-ptx ridge-tensors ridge-tensors-check all verify gemm rmsnorm mathprobe layer gguf gguf-real q4k stack tensor decode gdecode ridge-kernels clean
 
 all: verify
 
 glm53-ptx: $(addprefix $(ROOT)/native/build/, $(addsuffix .ptx, $(GLM53_KERNELS)))
+
+glm53-tensorcore-ptx: $(ROOT)/native/build/glm_bf16_tensorcore.ptx
 
 # Compile a kernel source to PTX via kernel mode (with vmath in scope).
 # A kernel is an artifact of the compiler that emitted it, so the rule depends on a stamp of
