@@ -1,7 +1,7 @@
 // Capture the same prefill-20/decode-2 fixture in four-row causal windows.
 import env::{env_get}
 import cuda_binding::{cuEventCreate, cuEventDestroy_v2, cuEventRecord, cuEventElapsedTime}
-import tensor::{tensor_init, module_load_path, module_func, dev_alloc, pinned_alloc, launch1_on, tensor_upload_on, tensor_download_on}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, launch1_on, tensor_upload_on, tensor_download_on}
 import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_graph_begin_on,
     cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_graph_enable_composition, cuda_graph_composition_enabled}
 import device_bf16::{device_parameter_block}
@@ -9,7 +9,8 @@ import glm_numerical_trace::{glm_gate_begin, glm_gate_write_ptr}
 import glm_device_rank::{glm_device_comm_create}
 import glm_device_collective::{GlmDeviceCollective, glm_device_collective_create}
 import glm_device_stack::{GlmDeviceStack, glm_device_stack_load_rows, glm_device_stack_load_verify, glm_device_stack_reset, glm_device_stack_enqueue, glm_device_stack_gate_enqueue_rows, glm_device_stack_retain_prefix, glm_device_stack_report_experts, glm_device_stack_load_mixed, glm_device_stack_two_row_view,
-    glm_device_stack_load_tree, glm_device_stack_tree_view, glm_device_stack_commit_tree}
+    glm_device_stack_load_tree, glm_device_stack_tree_view, glm_device_stack_commit_tree,
+    GlmDraftTaps, glm_device_stack_open_taps, glm_device_stack_enqueue_tapped}
 import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_token_create, glm_device_head_batch_create, glm_device_head_batch_enqueue}
 
 struct GateEmbedding { function<Int>, params<Int>, tokens<Int>, rows<Int> }
@@ -211,6 +212,42 @@ gate_decode_tree(owner<their<GlmDeviceStack> const>, decoder<their<GlmDeviceStac
     return gate_same_words(host + 4 * span, after_tree + span, logits_bytes)
 }
 
+gate_draft_taps(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
+                embedding<GateEmbedding>, lm<Int>, ids<Int>, host<Int>)<Bool> -> {
+    selected<Vec<Int>> = Vec()
+    layers<[Int;5]> = [5, 14, 24, 33, 42]
+    for (i in 0..4) { selected.push(layers[i]) }
+    taps<GlmDraftTaps> = glm_device_stack_open_taps(stack, lm, borrow(selected))
+    if (taps.data == 0) { return false }
+    width<Int> = stack.batch_rows
+    observed<Int> = host + 45 * width * 16384 * 8
+    bytes<Int> = width * selected.len() * 4096 * 4
+    okay<Bool> = glm_device_stack_reset(stack) == 0 &&
+        gate_window(stack, collective, embedding, ids, host, width, 0, width) &&
+        glm_device_stack_reset(stack) == 0 && embed_window(stack.stream, embedding, ids) &&
+        glm_device_stack_enqueue_tapped(stack, collective, borrow(taps)) == 0 &&
+        tensor_download_on(stack.stream, observed, taps.data, bytes) == 0
+    ready<Int> = cuda_stream_sync(stack.stream)
+    dev_free(taps.data)
+    if (!okay || ready != 0) { return false }
+    freedom {
+        for (row in 0..width - 1) {
+            for (tap in 0..selected.len() - 1) {
+                src<Int> = host + (selected.get(tap) * width + row) * 16384 * 8
+                dst<Int> = observed + (row * selected.len() + tap) * 4096 * 4
+                for (i in 0..4095) {
+                    sum<Float> = at(from<loc<Float>>(src + i * 8)) +
+                        at(from<loc<Float>>(src + (4096 + i) * 8))
+                    sum = sum + at(from<loc<Float>>(src + (8192 + i) * 8))
+                    sum = sum + at(from<loc<Float>>(src + (12288 + i) * 8))
+                    if ((sum * 0.25) as Float32 != at(from<loc<Float32>>(dst + i * 4))) { return false }
+                }
+            }
+        }
+    }
+    return true
+}
+
 main()<Int> -> {
     checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
     path<String> = env_get("VYBFORGE_DEVICE_GATE_CAPTURE") else ""
@@ -325,6 +362,10 @@ main()<Int> -> {
     }
     if (tree_mode) {
         println("GLM_DEVICE_GATE_TREE_OK rank=" + rank.to_string() + " followed_commit_layers=45")
+    }
+    if ((env_get("VYBFORGE_DEVICE_GATE_DRAFT_TAPS") else "0") == "1") {
+        if (!gate_draft_taps(borrow(stack), borrow(collective), embedding, lm, ids, host)) { return 8 }
+        println("GLM_DEVICE_GATE_DRAFT_TAPS_OK rank=" + rank.to_string() + " layers=5,14,24,33,42 rows=" + width.to_string())
     }
     if (replay) { println("GLM_DEVICE_GATE_STACK_REPLAY_OK rank=" + rank.to_string()) }
     println("GLM_DEVICE_GATE_CAPTURE_OK rank=" + rank.to_string() + " tensors=138")

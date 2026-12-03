@@ -851,6 +851,65 @@ glm_device_stack_enqueue(stack<their<GlmDeviceStack> const>, collective<their<Gl
 }
 
 share(all)
+struct GlmDraftTaps {
+    data<Int>, params<Int>, contract<Int>, width<Int>, target_input<Int>, layers<Vec<Int>>
+}
+
+// Indices refer to the output of the corresponding zero-based target layer.
+share(all)
+glm_device_stack_open_taps(stack<their<GlmDeviceStack> const>, lm<Int>,
+                           layers<their<Vec<Int> const>>)<GlmDraftTaps> -> {
+    empty<GlmDraftTaps> = GlmDraftTaps { data = 0, params = 0, contract = 0, width = 0, target_input = 0, layers = Vec() }
+    if (stack.input == 0 || layers.len() == 0 || layers.len() > stack.layers.len()) { return empty }
+    for (i in 0..layers.len() - 1) {
+        if (layers.get(i) < 0 || layers.get(i) >= stack.layers.len()) { return empty }
+        if (i > 0 && layers.get(i) <= layers.get(i - 1)) { return empty }
+    }
+    contract<Int> = module_func(lm, "glm_draft_contract_tap")
+    if (contract == 0) { return empty }
+    selected<Vec<Int>> = Vec()
+    for (i in 0..layers.len() - 1) { selected.push(layers.get(i)) }
+    width<Int> = stack.batch_rows
+    features<Int> = layers.len() * 4096
+    bytes<Int> = features * width * 4
+    args_bytes<Int> = layers.len() * 72
+    data<Int> = dev_alloc(bytes + args_bytes)
+    if (data == 0) { return empty }
+    host<Int> = pinned_alloc(args_bytes)
+    if (host == 0) { dev_free(data); return empty }
+    params<Int> = data + bytes
+    for (i in 0..layers.len() - 1) {
+        source<Int> = stack.input + (1 - layers.get(i) % 2) * width * 16384 * 8
+        device_parameter_block(host + i * 72, [source, data + i * 4096 * 4, features, 0, 0, 0, 0, 0, 0])
+    }
+    rc<Int> = tensor_upload_on(stack.stream, params, host, args_bytes)
+    ready<Int> = cuda_stream_sync(stack.stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0) { dev_free(data); return empty }
+    return GlmDraftTaps { data = data, params = params, contract = contract, width = width, target_input = stack.input, layers = selected }
+}
+
+share(all)
+glm_device_stack_enqueue_tapped(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
+                                 taps<their<GlmDraftTaps> const>)<Int> -> {
+    if (taps.data == 0 || stack.input == 0 || stack.output == 0 ||
+        stack.stream != collective.compute || stack.input != taps.target_input || stack.batch_rows != taps.width) { return -1 }
+    advanced<Int> = stack_advance_batch(stack)
+    if (advanced != 0) { return advanced }
+    tap<Int> = 0
+    for (i in 0..stack.layers.len() - 1) {
+        rc<Int> = stack_submit(stack, collective, i)
+        if (rc != 0) { return rc }
+        if (tap < taps.layers.len() && i == taps.layers.get(tap)) {
+            rc = launch1_on(stack.stream, taps.contract, taps.width * 16, 256, taps.params + tap * 72) as Int
+            if (rc != 0) { return rc }
+            tap = tap + 1
+        }
+    }
+    return 0
+}
+
+share(all)
 glm_device_stack_enqueue_scalar(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>)<Int> -> {
     if (stack.scalar_input == 0 || stack.scalar_layers.len() != stack.layers.len() ||
         stack.stream != collective.compute) { return -1 }
