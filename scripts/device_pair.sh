@@ -128,6 +128,8 @@ case "$kda_layout" in
 esac
 ffn_k4=${VYBFORGE_DEVICE_FFN_K4:-0}
 attn_k4=${VYBFORGE_DEVICE_ATTN_K4:-0}
+k4_columns=${VYBFORGE_DEVICE_K4_COLUMNS:-0}
+case "$k4_columns:$ffn_k4:$attn_k4" in 0:*|1:1:*|1:0:1) ;; *) exit 2 ;; esac
 case "$ffn_k4:$attn_k4" in
     0:0|0:1|1:0|1:1) ;;
     *) exit 2 ;;
@@ -204,6 +206,7 @@ printf "%s\n" "$exl3_prefetch" >"$artifacts/exl3-prefetch"
 printf "%s\n" "$exl3_warp_load" >"$artifacts/exl3-warp-load"
 printf "%s\n" "$ffn_k4" >"$artifacts/ffn-k4"
 printf "%s\n" "$attn_k4" >"$artifacts/attn-k4"
+printf "%s\n" "$k4_columns" >"$artifacts/k4-columns"
 printf "%s\n" "$hc_pair" >"$artifacts/hc-pair"
 printf "%s\n" "$dense_shards" >"$artifacts/dense-shards"
 printf "%s\n" "$kda_rotate" >"$artifacts/kda-rotate"
@@ -270,6 +273,7 @@ rank_env=(
     "VYBFORGE_DEVICE_KDA_BETA_STAGE=$kda_beta_stage"
     "VYBFORGE_DEVICE_FFN_K4=$ffn_k4"
     "VYBFORGE_DEVICE_ATTN_K4=$attn_k4"
+    "VYBFORGE_DEVICE_K4_COLUMNS=$k4_columns"
     "VYBFORGE_DEVICE_KDA_ROTATE=$kda_rotate"
     "VYBFORGE_DEVICE_KDA_BATCH_STATE=$kda_batch_state"
     "VYBFORGE_DEVICE_KDA_RECOMPUTE=$kda_recompute"
