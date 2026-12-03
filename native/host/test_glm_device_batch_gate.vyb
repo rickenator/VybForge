@@ -78,12 +78,18 @@ gate_logits(stack<their<GlmDeviceStack> const>, head<their<GlmDeviceHeadBatch> c
 
 gate_prefill(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
              embedding<GateEmbedding>, ids<Int>, host<Int>, rollback<Bool>)<Int> -> {
-    if (stack.batch_rows == 8) {
-        if (!gate_window(stack, collective, embedding, ids, host, 20, 0, 8) ||
-            !gate_window(stack, collective, embedding, ids + 8 * 8, host, 20, 8, 8) ||
-            !gate_window(stack, collective, embedding, ids + 16 * 8, host, 20, 16, 4) ||
-            glm_device_stack_retain_prefix(stack, 4) != 0) { return -1 }
-        return 3
+    if (stack.batch_rows > 4) {
+        width<Int> = stack.batch_rows
+        windows<Int> = 20 / width
+        for (window in 0..windows - 1) {
+            row<Int> = window * width
+            if (!gate_window(stack, collective, embedding, ids + row * 8, host, 20, row, width)) { return -1 }
+        }
+        row<Int> = windows * width
+        kept<Int> = 20 - row
+        if (!gate_window(stack, collective, embedding, ids + row * 8, host, 20, row, kept) ||
+            glm_device_stack_retain_prefix(stack, kept) != 0) { return -1 }
+        return kept - 1
     }
     if (!rollback) {
         width<Int> = stack.batch_rows
@@ -143,7 +149,7 @@ load_gate_stack(checkpoint<String>, rank<Int>, compute<Int>, transfer<Int>, roll
                 mixed<Bool>, tree_mode<Bool>)<GlmDeviceStack> -> {
     if (tree_mode) { return glm_device_stack_load_tree(checkpoint, 83, 45, rank, 32, compute, transfer) }
     if (mixed) { return glm_device_stack_load_mixed(checkpoint, 83, 45, rank, 32, compute, transfer) }
-    if (rollback || rows == 8) {
+    if (rollback || rows > 4) {
         return glm_device_stack_load_verify(checkpoint, 83, 45, rank, 32, compute, transfer, rows)
     }
     return glm_device_stack_load_rows(checkpoint, 83, 45, rank, 32, compute, transfer, rows)
@@ -267,7 +273,7 @@ main()<Int> -> {
     mixed<Bool> = (env_get("VYBFORGE_DEVICE_GATE_MIXED") else "0") == "1"
     tree_mode<Bool> = (env_get("VYBFORGE_DEVICE_GATE_TREE") else "0") == "1"
     width<Int> = (env_get("VYBFORGE_DEVICE_GATE_ROWS") else "4").to_int()
-    if (width != 2 && width != 4 && width != 8) { return 2 }
+    if (width != 2 && width != 4 && width != 6 && width != 8) { return 2 }
     if ((mixed || tree_mode) && (width != 4 || !rollback)) { return 2 }
     if (tree_mode && (mixed || replay)) { return 2 }
     stack<GlmDeviceStack> = load_gate_stack(checkpoint, rank, compute, transfer, rollback, width, mixed, tree_mode)

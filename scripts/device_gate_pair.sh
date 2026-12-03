@@ -107,7 +107,7 @@ case "$exl3_stage" in default|dedicated|paired-fixed|paired-trellis|paired-fused
 rows=${VYBFORGE_DEVICE_GATE_ROWS:-1}
 case "$rows" in
     1) test_source=native/host/test_glm_device_gate.vyb ;;
-    2|4|8) test_source=native/host/test_glm_device_batch_gate.vyb ;;
+    2|4|6|8) test_source=native/host/test_glm_device_batch_gate.vyb ;;
     *) printf 'Invalid gate width: %s\n' "$rows" >&2; exit 2 ;;
 esac
 printf '%s\n' "$rows" >"$artifacts/rows"
