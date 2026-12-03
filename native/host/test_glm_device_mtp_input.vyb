@@ -4,31 +4,12 @@ import tensor::{tensor_init, module_load_path, dev_alloc, pinned_alloc, tensor_u
 import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
 import device_bf16::{GlmBf16Layout, device_bf16_layout_create}
 import glm_device_kda_load::{glm_device_read_slice}
+import glm_device_dsa_load::{glm_dsa_load_scratch_bytes}
+import glm_device_mtp_attention::{GlmDeviceMtpAttention, glm_device_mtp_attention_create,
+    glm_device_mtp_attention_enqueue, glm_device_mtp_attention_destroy}
 import glm_device_mtp_input::{GlmDeviceMtpInput, glm_device_mtp_input_create, glm_device_mtp_input_enqueue, glm_device_mtp_input_destroy}
 
-main()<Int> -> {
-    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
-    fixture<String> = env_get("VYBFORGE_MTP_INPUT_FIXTURE") else ""
-    if (fixture == "" || tensor_init() != 0) { return 1 }
-    stream<Int> = cuda_stream_nonblocking()
-    matrix_bytes<Int> = 8192 * 4096 * 2
-    host<Int> = pinned_alloc(matrix_bytes + 72)
-    bf16<Int> = module_load_path("native/build/glm_bf16_row.ptx")
-    layer<Int> = module_load_path("native/build/layer.ptx")
-    lm<Int> = module_load_path("native/build/lm_head.ptx")
-    if (stream == 0 || host == 0 || bf16 == 0 || layer == 0 || lm == 0) { return 2 }
-    layout<GlmBf16Layout> = device_bf16_layout_create(bf16, matrix_bytes, host + matrix_bytes)
-    if (layout.transpose == 0) { return 2 }
-    layout_bytes<Int> = 4096 * (8 + 2) + 8
-    data<Int> = dev_alloc(layout_bytes)
-    if (data == 0 || !glm_device_read_slice(fixture, 0, host, layout_bytes) ||
-        tensor_upload_on(stream, data, host, layout_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 3 }
-    draft<GlmDeviceMtpInput> = glm_device_mtp_input_create(checkpoint, 83, stream, lm, bf16, layer,
-        layout, host, data, data + 4096 * 8, data + 4096 * (8 + 2))
-    row_bytes<Int> = 4096 * 8
-    if (draft.arena == 0 || glm_device_mtp_input_enqueue(borrow(draft)) != 0 ||
-        tensor_download_on(stream, host, draft.output, row_bytes) != 0 || cuda_stream_sync(stream) != 0 ||
-        !glm_device_read_slice(fixture, layout_bytes, host + row_bytes, row_bytes)) { return 4 }
+compare(host<Int>, row_bytes<Int>)<Float> -> {
     error<Float> = 0.0
     energy<Float> = 0.0
     freedom {
@@ -40,11 +21,54 @@ main()<Int> -> {
             energy = energy + expected * expected
         }
     }
-    glm_device_mtp_input_destroy(borrow(draft))
-    if (!(energy > 0.0 && error / energy <= 1e-10)) {
-        println("GLM_DEVICE_MTP_INPUT_FAIL")
-        return 5
+    if (!(energy > 0.0 && error / energy <= 1e-10)) { return -1.0 }
+    return error / energy
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    fixture<String> = env_get("VYBFORGE_MTP_INPUT_FIXTURE") else ""
+    if (fixture == "" || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    matrix_bytes<Int> = 4096 * 16384 * 2
+    staging<Int> = glm_dsa_load_scratch_bytes()
+    host<Int> = pinned_alloc(staging + 72)
+    bf16<Int> = module_load_path("native/build/glm_bf16_row.ptx")
+    layer<Int> = module_load_path("native/build/layer.ptx")
+    lm<Int> = module_load_path("native/build/lm_head.ptx")
+    if (stream == 0 || host == 0 || bf16 == 0 || layer == 0 || lm == 0) { return 2 }
+    layout<GlmBf16Layout> = device_bf16_layout_create(bf16, matrix_bytes, host + staging)
+    if (layout.transpose == 0) { return 2 }
+    layout_bytes<Int> = 4096 * (8 + 2) + 8
+    data<Int> = dev_alloc(layout_bytes)
+    if (data == 0 || !glm_device_read_slice(fixture, 0, host, layout_bytes) ||
+        tensor_upload_on(stream, data, host, layout_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 3 }
+    draft<GlmDeviceMtpInput> = glm_device_mtp_input_create(checkpoint, 83, stream, lm, bf16, layer,
+        layout, host, data, data + 4096 * 8, data + 4096 * (8 + 2))
+    row_bytes<Int> = 4096 * 8
+    if (draft.arena == 0 || glm_device_mtp_input_enqueue(borrow(draft)) != 0 ||
+        tensor_download_on(stream, host, draft.output, row_bytes) != 0 || cuda_stream_sync(stream) != 0 ||
+        !glm_device_read_slice(fixture, layout_bytes, host + row_bytes, row_bytes)) { return 4 }
+    compose_error<Float> = compare(host, row_bytes)
+    if (compose_error < 0.0) { println("GLM_DEVICE_MTP_INPUT_FAIL"); return 5 }
+    println("GLM_DEVICE_MTP_INPUT_OK values=4096 rel_l2_squared=" + compose_error.to_string_precise())
+    if ((env_get("VYBFORGE_MTP_ATTENTION_PROBE") else "0") == "1") {
+        dsa<Int> = module_load_path("native/build/dsa_mla.ptx")
+        attention<GlmDeviceMtpAttention> = glm_device_mtp_attention_create(checkpoint, 83, 32, stream, lm, bf16,
+            layer, dsa, layout, host, draft.output)
+        if (attention.arena == 0 || glm_device_mtp_attention_enqueue(borrow(attention)) != 0) { return 6 }
+        for (i in 1..2) {
+            result<Int> = attention.residual
+            label<String> = "residual"
+            if (i == 2) { result = attention.output; label = "post_normalized" }
+            if (tensor_download_on(stream, host, result, row_bytes) != 0 || cuda_stream_sync(stream) != 0 ||
+                !glm_device_read_slice(fixture, layout_bytes + i * row_bytes, host + row_bytes, row_bytes)) { return 7 }
+            err<Float> = compare(host, row_bytes)
+            if (err < 0.0) { println("GLM_DEVICE_MTP_ATTN_FAIL tensor=" + label); return 8 }
+            println("GLM_DEVICE_MTP_ATTN_OK tensor=" + label + " relative_l2_squared=" + err.to_string_precise())
+        }
+        glm_device_mtp_attention_destroy(borrow(attention))
     }
-    println("GLM_DEVICE_MTP_INPUT_OK values=4096 rel_l2_squared=" + (error / energy).to_string_precise())
+    glm_device_mtp_input_destroy(borrow(draft))
     return 0
 }

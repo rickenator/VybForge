@@ -277,3 +277,38 @@ glm_mtp_input_prepare(p<Int>) -> {
         i = i + dim_x()
     }
 }
+
+// Layer 45 uses a plain residual and one normalization per sublayer.
+glm_mtp_residual_norm(p<Int>) -> {
+    source<Int> = ld_i64(p)
+    delta<Int> = ld_i64(p + 8)
+    weights<Int> = ld_i64(p + 16)
+    residual<Int> = ld_i64(p + 24)
+    output<Int> = ld_i64(p + 32)
+    cursor<Int> = ld_i64(p + 40)
+    lane<Int> = tid_x()
+    i<Int> = lane
+    while (i < 4096) {
+        value<Float> = ld_f64(source + i * 8)
+        if (delta != 0) { value = value + ld_f64(delta + i * 8) }
+        st_f64(residual + i * 8, value)
+        i = i + dim_x()
+    }
+    kernel_barrier()
+    if (lane == 0) {
+        if (cursor != 0) { st_i64(cursor, ld_i64(cursor) + 1) }
+        squares<Float> = 0.0
+        for (j in 0..4095) {
+            v<Float> = ld_f64(residual + j * 8)
+            squares = squares + v * v
+        }
+        st_shared_f64(0, 1.0 / vsqrt(squares / 4096.0 + 1e-5, 40))
+    }
+    kernel_barrier()
+    i = lane
+    while (i < 4096) {
+        value2<Float> = ld_f64(residual + i * 8) * ld_shared_f64(0) * ld_bf16(weights + i * 2)
+        st_f64(output + i * 8, value2)
+        i = i + dim_x()
+    }
+}

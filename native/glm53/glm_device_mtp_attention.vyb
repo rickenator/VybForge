@@ -1,0 +1,127 @@
+// The checkpoint draft layer has resident DSA and a plain residual.
+import tensor::{module_func, dev_alloc, dev_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_stream_sync}
+import gx::{GxLoc, gx_resolve}
+import device_bf16::{GlmBf16Layout, device_parameter_block}
+import glm_device_kda_load::{glm_device_read_slice}
+import glm_device_dsa_load::{GlmDsaLayerImage, glm_dsa_load_mtp_weights}
+import glm_device_dsa::{GlmDsaInputs, GlmDsaCache, GlmDeviceDsa, glm_device_dsa_workspace_bytes,
+    glm_device_dsa_create, glm_device_dsa_destroy}
+import glm_device_dsa_projection::{GlmDeviceDsaProjection, glm_device_dsa_projection_workspace_bytes,
+    glm_device_dsa_projection_create, glm_device_dsa_projection_destroy, glm_device_dsa_attention_enqueue}
+
+extern "C" {
+    cuMemsetD8Async(dst<Int>, value<UInt8>, bytes<Int>, stream<Int>)<CInt>
+}
+
+share(all)
+struct GlmDeviceMtpAttention {
+    arena<Int>, weights<Int>, stream<Int>, cursor<Int>, norm<Int>, params<Int>,
+    residual<Int>, output<Int>, dsa<GlmDeviceDsa>, projection<GlmDeviceDsaProjection>
+}
+
+share(all)
+glm_device_mtp_attention_create(checkpoint<String>, shards<Int>, capacity<Int>, stream<Int>, lm<Int>, bf16<Int>,
+                                 layer<Int>, dsa_module<Int>, layout<GlmBf16Layout>, host<Int>,
+                                 input<Int>)<GlmDeviceMtpAttention> -> {
+    empty_dsa<GlmDeviceDsa> = GlmDeviceDsa { graph = 0, stream = 0, params = 0, output = 0 }
+    empty_proj<GlmDeviceDsaProjection> = GlmDeviceDsaProjection { prepare_graph = 0, output_graph = 0, stream = 0, params = 0 }
+    out<GlmDeviceMtpAttention> = GlmDeviceMtpAttention { arena = 0, weights = 0, stream = stream,
+        cursor = 0, norm = 0, params = 0, residual = 0, output = 0, dsa = empty_dsa, projection = empty_proj }
+    if (shards < 1 || capacity < 1 || capacity > 512 || stream == 0 || lm == 0 ||
+        bf16 == 0 || layer == 0 || dsa_module == 0 || host == 0 || input == 0) { return out }
+    norm<Int> = module_func(lm, "glm_mtp_residual_norm")
+    if (norm == 0) { return out }
+    prefix<String> = "model.language_model.layers.45."
+    names<Vec<String>> = Vec()
+    names.push(prefix + "input_layernorm.weight")
+    names.push(prefix + "post_attention_layernorm.weight")
+    src<GxLoc> = gx_resolve(checkpoint, shards, names)
+    norm_bytes<Int> = 4096 * 2
+    for (i in 0..1) {
+        if (src.found.get(i) != 1 || src.dts.get(i) != "BF16" || src.nbytes.get(i) != norm_bytes) { return out }
+    }
+
+    weights<GlmDsaLayerImage> = glm_dsa_load_mtp_weights(checkpoint, shards, stream, host, layout)
+    if (weights.arena == 0) { return out }
+    out.weights = weights.arena
+    dsa_bytes<Int> = glm_device_dsa_workspace_bytes(capacity)
+    project_bytes<Int> = glm_device_dsa_projection_workspace_bytes()
+    cache_bytes<Int> = capacity * 768 * 8
+    outputs_bytes<Int> = (5 * 4096 + 2 * 16384 + 768 + 32 + 4096) * 8
+    out.arena = dev_alloc(dsa_bytes + project_bytes + cache_bytes + outputs_bytes + 2 * norm_bytes + 168)
+    if (out.arena == 0) { dev_free(out.weights); out.weights = 0; return out }
+    work<Int> = out.arena
+    project_work<Int> = work + dsa_bytes
+    cache<Int> = project_work + project_bytes
+    input_buffer<Int> = cache + cache_bytes
+    attn_input<Int> = input_buffer + 4096 * 8
+    attn_delta<Int> = attn_input + 4096 * 8
+    residual<Int> = attn_delta + 4096 * 8
+    normalized<Int> = residual + 4096 * 8
+    mla<Int> = normalized + 4096 * 8
+    inputs<GlmDsaInputs> = GlmDsaInputs { new_cache_row = mla + 16384 * 8, query = mla + (16384 + 768) * 8,
+        index_query = mla + (32768 + 768) * 8, index_weights = mla + (32768 + 768 + 4096) * 8 }
+    norms<Int> = inputs.index_weights + 32 * 8
+    params<Int> = norms + 2 * norm_bytes
+    cursor<Int> = params + 160
+    for (i in 0..1) {
+        if (!glm_device_read_slice(src.paths.get(i), src.off.get(i), host, norm_bytes) ||
+            tensor_upload_on(stream, norms + i * norm_bytes, host, norm_bytes) != 0 || cuda_stream_sync(stream) != 0) {
+            glm_device_mtp_attention_destroy(borrow(out))
+            return out
+        }
+    }
+    device_parameter_block(host, [input, 0, norms, input_buffer, attn_input, cursor, 0, 0, 0])
+    device_parameter_block(host + 80, [input, attn_delta, norms + norm_bytes, residual, normalized, 0, 0, 0, 0])
+    rc<Int> = tensor_upload_on(stream, params, host, 160)
+    ready<Int> = cuda_stream_sync(stream)
+    if (rc != 0 || ready != 0) { glm_device_mtp_attention_destroy(borrow(out)); return out }
+    window<GlmDsaCache> = GlmDsaCache { latent = cache, keys = cache + capacity * 512 * 8,
+        gates = cache + capacity * 640 * 8, row_count = cursor, capacity = capacity }
+    out.dsa = glm_device_dsa_create(stream, dsa_module, work, mla, borrow(inputs), borrow(weights.mla), borrow(window))
+    out.projection = glm_device_dsa_projection_create(stream, dsa_module, bf16, layer, project_work,
+        attn_input, mla, attn_delta, borrow(inputs), borrow(weights.projection))
+    if (out.dsa.graph == 0 || out.projection.output_graph == 0) {
+        glm_device_mtp_attention_destroy(borrow(out))
+        return out
+    }
+    out.norm = norm
+    out.params = params
+    out.cursor = cursor
+    out.residual = residual
+    out.output = normalized
+    if (glm_device_mtp_attention_reset(borrow(out)) != 0) { glm_device_mtp_attention_destroy(borrow(out)) }
+    return out
+}
+
+share(all)
+glm_device_mtp_attention_reset(attention<their<GlmDeviceMtpAttention> const>)<Int> -> {
+    if (attention.cursor == 0) { return -1 }
+    // The decode cursor limits every read. Newly committed cache positions
+    // overwrite previous requests before they become reachable.
+    freedom { return cuMemsetD8Async(attention.cursor, 0 as UInt8, 8, attention.stream) as Int }
+}
+
+share(all)
+glm_device_mtp_attention_enqueue(attention<their<GlmDeviceMtpAttention> const>)<Int> -> {
+    if (attention.norm == 0) { return -1 }
+    rc<Int> = launch1_on(attention.stream, attention.norm, 1, 256, attention.params) as Int
+    if (rc != 0) { return rc }
+    rc = glm_device_dsa_attention_enqueue(borrow(attention.projection), borrow(attention.dsa))
+    if (rc != 0) { return rc }
+    return launch1_on(attention.stream, attention.norm, 1, 256, attention.params + 80) as Int
+}
+
+share(all)
+glm_device_mtp_attention_destroy(attention<their<GlmDeviceMtpAttention>>) -> {
+    if (attention.arena == 0) { return }
+    cuda_stream_sync(attention.stream)
+    glm_device_dsa_projection_destroy(borrow(attention.projection))
+    glm_device_dsa_destroy(borrow(attention.dsa))
+    dev_free(attention.weights)
+    dev_free(attention.arena)
+    attention.arena = 0
+    attention.norm = 0
+    attention.cursor = 0
+}
