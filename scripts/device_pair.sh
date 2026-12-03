@@ -53,7 +53,7 @@ bench_mode=greedy
 if [[ $spec_mode == mtp* ]]; then bench_mode=speculative; fi
 
 exl3_stage=${VYBFORGE_DEVICE_EXL3_STAGE:-default}
-case "$exl3_stage" in default|dedicated|paired-fixed) ;; *) printf 'Invalid routed EXL3 stage: %s\n' "$exl3_stage" >&2; exit 2 ;; esac
+case "$exl3_stage" in default|dedicated|paired-fixed|paired-trellis) ;; *) printf 'Invalid routed EXL3 stage: %s\n' "$exl3_stage" >&2; exit 2 ;; esac
 stage="/tmp/vybforge-device-$run"
 artifacts=${VYBFORGE_DEVICE_ARTIFACTS:-"$root/artifacts/tp2/$run"}
 mkdir -p "$(dirname "$artifacts")"
@@ -62,7 +62,7 @@ git rev-parse HEAD >"$artifacts/commit"
 git status --short >"$artifacts/source-status"
 printf '%s\n' "$spec_mode" >"$artifacts/spec-mode"
 
-kernels=(kda_decode dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage glm_exl3_stage_pair lm_head)
+kernels=(kda_decode dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis lm_head)
 ptx=()
 for kernel in "${kernels[@]}"; do ptx+=("native/build/$kernel.ptx"); done
 bundle=$(mktemp "/tmp/vybforge-device-$run.XXXXXXXX.tar")

@@ -160,10 +160,17 @@ main()<Int> -> {
             groups.to_string() + " assignments=" + assignments.to_string())
     }
     probe_type<Int> = (env_get("VYBFORGE_MOE_PAIR_PROBE") else "0").to_int()
-    pair_probe<Bool> = probe_type >= 1 && probe_type <= 3
+    pair_probe<Bool> = probe_type >= 1 && probe_type <= 4
     pair<GlmDeviceExperts> = expert4
+    control<GlmDeviceExperts> = expert4
     if (pair_probe) {
         pair_module<Int> = module_load_path("native/build/glm_exl3_stage_pair.ptx")
+        if (probe_type == 4) {
+            control = glm_device_experts_batch_create_tiles(borrow(work), borrow(route4), exl, pair_module,
+                base, packed.table, lut, local_out, 2)
+            if (control.graph == 0) { return 13 }
+            pair_module = module_load_path("native/build/glm_exl3_stage_trellis.ptx")
+        }
         pair = glm_device_experts_batch_create_tiles(borrow(work), borrow(route4), exl, pair_module,
             base, packed.table, lut, local_out, probe_type)
         if (pair.graph == 0 ||
@@ -180,7 +187,7 @@ main()<Int> -> {
         freedom { if (cuEventRecord(first, from<loc<CVoid>>(stream)) != 0) { return 11 } }
         for (iteration in 1..12) {
             if (batched || pair_probe) {
-                chosen<GlmDeviceExperts> = expert4
+                chosen<GlmDeviceExperts> = control
                 if (pair_probe && batched) { chosen = pair }
                 if (glm_device_moe_batch_enqueue(borrow(route4), borrow(chosen), borrow(shared4), borrow(collective)) != 0) { return 12 }
             } else if (!replay(borrow(serial), borrow(collective))) { return 12 }
@@ -194,10 +201,12 @@ main()<Int> -> {
             if (batched) { label = "grouped" }
             if (pair_probe) {
                 label = "grouped"
+                if (probe_type == 4) { label = "paired_fixed" }
                 if (batched) {
                     label = "paired"
                     if (probe_type == 2) { label = "paired_fixed" }
                     if (probe_type == 3) { label = "paired_worker" }
+                    if (probe_type == 4) { label = "direct_trellis" }
                 }
             }
             println("GLM_DEVICE_MOE_BATCH_TIME mode=" + label + " trial=" + trial.to_string() +

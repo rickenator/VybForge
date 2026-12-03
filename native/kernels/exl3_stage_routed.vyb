@@ -1,7 +1,7 @@
 // Device-routed twin: route slots index activations/partials, while the expert
 // id table selects the packed-weight pointer before the shared staging pass.
 share(all)
-exl3_stage_routed(p<Int>, packed_base<Int>, grouped<Bool>, halves<Int>, fixed_decode<Bool>, task<Int>) -> {
+exl3_stage_routed(p<Int>, packed_base<Int>, grouped<Bool>, halves<Int>, fixed_decode<Bool>, direct<Bool>, task<Int>) -> {
     cw<Int> = ld_i64(p + 24)
     nbc128<Int> = cw / 128
     nbc16<Int> = cw / 16
@@ -36,16 +36,18 @@ exl3_stage_routed(p<Int>, packed_base<Int>, grouped<Bool>, halves<Int>, fixed_de
     }
     within<Int> = tid_x()
     header<Int> = 4096 * halves
-    h<Int> = within
-    while (h < 128 * halves) {
-        rr<Int> = (cta % 2) * 8 + h / 16
-        cc<Int> = h % 16
-        sl<Int> = ld_u32(inv + (rr * 16 + cc) * 4) as Int
-        hp<Int> = td + 16 + sl * 16
-        st_shared_u32(header + h * 12, ld_u32(hp))
-        st_shared_u32(header + h * 12 + 4, ld_u32(hp + 4))
-        st_shared_u32(header + h * 12 + 8, ld_u32(hp + 8))
-        h = h + dim_x()
+    if (!direct) {
+        h<Int> = within
+        while (h < 128 * halves) {
+            rr<Int> = (cta % 2) * 8 + h / 16
+            cc<Int> = h % 16
+            sl<Int> = ld_u32(inv + (rr * 16 + cc) * 4) as Int
+            hp<Int> = td + 16 + sl * 16
+            st_shared_u32(header + h * 12, ld_u32(hp))
+            st_shared_u32(header + h * 12 + 4, ld_u32(hp + 4))
+            st_shared_u32(header + h * 12 + 8, ld_u32(hp + 8))
+            h = h + dim_x()
+        }
     }
     z<Int> = within
     while (z < 64) {
@@ -71,27 +73,39 @@ exl3_stage_routed(p<Int>, packed_base<Int>, grouped<Bool>, halves<Int>, fixed_de
         nb16K<Int> = colK / 16
         c16K<Int> = colK - nb16K * 16
         tile16K<Int> = kb16K * nbc16 + nb16K
-        hh<Int> = bK * 16 + c16K
-        hw0<Int> = ld_shared_u32(header + hh * 12) as Int
-        hw1<Int> = ld_shared_u32(header + hh * 12 + 4) as Int
-        hp4<Int> = ld_shared_u32(header + hh * 12 + 8) as Int
         w16K<Int> = 0
-        ni0<Int> = (hw0 >> 0) & 65535
-        bv0<Int> = ld_shared_u32(packed_base + (cK / 16) * 128 + (ni0 / 8) * 4) as Int
-        nv0<Int> = (bv0 >> ((ni0 % 8) * 4)) & 15
-        w16K = w16K | (nv0 << (((hp4 >> 0) & 255) * 4))
-        ni1<Int> = (hw0 >> 16) & 65535
-        bv1<Int> = ld_shared_u32(packed_base + (cK / 16) * 128 + (ni1 / 8) * 4) as Int
-        nv1<Int> = (bv1 >> ((ni1 % 8) * 4)) & 15
-        w16K = w16K | (nv1 << (((hp4 >> 8) & 255) * 4))
-        ni2<Int> = (hw1 >> 0) & 65535
-        bv2<Int> = ld_shared_u32(packed_base + (cK / 16) * 128 + (ni2 / 8) * 4) as Int
-        nv2<Int> = (bv2 >> ((ni2 % 8) * 4)) & 15
-        w16K = w16K | (nv2 << (((hp4 >> 16) & 255) * 4))
-        ni3<Int> = (hw1 >> 16) & 65535
-        bv3<Int> = ld_shared_u32(packed_base + (cK / 16) * 128 + (ni3 / 8) * 4) as Int
-        nv3<Int> = (bv3 >> ((ni3 % 8) * 4)) & 15
-        w16K = w16K | (nv3 << (((hp4 >> 24) & 255) * 4))
+        if (direct) {
+            // Four adjacent trellis nibbles span at most two words.
+            // The cyclic checkpoint trellis walks its words backwards.
+            first<Int> = (7 - ((r16K & 7) / 2) * 8 - (r16K & 1) - (r16K / 8) * 2 -
+                (c16K & 7) * 32 - (c16K / 8) * 4) & 255
+            word<Int> = (0 - first / 8) & 31
+            tile_offset<Int> = packed_base + (cK / 16) * 128
+            lo<Int> = ld_shared_u32(tile_offset + word * 4) as Int
+            hi<Int> = ld_shared_u32(tile_offset + ((word + 31) & 31) * 4) as Int
+            w16K = ((lo | (hi << 32)) >> ((first & 7) * 4)) & 65535
+        } else {
+            hh<Int> = bK * 16 + c16K
+            hw0<Int> = ld_shared_u32(header + hh * 12) as Int
+            hw1<Int> = ld_shared_u32(header + hh * 12 + 4) as Int
+            hp4<Int> = ld_shared_u32(header + hh * 12 + 8) as Int
+            ni0<Int> = (hw0 >> 0) & 65535
+            bv0<Int> = ld_shared_u32(packed_base + (cK / 16) * 128 + (ni0 / 8) * 4) as Int
+            nv0<Int> = (bv0 >> ((ni0 % 8) * 4)) & 15
+            w16K = w16K | (nv0 << (((hp4 >> 0) & 255) * 4))
+            ni1<Int> = (hw0 >> 16) & 65535
+            bv1<Int> = ld_shared_u32(packed_base + (cK / 16) * 128 + (ni1 / 8) * 4) as Int
+            nv1<Int> = (bv1 >> ((ni1 % 8) * 4)) & 15
+            w16K = w16K | (nv1 << (((hp4 >> 8) & 255) * 4))
+            ni2<Int> = (hw1 >> 0) & 65535
+            bv2<Int> = ld_shared_u32(packed_base + (cK / 16) * 128 + (ni2 / 8) * 4) as Int
+            nv2<Int> = (bv2 >> ((ni2 % 8) * 4)) & 15
+            w16K = w16K | (nv2 << (((hp4 >> 16) & 255) * 4))
+            ni3<Int> = (hw1 >> 16) & 65535
+            bv3<Int> = ld_shared_u32(packed_base + (cK / 16) * 128 + (ni3 / 8) * 4) as Int
+            nv3<Int> = (bv3 >> ((ni3 % 8) * 4)) & 15
+            w16K = w16K | (nv3 << (((hp4 >> 24) & 255) * 4))
+        }
         prodK<Int> = (w16K * 3417055213) & 4294967295
         yK<Int> = (prodK & 2415890431) ^ 996162400
         decoded<Float32> = 0.0

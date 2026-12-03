@@ -32,10 +32,10 @@ S02MODS := --module-path native/config --module-path native/json --module-path n
 # state path), iq2s.ptx and iq3s.ptx (W1: Ridge's FFN types, staged through the grid launcher)
 # unconditionally, so all three belong here: q8_0 was a latent gap — the file existed on disk from
 # an explicit `make q8_0` but a fresh `make verify` did not build it.
-KERNELS := gemm rmsnorm rmsnorm_blk math_probe layer deq q4k q6k qwen3 backprop train dtcvt gdn rope q5k attn35 q8_0 iq2s iq3s exl3 moe bfgemm glm_bf16_row lm_head kda_decode dsa_mla glm_route_select glm_shared_ffn bf16 exl3dq exl3mv exl3mv_compact glm_exl3_stage glm_exl3_stage_pair
+KERNELS := gemm rmsnorm rmsnorm_blk math_probe layer deq q4k q6k qwen3 backprop train dtcvt gdn rope q5k attn35 q8_0 iq2s iq3s exl3 moe bfgemm glm_bf16_row lm_head kda_decode dsa_mla glm_route_select glm_shared_ffn bf16 exl3dq exl3mv exl3mv_compact glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis
 PTX     := $(addprefix $(ROOT)/native/build/, $(addsuffix .ptx, $(KERNELS)))
 
-GLM53_KERNELS := gemm bf16 exl3 exl3dq exl3mv exl3mv_compact glm_exl3_stage glm_exl3_stage_pair layer rmsnorm_blk bfgemm glm_bf16_row lm_head kda_decode dsa_mla glm_route_select glm_shared_ffn
+GLM53_KERNELS := gemm bf16 exl3 exl3dq exl3mv exl3mv_compact glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis layer rmsnorm_blk bfgemm glm_bf16_row lm_head kda_decode dsa_mla glm_route_select glm_shared_ffn
 
 .PHONY: glm53-ptx ridge-tensors ridge-tensors-check all verify gemm rmsnorm mathprobe layer gguf gguf-real q4k stack tensor decode gdecode ridge-kernels clean
 
@@ -70,7 +70,8 @@ $(ROOT)/native/build/exl3dq.ptx: KERNEL_FLAGS = --kernel-shared 32768
 $(ROOT)/native/build/exl3mv.ptx: KERNEL_FLAGS = --kernel-shared 40960
 $(ROOT)/native/build/glm_exl3_stage.ptx: KERNEL_FLAGS = --kernel-shared 6656
 $(ROOT)/native/build/glm_exl3_stage_pair.ptx: KERNEL_FLAGS = --kernel-shared 12288
-$(ROOT)/native/build/exl3mv.ptx $(ROOT)/native/build/glm_exl3_stage.ptx $(ROOT)/native/build/glm_exl3_stage_pair.ptx: $(ROOT)/native/kernels/exl3_stage_routed.vyb
+$(ROOT)/native/build/glm_exl3_stage_trellis.ptx: KERNEL_FLAGS = --kernel-shared 9216
+$(ROOT)/native/build/exl3mv.ptx $(ROOT)/native/build/glm_exl3_stage.ptx $(ROOT)/native/build/glm_exl3_stage_pair.ptx $(ROOT)/native/build/glm_exl3_stage_trellis.ptx: $(ROOT)/native/kernels/exl3_stage_routed.vyb
 $(ROOT)/native/build/exl3mv_compact.ptx: KERNEL_FLAGS = --kernel-shared 9216
 
 $(KPTX): $(KSRC) $(TOOLSTAMP)

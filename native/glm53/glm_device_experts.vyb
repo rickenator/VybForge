@@ -35,6 +35,11 @@ glm_expert_workspace(cuda_module<Int>, stream<Int>, scratch<Int>, h<Int>, map<In
         if (stage_module != 0) { matvec = module_func(stage_module, "mvnodB_det_scalar_pair_fixed") }
         halves = 2
     }
+    if (layout == "paired-trellis") {
+        stage_module = module_load_path("native/build/glm_exl3_stage_trellis.ptx")
+        if (stage_module != 0) { matvec = module_func(stage_module, "mvnodB_det_scalar_trellis") }
+        halves = 2
+    }
     return GlmExpertWorkspace { stream = stream, scratch = scratch, h = h, map = map, inverse = inverse,
         xhat = module_func(cuda_module, "exl3xhat_dyn"), matvec = matvec, matvec_halves = halves,
         reduce = module_func(cuda_module, "mvnodR_dyn"), yhat = module_func(cuda_module, "exl3yhat_dyn"),
@@ -115,11 +120,39 @@ expert_projection_enqueue_slots(work<their<GlmExpertWorkspace> const>, params<In
     return launch1_on(stream, work.yhat, slots * (channels / 128), 256, params + 768) as Int
 }
 
+expert_direct_map_valid(map<Int>)<Bool> -> {
+    freedom {
+        for (slot in 0..255) {
+            entry<Int> = map + 16 + slot * 16
+            row<Int> = at(from<loc<UInt16>>(entry + 12)) as Int
+            col<Int> = at(from<loc<UInt16>>(entry + 14)) as Int
+            if (row >= 16 || col >= 16) { return false }
+            order<Int> = at(from<loc<UInt32>>(entry + 8)) as Int
+            first<Int> = (7 - ((row & 7) / 2) * 8 - (row & 1) - (row / 8) * 2 -
+                (col & 7) * 32 - (col / 8) * 4) & 255
+            for (i in 0..3) {
+                nibble<Int> = (order >> (i * 8)) & 255
+                if (nibble > 3) { return false }
+                pos<Int> = (first + nibble) & 255
+                expected<Int> = ((0 - pos / 8) & 31) * 8 + (pos & 7)
+                observed<Int> = at(from<loc<UInt16>>(entry + i * 2)) as Int
+                if (observed != expected) { return false }
+            }
+        }
+    }
+    return true
+}
+
 // Build the common Hadamard basis and code map once per device.
 share(all)
 glm_expert_basis_init(stream<Int>, setup<Int>, map<Int>, had<Int>, params<Int>, host<Int>)<Bool> -> {
-    if (!glm_device_read_slice("native/exl3/map.bin", 0, host, 4112) ||
-        tensor_upload_on(stream, map, host, 4112) != 0) { return false }
+    if (!glm_device_read_slice("native/exl3/map.bin", 0, host, 4112)) { return false }
+    if ((env_get("VYBFORGE_DEVICE_EXL3_STAGE") else "default") == "paired-trellis" &&
+        !expert_direct_map_valid(host)) {
+        println("GLM_DEVICE_EXL3_MAP_FAIL cyclic trellis layout")
+        return false
+    }
+    if (tensor_upload_on(stream, map, host, 4112) != 0) { return false }
     freedom {
         at(from<loc<Int>>(host + 4112)) = had
         at(from<loc<Int>>(host + 4120)) = map
@@ -256,6 +289,7 @@ glm_device_experts_batch_create_tiles(work<their<GlmExpertWorkspace> const>, rou
     if (tile_mode == 2) { matvec_name = "mvnodB_det_grouped_pair_fixed" }
     workers<Int> = 0
     if (tile_mode == 3) { matvec_name = "mvnodB_det_grouped_pair_worker"; workers = 1536 }
+    if (tile_mode == 4) { matvec_name = "mvnodB_det_grouped_trellis" }
     matvec<Int> = module_func(stage_module, matvec_name)
     if (gather == 0 || combine == 0 || matvec == 0) { return empty }
 

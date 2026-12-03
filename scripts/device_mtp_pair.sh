@@ -30,7 +30,7 @@ expected=${TP_VYB_SHA256:-6784618e01b581af52cbcdbc42a6569e564ba500b96be542fc6510
 nodes=("${TP_LEFTY:-lefty.tail62b3b3.ts.net}" "${TP_RIGHTY:-righty.tail62b3b3.ts.net}")
 peer=${TP_LEFTY_PEER_IP:-192.168.192.1}
 port=${TP_DEVICE_PORT:-18524}
-kernels=(native/build/{glm_bf16_row,layer,lm_head,dsa_mla,glm_shared_ffn,glm_route_select,exl3,exl3mv,glm_exl3_stage_pair}.ptx)
+kernels=(native/build/{glm_bf16_row,layer,lm_head,dsa_mla,glm_shared_ffn,glm_route_select,exl3,exl3mv,glm_exl3_stage_pair,glm_exl3_stage_trellis}.ptx)
 bundle=$(mktemp "/tmp/vybforge-device-mtp-$run.XXXXXXXX.tar")
 tar -cf "$bundle" native/{tensor,glm53,torchload,json}/*.vyb "native/host/$entry.vyb" native/exl3/map.bin "${kernels[@]}"
 sha256sum "$bundle" "$fixture" "${kernels[@]}" >"$artifacts/input.sha256"
