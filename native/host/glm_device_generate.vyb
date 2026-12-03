@@ -835,6 +835,8 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
     accepted<Int> = 0
     copy_rounds<Int> = 0
     narrow_rounds<Int> = 0
+    branch_hits<Int> = 0
+    accepted_histogram<[Int;8]> = [0, 0, 0, 0, 0, 0, 0, 0]
     narrow_next<Bool> = false
     nsys<Bool> = (env_get("VYBFORGE_DEVICE_NSYS") else "0") == "1"
     traffic<Bool> = (env_get("VYBFORGE_DEVICE_ROUTE_TRAFFIC") else "0") == "1"
@@ -894,9 +896,16 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
             verified = draft_accept_read(prefill, prefill_verifier, collective, draft.accept,
                 draft.params + 80, draft.report, report, wanted, draft.copy.append, draft.copy.plan)
         }
-        if (verified.committed_rows < 1) { return -1 }
+        if (verified.committed_rows < 1 || verified.committed_rows > window_width) { return -1 }
         rounds = rounds + 1
-        accepted = accepted + verified.committed_rows - 1
+        accepted_drafts<Int> = verified.committed_rows - 1
+        accepted = accepted + accepted_drafts
+        accepted_histogram[accepted_drafts] = accepted_histogram[accepted_drafts] + 1
+        if (stack.tree.active && accepted_drafts > 0) {
+            first_child<Int> = -1
+            freedom { first_child = at(from<loc<Int>>(report + 40)) }
+            if (first_child == 2) { branch_hits = branch_hits + 1 }
+        }
         // After a first-position rejection, try one cheaper window before
         // returning to the full proposal block. Both ranks see the verdict.
         narrow_next = !narrow && verified.committed_rows == 1
@@ -938,7 +947,14 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
     if (cuda_stream_sync(stack.stream) != 0) { return -1 }
     println("GLM_DEVICE_DFLASH rank=" + rank.to_string() + " emitted=" + emitted.to_string() +
         " rounds=" + rounds.to_string() + " accepted=" + accepted.to_string() + " window_rows=" + width.to_string() +
-        " copy_rounds=" + copy_rounds.to_string() + " narrow_rounds=" + narrow_rounds.to_string())
+        " copy_rounds=" + copy_rounds.to_string() + " narrow_rounds=" + narrow_rounds.to_string() +
+        " first_alternate_accepted=" + branch_hits.to_string())
+    histogram<String> = ""
+    for (i in 0..width - 1) {
+        if (i > 0) { histogram = histogram + "," }
+        histogram = histogram + accepted_histogram[i].to_string()
+    }
+    println("GLM_DEVICE_DFLASH_ACCEPTANCE rank=" + rank.to_string() + " by_accepted_drafts=" + histogram)
     device_memory(rank, "request_done")
     return emitted
 }

@@ -278,6 +278,56 @@ bench_report(dir<String>, label<String>, mode<String>)<Int> -> {
     return 0
 }
 
+// Device usage comes from sampled rank logs. RSS uses the process peak.
+bench_rank_memory(path<String>, rank<Int>)<Int> -> {
+    raw<String> = ""
+    match (open_read(path)) {
+        f -> { raw = read_all(f) else ""; close(f) }
+        ? -> { return 0 }
+    }
+    samples<Int> = 0
+    device_peak<Int> = 0
+    rss_peak<Int> = 0
+    finished<Int> = 0
+    while (raw.len() > 0) {
+        end<Int> = raw.index_of("\n")
+        if (end < 0) { end = raw.len() }
+        line<String> = raw.substring(0, end)
+        if (end == raw.len()) { raw = "" }
+        else { raw = raw.substring(end + 1, raw.len()) }
+        if (line.index_of("GLM_DEVICE_MEMORY ") == 0) {
+            used<Int> = bench_cli_field(line, " device_used_bytes=")
+            rss<Int> = bench_cli_field(line, " rss_peak_kib=")
+            if (bench_cli_field(line, " rank=") != rank || bench_cli_field(line, " cuda_rc=") != 0 ||
+                used <= 0 || rss <= 0) { return 1 }
+            samples = samples + 1
+            if (used > device_peak) { device_peak = used }
+            if (rss > rss_peak) { rss_peak = rss }
+        } else if (line.index_of("GLM_DEVICE_SERVER_DONE ") == 0) {
+            if (bench_cli_field(line, " rank=") != rank || bench_cli_field(line, " request=") != finished + 1) { return 1 }
+            finished = finished + 1
+        }
+    }
+    if (samples == 0) { return 0 }
+    println("BENCH_RANK_MEMORY rank=" + rank.to_string() + " completed_requests=" + finished.to_string() +
+        " samples=" + samples.to_string() + " peak_sampled_device_used_bytes=" + device_peak.to_string() +
+        " peak_process_rss_kib=" + rss_peak.to_string())
+    return 0
+}
+
+bench_long_context(dir<String>, mode<String>, label<String>, starts<their<Vec<Int>>>)<Int> -> {
+    path<String> = dir + "/" + label + "-1.json"
+    match (open_read(path)) {
+        f -> { close(f) }
+        ? -> { return 0 }
+    }
+    if (bench_report_one(path, label, mode, starts) <= 0.0) {
+        println("FAIL " + label + " requires a complete, timed context trial")
+        return 1
+    }
+    return 0
+}
+
 bench_trace_ids(path<String>, label<String>, mode<String>)<Vec<Int>> -> {
     raw<String> = ""
     match (open_read(path)) {
@@ -353,7 +403,12 @@ main()<Int> -> {
         }
         code<Int> = bench_report(report, "code", mode)
         math<Int> = bench_report(report, "math", mode)
-        return code + math
+        starts<Vec<Int>> = Vec()
+        code_context<Int> = bench_long_context(report, mode, "code-context", borrow(starts))
+        math_context<Int> = bench_long_context(report, mode, "math-context", borrow(starts))
+        lefty<Int> = bench_rank_memory(report + "/rank0.log", 0)
+        righty<Int> = bench_rank_memory(report + "/rank1.log", 1)
+        return code + math + code_context + math_context + lefty + righty
     }
     ip<String> = env_get("VYBFORGE_BENCH_IP") else "127.0.0.1"
     port<Int> = (env_get("VYBFORGE_BENCH_PORT") else "18660").to_int()
