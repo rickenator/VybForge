@@ -40,7 +40,7 @@ case "$layout" in checkpoint|coalesced) ;; *) printf 'Invalid BF16 layout: %s\n'
 spec_mode=${VYBFORGE_DEVICE_SPEC_MODE:-off}
 case "$spec_mode" in
     off) ;;
-    lookup|lookup-hybrid|mtp|mtp-four|mtp-wide|mtp-mixed|mtp-tree|dflash|dflash-two|dflash-six|dflash-wide|dflash-tree)
+    lookup|lookup-hybrid|mtp|mtp-four|mtp-wide|mtp-mixed|mtp-tree|dflash|dflash-two|dflash-six|dflash-wide|dflash-tree|dflash-adaptive)
         if [[ $layout != coalesced ]]; then
             printf 'Speculative verification requires coalesced BF16\n' >&2
             exit 2
