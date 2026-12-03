@@ -5,7 +5,7 @@ import tensor::{tensor_init, module_load_path, dev_alloc, pinned_alloc, tensor_u
 import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
 import glm_device_ffn_load::{GlmFfnLayerImage, glm_ffn_layer_load, glm_ffn_layer_scratch_bytes}
 import glm_device_kda_load::{glm_device_read_slice}
-import glm_device_hc::{GlmDeviceHc, glm_device_hc_create_balanced, glm_device_hc_enqueue}
+import glm_device_hc::{GlmDeviceHc, glm_device_hc_create_variant, glm_device_hc_enqueue}
 
 measure(graph<their<GlmDeviceHc> const>, first<Int>, last<Int>)<Float> -> {
     stream<Int> = graph.stream
@@ -43,12 +43,13 @@ main()<Int> -> {
     proj<Int> = input + input_bytes
     wanted<Int> = proj + plane
     got<Int> = wanted + prepared
-    serial<GlmDeviceHc> = glm_device_hc_create_balanced(stream, hc, input, layer.attn_hc,
-        layer.attn_constants, proj, wanted, 0, 0, rows, false)
-    parallel<GlmDeviceHc> = glm_device_hc_create_balanced(stream, hc, input, layer.attn_hc,
-        layer.attn_constants, proj, got, 0, 0, rows, true)
-    if (serial.graph == 0 || parallel.graph == 0 || glm_device_hc_enqueue(borrow(serial)) != 0 ||
-        glm_device_hc_enqueue(borrow(parallel)) != 0 ||
+    norm_probe<Bool> = (env_get("VYBFORGE_HC_NORM_PROBE") else "0") == "1"
+    control<GlmDeviceHc> = glm_device_hc_create_variant(stream, hc, input, layer.attn_hc,
+        layer.attn_constants, proj, wanted, 0, 0, rows, norm_probe, false)
+    candidate<GlmDeviceHc> = glm_device_hc_create_variant(stream, hc, input, layer.attn_hc,
+        layer.attn_constants, proj, got, 0, 0, rows, true, norm_probe)
+    if (control.graph == 0 || candidate.graph == 0 || glm_device_hc_enqueue(borrow(control)) != 0 ||
+        glm_device_hc_enqueue(borrow(candidate)) != 0 ||
         tensor_download_on(stream, host, wanted, prepared) != 0 ||
         tensor_download_on(stream, host + prepared, got, prepared) != 0 || cuda_stream_sync(stream) != 0) { return 5 }
     freedom {
@@ -67,9 +68,13 @@ main()<Int> -> {
         ms<Float> = 0.0
         name<String> = "serial"
         if (trial == 1 || trial == 2) {
-            ms = measure(borrow(parallel), first, last)
+            ms = measure(borrow(candidate), first, last)
             name = "parallel"
-        } else { ms = measure(borrow(serial), first, last) }
+        } else { ms = measure(borrow(control), first, last) }
+        if (norm_probe) {
+            name = "per_coefficient_norm"
+            if (trial == 1 || trial == 2) { name = "per_row_norm" }
+        }
         if (ms <= 0.0) { return 8 }
         println("GLM_HC_BALANCE_TIME rank=" + rank.to_string() + " rows=" + rows.to_string() + " mode=" + name +
             " trial=" + trial.to_string() + " gpu_ms=" + ms.to_string_precise())

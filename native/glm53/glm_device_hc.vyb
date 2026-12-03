@@ -30,23 +30,39 @@ glm_device_hc_create_rows(stream<Int>, hc_module<Int>, streams<Int>, weights<Int
 share(all)
 glm_device_hc_create_balanced(stream<Int>, hc_module<Int>, streams<Int>, weights<Int>, constants<Int>, projection<Int>,
                               prepared<Int>, attn_output<Int>, residual_out<Int>, rows<Int>, parallel<Bool>)<GlmDeviceHc> -> {
+    shared_norm<Bool> = (env_get("VYBFORGE_DEVICE_HC_SHARED_NORM") else "0") == "1"
+    return glm_device_hc_create_variant(stream, hc_module, streams, weights, constants, projection,
+        prepared, attn_output, residual_out, rows, parallel, shared_norm)
+}
+
+share(all)
+glm_device_hc_create_variant(stream<Int>, hc_module<Int>, streams<Int>, weights<Int>, constants<Int>, projection<Int>,
+                             prepared<Int>, attn_output<Int>, residual_out<Int>, rows<Int>, parallel<Bool>,
+                             shared_norm<Bool>)<GlmDeviceHc> -> {
     empty<GlmDeviceHc> = GlmDeviceHc {
         graph = 0, stream = 0, params = 0, prepared = 0, residual = 0, residual_out = 0, rows = 0
     }
     if (stream == 0 || hc_module == 0 || streams == 0 || weights == 0 || constants == 0 || projection == 0 ||
         prepared == 0 || rows < 1 || rows > 8 || ((attn_output == 0) != (residual_out == 0))) { return empty }
-    project<Int> = module_func(hc_module, "glm_hc_packed_project")
+    project_name<String> = "glm_hc_packed_project"
+    denominator<Int> = 0
+    if (shared_norm) {
+        project_name = "glm_hc_packed_project_with_norm"
+        denominator = module_func(hc_module, "glm_hc_row_denominator")
+        if (denominator == 0) { return empty }
+    }
+    project<Int> = module_func(hc_module, project_name)
     prepare_name<String> = "glm_hc_prepare"
     if (parallel) { prepare_name = "glm_hc_prepare_parallel" }
     prepare<Int> = module_func(hc_module, prepare_name)
     residual<Int> = module_func(hc_module, "glm_shared_hc_apply")
     if (project == 0 || prepare == 0 || residual == 0) { return empty }
     bytes<Int> = 240
-    params<Int> = dev_alloc(bytes)
+    params<Int> = dev_alloc(bytes + rows * 8)
     if (params == 0) { return empty }
     host<Int> = pinned_alloc(bytes)
     if (host == 0) { dev_free(params); return empty }
-    device_parameter_block(host, [streams, weights, projection, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host, [streams, weights, projection, 0, params + bytes, 0, 0, 0, 0])
     device_parameter_block(host + 80, [streams, projection, constants, prepared, rows, 0, 0, 0, 0])
     device_parameter_block(host + 160, [attn_output, 0, streams, prepared + rows * 4096 * 8, residual_out, rows, 0, 0, 0])
     freedom {
@@ -58,7 +74,8 @@ glm_device_hc_create_balanced(stream<Int>, hc_module<Int>, streams<Int>, weights
     ready<Int> = cuda_stream_sync(stream)
     pinned_free(host)
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
-    rc = launch1_on(stream, project, rows * 24, 32, params) as Int
+    if (shared_norm) { rc = launch1_on(stream, denominator, rows, 32, params) as Int }
+    if (rc == 0) { rc = launch1_on(stream, project, rows * 24, 32, params) as Int }
     if (rc == 0) { rc = launch1_on(stream, prepare, rows, 256, params + 80) as Int }
     graph<Int> = cuda_graph_end(stream, rc)
     if (graph == 0) { dev_free(params); return empty }

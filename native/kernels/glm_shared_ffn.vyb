@@ -66,7 +66,34 @@ glm_shared_hc_apply(p<Int>) -> {
 
 // One warp computes one coefficient of the GLM-5.3 FFN hyperconnection
 // from the 4 x 4096 residuals and checkpoint-order BF16 weights.
-glm_hc_packed_project(p<Int>) -> {
+glm_hc_packed_project(p<Int>) -> { glm_hc_packed_project_core(p, false) }
+
+// Project the 24 coefficients against one row-wide denominator.
+glm_hc_packed_project_with_norm(p<Int>) -> { glm_hc_packed_project_core(p, true) }
+
+glm_hc_row_denominator(p<Int>) -> {
+    hidden<Int> = ld_i64(p) + blk_x() * 16384 * 8
+    output<Int> = ld_i64(p + 32)
+    eps<Float> = ld_f64(p + 24)
+    lane<Int> = tid_x()
+    squares<Float> = 0.0
+    k<Int> = lane
+    while (k < 16384) {
+        x<Float> = ld_f64(hidden + k * 8)
+        squares = squares + x * x
+        k = k + 32
+    }
+    shift<Int> = 16
+    while (shift > 0) {
+        squares = squares + shfl_down_f64(squares, shift)
+        shift = shift / 2
+    }
+    if (lane == 0) {
+        st_f64(output + blk_x() * 8, vsqrt(squares / 16384.0 + eps, 40))
+    }
+}
+
+glm_hc_packed_project_core(p<Int>, shared_norm<Bool>) -> {
     hidden<Int> = ld_i64(p)
     packed<Int> = ld_i64(p + 8)
     output<Int> = ld_i64(p + 16)
@@ -81,17 +108,24 @@ glm_hc_packed_project(p<Int>) -> {
     while (k < 16384) {
         v<Float> = ld_f64(x + k * 8)
         acc = acc + v * ld_bf16(w + k * 2)
-        squares = squares + v * v
+        if (!shared_norm) { squares = squares + v * v }
         k = k + 32
     }
     shift<Int> = 16
     while (shift > 0) {
         acc = acc + shfl_down_f64(acc, shift)
-        squares = squares + shfl_down_f64(squares, shift)
+        if (!shared_norm) { squares = squares + shfl_down_f64(squares, shift) }
         shift = shift / 2
     }
     if (lane == 0) {
-        st_f64(output + item * 8, acc / vsqrt(squares / 16384.0 + eps, 40))
+        norm<Float> = 0.0
+        if (shared_norm) {
+            denominator<Int> = ld_i64(p + 32)
+            norm = ld_f64(denominator + (item / 24) * 8)
+        } else {
+            norm = vsqrt(squares / 16384.0 + eps, 40)
+        }
+        st_f64(output + item * 8, acc / norm)
     }
 }
 
