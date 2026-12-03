@@ -12,9 +12,11 @@ import glm_device_kda::{GlmDeviceKda, GlmKdaState, GlmKdaWeights, glm_device_kda
 import glm_device_kda_load::{GlmKdaWeightImage, glm_kda_load_weights_from, glm_kda_load_head_shard}
 import glm_device_kda_shard::{GlmDeviceKdaHeadShard, glm_device_kda_head_shard_empty,
     glm_device_kda_head_shard_create, glm_device_kda_head_shard_enqueue}
-import glm_device_dsa::{GlmDsaInputs, GlmDsaCache, GlmDeviceDsa, GlmDsaWeights, glm_device_dsa_workspace_bytes, glm_device_dsa_create, glm_device_dsa_enqueue}
-import glm_device_dsa_projection::{GlmDeviceDsaProjection, GlmDsaProjectionWeights, glm_device_dsa_projection_workspace_rows, glm_device_dsa_projection_create_rows}
-import glm_device_dsa_load::{GlmDsaLayerImage, glm_dsa_load_scratch_bytes, glm_dsa_load_weights_from}
+import glm_device_dsa::{GlmDsaInputs, GlmDsaCache, GlmDeviceDsa, GlmDsaWeights, glm_device_dsa_workspace_bytes, glm_device_dsa_create_heads, glm_device_dsa_enqueue}
+import glm_device_dsa_projection::{GlmDeviceDsaProjection, GlmDsaProjectionWeights, glm_device_dsa_projection_workspace_rows, glm_device_dsa_projection_create_heads}
+import glm_device_dsa_load::{GlmDsaLayerImage, glm_dsa_load_scratch_bytes, glm_dsa_load_weights_from, glm_dsa_load_head_shard}
+import glm_device_split_k_output::{GlmDeviceSplitKOutput, glm_device_split_k_output_empty,
+    glm_device_split_k_output_create, glm_device_split_k_output_enqueue}
 import glm_device_ffn_load::{GlmFfnLayerImage, glm_ffn_layer_load_from}
 import glm_device_route::{GlmDeviceRoute, glm_device_route_create_layout, GlmDeviceBatchRoute, glm_device_batch_route_create}
 import glm_device_experts::{GlmExpertWorkspace, GlmDeviceExperts, glm_expert_workspace, glm_expert_workspace_bytes,
@@ -29,7 +31,7 @@ import glm_device_profile::{GlmDeviceLayerProfile, glm_device_profile_mark}
 import glm_device_layer::{glm_device_kda_layer_enqueue, glm_device_kda_dense_layer_enqueue, glm_device_dsa_layer_enqueue}
 
 struct GlmStackAttention {
-    kda<GlmDeviceKda>, sharded<GlmDeviceKdaHeadShard>, dsa<Vec<GlmDeviceDsa>>, dsa_projection<GlmDeviceDsaProjection>
+    kda<GlmDeviceKda>, sharded<GlmDeviceKdaHeadShard>, dsa<Vec<GlmDeviceDsa>>, dsa_projection<GlmDeviceDsaProjection>, dsa_join<GlmDeviceSplitKOutput>
 }
 
 struct GlmStackLayer {
@@ -47,12 +49,12 @@ struct GlmStackModules {
 
 struct GlmStackWorkspace {
     width<Int>, rows<Int>, preps<Int>, attn<Int>, ffn_rows<Int>, kda<Int>, dsa<Int>,
-    dsa_projection<Int>, ffn<Int>, experts<GlmExpertWorkspace>
+    dsa_projection<Int>, dsa_join<GlmDeviceSplitKOutput>, ffn<Int>, experts<GlmExpertWorkspace>
 }
 
 share(all)
 struct GlmDeviceStack {
-    stream<Int>, capacity<Int>, batch_rows<Int>, kda_heads<Int>, input<Int>, output<Int>, row_count<Int>,
+    stream<Int>, capacity<Int>, batch_rows<Int>, kda_heads<Int>, dsa_heads<Int>, input<Int>, output<Int>, row_count<Int>,
     cursor_fn<Int>, cursor_args<Int>, state_base<Int>, state_bytes<Int>, prefixes<Vec<GlmStackKdaPrefix>>, layers<Vec<GlmStackLayer>>,
     scalar_input<Int>, scalar_output<Int>, scalar_layers<Vec<GlmStackLayer>>, memory<Vec<Int>>, graphs<Vec<Int>>
 }
@@ -111,7 +113,7 @@ glm_device_stack_reset(stack<their<GlmDeviceStack> const>)<Int> -> {
     return cuda_memset_zero_on(stack.stream, stack.row_count, 8)
 }
 
-stack_workspace(stack<their<GlmDeviceStack>>, width<Int>, expert_work<GlmExpertWorkspace>)<GlmStackWorkspace> -> {
+stack_workspace(stack<their<GlmDeviceStack>>, width<Int>, expert_work<GlmExpertWorkspace>, layer_module<Int>)<GlmStackWorkspace> -> {
     kda_bytes<Int> = glm_device_kda_workspace_bytes()
     ffn_bytes<Int> = glm_device_dense_workspace_bytes()
     if (stack.kda_heads == 32) { kda_bytes = glm_device_kda_head_workspace_bytes(width, 32) }
@@ -119,15 +121,22 @@ stack_workspace(stack<their<GlmDeviceStack>>, width<Int>, expert_work<GlmExpertW
         if (stack.kda_heads == 64) { kda_bytes = glm_device_kda_batch_workspace_bytes(width) }
         ffn_bytes = glm_device_ffn_batch_workspace_bytes(width, true)
     }
-    return GlmStackWorkspace {
+    work<GlmStackWorkspace> = GlmStackWorkspace {
         width = width, rows = stack_alloc(stack, width * 3 * 16384 * 8),
         preps = stack_alloc(stack, width * (24 + 2 * 4116) * 8),
         attn = stack_alloc(stack, width * (768 + 2 * 16384 + 2 * 4096 + 32) * 8),
         ffn_rows = stack_alloc(stack, 3 * width * 4096 * 8),
         kda = stack_alloc(stack, kda_bytes), dsa = stack_alloc(stack, glm_device_dsa_workspace_bytes(stack.capacity)),
         dsa_projection = stack_alloc(stack, glm_device_dsa_projection_workspace_rows(width)),
+        dsa_join = glm_device_split_k_output_empty(),
         ffn = stack_alloc(stack, ffn_bytes), experts = expert_work
     }
+    if (stack.dsa_heads == 32 && work.attn != 0) {
+        work.dsa_join = glm_device_split_k_output_create(stack.stream, layer_module,
+            workspace_attention_output(borrow(work)), width, 4096)
+        if (!stack_track(stack, work.dsa_join.local)) { work.dsa_projection = 0 }
+    }
+    return work
 }
 
 workspace_valid(work<their<GlmStackWorkspace> const>)<Bool> -> {
@@ -146,7 +155,7 @@ workspace_attention_output(work<their<GlmStackWorkspace> const>)<Int> -> {
 stack_empty_attention()<GlmStackAttention> -> {
     return GlmStackAttention {
         kda = GlmDeviceKda { graph = 0, stream = 0, params = 0, output = 0 },
-        sharded = glm_device_kda_head_shard_empty(), dsa = Vec(), dsa_projection = GlmDeviceDsaProjection { prepare_graph = 0, output_graph = 0, stream = 0, params = 0 }
+        sharded = glm_device_kda_head_shard_empty(), dsa = Vec(), dsa_join = glm_device_split_k_output_empty(), dsa_projection = GlmDeviceDsaProjection { prepare_graph = 0, output_graph = 0, stream = 0, params = 0 }
     }
 }
 
@@ -156,11 +165,14 @@ stack_capture_dsa(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> co
     stream<Int> = stack.stream
     cap<Int> = stack.capacity
     rows<Int> = work.width
+    heads<Int> = stack.dsa_heads
+    channels<Int> = heads * 256
     attn<GlmStackAttention> = stack_empty_attention()
+    attn.dsa_join = work.dsa_join
     inputs<GlmDsaInputs> = GlmDsaInputs {
         new_cache_row = work.attn, query = work.attn + rows * 768 * 8,
-        index_query = work.attn + rows * (768 + 16384) * 8,
-        index_weights = work.attn + rows * (768 + 16384 + 4096) * 8
+        index_query = work.attn + rows * (768 + channels) * 8,
+        index_weights = work.attn + rows * (768 + channels + 4096) * 8
     }
     mla_out<Int> = inputs.index_weights + rows * 32 * 8
     for (row in 0..rows - 1) {
@@ -169,21 +181,29 @@ stack_capture_dsa(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> co
         cache<GlmDsaCache> = GlmDsaCache { latent = state, keys = state + cap * 512 * 8,
             gates = state + cap * 640 * 8, row_count = cursor, capacity = cap }
         row_inputs<GlmDsaInputs> = GlmDsaInputs {
-            new_cache_row = inputs.new_cache_row + row * 768 * 8, query = inputs.query + row * 16384 * 8,
+            new_cache_row = inputs.new_cache_row + row * 768 * 8, query = inputs.query + row * channels * 8,
             index_query = inputs.index_query + row * 4096 * 8, index_weights = inputs.index_weights + row * 32 * 8
         }
-        core<GlmDeviceDsa> = glm_device_dsa_create(stream, modules.dsa, work.dsa, mla_out + row * 16384 * 8,
-            borrow(row_inputs), weights, borrow(cache))
+        core<GlmDeviceDsa> = glm_device_dsa_create_heads(stream, modules.dsa, work.dsa, mla_out + row * channels * 8,
+            borrow(row_inputs), weights, borrow(cache), heads)
         if (!stack_graph(stack, core.graph, core.params)) { return attn }
         attn.dsa.push(core)
     }
-    attn.dsa_projection = glm_device_dsa_projection_create_rows(stream, modules.dsa, modules.bf16, modules.layer,
-        work.dsa_projection, workspace_attention_input(work), mla_out, workspace_attention_output(work),
-        borrow(inputs), projection, rows)
+    output<Int> = workspace_attention_output(work)
+    if (heads == 32) { output = work.dsa_join.local }
+    attn.dsa_projection = glm_device_dsa_projection_create_heads(stream, modules.dsa, modules.bf16, modules.layer,
+        work.dsa_projection, workspace_attention_input(work), mla_out, output,
+        borrow(inputs), projection, rows, heads)
     if (stack_graph(stack, attn.dsa_projection.prepare_graph, attn.dsa_projection.params)) {
         stack.graphs.push(attn.dsa_projection.output_graph)
     }
     return attn
+}
+
+stack_dsa_weights(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>, stream<Int>,
+                  pinned<Int>, layout<GlmBf16Layout>, rank<Int>, heads<Int>)<GlmDsaLayerImage> -> {
+    if (heads == 32) { return glm_dsa_load_head_shard(catalog, dir, shards, layer, rank, stream, pinned, layout) }
+    return glm_dsa_load_weights_from(catalog, dir, shards, layer, stream, pinned, layout)
 }
 
 stack_capture_kda(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> const>, modules<GlmStackModules>,
@@ -345,11 +365,11 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     modules<GlmStackModules> = GlmStackModules { kda = kda_module, dsa = dsa_module, layer = layer_module,
         hc = hc_module, router = router_module, bf16 = bf16_module, exl = exl_module, grouped = stage_module, grouped_tiles = grouped_tiles, lut = lut }
     experts<GlmExpertWorkspace> = glm_expert_workspace(exl_module, stream, expert_work, had, map, map + 4112)
-    primary<GlmStackWorkspace> = stack_workspace(stack, batch_rows, experts)
+    primary<GlmStackWorkspace> = stack_workspace(stack, batch_rows, experts, layer_module)
     if (!workspace_valid(borrow(primary))) { return false }
     scalar<GlmStackWorkspace> = primary
     if (scalar_view) {
-        scalar = stack_workspace(stack, 1, experts)
+        scalar = stack_workspace(stack, 1, experts, layer_module)
         if (!workspace_valid(borrow(scalar))) { return false }
     }
     primary_layers<Vec<GlmStackLayer>> = Vec()
@@ -361,7 +381,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         attention<GlmStackAttention> = stack_empty_attention()
         scalar_attention<GlmStackAttention> = stack_empty_attention()
         if (layer % 4 == 3) {
-            dsa<GlmDsaLayerImage> = glm_dsa_load_weights_from(borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout)
+            dsa<GlmDsaLayerImage> = stack_dsa_weights(borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout, rank, stack.dsa_heads)
             if (!stack_track(stack, dsa.arena)) { return false }
             attention = stack_capture_dsa(stack, borrow(primary), modules, borrow(dsa.projection), borrow(dsa.mla), state_ptr)
             if (attention.dsa_projection.output_graph == 0) { return false }
@@ -435,13 +455,16 @@ glm_device_stack_load_hybrid(dir<String>, shards<Int>, depth<Int>, rank<Int>, ca
 
 stack_load(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
            compute<Int>, transfer<Int>, batch_rows<Int>, retain_prefix<Bool>, scalar_view<Bool>)<GlmDeviceStack> -> {
-    stack<GlmDeviceStack> = GlmDeviceStack { stream = compute, capacity = capacity, batch_rows = batch_rows, kda_heads = 64, input = 0, output = 0, row_count = 0,
+    stack<GlmDeviceStack> = GlmDeviceStack { stream = compute, capacity = capacity, batch_rows = batch_rows, kda_heads = 64, dsa_heads = 64, input = 0, output = 0, row_count = 0,
         cursor_fn = 0, cursor_args = 0, state_base = 0, state_bytes = 0, prefixes = Vec(), layers = Vec(), scalar_input = 0, scalar_output = 0, scalar_layers = Vec(), memory = Vec(), graphs = Vec() }
     if (compute == 0 || transfer == 0 || depth < 1 || depth > 45 || rank < 0 || rank > 1 ||
         shards <= 0 || capacity < batch_rows || capacity > 512 || batch_rows < 1 || batch_rows > 8 || (retain_prefix && batch_rows < 2)) { return stack }
     kda_layout<String> = env_get("VYBFORGE_DEVICE_KDA_LAYOUT") else "replicated"
     if (kda_layout == "head-sharded") { stack.kda_heads = 32 }
     else if (kda_layout != "replicated") { return stack }
+    dsa_layout<String> = env_get("VYBFORGE_DEVICE_DSA_LAYOUT") else "replicated"
+    if (dsa_layout == "head-sharded") { stack.dsa_heads = 32 }
+    else if (dsa_layout != "replicated") { return stack }
     scratch_bytes<Int> = glm_dsa_load_scratch_bytes()
     host<Int> = pinned_alloc(scratch_bytes + 72)
     if (host == 0) { return stack }
@@ -454,10 +477,11 @@ stack_load(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
     if (layout_name == "coalesced" && bf16_module != 0) {
         layout = device_bf16_layout_create(bf16_module, 4096 * 16384 * 2, host + scratch_bytes)
     }
-    if (bf16_module != 0 && ((batch_rows == 1 && stack.kda_heads == 64 && layout_name == "checkpoint") ||
+    if (bf16_module != 0 && ((batch_rows == 1 && stack.kda_heads == 64 && stack.dsa_heads == 64 && layout_name == "checkpoint") ||
         layout.transpose != 0)) {
         println("GLM_DEVICE_BF16_LAYOUT rank=" + rank.to_string() + " layout=" + layout_name)
         println("GLM_DEVICE_KDA_LAYOUT rank=" + rank.to_string() + " layout=" + kda_layout)
+        println("GLM_DEVICE_DSA_LAYOUT rank=" + rank.to_string() + " layout=" + dsa_layout)
         ready = stack_build(borrow(stack), dir, shards, depth, rank, transfer, host, bf16_module, layout, retain_prefix, scalar_view)
     }
     cuda_stream_sync(transfer)
@@ -467,7 +491,7 @@ stack_load(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
     return stack
 }
 
-stack_submit_batch(layer<their<GlmStackLayer> const>, collective<their<GlmDeviceCollective> const>)<Int> -> {
+stack_submit_window(layer<their<GlmStackLayer> const>, collective<their<GlmDeviceCollective> const>, rows<Int>)<Int> -> {
     rc<Int> = glm_device_hc_enqueue(borrow(layer.before_attn))
     if (rc != 0) { return rc }
     if (layer.attention.dsa.len() == 0) {
@@ -484,12 +508,19 @@ stack_submit_batch(layer<their<GlmStackLayer> const>, collective<their<GlmDevice
         }
         rc = cuda_graph_enqueue(projection.output_graph, projection.stream)
         if (rc != 0) { return rc }
+        if (layer.attention.dsa_join.local != 0) {
+            rc = glm_device_split_k_output_enqueue(borrow(layer.attention.dsa_join), collective.comm)
+            if (rc != 0) { return rc }
+        }
     }
     rc = glm_device_hc_attention_enqueue(borrow(layer.before_attn))
     if (rc != 0) { return rc }
     rc = glm_device_hc_enqueue(borrow(layer.before_ffn))
     if (rc != 0) { return rc }
-    return glm_device_moe_batch_enqueue(borrow(layer.batch_route), borrow(layer.experts), borrow(layer.ffn), collective)
+    if (rows > 1) {
+        return glm_device_moe_batch_enqueue(borrow(layer.batch_route), borrow(layer.experts), borrow(layer.ffn), collective)
+    }
+    return glm_device_moe_enqueue(borrow(layer.route), borrow(layer.experts), borrow(layer.ffn), collective)
 }
 
 stack_submit(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>, i<Int>)<Int> -> {
@@ -525,8 +556,8 @@ stack_submit_layer(layer<their<GlmStackLayer> const>, collective<their<GlmDevice
     if (i < 3) {
         rc = glm_device_kda_dense_layer_enqueue(borrow(layer.before_attn), borrow(layer.attention.kda),
             borrow(layer.before_ffn), borrow(layer.ffn))
-    } else if (rows > 1) {
-        rc = stack_submit_batch(layer, collective)
+    } else if (rows > 1 || layer.attention.dsa_join.local != 0) {
+        rc = stack_submit_window(layer, collective, rows)
     } else if (i % 4 == 3) {
         dsa<GlmDeviceDsa> = layer.attention.dsa.get(0)
         rc = glm_device_dsa_layer_enqueue(borrow(layer.before_attn), borrow(layer.attention.dsa_projection),
