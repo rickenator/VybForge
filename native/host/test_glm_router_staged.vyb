@@ -1,0 +1,89 @@
+// Check the exact router logits and time both resident projections.
+import env::{env_get}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, pinned_alloc, tensor_upload_on,
+    tensor_download_on, launch1_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue}
+import gx::{GxLoc, gx_resolve}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_bf16_stage, device_parameter_block}
+import glm_device_kda_load::{glm_device_read_slice}
+
+measure(graph<Int>, stream<Int>, first<Int>, last<Int>)<Float> -> {
+    freedom { if (cuEventRecord(first, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    for (i in 1..96) {
+        if (cuda_graph_enqueue(graph, stream) != 0) { return -1.0 }
+    }
+    freedom { if (cuEventRecord(last, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    if (cuda_stream_sync(stream) != 0) { return -1.0 }
+    freedom {
+        ms<Float32> = 0.0 as Float32
+        if (cuEventElapsedTime(loc(ms), first, last) != 0) { return -1.0 }
+        return (ms as Float) / 96.0
+    }
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    fixture<String> = env_get("VYBFORGE_ROUTER_FIXTURE") else ""
+    rows<Int> = (env_get("VYBFORGE_ROUTER_ROWS") else "1").to_int()
+    rank<Int> = (env_get("RANK") else "0").to_int()
+    if (fixture == "" || rows < 1 || rows > 4 || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    bf16<Int> = module_load_path("native/build/glm_bf16_row.ptx")
+    router<Int> = module_load_path("native/build/glm_route_select.ptx")
+    if (stream == 0 || bf16 == 0 || router == 0) { return 2 }
+    weight_bytes<Int> = 4096 * 288 * 2
+    hidden_bytes<Int> = rows * 4096 * 8
+    logit_bytes<Int> = rows * 288 * 8
+    host<Int> = pinned_alloc(weight_bytes + 144)
+    weights<Int> = dev_alloc(weight_bytes)
+    data<Int> = dev_alloc(hidden_bytes + 2 * logit_bytes + 144)
+    if (host == 0 || weights == 0 || data == 0) { return 2 }
+    layout<GlmBf16Layout> = device_bf16_layout_create(bf16, weight_bytes, host + weight_bytes)
+    names<Vec<String>> = Vec()
+    names.push("model.language_model.layers.3.mlp.gate.weight")
+    info<GxLoc> = gx_resolve(checkpoint, 83, names)
+    if (layout.transpose == 0 || info.found.get(0) != 1 || info.dts.get(0) != "BF16" ||
+        info.nbytes.get(0) != weight_bytes ||
+        !glm_device_read_slice(info.paths.get(0), info.off.get(0), host, weight_bytes) ||
+        device_bf16_stage(layout, stream, weights, host, 4096, 288) != 0) { return 3 }
+    wanted<Int> = data + hidden_bytes
+    got<Int> = wanted + logit_bytes
+    args<Int> = got + logit_bytes
+    if (!glm_device_read_slice(fixture, 0, host, hidden_bytes)) { return 4 }
+    device_parameter_block(host + hidden_bytes, [data, weights, wanted, rows, 0, 0, 0, 0, 0])
+    device_parameter_block(host + hidden_bytes + 72, [data, weights, got, rows, 0, 0, 0, 0, 0])
+    if (tensor_upload_on(stream, data, host, hidden_bytes) != 0 ||
+        tensor_upload_on(stream, args, host + hidden_bytes, 144) != 0 || cuda_stream_sync(stream) != 0) { return 5 }
+    old<Int> = module_func(router, "glm_route_project_coalesced")
+    staged<Int> = module_func(router, "glm_route_project_staged")
+    if (old == 0 || staged == 0 || cuda_graph_begin_on(stream) != 0) { return 5 }
+    control<Int> = cuda_graph_end(stream, launch1_on(stream, old, rows * 18, 32, args) as Int)
+    if (control == 0 || cuda_graph_begin_on(stream) != 0) { return 5 }
+    candidate<Int> = cuda_graph_end(stream, launch1_on(stream, staged, rows * 72, 256, args + 72) as Int)
+    if (candidate == 0 || cuda_graph_enqueue(control, stream) != 0 || cuda_graph_enqueue(candidate, stream) != 0 ||
+        tensor_download_on(stream, host, wanted, logit_bytes) != 0 ||
+        tensor_download_on(stream, host + logit_bytes, got, logit_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 6 }
+    freedom {
+        for (i in 0..rows * 288 - 1) {
+            if (at(from<loc<Int>>(host + i * 8)) != at(from<loc<Int>>(host + logit_bytes + i * 8))) {
+                println("GLM_ROUTER_STAGE_MISMATCH rank=" + rank.to_string() + " logit=" + i.to_string())
+                return 7
+            }
+        }
+    }
+    println("GLM_ROUTER_STAGE_EXACT rank=" + rank.to_string() + " logits=" + (rows * 288).to_string())
+    first<Int> = 0
+    last<Int> = 0
+    freedom { if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 8 } }
+    for (trial in 0..3) {
+        name<String> = "coalesced"
+        graph<Int> = control
+        if (trial == 1 || trial == 2) { name = "staged"; graph = candidate }
+        ms<Float> = measure(graph, stream, first, last)
+        if (ms <= 0.0) { return 9 }
+        println("GLM_ROUTER_STAGE_TIME rank=" + rank.to_string() + " rows=" + rows.to_string() +
+            " mode=" + name + " trial=" + trial.to_string() + " gpu_ms=" + ms.to_string_precise())
+    }
+    return 0
+}

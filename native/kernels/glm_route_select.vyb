@@ -43,6 +43,37 @@ glm_route_project_coalesced(p<Int>) -> {
     st_f64(logits + (row * 288 + expert) * 8, acc)
 }
 
+// Stage 128 successive K values for four adjacent experts. Four lanes
+// replay the original left-to-right FP64 recurrence entirely from shared
+// memory. The other lanes coalesce the weight and activation loads.
+glm_route_project_staged(p<Int>) -> {
+    hidden<Int> = ld_i64(p)
+    weights<Int> = ld_i64(p + 8)
+    logits<Int> = ld_i64(p + 16)
+    row<Int> = blk_x() / 72
+    expert<Int> = blk_x() % 72 * 4
+    t<Int> = tid_x()
+    slice<Int> = hidden + row * 4096 * 8
+    sum<Float> = 0.0
+    for (tile in 0..31) {
+        offset<Int> = tile * 128
+        if (t < 128) { st_shared_f64(t, ld_f64(slice + (offset + t) * 8)) }
+        for (j in 0..1) {
+            index<Int> = t + j * 256
+            weight<Int> = (offset + index / 4) * 288 + expert + index % 4
+            st_shared_f64(128 + index, ld_bf16(weights + weight * 2))
+        }
+        kernel_barrier()
+        if (t < 4) {
+            for (i in 0..127) {
+                sum = sum + ld_shared_f64(i) * ld_shared_f64(128 + i * 4 + t)
+            }
+        }
+        kernel_barrier()
+    }
+    if (t < 4) { st_f64(logits + (row * 288 + expert + t) * 8, sum) }
+}
+
 route_score(x<Float>)<Float> -> { return 1.0 / (1.0 + vexp(0.0 - x)) }
 
 route_better(score<Float>, id<Int>, best<Float>, best_id<Int>)<Bool> -> {
