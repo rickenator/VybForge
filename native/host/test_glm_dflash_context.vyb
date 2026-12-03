@@ -1,0 +1,85 @@
+import env::{env_get}
+import safetensors::{StIndex, st_open, st_find}
+import tensor::{tensor_init, module_load_path, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_stream_destroy, cuda_memset_zero_on}
+import glm_device_stack::{GlmDraftTaps}
+import glm_device_kda_load::{glm_device_read_slice}
+import glm_device_dflash_context::{GlmDflashContext, glm_dflash_context_create, glm_dflash_context_enqueue, glm_dflash_context_destroy}
+extern "C" { sqrt(value<Float>)<Float> }
+
+bf16_as_float(source<Int>, scratch<Int>)<Float> -> {
+    freedom {
+        word<UInt32> = at(from<loc<UInt16>>(source)) as UInt32
+        at(from<loc<UInt32>>(scratch)) = word << 16
+        return at(from<loc<Float32>>(scratch)) as Float
+    }
+    return 0.0
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("VYBFORGE_DFLASH2_CHECKPOINT") else ""
+    rank<String> = env_get("RANK") else "0"
+    if (checkpoint == "" || tensor_init() != 0) { return 1 }
+    index<StIndex> = st_open(checkpoint)
+    fc<Int> = st_find(borrow(index), "fc.weight")
+    norm<Int> = st_find(borrow(index), "hidden_norm.weight")
+    if (fc < 0 || norm < 0) { return 2 }
+    lm<Int> = module_load_path("native/build/lm_head.ptx")
+    bf16<Int> = module_load_path("native/build/glm_bf16_row.ptx")
+    layer<Int> = module_load_path("native/build/layer.ptx")
+    stream<Int> = cuda_stream_nonblocking()
+    if (lm == 0 || bf16 == 0 || layer == 0 || stream == 0) { return 2 }
+    width<Int> = 4096
+    features<Int> = 5 * width
+    rows<Int> = 4
+    input<Int> = dev_alloc(rows * features * 4)
+    input_host<Int> = pinned_alloc(4)
+    output<Int> = pinned_alloc(rows * width * 8)
+    weights_bytes<Int> = width * features * 2
+    weights<Int> = pinned_alloc(weights_bytes + width * 2)
+    if (input == 0 || input_host == 0 || output == 0 || weights == 0) { return 2 }
+    layers<Vec<Int>> = Vec()
+    for (i in 0..4) { layers.push(i) }
+    taps<GlmDraftTaps> = GlmDraftTaps { data = input, params = 0, contract = 0,
+        width = rows, target_input = 0, layers = layers }
+    context<GlmDflashContext> = glm_dflash_context_create(checkpoint, stream, lm, bf16, layer, borrow(taps))
+    if (context.graph == 0 ||
+        !glm_device_read_slice(checkpoint, index.data_base + index.doff.get(fc), weights, weights_bytes) ||
+        !glm_device_read_slice(checkpoint, index.data_base + index.doff.get(norm), weights + weights_bytes, width * 2)) { return 3 }
+    columns<[Int;4]> = [0, 4097, 12345, 20479]
+    if (cuda_memset_zero_on(stream, input, rows * features * 4) != 0) { return 4 }
+    freedom { at(from<loc<Float32>>(input_host)) = 1.0 as Float32 }
+    for (row in 0..rows - 1) {
+        if (tensor_upload_on(stream, input + (row * features + columns[row]) * 4, input_host, 4) != 0) { return 4 }
+    }
+    if (glm_dflash_context_enqueue(borrow(context)) != 0 ||
+        tensor_download_on(stream, output, context.output, rows * width * 8) != 0 ||
+        cuda_stream_sync(stream) != 0) { return 4 }
+    for (row in 0..rows - 1) {
+        offset<Int> = columns[row] * 2
+        sum<Float> = 0.0
+        for (i in 0..width - 1) {
+            value<Float> = bf16_as_float(weights + i * features * 2 + offset, input_host)
+            sum = sum + value * value
+        }
+        inv<Float> = 0.0
+        freedom { inv = 1.0 / sqrt(sum / (width as Float) + 1e-5) }
+        for (i in 0..width - 1) {
+            value<Float> = bf16_as_float(weights + i * features * 2 + offset, input_host)
+            scale<Float> = bf16_as_float(weights + weights_bytes + i * 2, input_host)
+            expected<Float> = value * inv * scale
+            observed<Float> = 0.0
+            freedom { observed = at(from<loc<Float>>(output + (row * width + i) * 8)) }
+            delta<Float> = observed - expected
+            if (delta - delta != 0.0 || delta < -1e-10 || delta > 1e-10) { return 5 }
+        }
+    }
+    glm_dflash_context_destroy(borrow(context))
+    cuda_stream_destroy(stream)
+    pinned_free(input_host)
+    pinned_free(output)
+    pinned_free(weights)
+    dev_free(input)
+    println("GLM_DFLASH_CONTEXT_OK rank=" + rank + " rows=4 values=16384")
+    return 0
+}

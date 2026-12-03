@@ -508,6 +508,30 @@ glm_draft_contract_tap(p<Int>) -> {
     st_f32(dst + (row * row_stride + i) * 4, (value * 0.25) as Float32)
 }
 
+// DFlash context projection has no residual addition or target cursor.
+glm_draft_context_norm(p<Int>) -> {
+    row_bytes<Int> = 4096 * 8
+    input<Int> = ld_i64(p) + blk_x() * row_bytes
+    weight<Int> = ld_i64(p + 8)
+    output<Int> = ld_i64(p + 16) + blk_x() * row_bytes
+    t<Int> = tid_x()
+    if (t == 0) {
+        squares<Float> = 0.0
+        for (i in 0..4095) {
+            value<Float> = ld_f64(input + i * 8)
+            squares = squares + value * value
+        }
+        st_shared_f64(0, 1.0 / vsqrt(squares / 4096.0 + 1e-5, 40))
+    }
+    kernel_barrier()
+    inv<Float> = ld_shared_f64(0)
+    i<Int> = t
+    while (i < 4096) {
+        st_f64(output + i * 8, ld_f64(input + i * 8) * inv * ld_bf16(weight + i * 2))
+        i = i + dim_x()
+    }
+}
+
 glm_head_normalize_one(p<Int>) -> {
     streams<Int> = ld_i64(p) + blk_x() * 16384 * 8
     norm<Int> = ld_i64(p + 8)
