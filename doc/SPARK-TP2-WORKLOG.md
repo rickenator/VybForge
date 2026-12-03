@@ -3531,3 +3531,21 @@ diagnostic. It also connects the five native draft layers to the
 single-stream target verifier, stages the pinned draft by digest,
 and formats the launcher arguments one per line. The draft layer
 recheck and HTTP benchmark are running from a clean build.
+
+The native block server at 030b5eb matched 1,280 caller token IDs at
+13.805 accepted tokens/s code and 13.1399 math. The first draft-layer
+fixture passed the corrected scale-relative check on both Sparks.
+The learned shortlist at 1bcbaf1 passed exact caller verification
+at 12.9345/13.278 with the four-row target and at 10.9966/11.106
+with the eight-row target. The BF16 warp-MMA draft at f96da3b also
+passed and ran at 13.6493/12.9531. It remains opt-in.
+
+The warmed trace at b47f7e8 spent 21.2 ms drafting and 175.9 ms in
+the four-row target and greedy verifier. Context commit took 2.6 ms.
+The largest target kernel sums were the BF16 projections, routed EXL3
+matvecs and lossless KDA projections. The b45b0fa rotating KDA variant
+removed the intermediate state write and passed both tree rollback gates
+and both 138-tensor byte comparisons. Its caller benchmark is queued.
+93ba211 adds a four-weight lossless layout probe against the same split
+partial order on each rank.
+[Draft, selector and per-phase receipts](benchmarks/2026-12-03-spark-dflash/).
