@@ -13,7 +13,7 @@ import glm_device_rank::{glm_device_comm_create}
 import glm_device_collective::{GlmDeviceCollective, glm_device_collective_create}
 import glm_device_route::{GlmDeviceRoute, GlmDeviceBatchRoute, glm_device_route_create, glm_device_batch_route_create}
 import glm_device_experts::{GlmExpertWorkspace, GlmDeviceExperts, glm_expert_workspace, glm_device_experts_create,
-    glm_expert_batch_workspace_bytes, glm_device_experts_batch_create, glm_expert_lut_init}
+    glm_expert_batch_workspace_bytes, glm_device_experts_batch_create, glm_device_experts_batch_create_tiles, glm_expert_lut_init}
 import glm_device_shared::{GlmDeviceShared, glm_device_ffn_batch_workspace_bytes,
     glm_device_shared_create, glm_device_ffn_batch_create}
 import glm_device_moe::{glm_device_moe_enqueue, glm_device_moe_batch_enqueue}
@@ -42,6 +42,18 @@ replay(serial<their<Vec<SerialMoe> const>>, collective<their<GlmDeviceCollective
     for (row in 0..serial.len() - 1) {
         graph<SerialMoe> = serial.get(row)
         if (glm_device_moe_enqueue(borrow(graph.route), borrow(graph.experts), borrow(graph.shared), collective) != 0) { return false }
+    }
+    return true
+}
+
+same_residual(host<Int>, bytes<Int>)<Bool> -> {
+    freedom {
+        for (i in 0..bytes / 8 - 1) {
+            if (at(from<loc<Int>>(host + i * 8)) != at(from<loc<Int>>(host + bytes + i * 8))) {
+                println("GLM_DEVICE_MOE_BATCH_FAIL coordinate=" + i.to_string())
+                return false
+            }
+        }
     }
     return true
 }
@@ -135,12 +147,8 @@ main()<Int> -> {
         tensor_download_on(stream, host + 2 * residual_bytes, route4.groups, 32 * 4) != 0 ||
         tensor_download_on(stream, host + 2 * residual_bytes + 128, route4.assignments, 32 * 4) != 0 ||
         cuda_stream_sync(stream) != 0) { return 9 }
+    if (!same_residual(host, residual_bytes)) { return 10 }
     freedom {
-        for (i in 0..residual_bytes / 8 - 1) {
-            if (at(from<loc<Int>>(host + i * 8)) != at(from<loc<Int>>(host + residual_bytes + i * 8))) {
-                println("GLM_DEVICE_MOE_BATCH_FAIL coordinate=" + i.to_string()); return 10
-            }
-        }
         groups<Int> = 0
         assignments<Int> = 0
         for (i in 0..31) {
@@ -151,6 +159,18 @@ main()<Int> -> {
         println("GLM_DEVICE_MOE_BATCH_EXACT rank=" + rank.to_string() + " rows=4 residuals=65536 groups=" +
             groups.to_string() + " assignments=" + assignments.to_string())
     }
+    pair_probe<Bool> = (env_get("VYBFORGE_MOE_PAIR_PROBE") else "0") == "1"
+    pair<GlmDeviceExperts> = expert4
+    if (pair_probe) {
+        pair_module<Int> = module_load_path("native/build/glm_exl3_stage_pair.ptx")
+        pair = glm_device_experts_batch_create_tiles(borrow(work), borrow(route4), exl, pair_module,
+            base, packed.table, lut, local_out, true)
+        if (pair.graph == 0 ||
+            glm_device_moe_batch_enqueue(borrow(route4), borrow(pair), borrow(shared4), borrow(collective)) != 0 ||
+            tensor_download_on(stream, host + residual_bytes, got, residual_bytes) != 0 ||
+            cuda_stream_sync(stream) != 0 || !same_residual(host, residual_bytes)) { return 13 }
+        println("GLM_DEVICE_MOE_TILE_EXACT rank=" + rank.to_string() + " residuals=65536")
+    }
     first<Int> = 0
     last<Int> = 0
     freedom { if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 11 } }
@@ -158,8 +178,10 @@ main()<Int> -> {
         batched<Bool> = trial == 1 || trial == 2
         freedom { if (cuEventRecord(first, from<loc<CVoid>>(stream)) != 0) { return 11 } }
         for (iteration in 1..12) {
-            if (batched) {
-                if (glm_device_moe_batch_enqueue(borrow(route4), borrow(expert4), borrow(shared4), borrow(collective)) != 0) { return 12 }
+            if (batched || pair_probe) {
+                chosen<GlmDeviceExperts> = expert4
+                if (pair_probe && batched) { chosen = pair }
+                if (glm_device_moe_batch_enqueue(borrow(route4), borrow(chosen), borrow(shared4), borrow(collective)) != 0) { return 12 }
             } else if (!replay(borrow(serial), borrow(collective))) { return 12 }
         }
         freedom { if (cuEventRecord(last, from<loc<CVoid>>(stream)) != 0) { return 11 } }
@@ -167,7 +189,14 @@ main()<Int> -> {
         freedom {
             ms<Float32> = 0.0 as Float32
             if (cuEventElapsedTime(loc(ms), first, last) != 0) { return 11 }
-            println("GLM_DEVICE_MOE_BATCH_TIME trial=" + trial.to_string() + " gpu_ms=" + ((ms as Float) / 12.0).to_string_precise())
+            label<String> = "serial"
+            if (batched) { label = "grouped" }
+            if (pair_probe) {
+                label = "grouped"
+                if (batched) { label = "paired" }
+            }
+            println("GLM_DEVICE_MOE_BATCH_TIME mode=" + label + " trial=" + trial.to_string() +
+                " gpu_ms=" + ((ms as Float) / 12.0).to_string_precise())
         }
     }
     return 0
