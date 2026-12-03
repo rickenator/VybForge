@@ -3651,3 +3651,16 @@ actual target emissions, the next round can verify the remaining three
 draft positions without rerunning the draft network. Both ranks retain
 the exact target context. The host and PTX compile and the paired
 caller suite is queued. [Branch, residency, and timing receipts](benchmarks/2026-12-03-spark-target-layout/).
+
+b2eedab completed the dense FFN split control at 14.7435 code and
+13.9278 math. All eight caller runs and both 138-tensor files matched
+their references. Dense weights fell by 452,984,832 bytes per rank.
+The dense split plus direct EXL3 warp loads also passed both full
+numerical and tree rollback gates. Its caller suite is queued.
+
+6c229de keeps KDA state panels in shared memory across each causal
+verification window. Convolution prepares the states for each row,
+and the fused recurrence publishes all original rollback slots before
+the output projection. Device PTX and host code compiled. A clean
+paired exact gate is queued. [Reproduction commands and raw
+results](benchmarks/2026-12-03-spark-target-layout/).
