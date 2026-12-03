@@ -387,3 +387,74 @@ glm_bf16_batch_pairs_p(p<Int>) -> {
         st_f32(output + columns * 4 + 4, right1)
     }
 }
+
+// Keep four adjacent input weights together for every output column.
+// The checkpoint words move unchanged from [column, k] to [k/4, column, 4].
+glm_bf16_transpose_k4(p<Int>) -> {
+    source<Int> = ld_i64(p)
+    output<Int> = ld_i64(p + 8)
+    width<Int> = ld_i64(p + 16)
+    columns<Int> = ld_i64(p + 24)
+    column_tiles<Int> = columns / 32
+    column<Int> = blk_x() % column_tiles * 32 + tid_x() % 32
+    k4<Int> = blk_x() / column_tiles * 8 + tid_x() / 32
+    src<Int> = source + (column * width + k4 * 4) * 2
+    dst<Int> = output + (k4 * columns + column) * 8
+    st_i64(dst, ld_i64(src))
+}
+
+glm_bf16_batch_four_k4(p<Int>) -> {
+    activations<Int> = ld_i64(p)
+    weights<Int> = ld_i64(p + 8)
+    partials<Int> = ld_i64(p + 16)
+    columns<Int> = ld_i64(p + 32)
+    width<Int> = ld_i64(p + 40)
+    splits<Int> = ld_i64(p + 56)
+    blocks<Int> = (columns + dim_x() - 1) / dim_x()
+    split<Int> = blk_x() / blocks
+    column<Int> = (blk_x() % blocks) * dim_x() + tid_x()
+    if (column >= columns) { return }
+    span<Int> = width / splits
+    tile<Int> = split * span / 4
+    limit<Int> = tile + span / 4
+    x0<Int> = activations + tile * 16
+    x1<Int> = x0 + width * 4
+    x2<Int> = x1 + width * 4
+    x3<Int> = x2 + width * 4
+    weight<Int> = weights + (tile * columns + column) * 8
+    acc0<Float32> = 0.0
+    acc1<Float32> = 0.0
+    acc2<Float32> = 0.0
+    acc3<Float32> = 0.0
+    while (tile < limit) {
+        pair<Int> = ld_i64(weight)
+        low<UInt32> = pair as UInt32
+        high<UInt32> = (pair >> 32) as UInt32
+        c0<Float32> = f32_from_bits(low << 16)
+        c1<Float32> = f32_from_bits(low & (4294901760 as UInt32))
+        c2<Float32> = f32_from_bits(high << 16)
+        c3<Float32> = f32_from_bits(high & (4294901760 as UInt32))
+        acc0 = bf16_accumulate_k4(acc0, x0, c0, c1, c2, c3)
+        acc1 = bf16_accumulate_k4(acc1, x1, c0, c1, c2, c3)
+        acc2 = bf16_accumulate_k4(acc2, x2, c0, c1, c2, c3)
+        acc3 = bf16_accumulate_k4(acc3, x3, c0, c1, c2, c3)
+        x0 = x0 + 16
+        x1 = x1 + 16
+        x2 = x2 + 16
+        x3 = x3 + 16
+        weight = weight + columns * 8
+        tile = tile + 1
+    }
+    dst<Int> = partials + (split * 4 * columns + column) * 4
+    st_f32(dst, acc0)
+    st_f32(dst + columns * 4, acc1)
+    st_f32(dst + columns * 8, acc2)
+    st_f32(dst + columns * 12, acc3)
+}
+
+bf16_accumulate_k4(acc<Float32>, x<Int>, a<Float32>, b<Float32>, c<Float32>, d<Float32>)<Float32> -> {
+    sum<Float32> = acc + ld_f32n(x) * a
+    sum = sum + ld_f32n(x + 4) * b
+    sum = sum + ld_f32n(x + 8) * c
+    return sum + ld_f32n(x + 12) * d
+}
