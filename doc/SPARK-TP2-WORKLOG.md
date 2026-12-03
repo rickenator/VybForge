@@ -3462,3 +3462,18 @@ post-commit token and its logits also matched a fresh linear replay.
 b26844c wires that path to native MTP serving behind `mtp-tree`.
 The first serving run measures a confidence-gated root sibling
 against the frozen greedy streams.
+
+The first tree HTTP run at b26844c completed all eight requests and matched
+every greedy token. Code and math medians were 10.186 and 10.6501 accepted
+tokens/s. The tree reduced verification rounds to 60 and 58 respectively
+on the shorter prompts. The wider batches produced a longer p95 gap
+between caller-visible bursts. The same-width linear control is queued.
+The next tree candidate, c14f136, exchanges the two local root candidates
+from each rank in a single collective and is queued for the same suite.
+
+The 68e9e96 replacement KDA beta kernel passed the exact mixed-width
+gate, cutting the median five-window fixture from 203.04 to 188.00 ms per
+window on Lefty. Its HTTP suite is queued. 1c1daa6 also compiles an ordered
+EXL3 warp transform that stages each 32-value input strip in registers
+and reconstructs its basis signs per lane. Its mixed numeric gate is queued.
+[Tree HTTP and beta gate receipts](benchmarks/2026-12-03-spark-tree-http/).
