@@ -89,3 +89,12 @@ process RSS high water from the raw logs. The bccea22 serving suite had
 device use peaked at 129,533,018,112 bytes on Lefty and 129,778,855,936 on
 Righty. Peak process RSS was 2,292,152 and 2,294,412 KiB respectively.
 Device usage includes the unified-memory system's other allocations.
+
+
+The cached checkpoint revision is `078455ffe6472f9a52fbc1139f58b9db2881b25c` on both Sparks.
+Both cached manifest files had SHA-256 `fc7f605275c0a798f78ede4ab8ef6bd06ab6518c6dd54a4e2f07c6dace95e85c`.
+The manifest supplies the expected [SHA-256 of each EXL3 shard](checkpoint-exl3.sha256).
+All 83 mounted files on each rank matched the expected sizes. The
+mounted shard payloads were kept out of the timing window. To verify
+their bytes independently, run `sha256sum -c` from the checkpoint directory
+with `checkpoint-exl3.sha256` before starting the timed serving run.

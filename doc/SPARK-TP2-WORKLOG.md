@@ -3688,3 +3688,23 @@ four target activations and four draft lookahead activations. Target
 greedy verification still decides every emitted ID. The native host
 and PTX built and the caller trial is queued. [Raw paired results,
 native memory reports, and exact commands](benchmarks/2026-12-03-spark-target-layout/).
+
+The draft-only lookahead at 9eec563 matched every caller token in the
+eight requests. It reused 13 draft tails per short request. That increased
+target rounds from 54 to 57 on code and 57 to 62 on math. Short medians
+were 14.0515 and 12.6216. The separate joint-head trial measures the
+effect of sharing the vocabulary pass for the tail.
+
+6c229de matched both 138-tensor captures, all three retained prefix
+lengths and the full post-tree decode. Its five-window fixture times
+were 151.43, 157.53 and 151.62 ms versus 157.87, 156.38 and 157.45 ms
+for the four-row baseline. A paired caller run combines it with the
+already exact dense FFN and warp-direct EXL3 changes.
+
+The checkpoint cache on both Sparks identifies EXL3 revision
+078455ffe6472f9a52fbc1139f58b9db2881b25c. The cached manifest digest
+matched between ranks and all 83 mounted shards matched its expected
+sizes. The expected per-shard SHA-256 values and a separate payload
+verification command are archived. The latter holds the benchmark
+lease so disk reads and caching occur outside any measured request.
+[Checkpoints, numerical gates and caller traces](benchmarks/2026-12-03-spark-target-layout/).
