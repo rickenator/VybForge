@@ -113,3 +113,23 @@ conversion of the original dense BF16 checkpoint weights. The older
 timing and one request per workload. The Vyb dense layout changes
 preserve the BF16 checkpoint bits and original reduction order.
 [TensorFold recipe's dense precision options](https://github.com/MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold#what-the-patches-change).
+
+## Reproduce the 15.25 code and 14.47 math benchmark
+
+Run this on Godzilla from a checkout of the feature branch. It pins the
+tested source and compiler, builds a detached worktree, and checks the
+numerical captures against the archived hashes. It then compares all
+eight caller traces with the checked-in greedy tokens and reports time
+to first token, p50 and p95 arrival gaps, throughput and rank memory.
+The exit status reflects the 100 tokens/s release gate.
+
+```bash
+bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh paired-recheck-01
+```
+
+The launcher uses the established Godzilla build toolchain. Its optional
+`VYBFORGE_BENCH_BUILD_VYB`, `VYBFORGE_BENCH_BUILD_STDLIB`, and
+`VYBFORGE_BENCH_DRAFT_PATH` settings locate that same compiler, its
+stdlib, and the pinned draft file on both Sparks. `VYBFORGE_BENCH_ARTIFACT_ROOT`
+selects the output directory. It uses the archived greedy traces and
+numerical hashes directly from Git.

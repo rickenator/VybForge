@@ -3778,3 +3778,18 @@ to a sixteen-row target window with compact KDA state. The native
 host and PTX built. A clean paired gate and real suffix-lookup CLI
 generation run are queued. [Raw throughput, memory and exact
 numerical receipts](benchmarks/2026-12-03-spark-target-layout/).
+
+The warmed best-build trace measured 154.66 ms in target and verifier,
+20.0 ms drafting and 2.61–2.63 ms committing draft context. On-chip KDA
+recurrence accounted for 5.43–5.71 ms of kernel time, down from 8.49–8.81
+ms in the earlier aligned trace. K4 BF16 and routed EXL3 still accounted
+for about 35.7 ms and 34.4 ms of overlapping kernel time respectively.
+
+The standalone sixteen-row routing gate checked 64 owned assignments
+on each Spark, across 62 groups on Lefty and 63 on Righty. The first
+full sixteen-row launcher attempt hit its earlier two/four-row guard.
+8930d17 extended the guard, and b06d4cb admitted width sixteen in the
+packed KDA loader. The corrected full gate uses a fresh artifact tag.
+The 15.25/14.47 build has a self-contained replay command that uses the
+archived greedy traces and SHA-256 of the numerical captures.
+[Raw profile and reproduction](benchmarks/2026-12-03-spark-target-layout/).

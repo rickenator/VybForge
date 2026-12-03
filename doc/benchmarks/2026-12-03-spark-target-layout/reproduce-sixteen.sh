@@ -20,9 +20,9 @@ export VYBFORGE_DEVICE_KDA_RECOMPUTE=1
 export VYBFORGE_DEVICE_FFN_K4=1 VYBFORGE_DEVICE_ATTN_K4=1
 export VYBFORGE_DEVICE_KDA_COMPACT=1
 export VYBFORGE_DEVICE_DENSE_SHARDS=1 VYBFORGE_DEVICE_EXL3_WARP_LOAD=1
-gate="$base/device-dflash-sixteen-gate-v1"
+gate="$base/device-dflash-sixteen-gate-v3"
 VYBFORGE_DEVICE_GATE_ROWS=16 VYBFORGE_DEVICE_GATE_ROLLBACK=1 \
-    bash scripts/device_gate_pair.sh dflash-sixteen-gate-v1 "$gate"
+    bash scripts/device_gate_pair.sh dflash-sixteen-gate-v3 "$gate"
 for rank in 0 1; do
     cmp "$base/device-numeric-v1/rank$rank.numeric" "$gate/rank$rank.numeric"
 done
