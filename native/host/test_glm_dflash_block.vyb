@@ -1,0 +1,141 @@
+import env::{env_get}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free,
+    tensor_upload_on, tensor_download_on, launch1_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_stream_destroy}
+import device_bf16::{device_parameter_block}
+extern "C" { exp(value<Float>)<Float> }
+
+query(row<Int>, head<Int>)<Float> -> {
+    return ((row + 1) as Float) * 0.125 + ((head % 4) as Float) * 0.0625
+}
+
+key(row<Int>, group<Int>)<Float> -> {
+    return ((row - group) as Float) * 0.125
+}
+
+value(row<Int>, group<Int>, i<Int>)<Float> -> {
+    return ((row + group) as Float) * 0.25 + (i as Float) * 0.0078125
+}
+
+test_attention(module_handle<Int>, stream<Int>)<Bool> -> {
+    past<Int> = 2
+    rows<Int> = 8
+    window<Int> = 4
+    capacity<Int> = past + rows
+    vectors<Int> = rows * 32 * 128 * 8
+    cache<Int> = capacity * 8 * 128 * 8
+    bytes<Int> = vectors * 2 + cache * 2 + 8 + 72
+    device<Int> = dev_alloc(bytes)
+    host<Int> = pinned_alloc(bytes)
+    if (device == 0 || host == 0) { return false }
+    function<Int> = module_func(module_handle, "glm_dflash_block_attention")
+    keys<Int> = vectors
+    values<Int> = vectors + cache
+    output<Int> = vectors + cache * 2
+    cursor<Int> = output + vectors
+    params<Int> = cursor + 8
+    freedom {
+        for (row in 0..rows - 1) {
+            for (head in 0..31) {
+                q<Int> = host + (row * 32 + head) * 128 * 8
+                at(from<loc<Float>>(q)) = query(row, head)
+                for (i in 1..127) { at(from<loc<Float>>(q + i * 8)) = 0.0 }
+            }
+        }
+        for (row in 0..capacity - 1) {
+            for (group in 0..7) {
+                base<Int> = (row * 8 + group) * 128 * 8
+                at(from<loc<Float>>(host + keys + base)) = key(row, group)
+                for (i in 1..127) { at(from<loc<Float>>(host + keys + base + i * 8)) = 0.0 }
+                for (i in 0..127) { at(from<loc<Float>>(host + values + base + i * 8)) = value(row, group, i) }
+            }
+        }
+        at(from<loc<Int>>(host + cursor)) = past
+    }
+    device_parameter_block(host + params, [device, device + keys, device + values, device + output,
+        device + cursor, rows, capacity, window, 0])
+    okay<Bool> = function != 0 && tensor_upload_on(stream, device, host, output) == 0 &&
+        tensor_upload_on(stream, device + cursor, host + cursor, 80) == 0 &&
+        launch1_on(stream, function, rows * 32, 256, device + params) == 0 &&
+        tensor_download_on(stream, host + output, device + output, vectors) == 0 && cuda_stream_sync(stream) == 0
+    if (!okay) { return false }
+    freedom {
+        for (row in 0..rows - 1) {
+            start<Int> = past + row - window + 1
+            if (start < 0) { start = 0 }
+            for (head in 0..31) {
+                group<Int> = head / 4
+                normalizer<Float> = 0.0
+                mean<Float> = 0.0
+                for (k in start..capacity - 1) {
+                    weight<Float> = exp(query(row, head) * key(k, group) * 0.08838834764831845)
+                    normalizer = normalizer + weight
+                    mean = mean + weight * value(k, group, 0)
+                }
+                for (i in 0..127) {
+                    got<Float> = at(from<loc<Float>>(host + output + ((row * 32 + head) * 128 + i) * 8))
+                    expected<Float> = mean / normalizer + (i as Float) * 0.0078125
+                    delta<Float> = got - expected
+                    if (delta - delta != 0.0 || delta < -1e-5 || delta > 1e-5) { return false }
+                }
+            }
+        }
+    }
+    pinned_free(host)
+    dev_free(device)
+    return true
+}
+
+test_conv(module_handle<Int>, stream<Int>)<Bool> -> {
+    rows<Int> = 16
+    input_bytes<Int> = rows * 4096 * 8
+    base_bytes<Int> = 4 * 4096 * 2
+    base<Int> = input_bytes
+    delta<Int> = base + base_bytes
+    output<Int> = delta + rows * 1024 * 8
+    params<Int> = output + input_bytes
+    device<Int> = dev_alloc(params + 72)
+    host<Int> = pinned_alloc(params + 72)
+    if (device == 0 || host == 0) { return false }
+    function<Int> = module_func(module_handle, "glm_dflash_grouped_conv")
+    freedom {
+        for (i in 0..4 * 4096 - 1) { at(from<loc<UInt16>>(host + base + i * 2)) = 16256 as UInt16 }
+        for (row in 0..rows - 1) {
+            for (i in 0..4095) { at(from<loc<Float>>(host + (row * 4096 + i) * 8)) = (row + 1) as Float }
+            for (i in 0..1023) { at(from<loc<Float>>(host + delta + (row * 1024 + i) * 8)) = (i / 256) as Float }
+        }
+    }
+    for (side in 0..1) {
+        device_parameter_block(host + params, [device, device + base, device + delta, device + output, rows, side, 0, 0, 0])
+        if (function == 0 || tensor_upload_on(stream, device, host, output) != 0 ||
+            tensor_upload_on(stream, device + params, host + params, 72) != 0 ||
+            launch1_on(stream, function, rows * 16, 256, device + params) != 0 ||
+            tensor_download_on(stream, host + output, device + output, input_bytes) != 0 ||
+            cuda_stream_sync(stream) != 0) { return false }
+        freedom {
+            for (row in 0..rows - 1) {
+                expected<Float> = ((1 + 2 * side) * (row + 1)) as Float
+                if (row % 8 > 0) { expected = expected + ((2 + 2 * side) * row) as Float }
+                for (i in 0..4095) {
+                    if (at(from<loc<Float>>(host + output + (row * 4096 + i) * 8)) != expected) { return false }
+                }
+            }
+        }
+    }
+    pinned_free(host)
+    dev_free(device)
+    return true
+}
+
+main()<Int> -> {
+    if (tensor_init() != 0) { return 1 }
+    module_handle<Int> = module_load_path("native/build/glm_dflash_block.ptx")
+    stream<Int> = cuda_stream_nonblocking()
+    if (module_handle == 0 || stream == 0) { return 2 }
+    if (!test_conv(module_handle, stream)) { return 3 }
+    if (!test_attention(module_handle, stream)) { return 4 }
+    cuda_stream_destroy(stream)
+    rank<String> = env_get("RANK") else "0"
+    println("GLM_DFLASH_BLOCK_OK rank=" + rank + " conv_values=131072 attention_values=32768")
+    return 0
+}

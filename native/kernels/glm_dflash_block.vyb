@@ -1,0 +1,119 @@
+// The Flash drafter uses eight noise positions, 32 query heads and eight
+// KV heads. The committed prefix supplies context to the entire block.
+glm_dflash_grouped_conv(p<Int>) -> {
+    input<Int> = ld_i64(p)
+    weight<Int> = ld_i64(p + 8)
+    delta<Int> = ld_i64(p + 16)
+    output<Int> = ld_i64(p + 24)
+    rows<Int> = ld_i64(p + 32)
+    side<Int> = ld_i64(p + 40)
+    pos<Int> = blk_x() * 256 + tid_x()
+    row<Int> = pos / 4096
+    channel<Int> = pos % 4096
+    if (row >= rows || side < 0 || side > 1) { return }
+    base<Int> = weight + side * 2 * 4096 * 2
+    coeff<Int> = delta + (row * 1024 + side * 512 + channel / 16) * 8
+    leading<Float> = ld_bf16(base + channel * 2) + ld_f64(coeff)
+    value<Float> = leading * ld_f64(input + pos * 8)
+    if (row % 8 > 0) {
+        previous<Float> = ld_bf16(base + (4096 + channel) * 2) + ld_f64(coeff + 256 * 8)
+        value = value + previous * ld_f64(input + (pos - 4096) * 8)
+    }
+    st_f64(output + pos * 8, value)
+}
+
+// The caller provides already normalized and rotated Q and K. The cache
+// contains committed context followed by this block's provisional keys.
+// One CTA owns a query and a head, and each warp evaluates one key at a time.
+glm_dflash_block_attention(p<Int>) -> {
+    queries<Int> = ld_i64(p)
+    keys<Int> = ld_i64(p + 8)
+    values<Int> = ld_i64(p + 16)
+    output<Int> = ld_i64(p + 24)
+    past<Int> = ld_i64(ld_i64(p + 32))
+    rows<Int> = ld_i64(p + 40)
+    capacity<Int> = ld_i64(p + 48)
+    window<Int> = ld_i64(p + 56)
+    row<Int> = blk_x() / 32
+    head<Int> = blk_x() % 32
+    if (past < 0 || rows < 1 || rows > 8 || row >= rows || past + rows > capacity ||
+        window < 1 || window > 2048) { return }
+    first<Int> = past + row - window + 1
+    if (first < 0) { first = 0 }
+    count<Int> = past + rows - first
+    t<Int> = tid_x()
+    lane<Int> = t % 32
+    warp<Int> = t / 32
+    q<Int> = queries + (row * 32 + head) * 128 * 8
+    kv_head<Int> = head / 4
+    q0<Float32> = ld_f64(q + lane * 8) as Float32
+    q1<Float32> = ld_f64(q + (lane + 32) * 8) as Float32
+    q2<Float32> = ld_f64(q + (lane + 64) * 8) as Float32
+    q3<Float32> = ld_f64(q + (lane + 96) * 8) as Float32
+    i<Int> = warp
+    while (i < count) {
+        k<Int> = keys + ((first + i) * 8 + kv_head) * 128 * 8
+        dot<Float32> = q0 * (ld_f64(k + lane * 8) as Float32)
+        dot = dot + q1 * (ld_f64(k + (lane + 32) * 8) as Float32)
+        dot = dot + q2 * (ld_f64(k + (lane + 64) * 8) as Float32)
+        dot = dot + q3 * (ld_f64(k + (lane + 96) * 8) as Float32)
+        dot = dot + shfl_down_f32(dot, 16)
+        dot = dot + shfl_down_f32(dot, 8)
+        dot = dot + shfl_down_f32(dot, 4)
+        dot = dot + shfl_down_f32(dot, 2)
+        dot = dot + shfl_down_f32(dot, 1)
+        if (lane == 0) { st_shared_f32(i * 4, dot * (0.08838834764831845 as Float32)) }
+        i = i + 8
+    }
+    kernel_barrier()
+    scratch<Int> = 2056 * 4
+    peak<Float32> = -1e30 as Float32
+    i = t
+    while (i < count) {
+        score<Float32> = ld_shared_f32(i * 4)
+        if (score > peak) { peak = score }
+        i = i + 256
+    }
+    st_shared_f32(scratch + t * 4, peak)
+    kernel_barrier()
+    step<Int> = 128
+    while (step > 0) {
+        if (t < step) {
+            other<Float32> = ld_shared_f32(scratch + (t + step) * 4)
+            if (other > peak) { peak = other }
+            st_shared_f32(scratch + t * 4, peak)
+        }
+        kernel_barrier()
+        step = step / 2
+    }
+    peak = ld_shared_f32(scratch)
+    total<Float32> = 0.0
+    i = t
+    while (i < count) {
+        weight<Float32> = ex2_f32((ld_shared_f32(i * 4) - peak) * (1.4426950408889634 as Float32))
+        st_shared_f32(i * 4, weight)
+        total = total + weight
+        i = i + 256
+    }
+    // All warps have finished reading the peak before this buffer is reused.
+    kernel_barrier()
+    st_shared_f32(scratch + t * 4, total)
+    kernel_barrier()
+    step = 128
+    while (step > 0) {
+        if (t < step) {
+            total = total + ld_shared_f32(scratch + (t + step) * 4)
+            st_shared_f32(scratch + t * 4, total)
+        }
+        kernel_barrier()
+        step = step / 2
+    }
+    if (t < 128) {
+        sum<Float32> = 0.0
+        for (idx in 0..count - 1) {
+            v<Int> = values + (((first + idx) * 8 + kv_head) * 128 + t) * 8
+            sum = sum + ld_shared_f32(idx * 4) * (ld_f64(v) as Float32)
+        }
+        st_f64(output + ((row * 32 + head) * 128 + t) * 8, (sum / ld_shared_f32(scratch)) as Float)
+    }
+}
