@@ -3477,3 +3477,35 @@ window on Lefty. Its HTTP suite is queued. 1c1daa6 also compiles an ordered
 EXL3 warp transform that stages each 32-value input strip in registers
 and reconstructs its basis signs per lane. Its mixed numeric gate is queued.
 [Tree HTTP and beta gate receipts](benchmarks/2026-12-03-spark-tree-http/).
+
+The four-row linear control at b26844c matched all eight greedy streams
+at 10.0925 code and 10.4819 math. The tree's incremental improvement at
+equal width was about 1–2%. c14f136 combined the two rank-local root
+candidates into one exchange and passed all eight greedy comparisons
+at 10.2258 code and 10.6414 math.
+
+68e9e96 also passed the full mixed-width HTTP suite at 11.0345 and
+10.9058 accepted tokens/s. Both long-context traces retained greedy parity.
+The separate EXL3 warp-transform fixture at 1c1daa6 matched all 138
+numerical tensors per rank. Four-row fixture time was 185.23 ms with the
+warp transforms and original KDA beta staging. The combined tree, beta and
+warp HTTP test is queued.
+[Native verifier, rank logs and reproduction commands](benchmarks/2026-12-03-spark-beta-and-warp/).
+
+### Parallel draft block
+
+The pinned DFlash2 draft is `incoai/GLM-5.3-Flash-DFlash2` at
+`7d74cdd881ed7e32c31175984a67823127b66cfe`. Its downloaded
+`model.safetensors` SHA-256 is
+`8931dc522be0aa31760a7463f8d2f8044fa3e6d40be2e87aa08e9fd17bfd6683`.
+The target model and exact greedy verifier remain the same. The native
+implementation uses its five mean-contracted GLM residual features at
+post-layer indices 5, 14, 24, 33 and 42. [Draft configuration](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2/blob/7d74cdd881ed7e32c31175984a67823127b66cfe/config.json)
+and [SGLang target capture](https://github.com/sgl-project/sglang/pull/36708).
+
+7bad1d2 adds device-resident feature capture from the target. 2f323f9
+loads the real feature-projection weights and captures projection and RMS
+normalization on the Vyb stream. 7a35d5c implements dynamic two-tap
+convolution and noncausal draft-block attention over committed context.
+The feature, actual checkpoint projection and block controls are queued.
+There is no measured DFlash2 serving throughput yet.
