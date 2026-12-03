@@ -17,11 +17,13 @@ kda_commit_state_slot(p<Int>) -> {
     st_i64(cursor, ld_i64(retained))
 }
 
-kda_recur_step(p<Int>) -> { kda_recur_step_core(p, false) }
+kda_recur_step(p<Int>) -> { kda_recur_step_core(p, false, false) }
 
-kda_recur_step_rotating(p<Int>) -> { kda_recur_step_core(p, true) }
+kda_recur_step_rotating(p<Int>) -> { kda_recur_step_core(p, true, false) }
 
-kda_recur_step_core(p<Int>, rotating<Bool>) -> {
+kda_recur_step_tree(p<Int>) -> { kda_recur_step_core(p, true, true) }
+
+kda_recur_step_core(p<Int>, rotating<Bool>, tree<Bool>) -> {
     state<Int> = ld_i64(p)
     q<Int> = ld_i64(p + 8)
     k<Int> = ld_i64(p + 16)
@@ -37,7 +39,9 @@ kda_recur_step_core(p<Int>, rotating<Bool>) -> {
         row<Int> = ld_i64(p + 88)
         slots<Int> = ld_i64(p + 96)
         span<Int> = ld_i64(p + 104)
-        state = state + kda_slot_offset(slot, row, slots, span)
+        prior_row<Int> = row
+        if (tree) { prior_row = ld_i64(ld_i64(p + 112) + row * 8) + 1 }
+        state = state + kda_slot_offset(slot, prior_row, slots, span)
         next_state = next_state + kda_slot_offset(slot, row + 1, slots, span)
     }
     h<Int> = blk_x()
@@ -90,13 +94,15 @@ kda_conv_next(input<Int>, history<Int>, next_history<Int>, weights<Int>, channel
 }
 
 // One CTA per head. Q/K squares are reduced in the reference channel order.
-kda_prepare_step(p<Int>) -> { kda_prepare_step_core(p, false, false) }
+kda_prepare_step(p<Int>) -> { kda_prepare_step_core(p, false, false, false) }
 
-kda_prepare_step_with_beta(p<Int>) -> { kda_prepare_step_core(p, true, false) }
+kda_prepare_step_with_beta(p<Int>) -> { kda_prepare_step_core(p, true, false, false) }
 
-kda_prepare_step_rotating(p<Int>) -> { kda_prepare_step_core(p, true, true) }
+kda_prepare_step_rotating(p<Int>) -> { kda_prepare_step_core(p, true, true, false) }
 
-kda_prepare_step_core(p<Int>, separate_beta<Bool>, rotating<Bool>) -> {
+kda_prepare_step_tree(p<Int>) -> { kda_prepare_step_core(p, true, true, true) }
+
+kda_prepare_step_core(p<Int>, separate_beta<Bool>, rotating<Bool>, tree<Bool>) -> {
     q<Int> = ld_i64(p)
     ringq<Int> = ld_i64(p + 8)
     ringk<Int> = ld_i64(p + 16)
@@ -116,7 +122,9 @@ kda_prepare_step_core(p<Int>, separate_beta<Bool>, rotating<Bool>) -> {
         row<Int> = ld_i64(p + 128)
         slots<Int> = ld_i64(p + 136)
         span<Int> = ld_i64(p + 144)
-        prior<Int> = kda_slot_offset(slot, row, slots, span)
+        prior_row<Int> = row
+        if (tree) { prior_row = ld_i64(ld_i64(p + 152) + row * 8) + 1 }
+        prior<Int> = kda_slot_offset(slot, prior_row, slots, span)
         write<Int> = kda_slot_offset(slot, row + 1, slots, span)
         ringq = ringq + prior
         ringk = ringk + prior

@@ -3,12 +3,12 @@
 import env::{env_get}
 import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime}
 import tensor::{tensor_init, module_load_path, module_func, launch1_on, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on}
-import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_memset_zero_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_memset_zero_on, cuda_copy_on}
 import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_parameter_block}
 import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
 import glm_device_kda_load::{GlmKdaWeightImage, glm_kda_load_weights_from, glm_kda_load_scratch_bytes, glm_device_read_slice}
 import glm_device_kda::{GlmKdaWeights, GlmKdaState, GlmDeviceKda, glm_device_kda_create, glm_device_kda_verify_create, glm_device_kda_state_at, glm_device_kda_state_bytes,
-    glm_device_kda_batch_workspace_bytes, glm_device_kda_enqueue, glm_device_kda_head_graph_create_rotating}
+    glm_device_kda_batch_workspace_bytes, glm_device_kda_enqueue, glm_device_kda_head_graph_create_rotating, glm_device_kda_head_tree_graph_create}
 
 compare(stream<Int>, host<Int>, left<Int>, right<Int>, bytes<Int>, label<String>)<Bool> -> {
     if (tensor_download_on(stream, host, left, bytes) != 0 ||
@@ -145,6 +145,49 @@ check_rotation(stream<Int>, kda<Int>, bf16<Int>, layer<Int>, scratch<Int>, input
     return true
 }
 
+check_tree(stream<Int>, kda<Int>, bf16<Int>, layer<Int>, scratch<Int>, input<Int>, output<Int>,
+           reference<Int>, host<Int>, fixture<String>, weights<their<GlmKdaWeights> const>,
+           serial<their<Vec<GlmDeviceKda> const>>, live<Int>)<Bool> -> {
+    rows<Int> = 4
+    slots<Int> = rows + 1
+    initial_slot<Int> = 3
+    state_bytes<Int> = glm_device_kda_state_bytes()
+    row_bytes<Int> = 4096 * 8
+    memory<Int> = dev_alloc(2 * slots * state_bytes + 40)
+    if (memory == 0) { return false }
+    ring<Int> = memory
+    snapshots<Int> = ring + slots * state_bytes
+    cursor<Int> = snapshots + slots * state_bytes
+    parent_map<Int> = cursor + 8
+    parents<[Int;4]> = [-1, 0, 0, 2]
+    if (!glm_device_read_slice(fixture + "/start.bin", 0, host, state_bytes) ||
+        tensor_upload_on(stream, ring + initial_slot * state_bytes, host, state_bytes) != 0 ||
+        tensor_upload_on(stream, snapshots, host, state_bytes) != 0 || cuda_stream_sync(stream) != 0) { return false }
+    freedom {
+        at(from<loc<Int>>(host)) = initial_slot
+        for (i in 0..rows - 1) { at(from<loc<Int>>(host + (i + 1) * 8)) = parents[i] }
+    }
+    if (tensor_upload_on(stream, cursor, host, 40) != 0 || cuda_stream_sync(stream) != 0) { return false }
+    initial<GlmKdaState> = glm_device_kda_state_at(ring)
+    graph<GlmDeviceKda> = glm_device_kda_head_tree_graph_create(stream, kda, bf16, layer, scratch,
+        input, output, weights, borrow(initial), rows, 64, cursor, parent_map)
+    if (graph.graph == 0 || glm_device_kda_enqueue(borrow(graph)) != 0) { return false }
+    for (i in 0..rows - 1) {
+        prior<Int> = snapshots + (parents[i] + 1) * state_bytes
+        next<Int> = snapshots + (i + 1) * state_bytes
+        candidate<Int> = ring + ((initial_slot + i + 1) % slots) * state_bytes
+        step<GlmDeviceKda> = serial.get(i)
+        if (cuda_copy_on(stream, live, prior, state_bytes) != 0 ||
+            glm_device_kda_enqueue(borrow(step)) != 0 ||
+            cuda_copy_on(stream, next, live, state_bytes) != 0 ||
+            !compare(stream, host, live, candidate, state_bytes, "tree_state_" + i.to_string())) { return false }
+    }
+    if (!compare(stream, host, reference, output, rows * row_bytes, "tree_outputs") ||
+        !compare(stream, host, snapshots, ring + initial_slot * state_bytes, state_bytes, "tree_root")) { return false }
+    println("GLM_DEVICE_KDA_TREE_OK branches=2 rows=4 state_bytes=" + state_bytes.to_string())
+    return true
+}
+
 main()<Int> -> {
     checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
     fixture<String> = env_get("VYBFORGE_KDA_FIXTURE") else ""
@@ -227,5 +270,8 @@ main()<Int> -> {
     if ((env_get("VYBFORGE_KDA_ROTATION_PROBE") else "0") == "1" &&
         !check_rotation(stream, kda_module, bf16, layer_module, scratch, input, batch_out, output,
             host, fixture, borrow(weights.weights), borrow(serial), serial_state.state)) { return 14 }
+    if ((env_get("VYBFORGE_KDA_TREE_PROBE") else "0") == "1" &&
+        !check_tree(stream, kda_module, bf16, layer_module, scratch, input, batch_out, output,
+            host, fixture, borrow(weights.weights), borrow(serial), serial_state.state)) { return 15 }
     return 0
 }

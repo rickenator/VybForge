@@ -219,14 +219,24 @@ glm_device_kda_head_graph_create_rotating(stream<Int>, kda_module<Int>, bf16_mod
                                           state<their<GlmKdaState> const>, rows<Int>, prefixes<Int>, heads<Int>,
                                           slot<Int>)<GlmDeviceKda> -> {
     return glm_device_kda_head_graph_with_slots(stream, kda_module, bf16_module, layer_module, scratch,
-        input, output, weights, state, rows, prefixes, heads, slot, rows, cuda_capture_fork_empty())
+        input, output, weights, state, rows, prefixes, heads, slot, rows, cuda_capture_fork_empty(), 0)
+}
+
+// The parents array contains topological row indices and starts with
+// -1 for the root. Retain one extra KDA slot for the live root state.
+share(all)
+glm_device_kda_head_tree_graph_create(stream<Int>, kda<Int>, bf16<Int>, layer<Int>, scratch<Int>, input<Int>,
+                                      output<Int>, weights<their<GlmKdaWeights> const>, state<their<GlmKdaState> const>,
+                                      rows<Int>, heads<Int>, slot<Int>, parents<Int>)<GlmDeviceKda> -> {
+    return glm_device_kda_head_graph_with_slots(stream, kda, bf16, layer, scratch, input,
+        output, weights, state, rows, 0, heads, slot, rows + 1, cuda_capture_fork_empty(), parents)
 }
 
 share(all)
 glm_device_kda_head_graph_with_slots(stream<Int>, kda_module<Int>, bf16_module<Int>, layer_module<Int>,
                                     scratch<Int>, input<Int>, output<Int>, weights<their<GlmKdaWeights> const>,
                                     state<their<GlmKdaState> const>, rows<Int>, prefixes<Int>, heads<Int>,
-                                    slot<Int>, slots<Int>, fork<CudaCaptureFork>)<GlmDeviceKda> -> {
+                                    slot<Int>, slots<Int>, fork<CudaCaptureFork>, parents<Int>)<GlmDeviceKda> -> {
     empty<GlmDeviceKda> = GlmDeviceKda { graph = 0, stream = 0, params = 0, output = 0 }
     if (rows < 1 || rows > 8 || (heads != 32 && heads != 64) || stream == 0 || scratch == 0 || input == 0 || output == 0 ||
         state.state == 0 || state.history_q == 0 || state.history_k == 0 || state.history_v == 0 ||
@@ -267,6 +277,11 @@ glm_device_kda_head_graph_with_slots(stream<Int>, kda_module<Int>, bf16_module<I
         if (rows < 2 || slots < rows || prefixes != 0) { return empty }
         conv_name = "kda_prepare_step_rotating"
         recur_name = "kda_recur_step_rotating"
+    }
+    if (parents != 0) {
+        if (slot == 0 || slots <= rows) { return empty }
+        conv_name = "kda_prepare_step_tree"
+        recur_name = "kda_recur_step_tree"
     }
     conv<Int> = module_func(kda_module, conv_name)
     recur<Int> = module_func(kda_module, recur_name)
@@ -351,6 +366,7 @@ glm_device_kda_head_graph_with_slots(stream<Int>, kda_module<Int>, bf16_module<I
             at(from<loc<Int>>(p + 288)) = row
             at(from<loc<Int>>(p + 296)) = slots
             at(from<loc<Int>>(p + 304)) = state_span
+            at(from<loc<Int>>(p + 312)) = parents
         }
         device_parameter_block(p + recur_offset, [prior.state, step, step + span, step + 2 * span, step + 3 * span,
             row_beta, step + 4 * span, heads, 128])
@@ -360,6 +376,7 @@ glm_device_kda_head_graph_with_slots(stream<Int>, kda_module<Int>, bf16_module<I
             at(from<loc<Int>>(p + recur_offset + 88)) = row
             at(from<loc<Int>>(p + recur_offset + 96)) = slots
             at(from<loc<Int>>(p + recur_offset + 104)) = state_span
+            at(from<loc<Int>>(p + recur_offset + 112)) = parents
         }
         device_parameter_block(p + rms_offset, [step + 4 * span, gate + row * span, weights.norm,
             normalized + row * span, 0, 0, 0, 0, 0])
