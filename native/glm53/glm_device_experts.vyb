@@ -40,6 +40,11 @@ glm_expert_workspace(cuda_module<Int>, stream<Int>, scratch<Int>, h<Int>, map<In
         if (stage_module != 0) { matvec = module_func(stage_module, "mvnodB_det_scalar_trellis") }
         halves = 2
     }
+    if (layout == "paired-fused") {
+        stage_module = module_load_path("native/build/glm_exl3_stage_fused.ptx")
+        if (stage_module != 0) { matvec = module_func(stage_module, "mvnodB_det_scalar_trellis_fused") }
+        halves = 2
+    }
     return GlmExpertWorkspace { stream = stream, scratch = scratch, h = h, map = map, inverse = inverse,
         xhat = module_func(cuda_module, "exl3xhat_dyn"), matvec = matvec, matvec_halves = halves,
         reduce = module_func(cuda_module, "mvnodR_dyn"), yhat = module_func(cuda_module, "exl3yhat_dyn"),
@@ -147,7 +152,8 @@ expert_direct_map_valid(map<Int>)<Bool> -> {
 share(all)
 glm_expert_basis_init(stream<Int>, setup<Int>, map<Int>, had<Int>, params<Int>, host<Int>)<Bool> -> {
     if (!glm_device_read_slice("native/exl3/map.bin", 0, host, 4112)) { return false }
-    if ((env_get("VYBFORGE_DEVICE_EXL3_STAGE") else "default") == "paired-trellis" &&
+    stage<String> = env_get("VYBFORGE_DEVICE_EXL3_STAGE") else "default"
+    if ((stage == "paired-trellis" || stage == "paired-fused") &&
         !expert_direct_map_valid(host)) {
         println("GLM_DEVICE_EXL3_MAP_FAIL cyclic trellis layout")
         return false
@@ -290,6 +296,7 @@ glm_device_experts_batch_create_tiles(work<their<GlmExpertWorkspace> const>, rou
     workers<Int> = 0
     if (tile_mode == 3) { matvec_name = "mvnodB_det_grouped_pair_worker"; workers = 1536 }
     if (tile_mode == 4) { matvec_name = "mvnodB_det_grouped_trellis" }
+    if (tile_mode == 5) { matvec_name = "mvnodB_det_grouped_trellis_fused" }
     matvec<Int> = module_func(stage_module, matvec_name)
     if (gather == 0 || combine == 0 || matvec == 0) { return empty }
 
