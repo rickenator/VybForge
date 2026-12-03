@@ -105,6 +105,37 @@ glm_route_project_staged_two(p<Int>) -> {
     if (t < 8) { st_f64(logits + (row * 288 + expert + lane) * 8, sum) }
 }
 
+// The full CTA computes exact FP64 products. Eight consumers replay
+// the same left-to-right sums, one per row and expert, after staging.
+glm_route_project_products_two(p<Int>) -> {
+    hidden<Int> = ld_i64(p)
+    weights<Int> = ld_i64(p + 8)
+    logits<Int> = ld_i64(p + 16)
+    expert<Int> = blk_x() * 4
+    t<Int> = tid_x()
+    row<Int> = t / 4
+    lane<Int> = t % 4
+    sum<Float> = 0.0
+    for (tile in 0..31) {
+        offset<Int> = tile * 128
+        for (j in 0..1) {
+            index<Int> = t + j * 256
+            k<Int> = offset + index / 4
+            weight<Float> = ld_bf16(weights + (k * 288 + expert + index % 4) * 2)
+            st_shared_f64(index, ld_f64(hidden + k * 8) * weight)
+            st_shared_f64(512 + index, ld_f64(hidden + (4096 + k) * 8) * weight)
+        }
+        kernel_barrier()
+        if (t < 8) {
+            for (i in 0..127) {
+                sum = sum + ld_shared_f64(row * 512 + i * 4 + lane)
+            }
+        }
+        kernel_barrier()
+    }
+    if (t < 8) { st_f64(logits + (row * 288 + expert + lane) * 8, sum) }
+}
+
 route_score(x<Float>)<Float> -> { return 1.0 / (1.0 + vexp(0.0 - x)) }
 
 route_better(score<Float>, id<Int>, best<Float>, best_id<Int>)<Bool> -> {
