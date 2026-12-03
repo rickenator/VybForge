@@ -1,7 +1,7 @@
 // The MoE sublayer consumes normalized activations and residual streams
 // from device memory and publishes the next residuals on the compute stream.
-import glm_device_route::{GlmDeviceRoute, glm_device_route_enqueue,
-    GlmDeviceBatchRoute, glm_device_batch_route_enqueue}
+import cuda_graph::{cuda_graph_enqueue}
+import glm_device_route::{GlmDeviceRoute, GlmDeviceBatchRoute}
 import glm_device_experts::{GlmDeviceExperts, glm_device_experts_enqueue}
 import glm_device_shared::{GlmDeviceShared, glm_device_shared_enqueue, glm_device_residual_enqueue, glm_device_shared_exchange_enqueue}
 import glm_device_collective::{GlmDeviceCollective, glm_device_reduce_enqueue, glm_device_reduce_join,
@@ -12,37 +12,34 @@ import glm_device_collective::{GlmDeviceCollective, glm_device_reduce_enqueue, g
 share(all)
 glm_device_moe_enqueue(route<their<GlmDeviceRoute> const>, experts<their<GlmDeviceExperts> const>,
                       shared<their<GlmDeviceShared> const>, collective<their<GlmDeviceCollective> const>)<Int> -> {
-    distributed<Bool> = collective.comm != 0
-    if (shared.rows != 1 || route.stream != experts.stream || route.stream != shared.stream || route.graph != experts.route_graph ||
-        (!distributed && experts.output != shared.reduced) ||
-        (distributed && route.stream != collective.compute)) { return -1 }
-    rc<Int> = glm_device_route_enqueue(route)
-    if (rc != 0) { return rc }
-    return moe_finish(experts, shared, collective, distributed)
+    if (shared.rows != 1) { return -1 }
+    return moe_submit(route.stream, route.graph, experts, shared, collective)
 }
 
 share(all)
 glm_device_moe_batch_enqueue(route<their<GlmDeviceBatchRoute> const>, experts<their<GlmDeviceExperts> const>,
                              shared<their<GlmDeviceShared> const>, collective<their<GlmDeviceCollective> const>)<Int> -> {
-    distributed<Bool> = collective.comm != 0
-    if (route.rows != shared.rows || route.stream != experts.stream || route.stream != shared.stream ||
-        route.graph != experts.route_graph || (!distributed && experts.output != shared.reduced) ||
-        (distributed && route.stream != collective.compute)) { return -1 }
-    rc<Int> = glm_device_batch_route_enqueue(route)
-    if (rc != 0) { return rc }
-    return moe_finish(experts, shared, collective, distributed)
+    if (route.rows != shared.rows) { return -1 }
+    return moe_submit(route.stream, route.graph, experts, shared, collective)
 }
 
-moe_finish(experts<their<GlmDeviceExperts> const>, shared<their<GlmDeviceShared> const>,
-            collective<their<GlmDeviceCollective> const>, distributed<Bool>)<Int> -> {
+moe_submit(stream<Int>, route<Int>, experts<their<GlmDeviceExperts> const>,
+            shared<their<GlmDeviceShared> const>, collective<their<GlmDeviceCollective> const>)<Int> -> {
+    distributed<Bool> = collective.comm != 0
     overlap<Bool> = distributed && collective.shared_stream != 0
     exchange<Bool> = shared.exchange != 0
-    if (exchange && (!distributed || experts.output != shared.exchange)) { return -1 }
+    if (route == 0 || stream != experts.stream || stream != shared.stream || route != experts.route_graph ||
+        (!distributed && experts.output != shared.reduced) || (distributed && stream != collective.compute) ||
+        (exchange && (!distributed || experts.output != shared.exchange))) { return -1 }
+
+    // Both graphs read the normalized input. Publish that dependency
+    // before routing so the shared expert can run during selection.
     if (overlap) {
         started<Int> = glm_device_overlap_enqueue(collective, shared.graph)
         if (started != 0) { return started }
     }
-    rc<Int> = glm_device_experts_enqueue(experts)
+    rc<Int> = cuda_graph_enqueue(route, stream)
+    if (rc == 0) { rc = glm_device_experts_enqueue(experts) }
     if (rc == 0 && distributed && !exchange) {
         rc = glm_device_reduce_enqueue(collective, experts.output, shared.reduced, 4096 * shared.rows)
     }
