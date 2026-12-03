@@ -3443,8 +3443,10 @@ had exact parity at 10.10100 and 9.98752. Replay remains opt-in.
 
 The two-row parallel-router-product probe matched all 576 logits
 per rank. Its kernel ran 0.156–0.160 ms against the 0.258–0.267 ms
-staged control. 0ab91ba generalizes to even-sized target windows and
-is running the mixed-width gate and HTTP check.
+staged control. 0ab91ba passed the mixed numerical gate on both
+ranks and all eight greedy comparisons. Single-stream medians were
+10.2005 accepted tokens/s on code and 10.0883 on math.
+[Raw caller and gate receipts](benchmarks/2026-12-03-spark-router-and-tree/).
 
 The first-depth native draft runner-up added six exact candidates
 across 60 reachable rounds in each workload. The second-depth
@@ -3453,5 +3455,10 @@ across 44 on math. The diagnostics preserved both complete 160-token
 greedy streams. The branch accept kernel passed five cases on each
 Spark, and 51d26b9 matched every KDA branch output and 8,978,432 bytes
 of state per branch against serial checkpoint execution. DSA tree
-ancestry and cache commit now have a separate paired checkpoint
-control queued from ac34f14.
+ancestry and cache commit passed the separate paired checkpoint
+control from ac34f14. In 369b978 the full branched target matched
+the 138 fixture tensors byte-for-byte on both ranks. A 45-layer
+post-commit token and its logits also matched a fresh linear replay.
+b26844c wires that path to native MTP serving behind `mtp-tree`.
+The first serving run measures a confidence-gated root sibling
+against the frozen greedy streams.
