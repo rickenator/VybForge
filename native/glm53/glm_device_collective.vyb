@@ -1,19 +1,27 @@
 // Dependency ordering for an expert-parallel or hybrid layer. The owning
-// engine provides the rank communicator and both nonblocking CUDA streams.
+// engine provides the rank communicator and its nonblocking CUDA streams.
+import env::{env_get}
 import cuda_graph::{cuda_dependency_create, cuda_dependency_destroy, cuda_dependency_record, cuda_stream_wait_event,
-    cuda_stream_sync}
+    cuda_stream_sync, cuda_stream_nonblocking, cuda_stream_destroy, cuda_graph_enqueue}
 
 share(all)
 ncclAllReduce(src<Int>, dst<Int>, count<Int>, dtype<Int>, op<Int>, comm<Int>, stream<Int>)<CInt>
 
 share(all)
 struct GlmDeviceCollective {
-    compute<Int>, communication<Int>, comm<Int>, produced<Int>, reduced<Int>
+    compute<Int>, communication<Int>, comm<Int>, produced<Int>, reduced<Int>,
+    shared_stream<Int>, shared_input<Int>, shared_done<Int>
+}
+
+share(all)
+glm_device_collective_local(compute<Int>)<GlmDeviceCollective> -> {
+    return GlmDeviceCollective { compute = compute, communication = 0, comm = 0, produced = 0, reduced = 0,
+        shared_stream = 0, shared_input = 0, shared_done = 0 }
 }
 
 share(all)
 glm_device_collective_create(compute<Int>, communication<Int>, comm<Int>)<GlmDeviceCollective> -> {
-    empty<GlmDeviceCollective> = GlmDeviceCollective { compute = 0, communication = 0, comm = 0, produced = 0, reduced = 0 }
+    empty<GlmDeviceCollective> = glm_device_collective_local(0)
     if (compute == 0 || communication == 0 || compute == communication || comm == 0) { return empty }
     produced<Int> = cuda_dependency_create()
     reduced<Int> = cuda_dependency_create()
@@ -22,8 +30,20 @@ glm_device_collective_create(compute<Int>, communication<Int>, comm<Int>)<GlmDev
         cuda_dependency_destroy(reduced)
         return empty
     }
-    return GlmDeviceCollective { compute = compute, communication = communication, comm = comm,
-        produced = produced, reduced = reduced }
+    collective<GlmDeviceCollective> = GlmDeviceCollective {
+        compute = compute, communication = communication, comm = comm, produced = produced, reduced = reduced,
+        shared_stream = 0, shared_input = 0, shared_done = 0
+    }
+    if ((env_get("VYBFORGE_DEVICE_SHARED_OVERLAP") else "0") == "1") {
+        collective.shared_stream = cuda_stream_nonblocking()
+        collective.shared_input = cuda_dependency_create()
+        collective.shared_done = cuda_dependency_create()
+        if (collective.shared_stream == 0 || collective.shared_input == 0 || collective.shared_done == 0) {
+            glm_device_collective_destroy(borrow(collective))
+            return empty
+        }
+    }
+    return collective
 }
 
 // Call after scheduling the rank-local output. This returns after submission.
@@ -48,13 +68,41 @@ glm_device_reduce_join(c<their<GlmDeviceCollective> const>)<Int> -> {
     return cuda_stream_wait_event(c.compute, c.reduced)
 }
 
-// The engine owns the streams and communicator and releases them afterwards.
+// The shared expert reads the normalized input and writes a disjoint buffer.
+share(all)
+glm_device_overlap_enqueue(c<their<GlmDeviceCollective> const>, graph<Int>)<Int> -> {
+    rc<Int> = cuda_dependency_record(c.compute, c.shared_input)
+    if (rc == 0) { rc = cuda_stream_wait_event(c.shared_stream, c.shared_input) }
+    if (rc == 0) { rc = cuda_graph_enqueue(graph, c.shared_stream) }
+    if (rc != 0) { return rc }
+    rc = cuda_dependency_record(c.shared_stream, c.shared_done)
+    if (rc != 0) { cuda_stream_sync(c.shared_stream) }
+    return rc
+}
+
+share(all)
+glm_device_overlap_join(c<their<GlmDeviceCollective> const>)<Int> -> {
+    rc<Int> = cuda_stream_wait_event(c.compute, c.shared_done)
+    if (rc != 0) { cuda_stream_sync(c.shared_stream) }
+    return rc
+}
+
+// The engine owns the primary streams and communicator.
 share(all)
 glm_device_collective_destroy(c<their<GlmDeviceCollective>>) -> {
     if (c.produced == 0) { return }
     cuda_stream_sync(c.communication)
     cuda_dependency_destroy(c.produced)
     cuda_dependency_destroy(c.reduced)
+    if (c.shared_stream != 0) {
+        cuda_stream_sync(c.shared_stream)
+        cuda_stream_destroy(c.shared_stream)
+    }
+    cuda_dependency_destroy(c.shared_input)
+    cuda_dependency_destroy(c.shared_done)
+    c.shared_stream = 0
+    c.shared_input = 0
+    c.shared_done = 0
     c.produced = 0
     c.reduced = 0
 }
