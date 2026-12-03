@@ -3742,3 +3742,16 @@ At four rows that layout allocates 401,080,320 fewer recurrent-state
 bytes per rank across the 34 KDA layers. The host and PTX builds passed.
 The exact paired rollback gate and both isolated probes are queued.
 [Reproduction commands and raw controls](benchmarks/2026-12-03-spark-target-layout/).
+
+The combined dense split, direct warp-load and DFlash tree cohort
+at 40d502d passed all eight exact caller comparisons. Short medians
+were 14.8133 code and 14.3227 math. Longer-context throughput rose to
+14.0556 code and 13.4404 math. The verified first alternate was used
+three times per short coding request and eight times per short math
+request. The linear cohort at 2818bd4 has the current short-code lead.
+
+Outside the timing runs, both Sparks streamed all 83 mounted EXL3
+shards through SHA-256. Every payload matched the pinned LFS manifest
+for revision 078455ffe6472f9a52fbc1139f58b9db2881b25c. The saved files
+contain the complete per-rank digest checks and caller reports.
+[Checkpoint and serving receipts](benchmarks/2026-12-03-spark-target-layout/).
