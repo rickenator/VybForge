@@ -30,8 +30,9 @@ main()<Int> -> {
     rows<Int> = (env_get("VYBFORGE_BF16_PAIRS_ROWS") else "2").to_int()
     columns<Int> = (env_get("VYBFORGE_BF16_PAIRS_COLUMNS") else "4096").to_int()
     splits<Int> = (env_get("VYBFORGE_BF16_PAIRS_SPLITS") else "8").to_int()
+    tile<Int> = (env_get("VYBFORGE_BF16_PROBE_THREADS") else "256").to_int()
     if (fixture == "" || (rows != 1 && rows != 2) || rank < 0 || rank > 1 ||
-        (unroll && rows != 2) || columns < 32 || columns > 4096 || columns % 32 != 0 ||
+        (unroll && (rows != 2 || (tile != 32 && tile != 64 && tile != 128 && tile != 256))) || columns < 32 || columns > 4096 || columns % 32 != 0 ||
         (splits != 4 && splits != 8) || tensor_init() != 0) { return 1 }
     stream<Int> = cuda_stream_nonblocking()
     module_handle<Int> = module_load_path("native/build/glm_bf16_row.ptx")
@@ -74,17 +75,20 @@ main()<Int> -> {
     candidate_name<String> = "pairs"
     entry<String> = "glm_bf16_batch_pairs_p"
     threads<Int> = 128
+    tile_columns<Int> = 256
     if (unroll) {
         candidate_name = "unrolled"
         entry = "glm_bf16_batch_two_unrolled_p"
-        threads = 256
+        threads = tile
+        tile_columns = tile
     }
     experiment<Int> = module_func(module_handle, entry)
     blocks<Int> = (columns + 255) / 256 * splits
     if (reference == 0 || experiment == 0 || cuda_graph_begin_on(stream) != 0) { return 5 }
     control<Int> = cuda_graph_end(stream, launch1_on(stream, reference, blocks, 256, args) as Int)
     if (control == 0 || cuda_graph_begin_on(stream) != 0) { return 5 }
-    candidate<Int> = cuda_graph_end(stream, launch1_on(stream, experiment, blocks, threads, args + 72) as Int)
+    candidate_blocks<Int> = (columns + tile_columns - 1) / tile_columns * splits
+    candidate<Int> = cuda_graph_end(stream, launch1_on(stream, experiment, candidate_blocks, threads, args + 72) as Int)
     if (candidate == 0 || cuda_graph_enqueue(control, stream) != 0 || cuda_graph_enqueue(candidate, stream) != 0 ||
         tensor_download_on(stream, host, wanted, partial_bytes) != 0 ||
         tensor_download_on(stream, host + partial_bytes, got, partial_bytes) != 0 ||
@@ -109,7 +113,7 @@ main()<Int> -> {
         ms<Float> = measure(graph, stream, first, last)
         if (ms <= 0.0) { return 9 }
         println("GLM_BF16_PAIRS_TIME rank=" + rank.to_string() + " rows=" + rows.to_string() +
-            " mode=" + name + " trial=" + trial.to_string() + " gpu_ms=" + ms.to_string_precise())
+            " mode=" + name + " tile=" + tile_columns.to_string() + " trial=" + trial.to_string() + " gpu_ms=" + ms.to_string_precise())
     }
     return 0
 }
