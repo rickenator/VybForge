@@ -6,7 +6,7 @@ import tensor::{tensor_init, module_load_path, module_func, dev_alloc, pinned_al
 import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue}
 import gx::{GxLoc, gx_resolve}
 import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_bf16_stage, device_parameter_block}
-import glm_device_kda_load::{glm_device_read_slice}
+import glm_device_kda_load::{glm_device_read_slice, glm_device_unpack_weight}
 
 measure(graph<Int>, stream<Int>, first<Int>, last<Int>)<Float> -> {
     freedom { if (cuEventRecord(first, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
@@ -37,11 +37,13 @@ main()<Int> -> {
     logit_bytes<Int> = rows * 288 * 8
     host<Int> = pinned_alloc(weight_bytes + 144)
     weights<Int> = dev_alloc(weight_bytes)
-    data<Int> = dev_alloc(hidden_bytes + 2 * logit_bytes + 144)
+    pair_bytes<Int> = rows * 128
+    data<Int> = dev_alloc(hidden_bytes + 2 * logit_bytes + 2 * pair_bytes + 288 * 8 + 288)
     if (host == 0 || weights == 0 || data == 0) { return 2 }
     layout<GlmBf16Layout> = device_bf16_layout_create(bf16, weight_bytes, host + weight_bytes)
     names<Vec<String>> = Vec()
     names.push("model.language_model.layers.3.mlp.gate.weight")
+    names.push("model.language_model.layers.3.mlp.gate.e_score_correction_bias")
     info<GxLoc> = gx_resolve(checkpoint, 83, names)
     if (layout.transpose == 0 || info.found.get(0) != 1 || info.dts.get(0) != "BF16" ||
         info.nbytes.get(0) != weight_bytes ||
@@ -83,6 +85,51 @@ main()<Int> -> {
         ms<Float> = measure(graph, stream, first, last)
         if (ms <= 0.0) { return 9 }
         println("GLM_ROUTER_STAGE_TIME rank=" + rank.to_string() + " rows=" + rows.to_string() +
+            " mode=" + name + " trial=" + trial.to_string() + " gpu_ms=" + ms.to_string_precise())
+    }
+    if (info.found.get(1) != 1 || info.dts.get(1) != "F32" || info.nbytes.get(1) != 288 * 4 ||
+        !glm_device_read_slice(info.paths.get(1), info.off.get(1), host, 288 * 4)) { return 10 }
+    bias<Int> = args + 144
+    a<Int> = bias + 288 * 8
+    b<Int> = a + pair_bytes
+    select_args<Int> = b + pair_bytes
+    bias_host<Int> = host + 288 * 4
+    glm_device_unpack_weight(host, bias_host, 288, false, false)
+    select_host<Int> = bias_host + 288 * 8
+    device_parameter_block(select_host, [wanted, bias, a, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(select_host + 72, [wanted, bias, b, 0, 0, 0, 0, 0, 0])
+    freedom {
+        at(from<loc<Float>>(select_host + 24)) = 2.5
+        at(from<loc<Float>>(select_host + 96)) = 2.5
+    }
+    block_select<Int> = module_func(router, "glm_route_select")
+    warps<Int> = module_func(router, "glm_route_select_warps")
+    if (block_select == 0 || warps == 0) { return 10 }
+    if (tensor_upload_on(stream, bias, bias_host, 288 * 8) != 0 ||
+        tensor_upload_on(stream, select_args, select_host, 144) != 0 ||
+        cuda_stream_sync(stream) != 0 || cuda_graph_begin_on(stream) != 0) { return 10 }
+    select_control<Int> = cuda_graph_end(stream, launch1_on(stream, block_select, rows, 256, select_args) as Int)
+    if (select_control == 0 || cuda_graph_begin_on(stream) != 0) { return 11 }
+    select_candidate<Int> = cuda_graph_end(stream, launch1_on(stream, warps, rows, 256, select_args + 72) as Int)
+    if (select_candidate == 0 || cuda_graph_enqueue(select_control, stream) != 0 ||
+        cuda_graph_enqueue(select_candidate, stream) != 0 || tensor_download_on(stream, host, a, pair_bytes) != 0 ||
+        tensor_download_on(stream, host + pair_bytes, b, pair_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 12 }
+    freedom {
+        for (i in 0..pair_bytes / 8 - 1) {
+            if (at(from<loc<Int>>(host + i * 8)) != at(from<loc<Int>>(host + pair_bytes + i * 8))) {
+                println("GLM_ROUTER_SELECT_MISMATCH rank=" + rank.to_string() + " pair_field=" + i.to_string())
+                return 13
+            }
+        }
+    }
+    println("GLM_ROUTER_SELECT_EXACT rank=" + rank.to_string() + " fields=" + (pair_bytes / 8).to_string())
+    for (trial in 0..3) {
+        name<String> = "block"
+        graph<Int> = select_control
+        if (trial == 1 || trial == 2) { name = "warps"; graph = select_candidate }
+        ms<Float> = measure(graph, stream, first, last)
+        if (ms <= 0.0) { return 14 }
+        println("GLM_ROUTER_SELECT_TIME rank=" + rank.to_string() + " rows=" + rows.to_string() +
             " mode=" + name + " trial=" + trial.to_string() + " gpu_ms=" + ms.to_string_precise())
     }
     return 0

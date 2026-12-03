@@ -1,6 +1,7 @@
 // The device decode path starts with one fixed-address routing graph per layer.
 // Its input and weights belong to the caller. One compute stream owns replay
 // and arena lifetime. Consumers on other streams must wait on a dependency event.
+import env::{env_get}
 import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
 
@@ -26,9 +27,16 @@ glm_device_route_create_layout(cuda_module<Int>, compute<Int>, hidden<Int>, gate
         project_name = "glm_route_project_coalesced"
         blocks = 18
         threads = 32
+        if ((env_get("VYBFORGE_DEVICE_ROUTER_STAGE") else "0") == "1" && blocks <= 36) {
+            project_name = "glm_route_project_staged"
+            blocks = blocks * 4
+            threads = 256
+        }
     }
     project<Int> = module_func(cuda_module, project_name)
-    select_fn<Int> = module_func(cuda_module, "glm_route_select")
+    select_name<String> = "glm_route_select"
+    if ((env_get("VYBFORGE_DEVICE_ROUTER_WARPS") else "0") == "1") { select_name = "glm_route_select_warps" }
+    select_fn<Int> = module_func(cuda_module, select_name)
     pack<Int> = module_func(cuda_module, "glm_route_rank_pack")
     if (project == 0 || select_fn == 0 || pack == 0) {
         println("GLM_DEVICE_ROUTE_FAIL missing router kernels")
@@ -100,9 +108,16 @@ glm_device_batch_route_create(cuda_module<Int>, compute<Int>, hidden<Int>, gate<
         project_name = "glm_route_project_coalesced"
         blocks = rows * 18
         threads = 32
+        if ((env_get("VYBFORGE_DEVICE_ROUTER_STAGE") else "0") == "1" && blocks <= 36) {
+            project_name = "glm_route_project_staged"
+            blocks = blocks * 4
+            threads = 256
+        }
     }
     project<Int> = module_func(cuda_module, project_name)
-    select_fn<Int> = module_func(cuda_module, "glm_route_select")
+    select_name<String> = "glm_route_select"
+    if ((env_get("VYBFORGE_DEVICE_ROUTER_WARPS") else "0") == "1") { select_name = "glm_route_select_warps" }
+    select_fn<Int> = module_func(cuda_module, select_name)
     group<Int> = module_func(cuda_module, "glm_route_group_batch")
     if (project == 0 || select_fn == 0 || group == 0) { return empty }
     param_bytes<Int> = 160

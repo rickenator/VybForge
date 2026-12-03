@@ -148,6 +148,90 @@ glm_route_select(p<Int>) -> {
     }
 }
 
+// Keep the original score and tie break. Each warp selects a winner
+// in registers, then the first warp combines the eight winners.
+glm_route_select_warps(p<Int>) -> {
+    logits<Int> = ld_i64(p)
+    bias<Int> = ld_i64(p + 8)
+    out<Int> = ld_i64(p + 16) + blk_x() * 128
+    scale<Float> = ld_f64(p + 24)
+    logrow<Int> = logits + blk_x() * 288 * 8
+    t<Int> = tid_x()
+    lane<Int> = t % 32
+    warp<Int> = t / 32
+    candidate<Int> = t
+    while (candidate < 288) {
+        expert<Int> = candidate
+        logit<Float> = ld_f64(logrow + expert * 8)
+        b<Float> = ld_f64(bias + expert * 8)
+        choice<Float> = -1e30
+        raw<Float> = 0.0
+        if (logit - logit == 0.0 && b - b == 0.0) {
+            raw = route_score(logit)
+            choice = raw + b
+        }
+        st_shared_f64(expert, choice)
+        st_shared_f64(288 + expert, raw)
+        candidate = candidate + 256
+    }
+    kernel_barrier()
+
+    for (pick in 0..7) {
+        best<Float> = -1e30
+        id<Int> = -1
+        expert<Int> = t
+        while (expert < 288) {
+            choice<Float> = ld_shared_f64(expert)
+            if (route_better(choice, expert, best, id)) { best = choice; id = expert }
+            expert = expert + 256
+        }
+        step<Int> = 16
+        while (step > 0) {
+            other<Float> = shfl_down_f64(best, step)
+            other_id<Int> = (shfl_down_u32((id + 1) as UInt32, step) as Int) - 1
+            if (lane + step < 32 && route_better(other, other_id, best, id)) { best = other; id = other_id }
+            step = step / 2
+        }
+        if (lane == 0) {
+            st_shared_f64(576 + warp, best)
+            st_shared_f64(584 + warp, id as Float)
+        }
+        kernel_barrier()
+        if (warp == 0) {
+            best = -1e30
+            id = -1
+            if (lane < 8) {
+                best = ld_shared_f64(576 + lane)
+                id = ld_shared_f64(584 + lane) as Int
+            }
+            step = 4
+            while (step > 0) {
+                other<Float> = shfl_down_f64(best, step)
+                other_id<Int> = (shfl_down_u32((id + 1) as UInt32, step) as Int) - 1
+                if (lane + step < 8 && route_better(other, other_id, best, id)) { best = other; id = other_id }
+                step = step / 2
+            }
+            if (lane == 0) {
+                st_f64(out + pick * 16, id as Float)
+                raw<Float> = 0.0
+                if (id >= 0) {
+                    st_shared_f64(id, -1e30)
+                    raw = ld_shared_f64(288 + id)
+                }
+                st_shared_f64(592 + pick, raw)
+            }
+        }
+        kernel_barrier()
+    }
+    if (t == 0) {
+        total<Float> = 0.0
+        for (i in 0..7) { total = total + ld_shared_f64(592 + i) }
+        for (i in 0..7) {
+            st_f64(out + i * 16 + 8, ld_shared_f64(592 + i) / (total + 1e-20) * scale)
+        }
+    }
+}
+
 // Compact one token's selected experts into rank-owned FFN slots. A zero
 // trellis pointer belongs to the peer in a fully resident eager slab.
 glm_route_rank_pack(p<Int>) -> {
