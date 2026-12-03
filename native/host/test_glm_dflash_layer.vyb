@@ -1,0 +1,89 @@
+import env::{env_get}
+import safetensors::{StIndex, st_open}
+import tensor::{tensor_init, module_load_path, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_stream_destroy}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create}
+import glm_device_kda_load::{glm_device_read_slice}
+import glm_device_dflash_layer::{GlmDflashLayerImage, GlmDflashLayerInput, GlmDflashLayer, glm_dflash_load_layer,
+    glm_dflash_rope_create, glm_dflash_layer_create, glm_dflash_layer_workspace_bytes,
+    glm_dflash_layer_append, glm_dflash_layer_propose, glm_dflash_layer_destroy}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("VYBFORGE_DFLASH2_CHECKPOINT") else ""
+    fixture<String> = env_get("VYBFORGE_DFLASH2_FIXTURE") else ""
+    rank<String> = env_get("RANK") else "0"
+    if (checkpoint == "" || fixture == "" || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    block_module<Int> = module_load_path("native/build/glm_dflash_block.ptx")
+    bf16<Int> = module_load_path("native/build/glm_bf16_row.ptx")
+    layer_module<Int> = module_load_path("native/build/layer.ptx")
+    ffn<Int> = module_load_path("native/build/glm_shared_ffn.ptx")
+    if (stream == 0 || block_module == 0 || bf16 == 0 || layer_module == 0 || ffn == 0) { return 2 }
+    capacity<Int> = 16
+    rows<Int> = 8
+    context_rows<Int> = 4
+    values<Int> = rows * 4096
+    hidden_bytes<Int> = values * 8
+    context_bytes<Int> = context_rows * 4096 * 8
+    expected_bytes<Int> = hidden_bytes * 2 + context_bytes
+    weights_bytes<Int> = 12288 * 4096 * 2
+    host<Int> = pinned_alloc(weights_bytes + 72)
+    workspace<Int> = dev_alloc(glm_dflash_layer_workspace_bytes())
+    arena<Int> = dev_alloc(expected_bytes + 16)
+    rope<Int> = glm_dflash_rope_create(block_module, stream, capacity)
+    if (host == 0 || workspace == 0 || arena == 0 || rope == 0) { return 3 }
+    layout<GlmBf16Layout> = device_bf16_layout_create(bf16, weights_bytes, host + weights_bytes)
+    if (layout.transpose == 0) { return 3 }
+    index<StIndex> = st_open(checkpoint)
+    weights<GlmDflashLayerImage> = glm_dflash_load_layer(borrow(index), 0, stream, host, layout)
+    dev_free(layout.scratch)
+    if (weights.arena == 0 || !glm_device_read_slice(fixture, 0, host, expected_bytes)) { return 4 }
+    context<Int> = arena + hidden_bytes
+    output<Int> = context + context_bytes
+    cursor<Int> = output + hidden_bytes
+    kept<Int> = cursor + 8
+    input<GlmDflashLayerInput> = GlmDflashLayerInput { stream = stream, block_module = block_module, bf16 = bf16,
+        layer_module = layer_module, ffn = ffn, hidden = arena, context = context, cursor = cursor, kept = kept,
+        rope = rope, workspace = workspace, output = output, context_rows = context_rows, capacity = capacity }
+    layer<GlmDflashLayer> = glm_dflash_layer_create(borrow(input), borrow(weights))
+    if (layer.arena == 0) { return 5 }
+    counts<Int> = host + expected_bytes
+    freedom {
+        at(from<loc<Int>>(counts)) = 0
+        at(from<loc<Int>>(counts + 8)) = 3
+        at(from<loc<Int>>(counts + 16)) = 3
+    }
+    observed<Int> = counts + 24
+    if (tensor_upload_on(stream, arena, host, hidden_bytes + context_bytes) != 0 ||
+        tensor_upload_on(stream, cursor, counts, 16) != 0 || glm_dflash_layer_append(borrow(layer)) != 0 ||
+        tensor_upload_on(stream, cursor, counts + 16, 8) != 0 || glm_dflash_layer_propose(borrow(layer)) != 0 ||
+        tensor_download_on(stream, observed, output, hidden_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 6 }
+    peak<Float> = 0.0
+    squares<Float> = 0.0
+    reference<Float> = 0.0
+    freedom {
+        for (i in 0..values - 1) {
+            want<Float> = at(from<loc<Float>>(host + hidden_bytes + context_bytes + i * 8))
+            got<Float> = at(from<loc<Float>>(observed + i * 8))
+            delta<Float> = got - want
+            if (delta - delta != 0.0) { return 7 }
+            if (delta < 0.0) { delta = 0.0 - delta }
+            if (delta > peak) { peak = delta }
+            squares = squares + delta * delta
+            reference = reference + want * want
+        }
+    }
+    relative<Float> = squares / reference
+    println("GLM_DFLASH_LAYER_DIFF rank=" + rank + " max_abs=" + peak.to_string_precise() +
+        " relative_squared=" + relative.to_string_precise())
+    if (peak > 0.0002 || relative > 1e-9) { return 7 }
+    glm_dflash_layer_destroy(borrow(layer))
+    dev_free(weights.arena)
+    dev_free(rope)
+    dev_free(workspace)
+    dev_free(arena)
+    pinned_free(host)
+    cuda_stream_destroy(stream)
+    println("GLM_DFLASH_LAYER_OK rank=" + rank + " values=32768 retained_context=3")
+    return 0
+}

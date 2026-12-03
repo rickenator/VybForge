@@ -1,3 +1,5 @@
+import vmath::{vexp, vsqrt, vcos, vsin}
+
 // The Flash drafter uses eight noise positions, 32 query heads and eight
 // KV heads. The committed prefix supplies context to the entire block.
 glm_dflash_grouped_conv(p<Int>) -> {
@@ -115,5 +117,125 @@ glm_dflash_block_attention(p<Int>) -> {
             sum = sum + ld_shared_f32(idx * 4) * (ld_f64(v) as Float32)
         }
         st_f64(output + ((row * 32 + head) * 128 + t) * 8, (sum / ld_shared_f32(scratch)) as Float)
+    }
+}
+
+// Use the same CUDA positional table for context keys and draft Q/K.
+glm_dflash_rope_table(p<Int>) -> {
+    output<Int> = ld_i64(p)
+    positions<Int> = ld_i64(p + 8)
+    item<Int> = blk_x() * 256 + tid_x()
+    row<Int> = item / 64
+    if (row >= positions) { return }
+    pair<Int> = item % 64
+    theta<Float> = (row as Float) * vexp(-9.210340371976184 * (pair as Float) / 64.0)
+    st_f64(output + item * 16, vcos(theta))
+    st_f64(output + item * 16 + 8, vsin(theta))
+}
+
+glm_dflash_add_norm(p<Int>) -> {
+    offset<Int> = blk_x() * 4096 * 8
+    source<Int> = ld_i64(p) + offset
+    add<Int> = ld_i64(p + 8)
+    norm<Int> = ld_i64(p + 16)
+    residual<Int> = ld_i64(p + 24) + offset
+    output<Int> = ld_i64(p + 32) + offset
+    lane<Int> = tid_x()
+    sum<Float> = 0.0
+    i<Int> = lane
+    while (i < 4096) {
+        x<Float> = ld_f64(source + i * 8)
+        if (add != 0) { x = x + ld_f64(add + offset + i * 8) }
+        st_f64(residual + i * 8, x)
+        sum = sum + x * x
+        i = i + 256
+    }
+    st_shared_f64(lane, sum)
+    kernel_barrier()
+    step<Int> = 128
+    while (step > 0) {
+        if (lane < step) {
+            sum = sum + ld_shared_f64(lane + step)
+            st_shared_f64(lane, sum)
+        }
+        kernel_barrier()
+        step = step / 2
+    }
+    inv<Float> = 1.0 / vsqrt(ld_shared_f64(0) / 4096.0 + 1e-5, 40)
+    i = lane
+    while (i < 4096) {
+        st_f64(output + i * 8, ld_f64(residual + i * 8) * inv * ld_bf16(norm + i * 2))
+        i = i + 256
+    }
+}
+
+// K uses the logical context cursor as its output row. Q stays compact.
+glm_dflash_rotate_query(p<Int>) -> { glm_dflash_rotate(p, false) }
+glm_dflash_rotate_key(p<Int>) -> { glm_dflash_rotate(p, true) }
+
+glm_dflash_rotate(p<Int>, append<Bool>) -> {
+    heads<Int> = ld_i64(p + 40)
+    rows<Int> = ld_i64(p + 48)
+    limit<Int> = ld_i64(p + 56)
+    kept<Int> = ld_i64(p + 64)
+    row<Int> = blk_x() / heads
+    if (kept != 0) { rows = ld_i64(kept) }
+    position<Int> = ld_i64(ld_i64(p + 32)) + row
+    if (row >= rows || position < 0 || position >= limit) { return }
+    head<Int> = blk_x() % heads
+    source<Int> = ld_i64(p) + (row * heads + head) * 128 * 8
+    norm<Int> = ld_i64(p + 16)
+    rope<Int> = ld_i64(p + 24) + position * 64 * 16
+    out_row<Int> = row
+    if (append) { out_row = position }
+    output<Int> = ld_i64(p + 8) + (out_row * heads + head) * 128 * 8
+    lane<Int> = tid_x()
+    x<Float> = ld_f64(source + lane * 8)
+    sum<Float> = x * x
+    st_shared_f64(lane, sum)
+    kernel_barrier()
+    step<Int> = 64
+    while (step > 0) {
+        if (lane < step) {
+            sum = sum + ld_shared_f64(lane + step)
+            st_shared_f64(lane, sum)
+        }
+        kernel_barrier()
+        step = step / 2
+    }
+    inv<Float> = 1.0 / vsqrt(ld_shared_f64(0) / 128.0 + 1e-5, 40)
+    pair<Int> = lane % 64
+    first<Float> = ld_f64(source + pair * 8) * inv * ld_bf16(norm + pair * 2)
+    second<Float> = ld_f64(source + (pair + 64) * 8) * inv * ld_bf16(norm + (pair + 64) * 2)
+    cosine<Float> = ld_f64(rope + pair * 16)
+    sine<Float> = ld_f64(rope + pair * 16 + 8)
+    rotated<Float> = first * cosine - second * sine
+    if (lane >= 64) { rotated = first * sine + second * cosine }
+    st_f64(output + lane * 8, rotated)
+}
+
+glm_dflash_write_values(p<Int>) -> {
+    source<Int> = ld_i64(p)
+    output<Int> = ld_i64(p + 8)
+    past<Int> = ld_i64(ld_i64(p + 16))
+    rows<Int> = ld_i64(p + 24)
+    capacity<Int> = ld_i64(p + 32)
+    kept<Int> = ld_i64(p + 40)
+    if (kept != 0) { rows = ld_i64(kept) }
+    i<Int> = blk_x() * 256 + tid_x()
+    if (i < rows * 1024 && past >= 0 && past + rows <= capacity) {
+        st_f64(output + (past * 1024 + i) * 8, ld_f64(source + i * 8))
+    }
+}
+
+glm_dflash_add_residual(p<Int>) -> {
+    source<Int> = ld_i64(p)
+    residual<Int> = ld_i64(p + 8)
+    output<Int> = ld_i64(p + 16)
+    count<Int> = ld_i64(p + 24)
+    item<Int> = blk_x() * 256 + tid_x()
+    if (item < count) {
+        addr<Int> = item * 8
+        st_f64(output + addr, ld_f64(source + addr) + ld_f64(residual + addr))
     }
 }
