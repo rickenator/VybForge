@@ -36,8 +36,15 @@ share(all)
 glm_device_dsa_create(stream<Int>, dsa_module<Int>, scratch<Int>, output<Int>,
                       inputs<their<GlmDsaInputs> const>, weights<their<GlmDsaWeights> const>,
                       cache<their<GlmDsaCache> const>)<GlmDeviceDsa> -> {
+    return glm_device_dsa_create_heads(stream, dsa_module, scratch, output, inputs, weights, cache, 64)
+}
+
+share(all)
+glm_device_dsa_create_heads(stream<Int>, dsa_module<Int>, scratch<Int>, output<Int>,
+                            inputs<their<GlmDsaInputs> const>, weights<their<GlmDsaWeights> const>,
+                            cache<their<GlmDsaCache> const>, heads<Int>)<GlmDeviceDsa> -> {
     empty<GlmDeviceDsa> = GlmDeviceDsa { graph = 0, stream = 0, params = 0, output = 0 }
-    if (stream == 0 || dsa_module == 0 || scratch == 0 || output == 0 || cache.capacity < 1 || cache.capacity > 512 ||
+    if ((heads != 64 && heads != 32) || stream == 0 || dsa_module == 0 || scratch == 0 || output == 0 || cache.capacity < 1 || cache.capacity > 512 ||
         cache.latent == 0 || cache.keys == 0 || cache.gates == 0 || cache.row_count == 0 ||
         inputs.new_cache_row == 0 || inputs.query == 0 || inputs.index_query == 0 || inputs.index_weights == 0 ||
         weights.key_absorb == 0 || weights.value_expand == 0 || weights.pool_ape == 0) { return empty }
@@ -58,15 +65,15 @@ glm_device_dsa_create(stream<Int>, dsa_module<Int>, scratch<Int>, output<Int>,
     if (host == 0) { dev_free(params); return empty }
 
     q_abs<Int> = scratch
-    mixed<Int> = scratch + 64 * 512 * 8
-    mask<Int> = mixed + 64 * 512 * 8
+    mixed<Int> = scratch + heads * 512 * 8
+    mask<Int> = mixed + heads * 512 * 8
     device_parameter_block(host, [inputs.new_cache_row, cache.latent, cache.keys, cache.gates,
         cache.row_count, cache.capacity, 0, 0, 0])
     device_parameter_block(host + 80, [cache.keys, cache.gates, weights.pool_ape, inputs.index_query,
         inputs.index_weights, mask, cache.row_count, 0, cache.capacity])
-    device_parameter_block(host + 160, [inputs.query, weights.key_absorb, q_abs, 64, 256, 512, 0, 0, 0])
+    device_parameter_block(host + 160, [inputs.query, weights.key_absorb, q_abs, heads, 256, 512, 0, 0, 0])
     device_parameter_block(host + 240, [q_abs, cache.latent, mask, mixed, cache.row_count, 512, 0, cache.capacity, 0])
-    device_parameter_block(host + 320, [mixed, weights.value_expand, output, 64, 256, 512, 0, 0, 0])
+    device_parameter_block(host + 320, [mixed, weights.value_expand, output, heads, 256, 512, 0, 0, 0])
     freedom {
         at(from<loc<Float>>(host + 136)) = weights.index_scale
         at(from<loc<Float>>(host + 288)) = weights.attention_scale
@@ -77,9 +84,9 @@ glm_device_dsa_create(stream<Int>, dsa_module<Int>, scratch<Int>, output<Int>,
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
     rc = launch1_on(stream, append, 3, 256, params) as Int
     if (rc == 0) { rc = launch1_on(stream, rank_mask, (cache.capacity + 3) / 4, 256, params + 80) as Int }
-    if (rc == 0) { rc = launch1_on(stream, absorb, 4096, 256, params + 160) as Int }
-    if (rc == 0) { rc = launch1_on(stream, mix, 64, 256, params + 240) as Int }
-    if (rc == 0) { rc = launch1_on(stream, value, 64, 256, params + 320) as Int }
+    if (rc == 0) { rc = launch1_on(stream, absorb, heads * 64, 256, params + 160) as Int }
+    if (rc == 0) { rc = launch1_on(stream, mix, heads, 256, params + 240) as Int }
+    if (rc == 0) { rc = launch1_on(stream, value, heads, 256, params + 320) as Int }
     graph<Int> = cuda_graph_end(stream, rc)
     if (graph == 0) { dev_free(params); return empty }
     return GlmDeviceDsa { graph = graph, stream = stream, params = params, output = output }

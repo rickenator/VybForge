@@ -1,0 +1,129 @@
+// Compare complete head-sharded DSA, including its final rank exchange.
+import env::{env_get}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime}
+import tensor::{tensor_init, module_load_path, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import glm_device_kda_load::{glm_device_read_slice}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create}
+import glm_device_rank::{glm_device_comm_create}
+import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
+import glm_device_dsa::{GlmDsaInputs, GlmDsaCache, GlmDeviceDsa, glm_device_dsa_workspace_bytes, glm_device_dsa_create_heads}
+import glm_device_dsa_projection::{GlmDeviceDsaProjection, glm_device_dsa_projection_workspace_bytes,
+    glm_device_dsa_projection_create_heads, glm_device_dsa_attention_enqueue}
+import glm_device_dsa_load::{GlmDsaLayerImage, glm_dsa_load_scratch_bytes, glm_dsa_load_weights_from, glm_dsa_load_head_shard}
+import glm_device_split_k_output::{GlmDeviceSplitKOutput, glm_device_split_k_output_create, glm_device_split_k_output_enqueue}
+
+struct DsaCheckPath {
+    attention<GlmDeviceDsa>, projection<GlmDeviceDsaProjection>, cache<Int>
+}
+
+create(stream<Int>, dsa<Int>, bf16<Int>, layer<Int>, hidden<Int>, output<Int>, count<Int>, capacity<Int>,
+        weights<their<GlmDsaLayerImage> const>, heads<Int>)<DsaCheckPath> -> {
+    channels<Int> = heads * 256
+    cache_bytes<Int> = capacity * 768 * 8
+    work_bytes<Int> = glm_device_dsa_workspace_bytes(capacity)
+    bytes<Int> = (768 + 2 * channels + 4096 + 32) * 8
+    arena<Int> = dev_alloc(cache_bytes + work_bytes + bytes + glm_device_dsa_projection_workspace_bytes())
+    empty<GlmDeviceDsa> = GlmDeviceDsa { graph = 0, stream = stream, params = 0, output = 0 }
+    empty_projection<GlmDeviceDsaProjection> = GlmDeviceDsaProjection { prepare_graph = 0, output_graph = 0, stream = stream, params = 0 }
+    if (arena == 0) { return DsaCheckPath { attention = empty, projection = empty_projection, cache = 0 } }
+    cache<GlmDsaCache> = GlmDsaCache { latent = arena, keys = arena + capacity * 512 * 8,
+        gates = arena + capacity * 640 * 8, row_count = count, capacity = capacity }
+    work<Int> = arena + cache_bytes
+    buffer<Int> = work + work_bytes
+    inputs<GlmDsaInputs> = GlmDsaInputs { new_cache_row = buffer, query = buffer + 768 * 8,
+        index_query = buffer + (768 + channels) * 8, index_weights = buffer + (768 + channels + 4096) * 8 }
+    mla<Int> = inputs.index_weights + 32 * 8
+    attention<GlmDeviceDsa> = glm_device_dsa_create_heads(stream, dsa, work, mla, borrow(inputs), borrow(weights.mla), borrow(cache), heads)
+    projection<GlmDeviceDsaProjection> = glm_device_dsa_projection_create_heads(stream, dsa, bf16, layer,
+        buffer + bytes, hidden, mla, output, borrow(inputs), borrow(weights.projection), 1, heads)
+    return DsaCheckPath { attention = attention, projection = projection, cache = arena }
+}
+
+enqueue(path<their<DsaCheckPath> const>)<Int> -> {
+    return glm_device_dsa_attention_enqueue(borrow(path.projection), borrow(path.attention))
+}
+
+measure(control<their<DsaCheckPath> const>, shard<their<DsaCheckPath> const>, join<their<GlmDeviceSplitKOutput> const>,
+        comm<Int>, first<Int>, last<Int>, sharded<Bool>)<Float> -> {
+    stream<Int> = join.stream
+    freedom { if (cuEventRecord(first, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    for (i in 1..32) {
+        if (sharded) {
+            if (enqueue(shard) != 0 || glm_device_split_k_output_enqueue(join, comm) != 0) { return -1.0 }
+        } else if (enqueue(control) != 0) { return -1.0 }
+    }
+    freedom { if (cuEventRecord(last, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    if (cuda_stream_sync(stream) != 0) { return -1.0 }
+    freedom {
+        ms<Float32> = 0.0 as Float32
+        if (cuEventElapsedTime(loc(ms), first, last) != 0) { return -1.0 }
+        return (ms as Float) / 32.0
+    }
+}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    fixture<String> = env_get("VYBFORGE_DSA_SHARD_FIXTURE") else ""
+    rank<Int> = (env_get("RANK") else "0").to_int()
+    peer<String> = env_get("PEER_IP") else "192.168.192.1"
+    port<Int> = (env_get("PORT") else "18528").to_int()
+    if (fixture == "" || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    comm<Int> = glm_device_comm_create(rank, peer, port)
+    dsa<Int> = module_load_path("native/build/dsa_mla.ptx")
+    bf16<Int> = module_load_path("native/build/glm_bf16_row.ptx")
+    layer<Int> = module_load_path("native/build/layer.ptx")
+    staging<Int> = glm_dsa_load_scratch_bytes()
+    host<Int> = pinned_alloc(staging + 72)
+    if (stream == 0 || comm == 0 || dsa == 0 || bf16 == 0 || layer == 0 || host == 0) { return 2 }
+    layout<GlmBf16Layout> = device_bf16_layout_create(bf16, 4096 * 16384 * 2, host + staging)
+    if (layout.transpose == 0) { return 2 }
+    catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
+    full<GlmDsaLayerImage> = glm_dsa_load_weights_from(borrow(catalog), checkpoint, 83, 3, stream, host, layout)
+    part<GlmDsaLayerImage> = glm_dsa_load_head_shard(borrow(catalog), checkpoint, 83, 3, rank, stream, host, layout)
+    if (full.arena == 0 || part.arena == 0) { return 3 }
+    bytes<Int> = 4096 * 8
+    arena<Int> = dev_alloc(3 * bytes + 8)
+    if (arena == 0) { return 4 }
+    want<Int> = arena + bytes
+    got<Int> = want + bytes
+    count<Int> = got + bytes
+    join<GlmDeviceSplitKOutput> = glm_device_split_k_output_create(stream, layer, got, 1, 4096)
+    if (join.local == 0) { return 4 }
+    control<DsaCheckPath> = create(stream, dsa, bf16, layer, arena, want, count, 8, borrow(full), 64)
+    shard<DsaCheckPath> = create(stream, dsa, bf16, layer, arena, join.local, count, 8, borrow(part), 32)
+    if (control.attention.graph == 0 || shard.attention.graph == 0) { return 5 }
+    for (row in 0..4) {
+        if (!glm_device_read_slice(fixture, row * 2 * bytes, host, bytes)) { return 6 }
+        freedom { at(from<loc<Int>>(host + bytes)) = row + 1 }
+        if (tensor_upload_on(stream, arena, host, bytes) != 0 ||
+            tensor_upload_on(stream, count, host + bytes, 8) != 0 ||
+            enqueue(borrow(control)) != 0 || enqueue(borrow(shard)) != 0 ||
+            glm_device_split_k_output_enqueue(borrow(join), comm) != 0 ||
+            tensor_download_on(stream, host, want, bytes) != 0 ||
+            tensor_download_on(stream, host + bytes, got, bytes) != 0 || cuda_stream_sync(stream) != 0) { return 6 }
+        freedom {
+            for (i in 0..4095) {
+                if (at(from<loc<Int>>(host + i * 8)) != at(from<loc<Int>>(host + bytes + i * 8))) {
+                    println("GLM_DSA_SHARD_FAIL rank=" + rank.to_string() + " row=" + row.to_string() + " column=" + i.to_string())
+                    return 7
+                }
+            }
+        }
+    }
+    println("GLM_DSA_SHARD_EXACT rank=" + rank.to_string() + " rows=5 f64_values=20480")
+    first<Int> = 0
+    last<Int> = 0
+    freedom { if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 8 } }
+    for (i in 0..3) {
+        sharded<Bool> = i == 1 || i == 2
+        ms<Float> = measure(borrow(control), borrow(shard), borrow(join), comm, first, last, sharded)
+        if (ms <= 0.0) { return 9 }
+        name<String> = "replicated"
+        if (sharded) { name = "sharded" }
+        println("GLM_DSA_SHARD_TIME rank=" + rank.to_string() + " mode=" + name +
+            " trial=" + i.to_string() + " gpu_ms=" + ms.to_string_precise())
+    }
+    return 0
+}

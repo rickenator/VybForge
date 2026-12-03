@@ -37,8 +37,18 @@ share(all)
 glm_device_dsa_projection_create_rows(stream<Int>, dsa_module<Int>, bf16_module<Int>, layer_module<Int>, scratch<Int>,
                                       hidden<Int>, mla<Int>, output<Int>, inputs<their<GlmDsaInputs> const>,
                                       weights<their<GlmDsaProjectionWeights> const>, rows<Int>)<GlmDeviceDsaProjection> -> {
+    return glm_device_dsa_projection_create_heads(stream, dsa_module, bf16_module, layer_module, scratch,
+        hidden, mla, output, inputs, weights, rows, 64)
+}
+
+// A local head range preserves the target split boundaries and stores
+// its four contributions before the rank-ordered sum.
+share(all)
+glm_device_dsa_projection_create_heads(stream<Int>, dsa_module<Int>, bf16_module<Int>, layer_module<Int>, scratch<Int>,
+                                       hidden<Int>, mla<Int>, output<Int>, inputs<their<GlmDsaInputs> const>,
+                                       weights<their<GlmDsaProjectionWeights> const>, rows<Int>, heads<Int>)<GlmDeviceDsaProjection> -> {
     empty<GlmDeviceDsaProjection> = GlmDeviceDsaProjection { prepare_graph = 0, output_graph = 0, stream = 0, params = 0 }
-    if (rows < 1 || rows > 8 || stream == 0 || dsa_module == 0 || bf16_module == 0 || layer_module == 0 || scratch == 0 ||
+    if ((heads != 64 && heads != 32) || rows < 1 || rows > 8 || stream == 0 || dsa_module == 0 || bf16_module == 0 || layer_module == 0 || scratch == 0 ||
         hidden == 0 || mla == 0 || output == 0 || inputs.new_cache_row == 0 || inputs.query == 0 ||
         inputs.index_query == 0 || inputs.index_weights == 0 || weights.q_a == 0 || weights.q_b == 0 ||
         weights.kv_a == 0 || weights.index_key == 0 || weights.index_gate == 0 || weights.index_weight == 0 ||
@@ -59,6 +69,7 @@ glm_device_dsa_projection_create_rows(stream<Int>, dsa_module<Int>, bf16_module<
     host<Int> = pinned_alloc(bytes)
     if (host == 0) { dev_free(params); return empty }
 
+    channels<Int> = heads * 256
     cast_input<Int> = scratch
     partials<Int> = cast_input + rows * 16384 * 4
     q_raw<Int> = partials + rows * 8 * 16384 * 4
@@ -81,9 +92,12 @@ glm_device_dsa_projection_create_rows(stream<Int>, dsa_module<Int>, bf16_module<
     device_parameter_block(host + 1200, [q_raw, cast_input, rows * 1536, 0, 0, 0, 0, 0, 0])
     device_bf16_params_rows(host + 1280, cast_input, weights.index_query, partials, inputs.index_query, 1536, 4096, rows)
     device_parameter_block(host + 1440, [q_norm, cast_input, rows * 1536, 0, 0, 0, 0, 0, 0])
-    device_bf16_params_rows(host + 1520, cast_input, weights.q_b, partials, inputs.query, 1536, 16384, rows)
-    device_parameter_block(host + 1680, [mla, cast_input, rows * 16384, 0, 0, 0, 0, 0, 0])
-    device_bf16_params_rows(host + 1760, cast_input, weights.output, partials, output, 16384, 4096, rows)
+    device_bf16_params_rows(host + 1520, cast_input, weights.q_b, partials, inputs.query, 1536, channels, rows)
+    device_parameter_block(host + 1680, [mla, cast_input, rows * channels, 0, 0, 0, 0, 0, 0])
+    device_bf16_params_rows(host + 1760, cast_input, weights.output, partials, output, channels, 4096, rows)
+    if (heads == 32) {
+        device_parameter_block(host + 1760, [cast_input, weights.output, output, rows, 4096, channels, 0, 4, 1])
+    }
     device_parameter_block(host + 1920, [gates, row, 0, 0, 0, 0, 0, 0, 0])
     freedom {
         at(from<loc<Float>>(host + 920)) = 1e-5
@@ -109,7 +123,7 @@ glm_device_dsa_projection_create_rows(stream<Int>, dsa_module<Int>, bf16_module<
     if (rc == 0) { rc = launch1_on(stream, cast, rows * 6, 256, params + 1200) as Int }
     if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 1280, 4096, rows) }
     if (rc == 0) { rc = launch1_on(stream, cast, rows * 6, 256, params + 1440) as Int }
-    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 1520, 16384, rows) }
+    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 1520, channels, rows) }
     if (rc == 0 && rows > 1) { rc = launch1_on(stream, pack_gates, rows, 128, params + 1920) as Int }
     prepare_graph<Int> = cuda_graph_end(stream, rc)
     if (prepare_graph == 0 || cuda_graph_begin_on(stream) != 0) {
@@ -117,8 +131,11 @@ glm_device_dsa_projection_create_rows(stream<Int>, dsa_module<Int>, bf16_module<
         dev_free(params)
         return empty
     }
-    rc = launch1_on(stream, cast, rows * 64, 256, params + 1680) as Int
-    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 1760, 4096, rows) }
+    rc = launch1_on(stream, cast, rows * (channels / 256), 256, params + 1680) as Int
+    if (rc == 0) {
+        if (heads == 32) { rc = launch1_on(stream, project, 4 * (4096 / 256), 256, params + 1760) as Int }
+        else { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 1760, 4096, rows) }
+    }
     output_graph<Int> = cuda_graph_end(stream, rc)
     if (output_graph == 0) {
         cuda_graph_release(prepare_graph, 0)
