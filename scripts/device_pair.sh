@@ -40,7 +40,7 @@ case "$layout" in checkpoint|coalesced) ;; *) printf 'Invalid BF16 layout: %s\n'
 spec_mode=${VYBFORGE_DEVICE_SPEC_MODE:-off}
 case "$spec_mode" in
     off) ;;
-    lookup)
+    lookup|lookup-hybrid)
         if [[ $layout != coalesced || $trace != 0 ]]; then
             printf 'Lookup verification requires coalesced BF16 and trace disabled\n' >&2
             exit 2
