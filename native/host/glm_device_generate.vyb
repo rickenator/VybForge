@@ -4,15 +4,13 @@ import env::{env_get}
 import http::{http_read_head, http_request_path, http_response, http_send_all}
 import network::{socket_open, socket_bind, socket_listen, socket_accept, socket_connect, socket_set_timeout, socket_close}
 import glm_tp_wire::{glm_tp_completion_response, glm_tp_expect_completion}
-import glm_memory_trace::{glm_host_memory_fields}
+import glm_device_memory::{device_memory}
 
 extern "C" {
     cuProfilerStart()<CInt>
     cuProfilerStop()<CInt>
 }
 
-share(all)
-cuMemGetInfo_v2(free_bytes<loc<Int>>, total_bytes<loc<Int>>)<CInt>
 import time::{time_mono_millis}
 import tensor::{tensor_init, module_load_path, module_func, dev_alloc, dev_free, launch1_on, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on}
 import cuda_graph::{cuda_stream_nonblocking, cuda_stream_destroy, cuda_stream_sync, cuda_copy_on, cuda_memset_zero_on,
@@ -59,16 +57,6 @@ verifier_create(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> 
     if (verifier.head.arena == 0) { dev_free(memory); return verifier }
     verifier.memory = memory
     return verifier
-}
-
-device_memory(rank<Int>, phase<String>) -> {
-    free_bytes<Int> = 0
-    total_bytes<Int> = 0
-    rc<Int> = -1
-    freedom { rc = cuMemGetInfo_v2(loc(free_bytes), loc(total_bytes)) as Int }
-    println("GLM_DEVICE_MEMORY rank=" + rank.to_string() + " phase=" + phase +
-        glm_host_memory_fields() + " device_used_bytes=" + (total_bytes - free_bytes).to_string() +
-        " device_total_bytes=" + total_bytes.to_string() + " cuda_rc=" + rc.to_string())
 }
 
 prompt_ids(fixture<String>)<Vec<Int>> -> {
@@ -1326,11 +1314,13 @@ main()<Int> -> {
     comm<Int> = glm_device_comm_create(rank, peer, port_text.to_int())
     collective<GlmDeviceCollective> = glm_device_collective_create(compute, communication, comm)
     if (collective.comm == 0 || transfer == 0) { return 2 }
+    device_memory(rank, "before_model_load")
     owner<GlmDeviceStack> = load_generation_stack(checkpoint, rank, capacity, compute, transfer, mode)
     stack<GlmDeviceStack> = owner
     if (tree) { stack = glm_device_stack_tree_view(borrow(owner)) }
     else if (mixed) { stack = glm_device_stack_two_row_view(borrow(owner)) }
     if (stack.input == 0 || stack.output == 0 || stack.layers.len() != 45) { return 3 }
+    device_memory(rank, "model_resident")
     lm<Int> = module_load_path("native/build/lm_head.ptx")
     input<Int> = stack.input
     output<Int> = stack.output
