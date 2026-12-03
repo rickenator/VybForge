@@ -40,7 +40,7 @@ kda_overlap=${VYBFORGE_DEVICE_KDA_OVERLAP:-0}
 case "$kda_overlap" in 0|1) ;; *) exit 2 ;; esac
 case "$kda_rotate" in 0|1) ;; *) exit 2 ;; esac
 kda_beta_stage=${VYBFORGE_DEVICE_KDA_BETA_STAGE:-0}
-case "$kda_beta_stage" in 0|1) ;; *) exit 2 ;; esac
+case "$kda_beta_stage" in 0|1|products) ;; *) exit 2 ;; esac
 router_stage=${VYBFORGE_DEVICE_ROUTER_STAGE:-0}
 router_products=${VYBFORGE_DEVICE_ROUTER_PRODUCTS:-0}
 case "$router_products" in 0|1) ;; *) exit 2 ;; esac

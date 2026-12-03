@@ -268,8 +268,16 @@ glm_device_kda_head_graph_with_slots(stream<Int>, kda_module<Int>, bf16_module<I
         beta_blocks = 8
         beta_threads = 32
     }
-    batch_beta<Bool> = (env_get("VYBFORGE_DEVICE_KDA_BETA_STAGE") else "0") == "1"
+    beta_layout<String> = env_get("VYBFORGE_DEVICE_KDA_BETA_STAGE") else "0"
+    batch_beta<Bool> = beta_layout == "1" || beta_layout == "products"
+    batch_blocks<Int> = rows * (heads / 4)
+    batch_threads<Int> = 128
     if (batch_beta) { beta_name = "kda_beta_staged_batch" }
+    if (beta_layout == "products") {
+        beta_name = "kda_beta_product_batch"
+        batch_blocks = rows * (heads / 2)
+        batch_threads = 256
+    }
     beta<Int> = module_func(kda_module, beta_name)
     conv_name<String> = "kda_prepare_step_with_beta"
     recur_name<String> = "kda_recur_step"
@@ -403,7 +411,7 @@ glm_device_kda_head_graph_with_slots(stream<Int>, kda_module<Int>, bf16_module<I
             params + projection_offset + i * 160, out_width[i], rows) }
     }
     if (overlap && rc == 0) {
-        if (batch_beta) { rc = launch1_on(fork.stream, beta, rows * (heads / 4), 128, params + beta_args) as Int }
+        if (batch_beta) { rc = launch1_on(fork.stream, beta, batch_blocks, batch_threads, params + beta_args) as Int }
         if (rc == 0) { rc = cuda_dependency_record(fork.stream, fork.projections_ready) }
         if (rc == 0) { rc = cuda_stream_wait_event(stream, fork.projections_ready) }
     }
@@ -413,7 +421,7 @@ glm_device_kda_head_graph_with_slots(stream<Int>, kda_module<Int>, bf16_module<I
             params + projection_offset + (5 + i) * 160, channels, rows) }
     }
     if (rc == 0 && batch_beta && !overlap) {
-        rc = launch1_on(stream, beta, rows * (heads / 4), 128, params + beta_args) as Int
+        rc = launch1_on(stream, beta, batch_blocks, batch_threads, params + beta_args) as Int
     }
     for (row in 0..rows - 1) {
         p<Int> = params + step_offset + row * row_stride

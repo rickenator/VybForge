@@ -261,6 +261,46 @@ kda_beta_staged_batch(p<Int>) -> {
     kda_beta_stage(p, heads, blk_x() / head_tiles, blk_x() % head_tiles * 4)
 }
 
+// Distribute beta products across the CTA and retain each head's
+// original FP64 left-to-right sum.
+kda_beta_product_batch(p<Int>) -> {
+    heads<Int> = ld_i64(p + 24)
+    tiles<Int> = heads / 2
+    row<Int> = blk_x() / tiles
+    head<Int> = (blk_x() % tiles) * 2
+    input<Int> = ld_i64(p) + row * 4096 * 8
+    weight<Int> = ld_i64(p + 8)
+    output<Int> = ld_i64(p + 16) + row * heads * 8
+    t<Int> = tid_x()
+    sum<Float> = 0.0
+    for (tile in 0..15) {
+        offset<Int> = tile * 256
+        for (j in 0..1) {
+            item<Int> = t + j * 256
+            k<Int> = offset + item / 2
+            h<Int> = head + item % 2
+            st_shared_f64(item, ld_f64(input + k * 8) * ld_f64(weight + (k * heads + h) * 8))
+        }
+        kernel_barrier()
+        if (t < 2) {
+            for (i in 0..31) {
+                base<Int> = i * 16 + t
+                a<Float> = ld_shared_f64(base)
+                b<Float> = ld_shared_f64(base + 2)
+                c<Float> = ld_shared_f64(base + 4)
+                d<Float> = ld_shared_f64(base + 6)
+                e<Float> = ld_shared_f64(base + 8)
+                f<Float> = ld_shared_f64(base + 10)
+                g<Float> = ld_shared_f64(base + 12)
+                h2<Float> = ld_shared_f64(base + 14)
+                sum = (((((((sum + a) + b) + c) + d) + e) + f) + g) + h2
+            }
+        }
+        kernel_barrier()
+    }
+    if (t < 2) { st_f64(output + (head + t) * 8, sum) }
+}
+
 kda_beta_stage(p<Int>, heads<Int>, row<Int>, head<Int>) -> {
     input<Int> = ld_i64(p) + row * 4096 * 8
     weight<Int> = ld_i64(p + 8)
