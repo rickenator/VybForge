@@ -8,7 +8,8 @@ import device_bf16::{device_parameter_block}
 import glm_numerical_trace::{glm_gate_begin, glm_gate_write_ptr}
 import glm_device_rank::{glm_device_comm_create}
 import glm_device_collective::{GlmDeviceCollective, glm_device_collective_create}
-import glm_device_stack::{GlmDeviceStack, glm_device_stack_load_rows, glm_device_stack_load_verify, glm_device_stack_reset, glm_device_stack_enqueue, glm_device_stack_gate_enqueue_rows, glm_device_stack_retain_prefix, glm_device_stack_report_experts, glm_device_stack_load_mixed, glm_device_stack_two_row_view}
+import glm_device_stack::{GlmDeviceStack, glm_device_stack_load_rows, glm_device_stack_load_verify, glm_device_stack_reset, glm_device_stack_enqueue, glm_device_stack_gate_enqueue_rows, glm_device_stack_retain_prefix, glm_device_stack_report_experts, glm_device_stack_load_mixed, glm_device_stack_two_row_view,
+    glm_device_stack_load_tree, glm_device_stack_tree_view, glm_device_stack_commit_tree}
 import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_token_create, glm_device_head_batch_create, glm_device_head_batch_enqueue}
 
 struct GateEmbedding { function<Int>, params<Int>, tokens<Int>, rows<Int> }
@@ -138,12 +139,76 @@ gate_prefill_mixed(wide<their<GlmDeviceStack> const>, narrow<their<GlmDeviceStac
 }
 
 load_gate_stack(checkpoint<String>, rank<Int>, compute<Int>, transfer<Int>, rollback<Bool>, rows<Int>,
-                mixed<Bool>)<GlmDeviceStack> -> {
+                mixed<Bool>, tree_mode<Bool>)<GlmDeviceStack> -> {
+    if (tree_mode) { return glm_device_stack_load_tree(checkpoint, 83, 45, rank, 32, compute, transfer) }
     if (mixed) { return glm_device_stack_load_mixed(checkpoint, 83, 45, rank, 32, compute, transfer) }
     if (rollback || rows == 8) {
         return glm_device_stack_load_verify(checkpoint, 83, 45, rank, 32, compute, transfer, rows)
     }
     return glm_device_stack_load_rows(checkpoint, 83, 45, rank, 32, compute, transfer, rows)
+}
+
+gate_same_words(left<Int>, right<Int>, bytes<Int>)<Bool> -> {
+    freedom {
+        for (i in 0..bytes / 8 - 1) {
+            if (at(from<loc<Int>>(left + i * 8)) != at(from<loc<Int>>(right + i * 8))) { return false }
+        }
+    }
+    return true
+}
+
+gate_decode_tree(owner<their<GlmDeviceStack> const>, decoder<their<GlmDeviceStack> const>,
+                 collective<their<GlmDeviceCollective> const>, base_embed<GateEmbedding>, decode_embed<GateEmbedding>,
+                 base_head<their<GlmDeviceHeadBatch> const>, decode_head<their<GlmDeviceHeadBatch> const>,
+                 ids<Int>, workspace<Int>, host<Int>, path<String>)<Bool> -> {
+    bytes<Int> = 16384 * 8
+    span<Int> = 45 * bytes
+    logits_bytes<Int> = 77440 * 8
+    rows<Int> = decoder.batch_rows
+    parents<[Int;4]> = [-1, 0, 0, 2]
+    freedom {
+        at(from<loc<Int>>(workspace)) = at(from<loc<Int>>(ids + 20 * 8))
+        at(from<loc<Int>>(workspace + 8)) = 4321
+        at(from<loc<Int>>(workspace + 16)) = at(from<loc<Int>>(ids + 21 * 8))
+        at(from<loc<Int>>(workspace + 24)) = 1212
+        for (i in 0..3) { at(from<loc<Int>>(workspace + (4 + i) * 8)) = parents[i] }
+    }
+    if (tensor_upload_on(decoder.stream, decoder.tree.parents, workspace + 32, 32) != 0 ||
+        !gate_window(decoder, collective, decode_embed, workspace, host, rows, 0, rows) ||
+        !gate_logits(decoder, decode_head, collective.comm, host + rows * span, 0, 1) ||
+        !gate_logits(decoder, decode_head, collective.comm, host + rows * span + logits_bytes, 2, 1)) { return false }
+    for (index in 0..1) {
+        node<Int> = index * 2
+        for (layer in 0..44) {
+            if (!glm_gate_write_ptr(path, host + (layer * rows + node) * bytes, bytes)) { return false }
+        }
+        if (!glm_gate_write_ptr(path, host + rows * span + index * logits_bytes, logits_bytes)) { return false }
+    }
+
+    // Select the two canonical fixture nodes, then verify the next
+    // token's entire forward pass against an independent linear replay.
+    report<[Int;6]> = [2, 2, 2, 0, 0, 2]
+    freedom { for (i in 0..5) { at(from<loc<Int>>(workspace + i * 8)) = report[i] } }
+    after_tree<Int> = host + 5 * span
+    if (tensor_upload_on(decoder.stream, decoder.tree.report, workspace, 48) != 0 ||
+        glm_device_stack_commit_tree(decoder) != 0 ||
+        !gate_window(decoder, collective, decode_embed, ids + 22 * 8, after_tree, 1, 0, 1) ||
+        !gate_logits(decoder, decode_head, collective.comm, after_tree + span, 0, 1) ||
+        glm_device_stack_reset(owner) != 0) { return false }
+    for (window in 0..4) {
+        if (!embed_window(owner.stream, base_embed, ids + window * 32) ||
+            glm_device_stack_enqueue(owner, collective) != 0 ||
+            glm_device_stack_retain_prefix(owner, 4) != 0) { return false }
+    }
+    if (!gate_window(owner, collective, base_embed, ids + 20 * 8, host, 4, 0, 4) ||
+        !gate_logits(owner, base_head, collective.comm, host + 4 * span, 2, 1)) { return false }
+    for (layer in 0..44) {
+        if (!gate_same_words(host + (layer * 4 + 2) * bytes, after_tree + layer * bytes, bytes)) {
+            println("GLM_DEVICE_GATE_TREE_COMMIT_FAIL layer=" + layer.to_string())
+            return false
+        }
+    }
+    return gate_same_words(host + 4 * span, after_tree + span, logits_bytes)
 }
 
 main()<Int> -> {
@@ -163,10 +228,12 @@ main()<Int> -> {
     if (collective.comm == 0 || transfer == 0) { return 2 }
     rollback<Bool> = (env_get("VYBFORGE_DEVICE_GATE_ROLLBACK") else "0") == "1"
     mixed<Bool> = (env_get("VYBFORGE_DEVICE_GATE_MIXED") else "0") == "1"
+    tree_mode<Bool> = (env_get("VYBFORGE_DEVICE_GATE_TREE") else "0") == "1"
     width<Int> = (env_get("VYBFORGE_DEVICE_GATE_ROWS") else "4").to_int()
     if (width != 2 && width != 4 && width != 8) { return 2 }
-    if (mixed && (width != 4 || !rollback)) { return 2 }
-    stack<GlmDeviceStack> = load_gate_stack(checkpoint, rank, compute, transfer, rollback, width, mixed)
+    if ((mixed || tree_mode) && (width != 4 || !rollback)) { return 2 }
+    if (tree_mode && (mixed || replay)) { return 2 }
+    stack<GlmDeviceStack> = load_gate_stack(checkpoint, rank, compute, transfer, rollback, width, mixed, tree_mode)
     if (stack.input == 0 || stack.layers.len() != 45) { return 3 }
     lm<Int> = module_load_path("native/build/lm_head.ptx")
     token<GlmDeviceToken> = glm_device_token_create(checkpoint, 83, rank, compute, transfer, lm,
@@ -178,7 +245,7 @@ main()<Int> -> {
     span<Int> = 45 * row_bytes
     logits_bytes<Int> = 77440 * 8
     prefill_bytes<Int> = 20 * span + logits_bytes
-    host<Int> = pinned_alloc(prefill_bytes + 40 * 8 + 72)
+    host<Int> = pinned_alloc(prefill_bytes + 40 * 8 + 72 + 64)
     if (head.logits == 0 || embed_fn == 0 || device == 0 || host == 0 ||
         glm_device_stack_reset(borrow(stack)) != 0 || !glm_gate_begin(path, rank)) { return 4 }
     ids<Int> = host + prefill_bytes
@@ -197,29 +264,41 @@ main()<Int> -> {
     decode_head<GlmDeviceHeadBatch> = head
     decode_embedding<GateEmbedding> = embedding
     last_prefill<Int> = -1
-    if (mixed) {
+    if (mixed || tree_mode) {
         decode = glm_device_stack_two_row_view(borrow(stack))
-        decode_head = glm_device_head_batch_create(borrow(token), lm, decode.output, 2, true)
-        decode_tokens<Int> = dev_alloc(16 + 72)
+        if (tree_mode) { decode = glm_device_stack_tree_view(borrow(stack)) }
+        decode_width<Int> = decode.batch_rows
+        decode_head = glm_device_head_batch_create(borrow(token), lm, decode.output, decode_width, true)
+        decode_tokens<Int> = dev_alloc(decode_width * 8 + 72)
         if (decode_tokens == 0 || decode_head.logits == 0 || cuda_stream_sync(compute) != 0) { return 5 }
-        decode_embedding = GateEmbedding { function = embed_fn, params = decode_tokens + 16, tokens = decode_tokens, rows = 2 }
+        decode_embedding = GateEmbedding { function = embed_fn, params = decode_tokens + decode_width * 8,
+            tokens = decode_tokens, rows = decode_width }
         device_parameter_block(ids + 40 * 8, [token.arena, decode_tokens, decode.input, 0, 0, 0, 0, 0, 0])
         if (tensor_upload_on(compute, decode_embedding.params, ids + 40 * 8, 72) != 0) { return 5 }
         if (replay && !gate_prime_replay(borrow(decode), borrow(collective), decode_embedding, ids)) { return 5 }
+    }
+    if (mixed) {
         last_prefill = gate_prefill_mixed(borrow(stack), borrow(decode), borrow(collective), embedding, decode_embedding, ids, host)
+        if (last_prefill < 0 ||
+            !gate_logits(borrow(decode), borrow(decode_head), comm, host + 20 * span, last_prefill, 1)) { return 5 }
     } else {
         last_prefill = gate_prefill(borrow(stack), borrow(collective), embedding, ids, host, rollback)
+        if (last_prefill < 0 ||
+            !gate_logits(borrow(stack), borrow(head), comm, host + 20 * span, last_prefill, 1)) { return 5 }
     }
-    if (last_prefill < 0 ||
-        !gate_logits(borrow(decode), borrow(decode_head), comm, host + 20 * span, last_prefill, 1) ||
-        !glm_gate_write_ptr(path, host, prefill_bytes)) { return 5 }
-    if (!gate_window(borrow(decode), borrow(collective), decode_embedding, ids + 20 * 8, host, 2, 0, 2) ||
-        !gate_logits(borrow(decode), borrow(decode_head), comm, host + 2 * span, 0, 2)) { return 6 }
-    for (row in 0..1) {
-        for (layer in 0..44) {
-            if (!glm_gate_write_ptr(path, host + (layer * 2 + row) * row_bytes, row_bytes)) { return 6 }
+    if (!glm_gate_write_ptr(path, host, prefill_bytes)) { return 5 }
+    if (tree_mode) {
+        if (!gate_decode_tree(borrow(stack), borrow(decode), borrow(collective), embedding, decode_embedding,
+            borrow(head), borrow(decode_head), ids, ids + 40 * 8 + 72, host, path)) { return 6 }
+    } else {
+        if (!gate_window(borrow(decode), borrow(collective), decode_embedding, ids + 20 * 8, host, 2, 0, 2) ||
+            !gate_logits(borrow(decode), borrow(decode_head), comm, host + 2 * span, 0, 2)) { return 6 }
+        for (row in 0..1) {
+            for (layer in 0..44) {
+                if (!glm_gate_write_ptr(path, host + (layer * 2 + row) * row_bytes, row_bytes)) { return 6 }
+            }
+            if (!glm_gate_write_ptr(path, host + 2 * span + row * logits_bytes, logits_bytes)) { return 6 }
         }
-        if (!glm_gate_write_ptr(path, host + 2 * span + row * logits_bytes, logits_bytes)) { return 6 }
     }
     if ((env_get("VYBFORGE_DEVICE_ROUTE_TRAFFIC") else "0") == "1" &&
         !glm_device_stack_report_experts(borrow(stack), rank)) { return 7 }
@@ -243,6 +322,9 @@ main()<Int> -> {
     }
     if (mixed) {
         println("GLM_DEVICE_GATE_MIXED_OK rank=" + rank.to_string() + " widths=4,2")
+    }
+    if (tree_mode) {
+        println("GLM_DEVICE_GATE_TREE_OK rank=" + rank.to_string() + " followed_commit_layers=45")
     }
     if (replay) { println("GLM_DEVICE_GATE_STACK_REPLAY_OK rank=" + rank.to_string()) }
     println("GLM_DEVICE_GATE_CAPTURE_OK rank=" + rank.to_string() + " tensors=138")
