@@ -143,6 +143,91 @@ glm_head_project_core(p<Int>, wide<Bool>) -> {
     }
 }
 
+// Each half warp reads sixteen packed BF16 pairs at a time. Preserve
+// the original 32 FP32 lane sums, then perform the same FP64 reduction
+// with the even/odd lane addition last.
+head_half_warp_sum(even_acc<Float32>, odd_acc<Float32>)<Float> -> {
+    even<Float> = even_acc as Float
+    odd<Float> = odd_acc as Float
+    for (step in 0..3) {
+        shift<Int> = 8 >> step
+        even = even + shfl_down_f64(even, shift)
+        odd = odd + shfl_down_f64(odd, shift)
+    }
+    return even + odd
+}
+
+glm_head_project_packed_one(p<Int>) -> { glm_head_project_packed(p, false) }
+glm_head_project_packed_two(p<Int>) -> { glm_head_project_packed(p, true) }
+
+glm_head_project_packed(p<Int>, two<Bool>) -> {
+    x<Int> = ld_i64(p)
+    w<Int> = ld_i64(p + 8)
+    pairs<Int> = ld_i64(p + 16)
+    width<Int> = ld_i64(p + 24)
+    count<Int> = ld_i64(p + 32)
+    first<Int> = ld_i64(p + 40)
+    logits<Int> = ld_i64(p + 48)
+    t<Int> = tid_x()
+    group<Int> = t / 16
+    lane<Int> = t % 16
+    row<Int> = blk_x() * 16 + group
+    token<Float> = -2.0
+    even0<Float32> = 0.0
+    odd0<Float32> = 0.0
+    even1<Float32> = 0.0
+    odd1<Float32> = 0.0
+    if (row < count) {
+        start<Int> = w + row * width * 2
+        k<Int> = lane * 2
+        while (k < width) {
+            pair<UInt32> = ld_u32(start + k * 2)
+            left<Float32> = f32_from_bits(pair << 16)
+            right<Float32> = f32_from_bits(pair & (4294901760 as UInt32))
+            even0 = even0 + (ld_f64(x + k * 8) as Float32) * left
+            odd0 = odd0 + (ld_f64(x + (k + 1) * 8) as Float32) * right
+            if (two) {
+                next<Int> = x + width * 8
+                even1 = even1 + (ld_f64(next + k * 8) as Float32) * left
+                odd1 = odd1 + (ld_f64(next + (k + 1) * 8) as Float32) * right
+            }
+            k = k + 32
+        }
+        token = (first + row) as Float
+    }
+    sum0<Float> = head_half_warp_sum(even0, odd0)
+    if (lane == 0) { head_packed_record(0, group, token, sum0, logits, row, count) }
+    if (two) {
+        sum1<Float> = head_half_warp_sum(even1, odd1)
+        if (lane == 0) { head_packed_record(1, group, token, sum1, logits, row, count) }
+    }
+    kernel_barrier()
+    rows<Int> = 1
+    if (two) { rows = 2 }
+    if (t < rows) {
+        best<Float> = -2.0
+        best_score<Float> = 0.0
+        for (g in 0..15) {
+            s<Int> = t * 32 + g * 2
+            id<Float> = ld_shared_f64(s)
+            score<Float> = ld_shared_f64(s + 1)
+            if (pick_head_pair(id, score, best, best_score)) { best = id; best_score = score }
+        }
+        dest<Int> = pairs + (t * ((count + 15) / 16) + blk_x()) * 16
+        st_f64(dest, best)
+        st_f64(dest + 8, best_score)
+    }
+}
+
+head_packed_record(batch<Int>, group<Int>, token<Float>, score<Float>,
+                   logits<Int>, row<Int>, count<Int>) -> {
+    id<Float> = token
+    if (score - score != 0.0) { id = -1.0 }
+    if (row < count && logits != 0) { st_f64(logits + (batch * count + row) * 8, score) }
+    st_shared_f64(batch * 32 + group * 2, id)
+    st_shared_f64(batch * 32 + group * 2 + 1, score)
+}
+
 // Parameters: block candidates, final candidate, number of blocks.
 // Every non-finite row invalidates the local result; -2 denotes padding.
 glm_head_pick(p<Int>) -> {
