@@ -77,6 +77,9 @@ $(ROOT)/native/build/glm_exl3_stage_trellis.ptx: KERNEL_FLAGS = --kernel-shared 
 $(ROOT)/native/build/exl3mv.ptx $(ROOT)/native/build/glm_exl3_stage.ptx $(ROOT)/native/build/glm_exl3_stage_pair.ptx $(ROOT)/native/build/glm_exl3_stage_trellis.ptx: $(ROOT)/native/kernels/exl3_stage_routed.vyb
 $(ROOT)/native/build/exl3mv_compact.ptx: KERNEL_FLAGS = --kernel-shared 9216
 
+# Rebuild transitive kernel math when the common module changes.
+$(PTX): $(ROOT)/native/kernels/vmath.vyb
+
 $(KPTX): $(KSRC) $(TOOLSTAMP)
 	@mkdir -p $(ROOT)/native/build $(ROOT)/native/out
 	cd $(ROOT)/native/build && $(VYB) --kernel ../kernels/$*.vyb --ptx $*.ptx $(MODPATH) $(KERNEL_FLAGS)
