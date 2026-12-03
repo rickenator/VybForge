@@ -37,6 +37,17 @@ fi
 layout=${VYBFORGE_DEVICE_BF16_LAYOUT:-checkpoint}
 case "$layout" in checkpoint|coalesced) ;; *) printf 'Invalid BF16 layout: %s\n' "$layout" >&2; exit 2 ;; esac
 
+spec_mode=${VYBFORGE_DEVICE_SPEC_MODE:-off}
+case "$spec_mode" in
+    off) ;;
+    lookup)
+        if [[ $layout != coalesced || $trace != 0 ]]; then
+            printf 'Lookup verification requires coalesced BF16 and trace disabled\n' >&2
+            exit 2
+        fi ;;
+    *) printf 'Invalid speculative mode: %s\n' "$spec_mode" >&2; exit 2 ;;
+esac
+
 exl3_stage=${VYBFORGE_DEVICE_EXL3_STAGE:-default}
 case "$exl3_stage" in default|dedicated) ;; *) printf 'Invalid routed EXL3 stage: %s\n' "$exl3_stage" >&2; exit 2 ;; esac
 stage="/tmp/vybforge-device-$run"
@@ -45,6 +56,7 @@ mkdir -p "$(dirname "$artifacts")"
 mkdir "$artifacts"
 git rev-parse HEAD >"$artifacts/commit"
 git status --short >"$artifacts/source-status"
+printf '%s\n' "$spec_mode" >"$artifacts/spec-mode"
 
 kernels=(kda_decode dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage lm_head)
 ptx=()
@@ -73,7 +85,7 @@ for node in "$rank0" "$rank1"; do
     if [[ $trace == 1 ]]; then
         profile_cmd="nsys profile --trace=cuda --sample=none --cpuctxsw=none --cuda-graph-trace=node --capture-range=cudaProfilerApi --capture-range-end=stop --output=$stage/rank$rank"
     fi
-    ssh -o ConnectTimeout=5 "$node"         "cd $stage && timeout -k 30s 2400s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_BF16_LAYOUT=$layout VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage VYBFORGE_DEVICE_PROFILE=${VYBFORGE_DEVICE_PROFILE:-0} VYBFORGE_DEVICE_NSYS=$trace VYBFORGE_DEVICE_HTTP=$http VYBFORGE_DEVICE_HTTP_REQUESTS=$request_budget VYBFORGE_DEVICE_HTTP_PORT=$http_port VYBFORGE_DEVICE_PEER_PORT=$peer_port VYBFORGE_DEVICE_RIGHT_ADDRESS=$right_address VYBFORGE_DEVICE_WORKLOAD=$workload VYBFORGE_DEVICE_GENERATE_TOKENS=$limit RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $profile_cmd $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path native/tokenizer --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda native/host/glm_device_generate.vyb"         >"$artifacts/rank$rank.log" 2>&1 &
+    ssh -o ConnectTimeout=5 "$node"         "cd $stage && timeout -k 30s 2400s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_BF16_LAYOUT=$layout VYBFORGE_DEVICE_SPEC_MODE=$spec_mode VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage VYBFORGE_DEVICE_PROFILE=${VYBFORGE_DEVICE_PROFILE:-0} VYBFORGE_DEVICE_NSYS=$trace VYBFORGE_DEVICE_HTTP=$http VYBFORGE_DEVICE_HTTP_REQUESTS=$request_budget VYBFORGE_DEVICE_HTTP_PORT=$http_port VYBFORGE_DEVICE_PEER_PORT=$peer_port VYBFORGE_DEVICE_RIGHT_ADDRESS=$right_address VYBFORGE_DEVICE_WORKLOAD=$workload VYBFORGE_DEVICE_GENERATE_TOKENS=$limit RANK=$rank PORT=$port PEER_IP=$peer NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 $profile_cmd $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/torchload --module-path native/json --module-path native/tokenizer --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda native/host/glm_device_generate.vyb"         >"$artifacts/rank$rank.log" 2>&1 &
     pids+=("$!")
     if [[ $rank == 0 ]]; then sleep 4; fi
     rank=$((rank + 1))
