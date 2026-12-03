@@ -1,6 +1,7 @@
 // Short-context DSA projections, captured around the resident MLA graph.
 import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
-import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
+import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync,
+    cuda_dependency_record, cuda_stream_wait_event, CudaCaptureFork, cuda_capture_fork_empty}
 import device_bf16::{device_parameter_block, device_bf16_params_rows, device_bf16_enqueue_rows}
 import glm_device_dsa::{GlmDsaInputs, GlmDeviceDsa, glm_device_dsa_enqueue}
 
@@ -47,6 +48,15 @@ share(all)
 glm_device_dsa_projection_create_heads(stream<Int>, dsa_module<Int>, bf16_module<Int>, layer_module<Int>, scratch<Int>,
                                        hidden<Int>, mla<Int>, output<Int>, inputs<their<GlmDsaInputs> const>,
                                        weights<their<GlmDsaProjectionWeights> const>, rows<Int>, heads<Int>)<GlmDeviceDsaProjection> -> {
+    return glm_device_dsa_projection_create_forked(stream, dsa_module, bf16_module, layer_module, scratch,
+        hidden, mla, output, inputs, weights, rows, heads, cuda_capture_fork_empty())
+}
+
+share(all)
+glm_device_dsa_projection_create_forked(stream<Int>, dsa_module<Int>, bf16_module<Int>, layer_module<Int>, scratch<Int>,
+                                        hidden<Int>, mla<Int>, output<Int>, inputs<their<GlmDsaInputs> const>,
+                                        weights<their<GlmDsaProjectionWeights> const>, rows<Int>, heads<Int>,
+                                        fork<CudaCaptureFork>)<GlmDeviceDsaProjection> -> {
     empty<GlmDeviceDsaProjection> = GlmDeviceDsaProjection { prepare_graph = 0, output_graph = 0, stream = 0, params = 0 }
     if ((heads != 64 && heads != 32) || rows < 1 || rows > 8 || stream == 0 || dsa_module == 0 || bf16_module == 0 || layer_module == 0 || scratch == 0 ||
         hidden == 0 || mla == 0 || output == 0 || inputs.new_cache_row == 0 || inputs.query == 0 ||
@@ -71,6 +81,15 @@ glm_device_dsa_projection_create_heads(stream<Int>, dsa_module<Int>, bf16_module
 
     channels<Int> = heads * 256
     cast_input<Int> = scratch
+    overlap<Bool> = rows > 1 && fork.stream != 0
+    cache_stream<Int> = stream
+    query_cast<Int> = cast_input
+    cache_partials<Int> = cast_input + rows * 16384 * 4
+    if (overlap) {
+        cache_stream = fork.stream
+        query_cast = cast_input + rows * 4096 * 4
+        cache_partials = scratch + glm_device_dsa_projection_workspace_rows(rows)
+    }
     partials<Int> = cast_input + rows * 16384 * 4
     q_raw<Int> = partials + rows * 8 * 16384 * 4
     q_norm<Int> = q_raw + rows * 1536 * 8
@@ -81,18 +100,18 @@ glm_device_dsa_projection_create_heads(stream<Int>, dsa_module<Int>, bf16_module
     if (rows > 1) { gates = key_raw + rows * 128 * 8 }
     device_parameter_block(host, [hidden, cast_input, rows * 4096, 0, 0, 0, 0, 0, 0])
     device_bf16_params_rows(host + 80, cast_input, weights.q_a, partials, q_raw, 4096, 1536, rows)
-    device_bf16_params_rows(host + 240, cast_input, weights.kv_a, partials, kv_raw, 4096, 512, rows)
-    device_bf16_params_rows(host + 400, cast_input, weights.index_key, partials, key_raw, 4096, 128, rows)
-    device_bf16_params_rows(host + 560, cast_input, weights.index_gate, partials, gates, 4096, 128, rows)
-    device_bf16_params_rows(host + 720, cast_input, weights.index_weight, partials, inputs.index_weights, 4096, 32, rows)
+    device_bf16_params_rows(host + 240, cast_input, weights.kv_a, cache_partials, kv_raw, 4096, 512, rows)
+    device_bf16_params_rows(host + 400, cast_input, weights.index_key, cache_partials, key_raw, 4096, 128, rows)
+    device_bf16_params_rows(host + 560, cast_input, weights.index_gate, cache_partials, gates, 4096, 128, rows)
+    device_bf16_params_rows(host + 720, cast_input, weights.index_weight, cache_partials, inputs.index_weights, 4096, 32, rows)
     device_parameter_block(host + 880, [q_raw, q_norm, weights.q_norm, 0, 1536, 0, 1536, 0, 0])
     device_parameter_block(host + 960, [kv_raw, row, weights.kv_norm, 0, 512, 0, 768, 0, 0])
     device_parameter_block(host + 1040, [key_raw, row + 512 * 8, weights.key_norm, weights.key_bias, 128, 0, 768, 0, 0])
     device_parameter_block(host + 1120, [inputs.index_weights, 0, 0, 0, 0, 0, 0, 0, 0])
-    device_parameter_block(host + 1200, [q_raw, cast_input, rows * 1536, 0, 0, 0, 0, 0, 0])
-    device_bf16_params_rows(host + 1280, cast_input, weights.index_query, partials, inputs.index_query, 1536, 4096, rows)
-    device_parameter_block(host + 1440, [q_norm, cast_input, rows * 1536, 0, 0, 0, 0, 0, 0])
-    device_bf16_params_rows(host + 1520, cast_input, weights.q_b, partials, inputs.query, 1536, channels, rows)
+    device_parameter_block(host + 1200, [q_raw, query_cast, rows * 1536, 0, 0, 0, 0, 0, 0])
+    device_bf16_params_rows(host + 1280, query_cast, weights.index_query, partials, inputs.index_query, 1536, 4096, rows)
+    device_parameter_block(host + 1440, [q_norm, query_cast, rows * 1536, 0, 0, 0, 0, 0, 0])
+    device_bf16_params_rows(host + 1520, query_cast, weights.q_b, partials, inputs.query, 1536, channels, rows)
     device_parameter_block(host + 1680, [mla, cast_input, rows * channels, 0, 0, 0, 0, 0, 0])
     device_bf16_params_rows(host + 1760, cast_input, weights.output, partials, output, channels, 4096, rows)
     if (heads == 32) {
@@ -111,20 +130,28 @@ glm_device_dsa_projection_create_heads(stream<Int>, dsa_module<Int>, bf16_module
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
 
     rc = launch1_on(stream, cast, rows * 16, 256, params) as Int
+    if (overlap && rc == 0) {
+        rc = cuda_dependency_record(stream, fork.activation_ready)
+        if (rc == 0) { rc = cuda_stream_wait_event(cache_stream, fork.activation_ready) }
+    }
     if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 80, 1536, rows) }
-    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 240, 512, rows) }
-    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 400, 128, rows) }
-    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 560, 128, rows) }
-    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 720, 32, rows) }
+    if (rc == 0) { rc = device_bf16_enqueue_rows(cache_stream, project, reduce, params + 240, 512, rows) }
+    if (rc == 0) { rc = device_bf16_enqueue_rows(cache_stream, project, reduce, params + 400, 128, rows) }
+    if (rc == 0) { rc = device_bf16_enqueue_rows(cache_stream, project, reduce, params + 560, 128, rows) }
+    if (rc == 0) { rc = device_bf16_enqueue_rows(cache_stream, project, reduce, params + 720, 32, rows) }
     if (rc == 0) { rc = launch1_on(stream, norm, rows, 256, params + 880) as Int }
-    if (rc == 0) { rc = launch1_on(stream, norm, rows, 256, params + 960) as Int }
-    if (rc == 0) { rc = launch1_on(stream, norm, rows, 256, params + 1040) as Int }
-    if (rc == 0) { rc = launch1_on(stream, scale, rows, 32, params + 1120) as Int }
+    if (rc == 0) { rc = launch1_on(cache_stream, norm, rows, 256, params + 960) as Int }
+    if (rc == 0) { rc = launch1_on(cache_stream, norm, rows, 256, params + 1040) as Int }
+    if (rc == 0) { rc = launch1_on(cache_stream, scale, rows, 32, params + 1120) as Int }
     if (rc == 0) { rc = launch1_on(stream, cast, rows * 6, 256, params + 1200) as Int }
     if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 1280, 4096, rows) }
     if (rc == 0) { rc = launch1_on(stream, cast, rows * 6, 256, params + 1440) as Int }
     if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 1520, channels, rows) }
-    if (rc == 0 && rows > 1) { rc = launch1_on(stream, pack_gates, rows, 128, params + 1920) as Int }
+    if (rc == 0 && rows > 1) { rc = launch1_on(cache_stream, pack_gates, rows, 128, params + 1920) as Int }
+    if (overlap && rc == 0) {
+        rc = cuda_dependency_record(cache_stream, fork.projections_ready)
+        if (rc == 0) { rc = cuda_stream_wait_event(stream, fork.projections_ready) }
+    }
     prepare_graph<Int> = cuda_graph_end(stream, rc)
     if (prepare_graph == 0 || cuda_graph_begin_on(stream) != 0) {
         cuda_graph_release(prepare_graph, 0)

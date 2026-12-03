@@ -56,6 +56,36 @@ cuda_dependency_destroy(event<Int>) -> {
     freedom { if (event != 0) { cuEventDestroy_v2(event) } }
 }
 
+// Two events fork a secondary stream during capture and join it
+// back to the origin stream before graph instantiation.
+share(all)
+struct CudaCaptureFork {
+    stream<Int>, activation_ready<Int>, projections_ready<Int>
+}
+
+share(all)
+cuda_capture_fork_empty()<CudaCaptureFork> -> {
+    return CudaCaptureFork { stream = 0, activation_ready = 0, projections_ready = 0 }
+}
+
+share(all)
+cuda_capture_fork_create()<CudaCaptureFork> -> {
+    fork<CudaCaptureFork> = CudaCaptureFork { stream = cuda_stream_nonblocking(),
+        activation_ready = cuda_dependency_create(), projections_ready = cuda_dependency_create() }
+    if (fork.stream == 0 || fork.activation_ready == 0 || fork.projections_ready == 0) {
+        cuda_capture_fork_destroy(fork)
+        return cuda_capture_fork_empty()
+    }
+    return fork
+}
+
+share(all)
+cuda_capture_fork_destroy(fork<CudaCaptureFork>) -> {
+    cuda_stream_destroy(fork.stream)
+    cuda_dependency_destroy(fork.activation_ready)
+    cuda_dependency_destroy(fork.projections_ready)
+}
+
 share(all)
 cuda_graph_begin_on(stream<Int>)<Int> -> {
     if (stream == 0) { return -1 }
