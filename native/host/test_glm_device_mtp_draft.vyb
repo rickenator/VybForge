@@ -1,0 +1,85 @@
+// Verify the native draft layer through its distributed vocabulary pick.
+import env::{env_get}
+import time::{time_mono_millis}
+import tensor::{tensor_init, module_load_path, dev_alloc, pinned_alloc, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create}
+import glm_device_kda_load::{glm_device_read_slice}
+import glm_device_dsa_load::{glm_dsa_load_scratch_bytes}
+import glm_device_rank::{glm_device_comm_create}
+import glm_device_collective::{GlmDeviceCollective, glm_device_collective_create}
+import glm_device_token::{GlmDeviceToken, glm_device_token_create}
+import glm_device_mtp_input::{GlmDeviceMtpInput, glm_device_mtp_input_create, glm_device_mtp_input_enqueue}
+import glm_device_mtp_attention::{GlmDeviceMtpAttention, glm_device_mtp_attention_create,
+    glm_device_mtp_attention_reset, glm_device_mtp_attention_enqueue}
+import glm_device_mtp_output::{GlmDeviceMtpOutput, glm_device_mtp_output_create, glm_device_mtp_output_enqueue}
+
+main()<Int> -> {
+    checkpoint<String> = env_get("GX_DIR") else "/srv/models/glm53-checkpoint"
+    fixture<String> = env_get("VYBFORGE_MTP_INPUT_FIXTURE") else ""
+    rank<Int> = (env_get("RANK") else "0").to_int()
+    peer<String> = env_get("PEER_IP") else "192.168.192.1"
+    port<Int> = (env_get("PORT") else "18524").to_int()
+    if (fixture == "" || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    transfer<Int> = cuda_stream_nonblocking()
+    communication<Int> = cuda_stream_nonblocking()
+    comm<Int> = glm_device_comm_create(rank, peer, port)
+    collective<GlmDeviceCollective> = glm_device_collective_create(stream, communication, comm)
+    staging<Int> = glm_dsa_load_scratch_bytes()
+    host<Int> = pinned_alloc(staging + 72)
+    bf16<Int> = module_load_path("native/build/glm_bf16_row.ptx")
+    layer<Int> = module_load_path("native/build/layer.ptx")
+    lm<Int> = module_load_path("native/build/lm_head.ptx")
+    dsa<Int> = module_load_path("native/build/dsa_mla.ptx")
+    if (collective.comm == 0 || transfer == 0 || host == 0 || bf16 == 0 || layer == 0 || lm == 0 || dsa == 0) { return 2 }
+    layout<GlmBf16Layout> = device_bf16_layout_create(bf16, 4096 * 16384 * 2, host + staging)
+    if (layout.transpose == 0) { return 3 }
+    vec_bytes<Int> = 4096 * 8
+    data<Int> = dev_alloc(9 * vec_bytes + 16)
+    if (data == 0 || !glm_device_read_slice(fixture, 0, host, vec_bytes) ||
+        tensor_upload_on(stream, data, host, vec_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 4 }
+    target<GlmDeviceToken> = glm_device_token_create(checkpoint, 83, rank, stream, transfer, lm,
+        data + vec_bytes, data + 5 * vec_bytes, data + 9 * vec_bytes)
+    if (target.arena == 0) { return 5 }
+    draft_token<Int> = data + 9 * vec_bytes + 8
+    freedom { at(from<loc<Int>>(host)) = 0 }
+    if (tensor_upload_on(stream, draft_token, host, 8) != 0 || cuda_stream_sync(stream) != 0) { return 5 }
+    input<GlmDeviceMtpInput> = glm_device_mtp_input_create(checkpoint, 83, stream, lm, bf16, layer,
+        layout, host, data, target.arena, draft_token)
+    if (input.graph == 0) { return 6 }
+    attention<GlmDeviceMtpAttention> = glm_device_mtp_attention_create(checkpoint, 83, 32, stream, lm, bf16,
+        layer, dsa, layout, host, input.output)
+    if (attention.arena == 0) { return 6 }
+    output<GlmDeviceMtpOutput> = glm_device_mtp_output_create(checkpoint, 83, rank, lm, bf16, layer,
+        layout, borrow(target), borrow(attention), host, true)
+    if (output.arena == 0 || output.head.logits == 0) { return 6 }
+    previous<Int> = -1
+    for (trial in 0..2) {
+        started<Int> = time_mono_millis()
+        if (glm_device_mtp_attention_reset(borrow(attention)) != 0 ||
+            glm_device_mtp_input_enqueue(borrow(input)) != 0 ||
+            glm_device_mtp_attention_enqueue(borrow(attention)) != 0 ||
+            glm_device_mtp_output_enqueue(borrow(output), borrow(collective)) != 0 ||
+            tensor_download_on(stream, host, output.head.tokens, 8) != 0 ||
+            tensor_download_on(stream, host + 8, output.head.logits, 77440 * 8) != 0 ||
+            cuda_stream_sync(stream) != 0) { return 7 }
+        wall<Int> = time_mono_millis() - started
+        freedom {
+            token<Int> = at(from<loc<Int>>(host))
+            maximum<Float> = 0.0 - 1e30
+            local<Int> = -1
+            for (i in 0..77439) {
+                value<Float> = at(from<loc<Float>>(host + 8 + i * 8))
+                if (value - value != 0.0) { return 8 }
+                if (value > maximum) { maximum = value; local = target.first_vocab + i }
+            }
+            if (token < 0 || token >= 154880 || (trial > 0 && previous != token)) { return 8 }
+            previous = token
+            println("GLM_DEVICE_MTP_DRAFT_OK rank=" + rank.to_string() + " trial=" + trial.to_string() +
+                " token=" + token.to_string() + " local_id=" + local.to_string() +
+                " local_logit=" + maximum.to_string_precise() + " diagnostic_wall_ms=" + wall.to_string())
+        }
+    }
+    return 0
+}

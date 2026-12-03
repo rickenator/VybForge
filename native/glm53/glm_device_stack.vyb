@@ -4,19 +4,19 @@ import env::{env_get}
 import device_bf16::{GlmBf16Layout, device_bf16_checkpoint_layout, device_bf16_layout_create, device_parameter_block}
 import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
 import tensor::{module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on, launch1_on}
-import cuda_graph::{cuda_graph_release, cuda_graph_enqueue, cuda_stream_sync}
+import cuda_graph::{cuda_graph_release, cuda_graph_enqueue, cuda_stream_sync, cuda_memset_zero_on}
 import glm_device_hc::{GlmDeviceHc, glm_device_hc_create_rows, glm_device_hc_enqueue, glm_device_hc_attention_enqueue}
 import glm_device_kda::{GlmDeviceKda, GlmKdaState, GlmKdaWeights, glm_device_kda_workspace_bytes, glm_device_kda_create,
     glm_device_kda_batch_workspace_bytes, glm_device_kda_verify_create, glm_device_kda_enqueue,
     glm_device_kda_state_at, glm_device_kda_state_bytes}
-import glm_device_kda_load::{GlmKdaWeightImage, glm_device_read_slice, glm_kda_load_weights_from}
+import glm_device_kda_load::{GlmKdaWeightImage, glm_kda_load_weights_from}
 import glm_device_dsa::{GlmDsaInputs, GlmDsaCache, GlmDeviceDsa, GlmDsaWeights, glm_device_dsa_workspace_bytes, glm_device_dsa_create, glm_device_dsa_enqueue}
 import glm_device_dsa_projection::{GlmDeviceDsaProjection, GlmDsaProjectionWeights, glm_device_dsa_projection_workspace_rows, glm_device_dsa_projection_create_rows}
 import glm_device_dsa_load::{GlmDsaLayerImage, glm_dsa_load_scratch_bytes, glm_dsa_load_weights_from}
 import glm_device_ffn_load::{GlmFfnLayerImage, glm_ffn_layer_load_from}
 import glm_device_route::{GlmDeviceRoute, glm_device_route_create, GlmDeviceBatchRoute, glm_device_batch_route_create}
 import glm_device_experts::{GlmExpertWorkspace, GlmDeviceExperts, glm_expert_workspace, glm_expert_workspace_bytes,
-    glm_device_experts_create, glm_expert_lut_init, glm_expert_batch_workspace_bytes, glm_device_experts_batch_create_tiles}
+    glm_device_experts_create, glm_expert_lut_init, glm_expert_basis_init, glm_expert_batch_workspace_bytes, glm_device_experts_batch_create_tiles}
 import glm_device_expert_load::{GlmExpertWeightImage, GlmExpertPlan, glm_device_expert_plan, glm_device_expert_load_planned}
 import glm_device_shared::{GlmDeviceShared, glm_device_dense_workspace_bytes, glm_device_dense_create,
     glm_device_shared_create, glm_device_ffn_batch_workspace_bytes, glm_device_ffn_batch_create}
@@ -28,9 +28,6 @@ import glm_device_layer::{glm_device_kda_layer_enqueue, glm_device_kda_dense_lay
 extern "C" {
     cuMemcpyDtoDAsync_v2(dst<Int>, src<Int>, bytes<Int>, stream<Int>)<CInt>
 }
-
-share(all)
-cuMemsetD8Async(dst<Int>, value<UInt8>, bytes<Int>, stream<Int>)<CInt>
 
 struct GlmStackAttention {
     kda<GlmDeviceKda>, dsa<Vec<GlmDeviceDsa>>, dsa_projection<GlmDeviceDsaProjection>
@@ -110,25 +107,9 @@ glm_device_stack_destroy(stack<their<GlmDeviceStack>>) -> {
 share(all)
 glm_device_stack_reset(stack<their<GlmDeviceStack> const>)<Int> -> {
     if (stack.stream == 0 || stack.state_base == 0 || stack.state_bytes <= 0) { return -1 }
-    freedom {
-        rc<Int> = cuMemsetD8Async(stack.state_base, 0 as UInt8, stack.state_bytes, stack.stream) as Int
-        if (rc != 0) { return rc }
-        return cuMemsetD8Async(stack.row_count, 0 as UInt8, 8, stack.stream) as Int
-    }
-}
-
-stack_exl3(stream<Int>, setup<Int>, map<Int>, had<Int>, params<Int>, host<Int>)<Bool> -> {
-    if (!glm_device_read_slice("native/exl3/map.bin", 0, host, 4112) ||
-        tensor_upload_on(stream, map, host, 4112) != 0) { return false }
-    freedom {
-        at(from<loc<Int>>(host + 4112)) = had
-        at(from<loc<Int>>(host + 4120)) = map
-        at(from<loc<Int>>(host + 4128)) = 4096
-    }
-    return tensor_upload_on(stream, params, host + 4112, 24) == 0 &&
-        launch1_on(stream, module_func(setup, "exl3hgen32"), 64, 256, params) == 0 &&
-        launch1_on(stream, module_func(setup, "exl3inv"), 1, 256, params + 8) == 0 &&
-        cuda_stream_sync(stream) == 0
+    rc<Int> = cuda_memset_zero_on(stack.stream, stack.state_base, stack.state_bytes)
+    if (rc != 0) { return rc }
+    return cuda_memset_zero_on(stack.stream, stack.row_count, 8)
 }
 
 stack_workspace(stack<their<GlmDeviceStack>>, width<Int>, expert_work<GlmExpertWorkspace>)<GlmStackWorkspace> -> {
@@ -340,7 +321,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     lut<Int> = stack_alloc(stack, 65536 * 4)
     setup_params<Int> = stack_alloc(stack, 32)
     if (stack.state_base == 0 || expert_work == 0 || map == 0 || had == 0 || lut == 0 || setup_params == 0) { return false }
-    if (!stack_exl3(load, setup, map, had, setup_params, pinned) || glm_expert_lut_init(exl_module, load, lut) != 0) { return false }
+    if (!glm_expert_basis_init(load, setup, map, had, setup_params, pinned) || glm_expert_lut_init(exl_module, load, lut) != 0) { return false }
     modules<GlmStackModules> = GlmStackModules { kda = kda_module, dsa = dsa_module, layer = layer_module,
         hc = hc_module, router = router_module, bf16 = bf16_module, exl = exl_module, grouped = stage_module, grouped_tiles = grouped_tiles, lut = lut }
     experts<GlmExpertWorkspace> = glm_expert_workspace(exl_module, stream, expert_work, had, map, map + 4112)

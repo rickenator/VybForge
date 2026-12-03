@@ -26,7 +26,7 @@ glm_ffn_layer_load_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, sha
     empty<GlmFfnLayerImage> = GlmFfnLayerImage {
         arena = 0, attn_hc = 0, attn_constants = 0, ffn_hc = 0, ffn_constants = 0, gate = 0, up = 0, down = 0, router = 0, router_bias = 0
     }
-    if (layer < 0 || layer >= 45 || shards <= 0 || stream == 0 || pinned == 0) { return empty }
+    if (layer < 0 || layer > 45 || shards <= 0 || stream == 0 || pinned == 0) { return empty }
     prefix<String> = "model.language_model.layers." + layer.to_string() + "."
     names<[String;13]> = ["hc_attn_fn", "hc_attn_base", "hc_attn_scale", "input_layernorm.weight",
         "hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale", "post_attention_layernorm.weight",
@@ -43,10 +43,15 @@ glm_ffn_layer_load_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, sha
     }
     counts<[Int;13]> = [24 * 16384, 24, 3, 4096, 24 * 16384, 24, 3, 4096,
         intermediate * 4096, intermediate * 4096, 4096 * intermediate, 4096 * 288, 288]
+    first<Int> = 0
+    if (layer == 45) { first = 8 }
     want<Vec<String>> = Vec()
     offsets<Vec<Int>> = Vec()
     bytes<Int> = 0
-    for (i in 0..tensors_used - 1) {
+    if (first > 0) {
+        for (i in 0..first - 1) { offsets.push(0) }
+    }
+    for (i in first..tensors_used - 1) {
         want.push(prefix + names[i])
         offsets.push(bytes)
         width<Int> = 2
@@ -54,11 +59,11 @@ glm_ffn_layer_load_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, sha
         bytes = bytes + width * counts[i]
     }
     tensors<GxLoc> = glm_device_lookup(catalog, dir, shards, want)
-    for (i in 0..tensors_used - 1) {
+    for (i in first..tensors_used - 1) {
         dtype<String> = "BF16"
         width<Int> = 2
         if (i == 1 || i == 2 || i == 5 || i == 6 || i == 12) { dtype = "F32"; width = 4 }
-        if (tensors.found.get(i) != 1 || tensors.dts.get(i) != dtype || tensors.nbytes.get(i) != width * counts[i]) {
+        if (tensors.found.get(i - first) != 1 || tensors.dts.get(i - first) != dtype || tensors.nbytes.get(i - first) != width * counts[i]) {
             println("GLM_DEVICE_FFN_LOAD_FAIL tensor=" + names[i])
             return empty
         }
@@ -66,9 +71,9 @@ glm_ffn_layer_load_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, sha
     arena<Int> = dev_alloc(bytes)
     if (arena == 0) { return empty }
     expanded<Int> = pinned + 12288 * 4096 * 2
-    for (i in 0..tensors_used - 1) {
-        raw_bytes<Int> = tensors.nbytes.get(i)
-        if (!glm_device_read_slice(tensors.paths.get(i), tensors.off.get(i), pinned, raw_bytes)) {
+    for (i in first..tensors_used - 1) {
+        raw_bytes<Int> = tensors.nbytes.get(i - first)
+        if (!glm_device_read_slice(tensors.paths.get(i - first), tensors.off.get(i - first), pinned, raw_bytes)) {
             dev_free(arena)
             return empty
         }
@@ -92,7 +97,14 @@ glm_ffn_layer_load_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, sha
     router<Int> = 0
     bias<Int> = 0
     if (layer >= 3) { router = arena + offsets.get(11); bias = arena + offsets.get(12) }
-    return GlmFfnLayerImage { arena = arena, attn_hc = arena + offsets.get(0), attn_constants = arena + offsets.get(1),
-        ffn_hc = arena + offsets.get(4), ffn_constants = arena + offsets.get(5),
-        gate = arena + offsets.get(8), up = arena + offsets.get(9), down = arena + offsets.get(10), router = router, router_bias = bias }
+    image<GlmFfnLayerImage> = GlmFfnLayerImage { arena = arena, attn_hc = 0, attn_constants = 0, ffn_hc = 0,
+        ffn_constants = 0, gate = arena + offsets.get(8), up = arena + offsets.get(9), down = arena + offsets.get(10),
+        router = router, router_bias = bias }
+    if (first == 0) {
+        image.attn_hc = arena + offsets.get(0)
+        image.attn_constants = arena + offsets.get(1)
+        image.ffn_hc = arena + offsets.get(4)
+        image.ffn_constants = arena + offsets.get(5)
+    }
+    return image
 }

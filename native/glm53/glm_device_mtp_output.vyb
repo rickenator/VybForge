@@ -1,0 +1,129 @@
+// Native layer-45 routed FFN and the shared, sharded vocabulary head.
+import tensor::{module_load_path, module_func, dev_alloc, dev_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_stream_sync}
+import gx::{GxLoc, gx_read_index, gx_resolve}
+import device_bf16::{GlmBf16Layout, device_parameter_block}
+import glm_device_kda_load::{glm_device_read_slice}
+import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
+import glm_device_ffn_load::{GlmFfnLayerImage, glm_ffn_layer_load_from}
+import glm_device_expert_load::{GlmExpertWeightImage, glm_device_expert_load}
+import glm_device_experts::{GlmExpertWorkspace, GlmDeviceExperts, glm_expert_workspace, glm_expert_workspace_bytes,
+    glm_expert_basis_init, glm_expert_lut_init, glm_device_experts_create, glm_device_experts_destroy}
+import glm_device_route::{GlmDeviceRoute, glm_device_route_create, glm_device_route_destroy}
+import glm_device_shared::{GlmDeviceShared, glm_device_shared_workspace_bytes, glm_device_mtp_shared_create, glm_device_shared_destroy}
+import glm_device_moe::{glm_device_moe_enqueue}
+import glm_device_collective::{GlmDeviceCollective}
+import glm_device_mtp_attention::{GlmDeviceMtpAttention}
+import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_head_empty, glm_device_head_from_normalized,
+    glm_device_head_batch_enqueue, glm_device_head_batch_destroy}
+
+share(all)
+struct GlmDeviceMtpOutput {
+    arena<Int>, ffn_weights<Int>, expert_weights<Int>, stream<Int>, norm<Int>, args<Int>,
+    residual<Int>, route<GlmDeviceRoute>, experts<GlmDeviceExperts>, shared<GlmDeviceShared>, head<GlmDeviceHeadBatch>
+}
+
+share(all)
+glm_device_mtp_output_create(checkpoint<String>, shards<Int>, rank<Int>, lm<Int>, bf16<Int>, layer<Int>,
+                              layout<GlmBf16Layout>, target<their<GlmDeviceToken> const>,
+                              attention<their<GlmDeviceMtpAttention> const>, host<Int>, capture<Bool>)<GlmDeviceMtpOutput> -> {
+    route_empty<GlmDeviceRoute> = GlmDeviceRoute { graph = 0, stream = 0, arena = 0, pairs = 0, ids = 0, weights = 0, status = 0 }
+    experts_empty<GlmDeviceExperts> = GlmDeviceExperts { graph = 0, stream = 0, params = 0, output = 0, route_graph = 0 }
+    shared_empty<GlmDeviceShared> = GlmDeviceShared { graph = 0, stream = 0, params = 0, residual = 0, reduced = 0, rows = 0 }
+    out<GlmDeviceMtpOutput> = GlmDeviceMtpOutput { arena = 0, ffn_weights = 0, expert_weights = 0,
+        stream = target.stream, norm = 0, args = 0, residual = 0,
+        route = route_empty, experts = experts_empty, shared = shared_empty, head = glm_device_head_empty() }
+    stream<Int> = target.stream
+    if (shards < 1 || rank < 0 || rank > 1 || target.arena == 0 || attention.arena == 0 ||
+        stream != attention.stream || lm == 0 || bf16 == 0 || layer == 0 || host == 0) { return out }
+    norm<Int> = module_func(lm, "glm_mtp_residual_norm")
+    exl<Int> = module_load_path("native/build/exl3mv.ptx")
+    setup<Int> = module_load_path("native/build/exl3.ptx")
+    router<Int> = module_load_path("native/build/glm_route_select.ptx")
+    shared_module<Int> = module_load_path("native/build/glm_shared_ffn.ptx")
+    if (norm == 0 || exl == 0 || setup == 0 || router == 0 || shared_module == 0) { return out }
+
+    norm_bytes<Int> = 4096 * 2
+    names<Vec<String>> = Vec()
+    names.push("model.language_model.layers.45.shared_head.norm.weight")
+    src<GxLoc> = gx_resolve(checkpoint, shards, names)
+    if (src.found.get(0) != 1 || src.dts.get(0) != "BF16" || src.nbytes.get(0) != norm_bytes) { return out }
+    expert_bytes<Int> = glm_expert_workspace_bytes()
+    ffn_bytes<Int> = glm_device_shared_workspace_bytes()
+    map_bytes<Int> = 8192
+    had_bytes<Int> = 128 * 128 * 4
+    lut_bytes<Int> = 65536 * 4
+    row_bytes<Int> = 4096 * 8
+    out.arena = dev_alloc(expert_bytes + ffn_bytes + map_bytes + had_bytes + lut_bytes + 6 * row_bytes + norm_bytes + 112)
+    if (out.arena == 0) { return out }
+    work<Int> = out.arena + expert_bytes
+    map<Int> = work + ffn_bytes
+    had<Int> = map + map_bytes
+    lut<Int> = had + had_bytes
+    routed<Int> = lut + lut_bytes
+    reduced<Int> = routed + row_bytes
+    shared_out<Int> = reduced + row_bytes
+    residual<Int> = shared_out + row_bytes
+    raw<Int> = residual + row_bytes
+    activation<Int> = raw + row_bytes
+    scale<Int> = activation + row_bytes
+    args<Int> = scale + norm_bytes
+    if (!glm_expert_basis_init(stream, setup, map, had, args + 80, host) ||
+        glm_expert_lut_init(exl, stream, lut) != 0 ||
+        !glm_device_read_slice(src.paths.get(0), src.off.get(0), host, norm_bytes) ||
+        tensor_upload_on(stream, scale, host, norm_bytes) != 0 || cuda_stream_sync(stream) != 0) {
+        glm_device_mtp_output_destroy(borrow(out))
+        return out
+    }
+    device_parameter_block(host, [residual, 0, scale, raw, activation, 0, 0, 0, 0])
+    if (tensor_upload_on(stream, args, host, 72) != 0 || cuda_stream_sync(stream) != 0) {
+        glm_device_mtp_output_destroy(borrow(out))
+        return out
+    }
+    catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
+    ffn<GlmFfnLayerImage> = glm_ffn_layer_load_from(borrow(catalog), checkpoint, shards, 45, stream, host, layout)
+    if (ffn.arena == 0) { glm_device_mtp_output_destroy(borrow(out)); return out }
+    out.ffn_weights = ffn.arena
+    packed<GlmExpertWeightImage> = glm_device_expert_load(checkpoint, gx_read_index(checkpoint), shards, 45, 2, rank, stream, host)
+    if (packed.arena == 0) { glm_device_mtp_output_destroy(borrow(out)); return out }
+    out.expert_weights = packed.arena
+    workspace<GlmExpertWorkspace> = glm_expert_workspace(exl, stream, out.arena, had, map, map + 4112)
+    out.route = glm_device_route_create(router, stream, attention.output, ffn.router, ffn.router_bias, packed.table)
+    out.experts = glm_device_experts_create(borrow(workspace), borrow(out.route), attention.output, packed.table, lut, routed)
+    out.shared = glm_device_mtp_shared_create(stream, bf16, layer, shared_module, work, attention.output,
+        ffn.gate, ffn.up, ffn.down, shared_out, reduced, attention.residual, residual)
+    out.head = glm_device_head_from_normalized(target, lm, activation, capture)
+    if (out.route.graph == 0 || out.experts.graph == 0 || out.shared.graph == 0 || out.head.graph == 0) {
+        glm_device_mtp_output_destroy(borrow(out))
+        return out
+    }
+    out.norm = norm
+    out.args = args
+    out.residual = residual
+    return out
+}
+
+share(all)
+glm_device_mtp_output_enqueue(output<their<GlmDeviceMtpOutput> const>, collective<their<GlmDeviceCollective> const>)<Int> -> {
+    if (output.norm == 0 || collective.comm == 0 || collective.compute != output.stream) { return -1 }
+    rc<Int> = glm_device_moe_enqueue(borrow(output.route), borrow(output.experts), borrow(output.shared), collective)
+    if (rc != 0) { return rc }
+    rc = launch1_on(output.stream, output.norm, 1, 256, output.args) as Int
+    if (rc != 0) { return rc }
+    return glm_device_head_batch_enqueue(borrow(output.head), collective.comm)
+}
+
+share(all)
+glm_device_mtp_output_destroy(output<their<GlmDeviceMtpOutput>>) -> {
+    if (output.arena == 0) { return }
+    cuda_stream_sync(output.stream)
+    glm_device_head_batch_destroy(borrow(output.head))
+    glm_device_shared_destroy(borrow(output.shared))
+    glm_device_experts_destroy(borrow(output.experts))
+    glm_device_route_destroy(borrow(output.route))
+    if (output.expert_weights != 0) { dev_free(output.expert_weights) }
+    if (output.ffn_weights != 0) { dev_free(output.ffn_weights) }
+    dev_free(output.arena)
+    output.arena = 0
+    output.norm = 0
+}

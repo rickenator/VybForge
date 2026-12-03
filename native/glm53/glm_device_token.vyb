@@ -137,21 +137,38 @@ struct GlmDeviceHeadBatch {
     pick<Int>, candidates<Int>, gathered<Int>, tokens<Int>, logits<Int>
 }
 
+share(all)
+glm_device_head_empty()<GlmDeviceHeadBatch> -> {
+    return GlmDeviceHeadBatch { arena = 0, graph = 0, stream = 0, params = 0,
+        rows = 0, pick = 0, candidates = 0, gathered = 0, tokens = 0, logits = 0 }
+}
+
 // Share the loaded vocabulary shard with the decode graph. Keep the batch
 // activation, local top candidates and rank exchange in persistent buffers.
 share(all)
 glm_device_head_batch_create(state<their<GlmDeviceToken> const>, lm<Int>, residual<Int>,
                              rows<Int>, capture<Bool>)<GlmDeviceHeadBatch> -> {
-    empty<GlmDeviceHeadBatch> = GlmDeviceHeadBatch { arena = 0, graph = 0, stream = 0, params = 0,
-        rows = 0, pick = 0, candidates = 0, gathered = 0, tokens = 0, logits = 0 }
-    if (state.arena == 0 || residual == 0 || lm == 0 || rows < 2 || rows > 4) { return empty }
+    return glm_device_head_rows_create(state, lm, residual, rows, capture, false)
+}
+
+share(all)
+glm_device_head_from_normalized(state<their<GlmDeviceToken> const>, lm<Int>, activation<Int>,
+                                 capture<Bool>)<GlmDeviceHeadBatch> -> {
+    return glm_device_head_rows_create(state, lm, activation, 1, capture, true)
+}
+
+glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residual<Int>,
+                             rows<Int>, capture<Bool>, normalized<Bool>)<GlmDeviceHeadBatch> -> {
+    empty<GlmDeviceHeadBatch> = glm_device_head_empty()
+    if (state.arena == 0 || residual == 0 || lm == 0 || rows < 1 || rows > 4 || (rows == 1 && !normalized)) { return empty }
     normalize<Int> = module_func(lm, "glm_head_normalize_one")
     project<Int> = module_func(lm, "glm_head_project")
     local_pick<Int> = module_func(lm, "glm_head_pick")
     if (normalize == 0 || project == 0 || local_pick == 0) { return empty }
     words<Int> = 77440
     blocks<Int> = words / 8
-    act_bytes<Int> = rows * 4096 * 8
+    act_bytes<Int> = 0
+    if (!normalized) { act_bytes = rows * 4096 * 8 }
     block_bytes<Int> = rows * blocks * 16
     logits_bytes<Int> = 0
     if (capture) { logits_bytes = rows * words * 8 }
@@ -167,7 +184,9 @@ glm_device_head_batch_create(state<their<GlmDeviceToken> const>, lm<Int>, residu
     logits<Int> = 0
     if (capture) { logits = params + 320 }
     device_parameter_block(host, [residual, state.head_norm, arena, 0, 0, 0, 0, 0, 0])
-    device_parameter_block(host + 80, [arena, state.head_weights, blocks_out, 4096, words,
+    activation<Int> = arena
+    if (normalized) { activation = residual }
+    device_parameter_block(host + 80, [activation, state.head_weights, blocks_out, 4096, words,
         state.first_vocab, logits, rows, 0])
     device_parameter_block(host + 160, [blocks_out, candidates, blocks, 0, 0, 0, 0, 0, 0])
     device_parameter_block(host + 240, [gathered, tokens, rows, 0, 0, 0, 0, 0, 0])
@@ -176,7 +195,7 @@ glm_device_head_batch_create(state<their<GlmDeviceToken> const>, lm<Int>, residu
     ready<Int> = cuda_stream_sync(stream)
     pinned_free(host)
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(arena); return empty }
-    rc = launch1_on(stream, normalize, rows, 256, params) as Int
+    if (!normalized) { rc = launch1_on(stream, normalize, rows, 256, params) as Int }
     if (rc == 0) { rc = launch1_on(stream, project, blocks, 256, params + 80) as Int }
     if (rc == 0) { rc = launch1_on(stream, local_pick, rows, 256, params + 160) as Int }
     graph<Int> = cuda_graph_end(stream, rc)

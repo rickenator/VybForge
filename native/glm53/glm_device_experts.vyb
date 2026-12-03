@@ -3,6 +3,7 @@
 import env::{env_get}
 import tensor::{module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
+import glm_device_kda_load::{glm_device_read_slice}
 import glm_device_route::{GlmDeviceRoute, GlmDeviceBatchRoute}
 
 share(all)
@@ -112,6 +113,22 @@ expert_projection_enqueue_slots(work<their<GlmExpertWorkspace> const>, params<In
         launch1_on(stream, matvec, blocks, 256, params + 256) != 0 ||
         launch1_on(stream, work.reduce, slots * (channels / 256), 256, params + 512) != 0) { return -1 }
     return launch1_on(stream, work.yhat, slots * (channels / 128), 256, params + 768) as Int
+}
+
+// Build the common Hadamard basis and code map once per device.
+share(all)
+glm_expert_basis_init(stream<Int>, setup<Int>, map<Int>, had<Int>, params<Int>, host<Int>)<Bool> -> {
+    if (!glm_device_read_slice("native/exl3/map.bin", 0, host, 4112) ||
+        tensor_upload_on(stream, map, host, 4112) != 0) { return false }
+    freedom {
+        at(from<loc<Int>>(host + 4112)) = had
+        at(from<loc<Int>>(host + 4120)) = map
+        at(from<loc<Int>>(host + 4128)) = 4096
+    }
+    return tensor_upload_on(stream, params, host + 4112, 24) == 0 &&
+        launch1_on(stream, module_func(setup, "exl3hgen32"), 64, 256, params) == 0 &&
+        launch1_on(stream, module_func(setup, "exl3inv"), 1, 256, params + 8) == 0 &&
+        cuda_stream_sync(stream) == 0
 }
 
 // Usage: initialize the LUT once on the compute stream before creating layers.
