@@ -23,17 +23,23 @@ glm_ffn_layer_load(dir<String>, shards<Int>, layer<Int>, stream<Int>, pinned<Int
 
 share(all)
 glm_ffn_layer_load_from(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>, stream<Int>, pinned<Int>, layout<GlmBf16Layout>)<GlmFfnLayerImage> -> {
-    return ffn_layer_load_image(catalog, dir, shards, layer, stream, pinned, layout, -1)
+    return ffn_layer_load_image(catalog, dir, shards, layer, stream, pinned, layout, -1, 0)
 }
 
 share(all)
 glm_ffn_layer_load_shard(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>, stream<Int>,
                          pinned<Int>, layout<GlmBf16Layout>, rank<Int>)<GlmFfnLayerImage> -> {
-    return ffn_layer_load_image(catalog, dir, shards, layer, stream, pinned, layout, rank)
+    return ffn_layer_load_image(catalog, dir, shards, layer, stream, pinned, layout, rank, 0)
+}
+
+share(all)
+glm_ffn_layer_load_stack(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>, stream<Int>,
+                         pinned<Int>, layout<GlmBf16Layout>, rank<Int>, k4<Int>)<GlmFfnLayerImage> -> {
+    return ffn_layer_load_image(catalog, dir, shards, layer, stream, pinned, layout, rank, k4)
 }
 
 ffn_layer_load_image(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<Int>, layer<Int>, stream<Int>,
-                     pinned<Int>, layout<GlmBf16Layout>, rank<Int>)<GlmFfnLayerImage> -> {
+                     pinned<Int>, layout<GlmBf16Layout>, rank<Int>, k4<Int>)<GlmFfnLayerImage> -> {
     empty<GlmFfnLayerImage> = GlmFfnLayerImage {
         arena = 0, attn_hc = 0, attn_constants = 0, ffn_hc = 0, ffn_constants = 0, gate = 0, up = 0, down = 0, router = 0, router_bias = 0, router_coalesced = false
     }
@@ -114,7 +120,9 @@ ffn_layer_load_image(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards
                 width = channels
                 if (rank >= 0) { glm_device_compact_bf16_input_shard(input, rank, intermediate, 4096) }
             }
-            if (device_bf16_stage(layout, stream, target, input, width, local[i] / width) != 0) {
+            matrix_layout<GlmBf16Layout> = layout
+            if (i <= 10 && k4 != 0) { matrix_layout.transpose = k4 }
+            if (device_bf16_stage(matrix_layout, stream, target, input, width, local[i] / width) != 0) {
                 dev_free(arena); return empty
             }
         } else if (tensor_upload_on(stream, target, input, copy_bytes) != 0 ||

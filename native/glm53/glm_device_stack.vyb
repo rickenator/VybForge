@@ -19,7 +19,7 @@ import glm_device_dsa_projection::{GlmDeviceDsaProjection, GlmDsaProjectionWeigh
 import glm_device_dsa_load::{GlmDsaLayerImage, glm_dsa_load_scratch_bytes, glm_dsa_load_weights_from, glm_dsa_load_head_shard}
 import glm_device_split_k_output::{GlmDeviceSplitKOutput, glm_device_split_k_output_empty,
     glm_device_split_k_output_create, glm_device_split_k_output_enqueue}
-import glm_device_ffn_load::{GlmFfnLayerImage, glm_ffn_layer_load_from, glm_ffn_layer_load_shard}
+import glm_device_ffn_load::{GlmFfnLayerImage, glm_ffn_layer_load_stack}
 import glm_device_route::{GlmDeviceRoute, glm_device_route_create_layout, GlmDeviceBatchRoute, glm_device_batch_route_create}
 import glm_device_experts::{GlmExpertWorkspace, GlmDeviceExperts, glm_expert_workspace, glm_expert_workspace_bytes,
     glm_device_experts_create, glm_expert_lut_init, glm_expert_basis_init, glm_expert_batch_workspace_bytes, glm_expert_fused_workspace_bytes, glm_device_experts_batch_create_tiles}
@@ -27,8 +27,8 @@ import glm_device_expert_load::{GlmExpertWeightImage, GlmExpertPlan, glm_device_
     GlmExpertTransfer, glm_device_expert_transfer_empty, glm_device_expert_transfer_open, glm_device_expert_transfer_close,
     glm_device_expert_load_pipelined}
 import glm_device_shared::{GlmDeviceShared, glm_device_dense_workspace_bytes, glm_device_dense_create,
-    glm_device_shared_create, glm_device_ffn_batch_workspace_bytes, glm_device_ffn_batch_create,
-    glm_device_shared_enqueue, glm_device_residual_enqueue, glm_device_shared_exchange_create}
+    glm_device_shared_create, glm_device_ffn_batch_workspace_bytes, glm_device_ffn_batch_create_layout,
+    glm_device_shared_enqueue, glm_device_residual_enqueue, glm_device_shared_exchange_create_layout}
 import glm_device_collective::{GlmDeviceCollective}
 import glm_device_moe::{glm_device_moe_enqueue, glm_device_moe_batch_enqueue}
 import glm_device_profile::{GlmDeviceLayerProfile, glm_device_profile_mark}
@@ -48,7 +48,7 @@ struct GlmStackKdaPrefix {
 }
 
 struct GlmStackModules {
-    kda<Int>, dsa<Int>, layer<Int>, hc<Int>, router<Int>, bf16<Int>, exl<Int>, grouped<Int>, grouped_tiles<Int>, lut<Int>
+    kda<Int>, dsa<Int>, layer<Int>, hc<Int>, router<Int>, bf16<Int>, exl<Int>, grouped<Int>, grouped_tiles<Int>, lut<Int>, ffn_k4<Bool>
 }
 
 struct GlmStackWorkspace {
@@ -356,13 +356,16 @@ stack_capture_layer(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> 
             shared = ffn_rows + span
             reduce = ffn_rows + 2 * span
         }
-        if (layer < 3 || work.exchange == 0) { ffn = glm_device_ffn_batch_create(stream, modules.bf16, modules.layer, modules.hc, work.ffn, ffn_input,
-            weights.gate, weights.up, weights.down, shared, reduce, middle, ffn_input + span, destination, rows) }
+        if (layer < 3 || work.exchange == 0) {
+            ffn = glm_device_ffn_batch_create_layout(stream, modules.bf16, modules.layer, modules.hc, work.ffn,
+                ffn_input, weights.gate, weights.up, weights.down, shared, reduce, middle,
+                ffn_input + span, destination, rows, modules.ffn_k4)
+        }
     }
     if (layer >= 3 && work.exchange != 0) {
-        ffn = glm_device_shared_exchange_create(stream, modules.bf16, modules.layer, modules.hc, work.ffn,
+        ffn = glm_device_shared_exchange_create_layout(stream, modules.bf16, modules.layer, modules.hc, work.ffn,
             ffn_input, weights.gate, weights.up, weights.down, ffn_rows + span,
-            ffn_rows + 2 * span, middle, ffn_input + span, destination, rows, work.exchange)
+            ffn_rows + 2 * span, middle, ffn_input + span, destination, rows, work.exchange, modules.ffn_k4)
     }
     if (!stack_graph(stack, ffn.graph, ffn.params)) { return false }
     layers.push(GlmStackLayer { before_attn = before_attn, before_ffn = before_ffn, attention = attention,
@@ -409,6 +412,14 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     setup<Int> = module_load_path(base + "exl3.ptx")
     if (kda_module == 0 || dsa_module == 0 || bf16_module == 0 || layer_module == 0 ||
         hc_module == 0 || router_module == 0 || exl_module == 0 || setup == 0) { return false }
+
+    ffn_k4<Bool> = (env_get("VYBFORGE_DEVICE_FFN_K4") else "0") == "1"
+    ffn_transpose<Int> = 0
+    if (ffn_k4) {
+        if (batch_rows != 4 || two_row_view || scalar_view || bf16_layout.transpose == 0) { return false }
+        ffn_transpose = module_func(bf16_module, "glm_bf16_transpose_k4")
+        if (ffn_transpose == 0) { return false }
+    }
 
     kda_bytes<Int> = glm_device_kda_state_bytes_for(stack.kda_heads)
     cache_bytes<Int> = cap * 768 * 8
@@ -505,7 +516,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     if (stack.state_base == 0 || expert_work == 0 || map == 0 || had == 0 || lut == 0 || setup_params == 0) { return false }
     if (!glm_expert_basis_init(load, setup, map, had, setup_params, pinned) || glm_expert_lut_init(exl_module, load, lut) != 0) { return false }
     modules<GlmStackModules> = GlmStackModules { kda = kda_module, dsa = dsa_module, layer = layer_module,
-        hc = hc_module, router = router_module, bf16 = bf16_module, exl = exl_module, grouped = stage_module, grouped_tiles = grouped_tiles, lut = lut }
+        hc = hc_module, router = router_module, bf16 = bf16_module, exl = exl_module, grouped = stage_module, grouped_tiles = grouped_tiles, lut = lut, ffn_k4 = ffn_k4 }
     experts<GlmExpertWorkspace> = glm_expert_workspace(exl_module, stream, expert_work, had, map, map + 4112)
     shared_shards<Bool> = depth > 3 && (env_get("VYBFORGE_DEVICE_SHARED_SHARDS") else "0") == "1"
     if (shared_shards && bf16_layout.transpose == 0) { return false }
@@ -538,12 +549,10 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     packed_bytes<Int> = 0
     for (layer in 0..depth - 1) {
         dense_start<Int> = time_mono_millis()
-        ffn_weights<GlmFfnLayerImage>
-        if (shared_shards && layer >= 3) {
-            ffn_weights = glm_ffn_layer_load_shard(borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout, rank)
-        } else {
-            ffn_weights = glm_ffn_layer_load_from(borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout)
-        }
+        ffn_rank<Int> = -1
+        if (shared_shards && layer >= 3) { ffn_rank = rank }
+        ffn_weights<GlmFfnLayerImage> = glm_ffn_layer_load_stack(
+            borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout, ffn_rank, ffn_transpose)
         if (!stack_track(stack, ffn_weights.arena)) { return false }
         attention<GlmStackAttention> = stack_empty_attention()
         scalar_attention<GlmStackAttention> = stack_empty_attention()
