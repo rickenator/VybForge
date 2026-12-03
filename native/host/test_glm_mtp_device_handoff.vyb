@@ -1,0 +1,52 @@
+// Assert the GPU handoff preserves the verifier's draft-prefix contract.
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, pinned_alloc, tensor_upload_on,
+    tensor_download_on, launch1_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import device_bf16::{device_parameter_block}
+
+case_matches(stream<Int>, pack_fn<Int>, dev<Int>, host<Int>, width<Int>, requested<Int>,
+             drafts<[Int; 7]>, accepted<Int>)<Bool> -> {
+    packed<Int> = dev
+    proposals<Int> = dev + 64
+    count<Int> = dev + 120
+    params<Int> = dev + 128
+    seed<Int> = 931
+    freedom {
+        for (i in 0..7) { at(from<loc<Int>>(host + i * 8)) = -1 }
+        at(from<loc<Int>>(host)) = seed
+        for (i in 0..6) { at(from<loc<Int>>(host + 64 + i * 8)) = drafts[i] }
+        at(from<loc<Int>>(host + 120)) = requested
+    }
+    device_parameter_block(host + 128, [packed, proposals, count, width, 0, 0, 0, 0, 0])
+    if (tensor_upload_on(stream, dev, host, 200) != 0 ||
+        launch1_on(stream, pack_fn, 1, 1, params) != 0 ||
+        tensor_download_on(stream, host, dev, 128) != 0 || cuda_stream_sync(stream) != 0) { return false }
+    freedom {
+        if (at(from<loc<Int>>(host)) != seed || at(from<loc<Int>>(host + 120)) != accepted) { return false }
+        for (i in 1..width - 1) {
+            expected<Int> = 0
+            if (i <= accepted) { expected = drafts[i - 1] }
+            if (at(from<loc<Int>>(host + i * 8)) != expected) { return false }
+        }
+    }
+    return true
+}
+
+main()<Int> -> {
+    if (tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    lm<Int> = module_load_path("native/build/lm_head.ptx")
+    dev<Int> = dev_alloc(200)
+    host<Int> = pinned_alloc(200)
+    if (stream == 0 || lm == 0 || dev == 0 || host == 0) { return 2 }
+    pack_fn<Int> = module_func(lm, "glm_mtp_pack_drafts")
+    if (pack_fn == 0) { return 3 }
+    if (!case_matches(stream, pack_fn, dev, host, 2, 1, [18, 28, 38, 48, 58, 68, 78], 1)) { return 4 }
+    if (!case_matches(stream, pack_fn, dev, host, 4, 3, [18, 154827, 38, 48, 58, 68, 78], 1)) { return 5 }
+    if (!case_matches(stream, pack_fn, dev, host, 8, 7, [18, -1, 38, 48, 58, 68, 78], 1)) { return 6 }
+    if (!case_matches(stream, pack_fn, dev, host, 8, 7, [18, 28, 154880, 48, 58, 68, 78], 2)) { return 7 }
+    if (!case_matches(stream, pack_fn, dev, host, 8, 7, [18, 28, 38, 48, 58, 68, 78], 7)) { return 8 }
+    if (!case_matches(stream, pack_fn, dev, host, 8, 0, [18, 28, 38, 48, 58, 68, 78], 0)) { return 9 }
+    println("GLM_DEVICE_MTP_HANDOFF_OK cases=6")
+    return 0
+}
