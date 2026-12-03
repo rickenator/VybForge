@@ -3664,3 +3664,27 @@ and the fused recurrence publishes all original rollback slots before
 the output projection. Device PTX and host code compiled. A clean
 paired exact gate is queued. [Reproduction commands and raw
 results](benchmarks/2026-12-03-spark-target-layout/).
+
+The fixed two-row DFlash2 benchmark at 19094ab matched all eight
+greedy streams and reached 12.6061 code and 12.011 math. Short
+requests had 159–162 ms p95 caller gaps. At 16acad4 the adaptive
+two/four-row runtime matched the complete paired numerical and caller
+suites. It reached 14.5852 code and 13.7931 math, switching to narrow
+mode nine times per short coding request and eight times per short
+math request. The best fixed-width code and math results still come
+from the dense split and proposal tree, respectively.
+
+The interleaved exact router matched all 1,152 logits per rank with
+overlapping control timing. The asynchronous BF16 strip matched
+all 131,072 partials per rank and took 0.134–0.147 ms. Its
+column-tiled control took 0.117–0.127 ms in those runs. Both are
+isolated matrix tests. The ordinary column-tiled load also matched
+all partials and improved isolated timing on Lefty. Its resident
+target gate at 143d463 checks the effect in the full model.
+
+6205f16 replaces the second draft vocabulary pass with a shared
+rank-local weight traversal. Its eight-row vocabulary graph joins
+four target activations and four draft lookahead activations. Target
+greedy verification still decides every emitted ID. The native host
+and PTX built and the caller trial is queued. [Raw paired results,
+native memory reports, and exact commands](benchmarks/2026-12-03-spark-target-layout/).
