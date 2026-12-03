@@ -86,7 +86,6 @@ printf "%s\n" "$shared_shards" >"$artifacts/shared-shards"
 printf "%s:%s\n" "$router_stage" "$router_warps" >"$artifacts/router-mode"
 printf "%s\n" "$router_products" >"$artifacts/router-products"
 printf "%s\n" "$kda_beta_stage" >"$artifacts/kda-beta-stage"
-printf "%s\n" "$exl3_prefetch" >"$artifacts/exl3-prefetch"
 printf "%s\n" "$ffn_k4" >"$artifacts/ffn-k4"
 printf "%s\n" "$attn_k4" >"$artifacts/attn-k4"
 printf "%s\n" "$kda_rotate" >"$artifacts/kda-rotate"
@@ -104,6 +103,7 @@ case "$exl3_prefetch:$exl3_stage" in
     *) exit 2 ;;
 esac
 case "$exl3_stage" in default|dedicated|paired-fixed|paired-trellis|paired-fused|paired-fused-wide|paired-fused-reduce) ;; *) printf 'Invalid routed EXL3 stage: %s\n' "$exl3_stage" >&2; exit 2 ;; esac
+printf "%s\n" "$exl3_prefetch" >"$artifacts/exl3-prefetch"
 rows=${VYBFORGE_DEVICE_GATE_ROWS:-1}
 case "$rows" in
     1) test_source=native/host/test_glm_device_gate.vyb ;;
