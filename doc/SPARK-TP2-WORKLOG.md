@@ -3374,3 +3374,24 @@ Q, K and V projections in the KDA target with an opt-in flag and adds
 a two-row rollback gate. The initial integrated version reserves
 worst-case storage for all-raw tiles. The paired full-model gate
 and repeated caller suite are queued.
+
+
+### Compact resident KDA weights
+
+5cac462 allocated only the compressed Q/K/V bytes and saved
+778,822,336 bytes on Lefty and 780,131,456 on Righty. Both full-model
+captures matched the reference and the one-row rollback passed.
+Repeated HTTP medians were 9.77530 on code and 9.65989 on math with
+all eight greedy sequences intact. The same aligned speculative round
+now spans 170.40 ms after the accumulated kernel, vocabulary and
+overlap changes, down from 193.12 ms before those changes. Nsight Compute
+could not read DRAM counters under the benchmark account on either Spark.
+[Gate, caller and CUDA receipts](benchmarks/2026-12-03-spark-compact-kda/).
+
+da28e6b alternates four- and two-row graphs on shared device state,
+including a full two-row commit in a four-slot ring and partial
+rollbacks. Both full paired captures matched. Its mixed prefill/decode
+serving trial is running. The four-row vocabulary candidate also matched
+its logits but overlapped baseline timing, so it remains a probe.
+07e90eb queues a four-row exact BF16 microbenchmark and a mixed-width
+gate with the compact KDA image.
