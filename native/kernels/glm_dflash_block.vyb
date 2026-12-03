@@ -261,3 +261,161 @@ glm_dflash_advance_context(p<Int>) -> {
         st_i64(cursor, position + count)
     }
 }
+
+dflash_pair_before(id<Float>, score<Float>, other<Float>, other_score<Float>)<Bool> -> {
+    return id >= 0.0 && (other < 0.0 || score > other_score ||
+        (score == other_score && id < other))
+}
+
+// Produce up to sixteen sorted pairs per tile. The intermediate pass
+// reads the same pair format and reduces another factor of sixteen.
+glm_dflash_topk_logits(p<Int>) -> { dflash_topk_tile(p, true) }
+glm_dflash_topk_merge(p<Int>) -> { dflash_topk_tile(p, false) }
+
+dflash_topk_tile(p<Int>, raw<Bool>) -> {
+    input<Int> = ld_i64(p)
+    output<Int> = ld_i64(p + 8)
+    count<Int> = ld_i64(p + 16)
+    blocks<Int> = ld_i64(p + 24)
+    first<Int> = ld_i64(p + 32)
+    row<Int> = blk_x() / blocks
+    tile<Int> = blk_x() % blocks
+    lane<Int> = tid_x()
+    index<Int> = tile * 256 + lane
+    id<Float> = -1.0
+    score<Float> = -1e30
+    if (index < count) {
+        if (raw) {
+            id = (first + index) as Float
+            score = ld_f64(input + (row * count + index) * 8)
+        } else {
+            pair<Int> = input + (row * count + index) * 16
+            id = ld_f64(pair)
+            score = ld_f64(pair + 8)
+        }
+        if (score - score != 0.0) { id = -1.0; score = -1e30 }
+    }
+
+    group<Int> = 2
+    while (group <= 256) {
+        distance<Int> = group / 2
+        while (distance > 0) {
+            other_id<Float> = -1.0
+            other_score<Float> = -1e30
+            if (distance < 32) {
+                other_id = shfl_xor_f64(id, distance)
+                other_score = shfl_xor_f64(score, distance)
+            } else {
+                st_shared_f64(lane * 2, id)
+                st_shared_f64(lane * 2 + 1, score)
+                kernel_barrier()
+                peer<Int> = lane ^ distance
+                other_id = ld_shared_f64(peer * 2)
+                other_score = ld_shared_f64(peer * 2 + 1)
+                kernel_barrier()
+            }
+            better<Bool> = dflash_pair_before(other_id, other_score, id, score)
+            worse<Bool> = dflash_pair_before(id, score, other_id, other_score)
+            high<Bool> = ((lane & group) == 0) == ((lane & distance) == 0)
+            if ((high && better) || (!high && worse)) {
+                id = other_id
+                score = other_score
+            }
+            distance = distance / 2
+        }
+        group = group * 2
+    }
+    if (lane < 16) {
+        dst<Int> = output + ((row * blocks + tile) * 16 + lane) * 16
+        st_f64(dst, id)
+        st_f64(dst + 8, score)
+    }
+}
+
+// Merge the two sorted rank lists. Each proposal position has an
+// independent top-16 candidate set before the learned walk.
+glm_dflash_topk_join(p<Int>) -> {
+    if (tid_x() != 0) { return }
+    gathered<Int> = ld_i64(p)
+    output<Int> = ld_i64(p + 8)
+    rows<Int> = ld_i64(p + 16)
+    first<Int> = gathered + blk_x() * 256
+    second<Int> = first + rows * 256
+    a<Int> = 0
+    b<Int> = 0
+    for (slot in 0..15) {
+        left<Int> = first + a * 16
+        right<Int> = second + b * 16
+        from_right<Bool> = a >= 16
+        if (a < 16 && b < 16) {
+            from_right = dflash_pair_before(ld_f64(right), ld_f64(right + 8), ld_f64(left), ld_f64(left + 8))
+        }
+        chosen<Int> = left
+        if (from_right) { chosen = right; b = b + 1 }
+        else { a = a + 1 }
+        dst<Int> = output + (blk_x() * 16 + slot) * 16
+        st_f64(dst, ld_f64(chosen))
+        st_f64(dst + 8, ld_f64(chosen + 8))
+    }
+}
+
+// Condition each candidate score on the token chosen for the previous
+// slot. One warp handles one candidate in each half of the CTA.
+glm_dflash_select_path(p<Int>) -> {
+    matrix<Int> = ld_i64(p)
+    predecessor<Int> = ld_i64(p + 8)
+    successor<Int> = ld_i64(p + 16)
+    features<Int> = ld_i64(p + 24)
+    output<Int> = ld_i64(p + 32)
+    anchor<Int> = ld_i64(ld_i64(p + 40))
+    rows<Int> = ld_i64(p + 48)
+    t<Int> = tid_x()
+    lane<Int> = t % 32
+    warp<Int> = t / 32
+    if (t == 0) { st_shared_f64(32, anchor as Float) }
+    kernel_barrier()
+    for (row in 0..rows - 1) {
+        previous<Int> = ld_shared_f64(32) as Int
+        for (half in 0..1) {
+            candidate<Int> = warp + half * 8
+            pair<Int> = matrix + (row * 16 + candidate) * 16
+            id<Float> = ld_f64(pair)
+            score<Float> = -1e30
+            if (id >= 0.0 && id < 154880.0 && previous >= 0 && previous < 154880) {
+                dot<Float> = 0.0
+                for (step in 0..7) {
+                    i<Int> = step * 32 + lane
+                    a<Float> = ld_bf16(predecessor + (previous * 256 + i) * 2)
+                    b<Float> = ld_bf16(successor + ((id as Int) * 256 + i) * 2)
+                    dot = dot + a * ld_f64(features + (row * 256 + i) * 8) * b
+                }
+                dot = dot + shfl_down_f64(dot, 16)
+                dot = dot + shfl_down_f64(dot, 8)
+                dot = dot + shfl_down_f64(dot, 4)
+                dot = dot + shfl_down_f64(dot, 2)
+                dot = dot + shfl_down_f64(dot, 1)
+                score = ld_f64(pair + 8) + dot
+            }
+            if (lane == 0) {
+                st_shared_f64(candidate * 2, id)
+                st_shared_f64(candidate * 2 + 1, score)
+            }
+        }
+        kernel_barrier()
+        if (t == 0) {
+            best<Float> = -1.0
+            best_score<Float> = -1e30
+            for (i in 0..15) {
+                id2<Float> = ld_shared_f64(i * 2)
+                score2<Float> = ld_shared_f64(i * 2 + 1)
+                if (dflash_pair_before(id2, score2, best, best_score)) {
+                    best = id2
+                    best_score = score2
+                }
+            }
+            st_i64(output + row * 8, best as Int)
+            st_shared_f64(32, best)
+        }
+        kernel_barrier()
+    }
+}

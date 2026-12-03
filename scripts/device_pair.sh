@@ -71,6 +71,12 @@ if [[ $spec_mode == mtp* || $spec_mode == dflash* ]]; then
 fi
 dflash_checkpoint=
 dflash_sha=
+dflash_selector=${VYBFORGE_DFLASH2_SELECTOR:-0}
+case "$dflash_selector" in
+    0) ;;
+    1) [[ $spec_mode == dflash* ]] || exit 2 ;;
+    *) exit 2 ;;
+esac
 if [[ $spec_mode == dflash* ]]; then
     dflash_checkpoint=${VYBFORGE_DFLASH2_CHECKPOINT:-}
     if [[ ! $dflash_checkpoint =~ ^/[A-Za-z0-9_./-]+$ ]]; then
@@ -158,6 +164,7 @@ printf '%s\n' "$spec_mode" >"$artifacts/spec-mode"
 printf '%s\n' "$exl3_warp_hadamard" >"$artifacts/exl3-warp-hadamard"
 if [[ -n $dflash_checkpoint ]]; then
     printf '%s  %s\n' "$dflash_sha" "$dflash_checkpoint" >"$artifacts/draft.sha256"
+    printf '%s\n' "$dflash_selector" >"$artifacts/draft-selector"
 fi
 
 kernels=(kda_decode dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 lm_head)
@@ -211,6 +218,7 @@ rank_env=(
     "VYBFORGE_DEVICE_MTP_PROBE=$mtp_probe"
     "VYBFORGE_DEVICE_MTP_VERIFY_GPU=$mtp_gpu_verify"
     "VYBFORGE_DFLASH2_CHECKPOINT=$dflash_checkpoint"
+    "VYBFORGE_DFLASH2_SELECTOR=$dflash_selector"
     "VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage"
     "VYBFORGE_DEVICE_EXL3_WARP_HADAMARD=$exl3_warp_hadamard"
     "VYBFORGE_DEVICE_ROUTE_TRAFFIC=$route_traffic"

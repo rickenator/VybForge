@@ -1,3 +1,4 @@
+import env::{env_get}
 // Parallel draft block. The unchanged GLM stack verifies every proposal.
 import safetensors::{StIndex, st_open}
 import tensor::{module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
@@ -13,11 +14,14 @@ import glm_device_dflash_layer::{GlmDflashLayerImage, GlmDflashLayerInput, GlmDf
 import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_head_empty, glm_device_head_batch_enqueue,
     glm_device_head_batch_destroy, glm_device_head_normalized_rows_create}
 
+import glm_device_dflash_selector::{GlmDflashSelector, glm_dflash_selector_empty, glm_dflash_selector_create,
+    glm_dflash_selector_enqueue, glm_dflash_selector_destroy}
+
 share(all)
 struct GlmDeviceDflash {
     stream<Int>, arena<Int>, rope<Int>, cursor<Int>, kept<Int>, params<Int>, embed<Int>, norm<Int>, advance<Int>,
     taps<GlmDraftTaps>, context<GlmDflashContext>, head<GlmDeviceHeadBatch>,
-    weights<Vec<Int>>, layers<Vec<GlmDflashLayer>>
+    selector<GlmDflashSelector>, tokens<Int>, weights<Vec<Int>>, layers<Vec<GlmDflashLayer>>
 }
 
 share(all)
@@ -27,7 +31,7 @@ glm_device_dflash_create(checkpoint<String>, stack<their<GlmDeviceStack> const>,
         kept = 0, params = 0, embed = 0, norm = 0, advance = 0,
         taps = GlmDraftTaps { data = 0, params = 0, contract = 0, width = 0, target_input = 0, layers = Vec() },
         context = GlmDflashContext { arena = 0, graph = 0, stream = 0, output = 0 },
-        head = glm_device_head_empty(), weights = Vec(), layers = Vec() }
+        head = glm_device_head_empty(), selector = glm_dflash_selector_empty(), tokens = 0, weights = Vec(), layers = Vec() }
     if (stack.batch_rows < 2 || stack.batch_rows > 8 || anchor == 0 || checkpoint == "") { return model }
     if (!dflash_open(borrow(model), checkpoint, stack, target, lm, anchor)) {
         glm_device_dflash_destroy(borrow(model))
@@ -109,8 +113,18 @@ dflash_open(model<their<GlmDeviceDflash>>, checkpoint<String>, stack<their<GlmDe
     if (rc != 0 || ready != 0) { return false }
     // The anchor prediction is discarded. Read only the proposals the
     // target verification width can consume.
-    model.head = glm_device_head_normalized_rows_create(target, lm, normalized + width * 8, stack.batch_rows - 1)
-    return model.head.arena != 0
+    use_selector<Bool> = (env_get("VYBFORGE_DFLASH2_SELECTOR") else "0") == "1"
+    proposals<Int> = normalized + width * 8
+    model.head = glm_device_head_normalized_rows_create(target, lm, proposals, stack.batch_rows - 1, use_selector)
+    if (model.head.arena == 0) { return false }
+    model.tokens = model.head.tokens
+    if (use_selector) {
+        model.selector = glm_dflash_selector_create(
+            borrow(index), borrow(model.head), bf16, layer_module, block_module, proposals, anchor, target.first_vocab)
+        if (model.selector.arena == 0) { return false }
+        model.tokens = model.selector.tokens
+    }
+    return true
 }
 
 share(all)
@@ -131,6 +145,9 @@ glm_device_dflash_propose(model<their<GlmDeviceDflash> const>, comm<Int>)<Int> -
     if (rc != 0) { return rc }
     rc = launch1_on(model.stream, model.norm, 8, 256, model.params + 80) as Int
     if (rc != 0) { return rc }
+    if (model.selector.arena != 0) {
+        return glm_dflash_selector_enqueue(borrow(model.selector), borrow(model.head), comm)
+    }
     return glm_device_head_batch_enqueue(borrow(model.head), comm)
 }
 
@@ -150,6 +167,7 @@ glm_device_dflash_append(model<their<GlmDeviceDflash> const>)<Int> -> {
 share(all)
 glm_device_dflash_destroy(model<their<GlmDeviceDflash>>) -> {
     cuda_stream_sync(model.stream)
+    glm_dflash_selector_destroy(borrow(model.selector))
     glm_device_head_batch_destroy(borrow(model.head))
     glm_dflash_context_destroy(borrow(model.context))
     if (model.layers.len() > 0) {

@@ -127,6 +127,59 @@ test_conv(module_handle<Int>, stream<Int>)<Bool> -> {
     return true
 }
 
+test_topk(module_handle<Int>, stream<Int>)<Bool> -> {
+    rows<Int> = 2
+    count<Int> = 272
+    offset<Int> = 7
+    first<Int> = rows * count * 8
+    second<Int> = first + rows * 32 * 16
+    params<Int> = second + rows * 16 * 16
+    device<Int> = dev_alloc(params + 160)
+    host<Int> = pinned_alloc(params + 160)
+    if (device == 0 || host == 0) { return false }
+    raw<Int> = module_func(module_handle, "glm_dflash_topk_logits")
+    merge<Int> = module_func(module_handle, "glm_dflash_topk_merge")
+    freedom {
+        for (row in 0..rows - 1) {
+            for (i in 0..count - 1) {
+                at(from<loc<Float>>(host + (row * count + i) * 8)) = ((i + row * 5) % 23) as Float
+            }
+        }
+    }
+    device_parameter_block(host + params, [device, device + first, count, 2, offset, 0, 0, 0, 0])
+    device_parameter_block(host + params + 80, [device + first, device + second, 32, 1, 0, 0, 0, 0, 0])
+    if (raw == 0 || merge == 0 || tensor_upload_on(stream, device, host, first) != 0 ||
+        tensor_upload_on(stream, device + params, host + params, 160) != 0 ||
+        launch1_on(stream, raw, rows * 2, 256, device + params) != 0 ||
+        launch1_on(stream, merge, rows, 256, device + params + 80) != 0 ||
+        tensor_download_on(stream, host + second, device + second, rows * 16 * 16) != 0 ||
+        cuda_stream_sync(stream) != 0) { return false }
+    freedom {
+        for (row in 0..rows - 1) {
+            previous_id<Int> = -1
+            previous_score<Int> = 23
+            for (slot in 0..15) {
+                best<Int> = -1
+                best_score<Int> = -1
+                for (i in 0..count - 1) {
+                    id<Int> = offset + i
+                    score<Int> = (i + row * 5) % 23
+                    available<Bool> = score < previous_score || (score == previous_score && id > previous_id)
+                    if (available && score > best_score) { best = id; best_score = score }
+                }
+                address<Int> = host + second + (row * 16 + slot) * 16
+                if (at(from<loc<Float>>(address)) != best as Float ||
+                    at(from<loc<Float>>(address + 8)) != best_score as Float) { return false }
+                previous_id = best
+                previous_score = best_score
+            }
+        }
+    }
+    pinned_free(host)
+    dev_free(device)
+    return true
+}
+
 main()<Int> -> {
     if (tensor_init() != 0) { return 1 }
     module_handle<Int> = module_load_path("native/build/glm_dflash_block.ptx")
@@ -134,8 +187,9 @@ main()<Int> -> {
     if (module_handle == 0 || stream == 0) { return 2 }
     if (!test_conv(module_handle, stream)) { return 3 }
     if (!test_attention(module_handle, stream)) { return 4 }
+    if (!test_topk(module_handle, stream)) { return 5 }
     cuda_stream_destroy(stream)
     rank<String> = env_get("RANK") else "0"
-    println("GLM_DFLASH_BLOCK_OK rank=" + rank + " conv_values=131072 attention_values=32768")
+    println("GLM_DFLASH_BLOCK_OK rank=" + rank + " conv_values=131072 attention_values=32768 sorted_candidates=32")
     return 0
 }

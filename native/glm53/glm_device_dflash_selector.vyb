@@ -1,0 +1,147 @@
+// Rank-local vocabulary shortlists and the checkpoint's learned block walk.
+import safetensors::{StIndex}
+import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_stream_sync, cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_bf16_stage,
+    device_parameter_block, device_bf16_params_rows, device_bf16_enqueue_rows}
+import glm_device_kda_load::{glm_device_read_slice}
+import glm_device_dflash_context::{glm_dflash_tensor_offset}
+import glm_device_token::{GlmDeviceHeadBatch, ncclAllGather}
+
+share(all)
+struct GlmDflashSelector {
+    arena<Int>, stream<Int>, graph<Int>, local<Int>, gathered<Int>,
+    rows<Int>, join<Int>, walk<Int>, params<Int>, tokens<Int>
+}
+
+share(all)
+glm_dflash_selector_empty()<GlmDflashSelector> -> {
+    return GlmDflashSelector { arena = 0, stream = 0, graph = 0, local = 0, gathered = 0,
+        rows = 0, join = 0, walk = 0, params = 0, tokens = 0 }
+}
+
+share(all)
+glm_dflash_selector_create(index<their<StIndex> const>, head<their<GlmDeviceHeadBatch> const>,
+                            bf16<Int>, layer<Int>, block_module<Int>, activation<Int>,
+                            anchor<Int>, first_vocab<Int>)<GlmDflashSelector> -> {
+    empty<GlmDflashSelector> = glm_dflash_selector_empty()
+    if (head.logits == 0 || head.rows < 1 || head.rows > 7 || activation == 0 || anchor == 0) { return empty }
+    rows<Int> = head.rows
+    stream<Int> = head.stream
+    codebook_bytes<Int> = 154880 * 256 * 2
+    projection_bytes<Int> = 4096 * 256 * 2
+    before<Int> = glm_dflash_tensor_offset(index, "candidate_selector.predecessor_codebook", 154880, 256, 0)
+    after<Int> = glm_dflash_tensor_offset(index, "candidate_selector.successor_codebook", 154880, 256, 0)
+    project_offset<Int> = glm_dflash_tensor_offset(index, "candidate_selector.hidden_projection.weight", 256, 4096, 0)
+    if (before < 0 || after < 0 || project_offset < 0) { return empty }
+
+    raw<Int> = module_func(block_module, "glm_dflash_topk_logits")
+    merge<Int> = module_func(block_module, "glm_dflash_topk_merge")
+    join<Int> = module_func(block_module, "glm_dflash_topk_join")
+    walk<Int> = module_func(block_module, "glm_dflash_select_path")
+    cast<Int> = module_func(layer, "cast32")
+    reduce<Int> = module_func(layer, "gemm32_r")
+    project_name<String> = "glm_bf16_batch_wide_p"
+    if (rows == 1) { project_name = "bfgemm_p" }
+    project<Int> = module_func(bf16, project_name)
+    if (raw == 0 || merge == 0 || join == 0 || walk == 0 || cast == 0 || reduce == 0 || project == 0) { return empty }
+
+    shortlist_bytes<Int> = rows * 303 * 16 * 16
+    partial_bytes<Int> = rows * 8 * 256 * 4
+    activation_bytes<Int> = rows * 4096 * 4
+    feature_bytes<Int> = rows * 256 * 8
+    final_bytes<Int> = rows * 16 * 16
+    arena<Int> = dev_alloc(codebook_bytes * 2 + projection_bytes + shortlist_bytes * 2 + partial_bytes +
+        activation_bytes + feature_bytes + final_bytes * 3 + rows * 8 + 720)
+    if (arena == 0) { return empty }
+    host<Int> = pinned_alloc(codebook_bytes + 72)
+    if (host == 0) { dev_free(arena); return empty }
+    predecessor<Int> = arena
+    successor<Int> = predecessor + codebook_bytes
+    projection<Int> = successor + codebook_bytes
+    first<Int> = projection + projection_bytes
+    second<Int> = first + shortlist_bytes
+    partial<Int> = second + shortlist_bytes
+    cast_input<Int> = partial + partial_bytes
+    features<Int> = cast_input + activation_bytes
+    gathered<Int> = features + feature_bytes
+    joined<Int> = gathered + final_bytes * 2
+    tokens<Int> = joined + final_bytes
+    params<Int> = tokens + rows * 8
+    layout<GlmBf16Layout> = device_bf16_layout_create(bf16, projection_bytes, host + codebook_bytes)
+    if (layout.transpose == 0) { pinned_free(host); dev_free(arena); return empty }
+
+    okay<Bool> = glm_device_read_slice(index.path, before, host, codebook_bytes) &&
+        tensor_upload_on(stream, predecessor, host, codebook_bytes) == 0 &&
+        cuda_stream_sync(stream) == 0 &&
+        glm_device_read_slice(index.path, after, host, codebook_bytes) &&
+        tensor_upload_on(stream, successor, host, codebook_bytes) == 0 &&
+        cuda_stream_sync(stream) == 0 &&
+        glm_device_read_slice(index.path, project_offset, host, projection_bytes) &&
+        device_bf16_stage(layout, stream, projection, host, 4096, 256) == 0
+    ready<Int> = cuda_stream_sync(stream)
+    dev_free(layout.scratch)
+    if (!okay || ready != 0) { pinned_free(host); dev_free(arena); return empty }
+
+    count<Int> = 77440
+    current<Int> = head.logits
+    passes<Int> = 0
+    grids<Vec<Int>> = Vec()
+    while (count > 16) {
+        blocks<Int> = (count + 255) / 256
+        dst<Int> = first
+        if (passes % 2 == 1) { dst = second }
+        device_parameter_block(host + passes * 80, [current, dst, count, blocks, first_vocab, 0, 0, 0, 0])
+        grids.push(rows * blocks)
+        current = dst
+        count = blocks * 16
+        passes = passes + 1
+    }
+
+    device_parameter_block(host + 320, [activation, cast_input, rows * 4096, 0, 0, 0, 0, 0, 0])
+    device_bf16_params_rows(host + 400, cast_input, projection, partial, features, 4096, 256, rows)
+    device_parameter_block(host + 560, [gathered, joined, rows, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 640, [joined, predecessor, successor, features, tokens, anchor, rows, 0, 0])
+    rc<Int> = tensor_upload_on(stream, params, host, 720)
+    ready = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(arena); return empty }
+
+    for (i in 0..passes - 1) {
+        function<Int> = merge
+        if (i == 0) { function = raw }
+        rc = launch1_on(stream, function, grids.get(i), 256, params + i * 80) as Int
+        if (rc != 0) { break }
+    }
+    if (rc == 0) { rc = launch1_on(stream, cast, rows * 16, 256, params + 320) as Int }
+    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 400, 256, rows) }
+    graph<Int> = cuda_graph_end(stream, rc)
+    if (graph == 0) { dev_free(arena); return empty }
+    return GlmDflashSelector { arena = arena, stream = stream, graph = graph, local = current, gathered = gathered,
+        rows = rows, join = join, walk = walk, params = params + 560, tokens = tokens }
+}
+
+share(all)
+glm_dflash_selector_enqueue(selector<their<GlmDflashSelector> const>,
+                             head<their<GlmDeviceHeadBatch> const>, comm<Int>)<Int> -> {
+    if (selector.graph == 0 || comm == 0) { return -1 }
+    rc<Int> = cuda_graph_enqueue(head.graph, selector.stream)
+    if (rc != 0) { return rc }
+    rc = cuda_graph_enqueue(selector.graph, selector.stream)
+    if (rc != 0) { return rc }
+    freedom { rc = ncclAllGather(selector.local, selector.gathered, selector.rows * 32, 8, comm, selector.stream) as Int }
+    if (rc != 0) { return rc }
+    rc = launch1_on(selector.stream, selector.join, selector.rows, 32, selector.params) as Int
+    if (rc != 0) { return rc }
+    return launch1_on(selector.stream, selector.walk, 1, 256, selector.params + 80) as Int
+}
+
+share(all)
+glm_dflash_selector_destroy(selector<their<GlmDflashSelector>>) -> {
+    if (selector.arena == 0) { return }
+    cuda_stream_sync(selector.stream)
+    cuda_graph_release(selector.graph, 0)
+    dev_free(selector.arena)
+    selector.arena = 0
+    selector.graph = 0
+}
