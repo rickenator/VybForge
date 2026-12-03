@@ -40,7 +40,7 @@ case "$layout" in checkpoint|coalesced) ;; *) printf 'Invalid BF16 layout: %s\n'
 spec_mode=${VYBFORGE_DEVICE_SPEC_MODE:-off}
 case "$spec_mode" in
     off) ;;
-    lookup|lookup-hybrid|mtp|mtp-four|mtp-wide|mtp-mixed|mtp-tree|dflash|dflash-six|dflash-wide)
+    lookup|lookup-hybrid|mtp|mtp-four|mtp-wide|mtp-mixed|mtp-tree|dflash|dflash-six|dflash-wide|dflash-tree)
         if [[ $layout != coalesced ]]; then
             printf 'Speculative verification requires coalesced BF16\n' >&2
             exit 2
@@ -60,7 +60,7 @@ case "$mtp_probe:$spec_mode:$http" in
     0:*|1:mtp*:0) ;;
     *) printf 'Draft probe requires a native MTP CLI run\n' >&2; exit 2 ;;
 esac
-if [[ $spec_mode == mtp-tree && ($mtp_gpu_verify != 1 || $mtp_probe != 0 ||
+if [[ $spec_mode == *-tree && ($mtp_gpu_verify != 1 || $mtp_probe != 0 ||
     ${VYBFORGE_DEVICE_STACK_REPLAY:-0} != 0 || ${VYBFORGE_DEVICE_KDA_ROTATE:-0} != 1) ]]; then
     printf 'Tree verification requires GPU verification and rotating KDA state without replay or draft probing\n' >&2
     exit 2
