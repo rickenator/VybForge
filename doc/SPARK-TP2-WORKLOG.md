@@ -3755,3 +3755,26 @@ shards through SHA-256. Every payload matched the pinned LFS manifest
 for revision 078455ffe6472f9a52fbc1139f58b9db2881b25c. The saved files
 contain the complete per-rank digest checks and caller reports.
 [Checkpoint and serving receipts](benchmarks/2026-12-03-spark-target-layout/).
+
+The 40d502d cohort combining on-chip KDA panels, dense shards and
+direct EXL3 warp loads reached short medians of 15.2526 code and
+14.4724 math. It matched all 1,280 caller token IDs, both 138-tensor
+captures and all three rollback lengths. Short-code first-token
+latency was 2.245–2.278 s and p95 token gaps were 196–199 ms.
+The best exact short-workload result uses this build on both ranks.
+
+The compact KDA path at 2bd8908 matched both full numerical files and
+all three retained prefix lengths. The four-row fixture took
+151.68–156.83 ms. The four- and sixteen-row isolated commit probes
+matched 65,536 FP64 cells for every retained prefix on both Sparks.
+The sixteen-row record used 196,608 bytes for that fixture, compared
+with 8,388,608 bytes of candidate state snapshots.
+
+Paired reconstruction of losslessly packed BF16 weights matched
+131,072 partials on each rank. Its 0.133–0.163 ms trial times compare
+with 0.147–0.181 ms for the original unpack. f1681f0 also extends the
+stack, rank-local routing, BF16 projections and vocabulary projection
+to a sixteen-row target window with compact KDA state. The native
+host and PTX built. A clean paired gate and real suffix-lookup CLI
+generation run are queued. [Raw throughput, memory and exact
+numerical receipts](benchmarks/2026-12-03-spark-target-layout/).
