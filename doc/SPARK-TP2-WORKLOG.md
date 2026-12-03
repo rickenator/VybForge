@@ -3268,3 +3268,29 @@ edge cases on both Sparks. The KDA beta retry passed all three
 retained prefixes, attention outputs and final state on both ranks.
 The reduced two-row EXL3 shared arena also passed the fixture and
 measured about 1.78 ms versus 1.93–1.98 ms with the larger arena.
+
+### Rotating state and GPU acceptance
+
+fee32fc reached 8.92968 accepted tok/s median on code and 8.84684 on
+math over three 160-token HTTP requests per workload. Extended-context
+runs reached 9.03785 code and 8.34299 math. The full numerical gate
+and rotating-state rollback matched on both ranks, and all eight
+requests had exact 160-token greedy parity.
+[Caller and rollback receipts](benchmarks/2026-12-02-spark-rotating-http/).
+
+The coalesced checkpoint DMA loader passed its paired scalar gate.
+Building the general checkpoint plan still took 105.067 s on Lefty
+and 138.916 s on Righty in that gate, exceeding the 72.426 and
+62.513 s spent reading and transferring expert tensors. On Godzilla,
+the native offset scanner at 9605f7d matched the general parser on all
+150,226 tensors across 83 shards. The parser times in that matched
+probe were 2.985 s streaming and 400.325 s generic. The paired
+startup and synchronized CUDA trace are queued from the clean commit.
+
+Rank-local shared expert weight loading and ordered output gathering
+matched the layer checkpoint. The isolated one-row measurement
+included NCCL and took 0.204–0.217 ms versus 0.309–0.311 ms for the
+replicated projection. The four-row values were 0.340–0.365 ms and
+about 0.38 ms. Sharing the exact hyperconnection norm reduced
+duplicate arithmetic but slowed the isolated four-row fixture, so
+the integrated caller benchmark kept the established projection.
