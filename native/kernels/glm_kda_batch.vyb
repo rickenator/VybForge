@@ -1,0 +1,53 @@
+// Keep a 128 by 32 state panel on chip for every row of a causal window.
+// Preserve the ordered FP64 reductions and publish every rollback slot.
+kda_recur_batch_state(p<Int>) -> {
+    state<Int> = ld_i64(p)
+    steps<Int> = ld_i64(p + 8)
+    span<Int> = ld_i64(p + 16)
+    betas<Int> = ld_i64(p + 24)
+    heads<Int> = ld_i64(p + 32)
+    rows<Int> = ld_i64(p + 40)
+    slot<Int> = ld_i64(ld_i64(p + 48))
+    slots<Int> = ld_i64(p + 56)
+    state_span<Int> = ld_i64(p + 64)
+    head<Int> = blk_x() / 4
+    first<Int> = (blk_x() % 4) * 32
+    thread<Int> = tid_x()
+    original<Int> = state + slot * state_span + (head * 16384 + first) * 8
+    for (part in 0..31) {
+        i<Int> = part * 128 + thread
+        st_shared_f64(i, ld_f64(original + (i / 32 * 128 + i % 32) * 8))
+    }
+    kernel_barrier()
+    if (thread < 32) {
+        b<Int> = first + thread
+        head_offset<Int> = head * 128 * 8
+        for (row in 0..rows - 1) {
+            query<Int> = steps + row * 5 * span + head_offset
+            key<Int> = query + span
+            values<Int> = key + span
+            decay<Int> = values + span
+            output<Int> = decay + span
+            accum<Float> = 0.0
+            for (a in 0..127) {
+                k<Int> = a * 8
+                scaled<Float> = ld_shared_f64(a * 32 + thread) * ld_f64(decay + k)
+                accum = accum + scaled * ld_f64(key + k)
+            }
+            delta<Float> = (ld_f64(values + b * 8) - accum) * ld_f64(betas + (row * heads + head) * 8)
+            next_slot<Int> = (slot + row + 1) % slots
+            next<Int> = state + next_slot * state_span + (head * 16384 + b) * 8
+            value<Float> = 0.0
+            for (a in 0..127) {
+                k<Int> = a * 8
+                cell<Int> = a * 32 + thread
+                decayed<Float> = ld_shared_f64(cell) * ld_f64(decay + k)
+                updated<Float> = decayed + ld_f64(key + k) * delta
+                st_shared_f64(cell, updated)
+                st_f64(next + a * 128 * 8, updated)
+                value = value + updated * ld_f64(query + k)
+            }
+            st_f64(output + b * 8, value)
+        }
+    }
+}

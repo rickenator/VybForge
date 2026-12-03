@@ -133,6 +133,8 @@ case "$ffn_k4:$attn_k4" in
     *) exit 2 ;;
 esac
 kda_rotate=${VYBFORGE_DEVICE_KDA_ROTATE:-0}
+kda_batch_state=${VYBFORGE_DEVICE_KDA_BATCH_STATE:-0}
+case "$kda_batch_state:$kda_rotate" in 0:*|1:1) ;; *) exit 2 ;; esac
 kda_recompute=${VYBFORGE_DEVICE_KDA_RECOMPUTE:-0}
 case "$kda_recompute:$kda_rotate" in
     0:*|1:1) ;;
@@ -205,6 +207,7 @@ printf "%s\n" "$attn_k4" >"$artifacts/attn-k4"
 printf "%s\n" "$hc_pair" >"$artifacts/hc-pair"
 printf "%s\n" "$dense_shards" >"$artifacts/dense-shards"
 printf "%s\n" "$kda_rotate" >"$artifacts/kda-rotate"
+printf "%s\n" "$kda_batch_state" >"$artifacts/kda-batch-state"
 printf "%s\n" "$kda_recompute" >"$artifacts/kda-recompute"
 printf "%s\n" "$kda_packed" >"$artifacts/kda-packed"
 printf "%s\n" "$kda_pack_out" >"$artifacts/kda-pack-out"
@@ -219,7 +222,7 @@ if [[ -n $dflash_checkpoint ]]; then
     printf '%s\n' "$draft_lookahead" >"$artifacts/draft-lookahead"
 fi
 
-kernels=(kda_decode dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 lm_head)
+kernels=(kda_decode glm_kda_batch dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 lm_head)
 if [[ -n $dflash_checkpoint ]]; then
     kernels+=(glm_dflash_block)
     if [[ $dflash_mma == 1 ]]; then
@@ -268,6 +271,7 @@ rank_env=(
     "VYBFORGE_DEVICE_FFN_K4=$ffn_k4"
     "VYBFORGE_DEVICE_ATTN_K4=$attn_k4"
     "VYBFORGE_DEVICE_KDA_ROTATE=$kda_rotate"
+    "VYBFORGE_DEVICE_KDA_BATCH_STATE=$kda_batch_state"
     "VYBFORGE_DEVICE_KDA_RECOMPUTE=$kda_recompute"
     "VYBFORGE_DEVICE_KDA_PACKED=$kda_packed"
     "VYBFORGE_DEVICE_KDA_PACK_OUT=$kda_pack_out"

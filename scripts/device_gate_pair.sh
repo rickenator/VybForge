@@ -47,6 +47,8 @@ case "$ffn_k4:$attn_k4" in
     *) exit 2 ;;
 esac
 kda_rotate=${VYBFORGE_DEVICE_KDA_ROTATE:-0}
+kda_batch_state=${VYBFORGE_DEVICE_KDA_BATCH_STATE:-0}
+case "$kda_batch_state:$kda_rotate" in 0:*|1:1) ;; *) exit 2 ;; esac
 kda_recompute=${VYBFORGE_DEVICE_KDA_RECOMPUTE:-0}
 case "$kda_recompute:$kda_rotate" in
     0:*|1:1) ;;
@@ -98,6 +100,7 @@ printf "%s\n" "$attn_k4" >"$artifacts/attn-k4"
 printf "%s\n" "$hc_pair" >"$artifacts/hc-pair"
 printf "%s\n" "$dense_shards" >"$artifacts/dense-shards"
 printf "%s\n" "$kda_rotate" >"$artifacts/kda-rotate"
+printf "%s\n" "$kda_batch_state" >"$artifacts/kda-batch-state"
 printf "%s\n" "$kda_recompute" >"$artifacts/kda-recompute"
 printf "%s\n" "$kda_packed" >"$artifacts/kda-packed"
 printf "%s\n" "$kda_pack_out" >"$artifacts/kda-pack-out"
@@ -151,7 +154,7 @@ toolchain_hash=${TP_VYB_SHA256:-6784618e01b581af52cbcdbc42a6569e564ba500b96be542
 nodes=("${TP_LEFTY:-lefty.tail62b3b3.ts.net}" "${TP_RIGHTY:-righty.tail62b3b3.ts.net}")
 peer=${TP_LEFTY_PEER_IP:-192.168.192.1}
 port=${TP_DEVICE_PORT:-18446}
-ptx=(native/build/{kda_decode,dsa_mla,bfgemm,glm_bf16_row,layer,glm_shared_ffn,glm_route_select,exl3,exl3mv,glm_exl3_stage,glm_exl3_stage_pair,glm_exl3_stage_trellis,glm_exl3_stage_fused,glm_exl3_stage_fused_wide,glm_exl3_stage_fused_reduce,glm_exl3_stage_fused_reduce2,lm_head}.ptx)
+ptx=(native/build/{kda_decode,glm_kda_batch,dsa_mla,bfgemm,glm_bf16_row,layer,glm_shared_ffn,glm_route_select,exl3,exl3mv,glm_exl3_stage,glm_exl3_stage_pair,glm_exl3_stage_trellis,glm_exl3_stage_fused,glm_exl3_stage_fused_wide,glm_exl3_stage_fused_reduce,glm_exl3_stage_fused_reduce2,lm_head}.ptx)
 bundle=$(mktemp "/tmp/vybforge-device-gate-$run.XXXXXXXX.tar")
 tar -cf "$bundle" native/{tensor,glm53,torchload,json}/*.vyb "$test_source" native/exl3/map.bin "${ptx[@]}"
 sha256sum "$bundle" "${ptx[@]}" >"$artifacts/input.sha256"
@@ -187,6 +190,7 @@ gate_env=(
     "VYBFORGE_DEVICE_FFN_K4=$ffn_k4"
     "VYBFORGE_DEVICE_ATTN_K4=$attn_k4"
     "VYBFORGE_DEVICE_KDA_ROTATE=$kda_rotate"
+    "VYBFORGE_DEVICE_KDA_BATCH_STATE=$kda_batch_state"
     "VYBFORGE_DEVICE_KDA_RECOMPUTE=$kda_recompute"
     "VYBFORGE_DEVICE_KDA_PACKED=$kda_packed"
     "VYBFORGE_DEVICE_KDA_PACK_OUT=$kda_pack_out"

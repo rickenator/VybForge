@@ -13,7 +13,7 @@ import glm_device_kda::{GlmDeviceKda, GlmKdaState, GlmKdaWeights, glm_device_kda
     glm_device_kda_state_at_heads, glm_device_kda_state_bytes_for, glm_device_kda_head_workspace_bytes}
 import glm_device_kda_load::{GlmKdaWeightImage, glm_kda_load_weights_from, glm_kda_load_head_shard, glm_kda_load_head_packed, glm_kda_packed_load_scratch_bytes}
 import glm_device_kda_shard::{GlmDeviceKdaHeadShard, glm_device_kda_head_shard_empty,
-    glm_device_kda_head_shard_with_slots, glm_device_kda_head_shard_enqueue}
+    glm_device_kda_head_shard_batch_state, glm_device_kda_head_shard_enqueue}
 import glm_device_dsa::{GlmDsaInputs, GlmDsaCache, GlmDeviceDsa, GlmDsaWeights, glm_device_dsa_workspace_bytes, glm_device_dsa_create_tree, GlmDsaTreeRow, glm_device_dsa_enqueue}
 import glm_device_dsa_projection::{GlmDeviceDsaProjection, GlmDsaProjectionWeights, glm_device_dsa_projection_workspace_rows, glm_device_dsa_projection_create_forked}
 import glm_device_dsa_load::{GlmDsaLayerImage, glm_dsa_load_scratch_bytes, glm_dsa_load_weights_from, glm_dsa_load_head_shard}
@@ -49,7 +49,7 @@ struct GlmStackKdaPrefix {
 }
 
 struct GlmStackModules {
-    kda<Int>, dsa<Int>, layer<Int>, hc<Int>, router<Int>, bf16<Int>, exl<Int>, grouped<Int>, grouped_tiles<Int>, lut<Int>, ffn_k4<Bool>, dense_shards<Bool>
+    kda<Int>, dsa<Int>, layer<Int>, hc<Int>, router<Int>, bf16<Int>, exl<Int>, grouped<Int>, grouped_tiles<Int>, lut<Int>, ffn_k4<Bool>, dense_shards<Bool>, kda_batch<Int>
 }
 
 struct GlmStackWorkspace {
@@ -286,8 +286,11 @@ stack_capture_kda(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> co
     input<Int> = workspace_attention_input(work)
     output<Int> = workspace_attention_output(work)
     if (stack.kda_heads == 32) {
-        attn.sharded = glm_device_kda_head_shard_with_slots(stack.stream, modules.kda, modules.bf16, modules.layer,
-            work.kda, input, output, weights, borrow(state), work.width, saved, stack.state_slot, stack.state_slots, stack.kda_fork, parents)
+        batch_recur<Int> = 0
+        if (parents == 0) { batch_recur = modules.kda_batch }
+        attn.sharded = glm_device_kda_head_shard_batch_state(stack.stream, modules.kda, modules.bf16, modules.layer,
+            work.kda, input, output, weights, borrow(state), work.width, saved, stack.state_slot, stack.state_slots,
+            stack.kda_fork, parents, batch_recur)
         if (attn.sharded.arena != 0) {
             stack_graph(stack, attn.sharded.local.graph, attn.sharded.local.params)
             stack_track(stack, attn.sharded.arena)
@@ -531,8 +534,16 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     dense_shards<Bool> = (env_get("VYBFORGE_DEVICE_DENSE_SHARDS") else "0") == "1"
     if (dense_shards && (depth <= 3 || batch_rows < 2 || scalar_view || stack.kda_heads != 32 ||
         (env_get("VYBFORGE_DEVICE_SHARED_SHARDS") else "0") != "1")) { return false }
+    kda_batch<Int> = 0
+    if ((env_get("VYBFORGE_DEVICE_KDA_BATCH_STATE") else "0") == "1") {
+        if (!rotating || stack.kda_heads != 32) { return false }
+        batch_module<Int> = module_load_path(base + "glm_kda_batch.ptx")
+        if (batch_module == 0) { return false }
+        kda_batch = module_func(batch_module, "kda_recur_batch_state")
+        if (kda_batch == 0) { return false }
+    }
     modules<GlmStackModules> = GlmStackModules { kda = kda_module, dsa = dsa_module, layer = layer_module,
-        hc = hc_module, router = router_module, bf16 = bf16_module, exl = exl_module, grouped = stage_module, grouped_tiles = grouped_tiles, lut = lut, ffn_k4 = ffn_k4, dense_shards = dense_shards }
+        hc = hc_module, router = router_module, bf16 = bf16_module, exl = exl_module, grouped = stage_module, grouped_tiles = grouped_tiles, lut = lut, ffn_k4 = ffn_k4, dense_shards = dense_shards, kda_batch = kda_batch }
     experts<GlmExpertWorkspace> = glm_expert_workspace(exl_module, stream, expert_work, had, map, map + 4112)
     shared_shards<Bool> = depth > 3 && (env_get("VYBFORGE_DEVICE_SHARED_SHARDS") else "0") == "1"
     if (shared_shards && bf16_layout.transpose == 0) { return false }
