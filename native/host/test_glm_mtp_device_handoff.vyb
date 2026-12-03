@@ -58,12 +58,46 @@ verify_case(stream<Int>, accept_fn<Int>, dev<Int>, host<Int>, requested<Int>,
     return true
 }
 
+tree_case(stream<Int>, kernel<Int>, dev<Int>, host<Int>, parents<[Int;8]>,
+          predictions<[Int;8]>, remaining<Int>, expected_path<[Int;8]>, outputs<[Int;8]>,
+          kept<Int>, emitted<Int>, stopped<Int>)<Bool> -> {
+    ids<[Int;8]> = [931, 18, 28, 38, 48, 58, 68, 78]
+    freedom {
+        for (i in 0..7) {
+            at(from<loc<Int>>(host + i * 8)) = ids[i]
+            at(from<loc<Int>>(host + 64 + i * 8)) = parents[i]
+            at(from<loc<Int>>(host + 128 + i * 8)) = predictions[i]
+        }
+    }
+    device_parameter_block(host + 192, [dev, dev + 64, dev + 128, 8, remaining, dev + 264, 0, 0, 0])
+    if (tensor_upload_on(stream, dev, host, 264) != 0 ||
+        launch1_on(stream, kernel, 1, 1, dev + 192) != 0 ||
+        tensor_download_on(stream, host, dev + 264, 160) != 0 || cuda_stream_sync(stream) != 0) { return false }
+    last<Int> = -1
+    if (kept > 0) { last = expected_path[kept - 1] }
+    freedom {
+        if (at(from<loc<Int>>(host)) != last || at(from<loc<Int>>(host + 8)) != kept ||
+            at(from<loc<Int>>(host + 16)) != emitted || at(from<loc<Int>>(host + 24)) != stopped) { return false }
+        if (kept > 0) {
+            for (i in 0..kept - 1) {
+                if (at(from<loc<Int>>(host + 32 + i * 8)) != expected_path[i]) { return false }
+            }
+        }
+        if (emitted > 0) {
+            for (i in 0..emitted - 1) {
+                if (at(from<loc<Int>>(host + 96 + i * 8)) != outputs[i]) { return false }
+            }
+        }
+    }
+    return true
+}
+
 main()<Int> -> {
     if (tensor_init() != 0) { return 1 }
     stream<Int> = cuda_stream_nonblocking()
     lm<Int> = module_load_path("native/build/lm_head.ptx")
-    dev<Int> = dev_alloc(304)
-    host<Int> = pinned_alloc(304)
+    dev<Int> = dev_alloc(424)
+    host<Int> = pinned_alloc(424)
     if (stream == 0 || lm == 0 || dev == 0 || host == 0) { return 2 }
     pack_fn<Int> = module_func(lm, "glm_mtp_pack_drafts")
     if (pack_fn == 0) { return 3 }
@@ -83,6 +117,20 @@ main()<Int> -> {
     if (!verify_case(stream, accept_fn, dev, host, 3, [18, -1, 38, 48, 58, 68, 78, 88], 0, 0, 1)) { return 15 }
     if (!verify_case(stream, accept_fn, dev, host, 0, [18, 28, 38, 48, 58, 68, 78, 88], 1, 1, 0)) { return 16 }
     println("GLM_DEVICE_MTP_ACCEPT_OK cases=6")
+    tree<Int> = module_func(lm, "glm_mtp_accept_tree")
+    parents<[Int;8]> = [-1, 0, 0, 1, 1, 2, 5, 5]
+    if (tree == 0) { return 17 }
+    if (!tree_case(stream, tree, dev, host, parents, [28, -1, 58, -1, -1, 78, -1, 98], 8,
+        [0, 2, 5, 7, 0, 0, 0, 0], [28, 58, 78, 98, 0, 0, 0, 0], 4, 4, 0)) { return 18 }
+    if (!tree_case(stream, tree, dev, host, parents, [18, 48, -1, -1, 154829, -1, -1, -1], 8,
+        [0, 1, 4, 0, 0, 0, 0, 0], [18, 48, 0, 0, 0, 0, 0, 0], 3, 2, 1)) { return 19 }
+    if (!tree_case(stream, tree, dev, host, parents, [28, -1, 58, -1, -1, 78, -1, -1], 2,
+        [0, 2, 0, 0, 0, 0, 0, 0], [28, 58, 0, 0, 0, 0, 0, 0], 2, 2, 0)) { return 20 }
+    if (!tree_case(stream, tree, dev, host, [-1, 0, 2, 1, 1, 2, 5, 5], [28, -1, 58, -1, -1, 78, -1, 98], 8,
+        [0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0], 0, 0, 1)) { return 21 }
+    if (!tree_case(stream, tree, dev, host, parents, [28, -1, -1, -1, -1, 78, -1, 98], 8,
+        [0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0], 0, 0, 1)) { return 22 }
+    println("GLM_DEVICE_MTP_TREE_ACCEPT_OK cases=5")
 
     return 0
 }
