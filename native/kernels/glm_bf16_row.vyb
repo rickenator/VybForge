@@ -686,12 +686,13 @@ glm_bf16_transpose_k8(p<Int>) -> {
     st_i64(dst, ld_i64(src))
 }
 
-glm_bf16_batch_four_k8(p<Int>) -> { glm_bf16_batch_k8(p, 1) }
-glm_bf16_batch_sixteen_k8(p<Int>) -> { glm_bf16_batch_k8(p, 4) }
+glm_bf16_batch_four_k8(p<Int>) -> { glm_bf16_batch_k8(p, 1, false) }
+glm_bf16_batch_four_k8_prefetch(p<Int>) -> { glm_bf16_batch_k8(p, 1, true) }
+glm_bf16_batch_sixteen_k8(p<Int>) -> { glm_bf16_batch_k8(p, 4, false) }
 
 // Each column group handles four verification rows. The second four
 // coefficients continue the first four's FP32 chain without a reduction.
-glm_bf16_batch_k8(p<Int>, groups<Int>) -> {
+glm_bf16_batch_k8(p<Int>, groups<Int>, prefetch<Bool>) -> {
     activations<Int> = ld_i64(p)
     weights<Int> = ld_i64(p + 8)
     partials<Int> = ld_i64(p + 16)
@@ -717,11 +718,36 @@ glm_bf16_batch_k8(p<Int>, groups<Int>) -> {
     acc1<Float32> = 0.0
     acc2<Float32> = 0.0
     acc3<Float32> = 0.0
+    next0<UInt32> = 0
+    next1<UInt32> = 0
+    next2<UInt32> = 0
+    next3<UInt32> = 0
+    if (prefetch && tile < limit) {
+        next0 = ld_v4_u32(w, 0)
+        next1 = ld_v4_u32(w, 1)
+        next2 = ld_v4_u32(w, 2)
+        next3 = ld_v4_u32(w, 3)
+    }
     while (tile < limit) {
-        pair0<UInt32> = ld_v4_u32(w, 0)
-        pair1<UInt32> = ld_v4_u32(w, 1)
-        pair2<UInt32> = ld_v4_u32(w, 2)
-        pair3<UInt32> = ld_v4_u32(w, 3)
+        pair0<UInt32> = next0
+        pair1<UInt32> = next1
+        pair2<UInt32> = next2
+        pair3<UInt32> = next3
+        if (prefetch) {
+            // Read the next strip while the four rows consume this strip.
+            if (tile + 1 < limit) {
+                next<Int> = w + columns * 16
+                next0 = ld_v4_u32(next, 0)
+                next1 = ld_v4_u32(next, 1)
+                next2 = ld_v4_u32(next, 2)
+                next3 = ld_v4_u32(next, 3)
+            }
+        } else {
+            pair0 = ld_v4_u32(w, 0)
+            pair1 = ld_v4_u32(w, 1)
+            pair2 = ld_v4_u32(w, 2)
+            pair3 = ld_v4_u32(w, 3)
+        }
         w0<Float32> = f32_from_bits(pair0 << 16)
         w1<Float32> = f32_from_bits(pair0 & (4294901760 as UInt32))
         w2<Float32> = f32_from_bits(pair1 << 16)
