@@ -1,0 +1,118 @@
+// Compare measured routes across ranks and bound the benefit of perfect
+// expert placement without treating diagnostic replay as serving timing.
+import env::{env_get}
+import io::{open_read, read_all, close}
+
+struct ExpertWindowLayer {
+    round<Int>, layer<Int>, rows<Int>, emitted<Int>, ids<Vec<Int>>, assignments<Int>
+}
+
+read_text(path<String>)<String> -> {
+    match (open_read(path)) {
+        file -> {
+            result<String> = read_all(file) else ""
+            close(file)
+            return result
+        }
+        ? -> { return "" }
+    }
+}
+
+field_int(field<String>, prefix<String>)<Int> -> {
+    if (prefix.len() > 0 && field.index_of(prefix) != 0) { return -1 }
+    text<String> = field.substring(prefix.len(), field.len())
+    value<Int> = text.to_int()
+    if (value < 0 || text != value.to_string()) { return -1 }
+    return value
+}
+
+read_windows(path<String>, rank<Int>)<Vec<ExpertWindowLayer>> -> {
+    layers<Vec<ExpertWindowLayer>> = Vec()
+    lines<Vec<String>> = read_text(path).split("\n")
+    if (lines.len() == 0) { return layers }
+    for (i in 0..lines.len() - 1) {
+        line<String> = lines.get(i)
+        if (line.index_of("GLM_DEVICE_EXPERT_WINDOW ") != 0) { continue }
+        fields<Vec<String>> = line.split(" ")
+        if (fields.len() < 7 || field_int(fields.get(1), "rank=") != rank) { return Vec<ExpertWindowLayer>() }
+        round<Int> = field_int(fields.get(2), "round=")
+        layer<Int> = field_int(fields.get(3), "layer=")
+        rows<Int> = field_int(fields.get(4), "rows=")
+        emitted<Int> = field_int(fields.get(5), "emitted=")
+        groups<Int> = field_int(fields.get(6), "groups=")
+        if (round != layers.len() / 42 + 1 || layer != layers.len() % 42 + 3 ||
+            rows < 1 || rows > 16 || emitted < 0 || emitted > rows ||
+            groups < 0 || groups > 8 * rows || fields.len() != 7 + groups) {
+            return Vec<ExpertWindowLayer>()
+        }
+        ids<Vec<Int>> = Vec()
+        assignments<Int> = 0
+        previous<Int> = -1
+        slot<Int> = 0
+        while (slot < groups) {
+            pair<Vec<String>> = fields.get(7 + slot).split(":")
+            if (pair.len() != 2) { return Vec<ExpertWindowLayer>() }
+            expert<Int> = field_int(pair.get(0), "")
+            uses<Int> = field_int(pair.get(1), "")
+            if (expert <= previous || expert >= 288 || uses < 1 || uses > rows) { return Vec<ExpertWindowLayer>() }
+            ids.push(expert)
+            assignments = assignments + uses
+            previous = expert
+            slot = slot + 1
+        }
+        layers.push(ExpertWindowLayer { round = round, layer = layer, rows = rows,
+            emitted = emitted, ids = ids, assignments = assignments })
+    }
+    return layers
+}
+
+main()<Int> -> {
+    left<Vec<ExpertWindowLayer>> = read_windows(env_get("VYBFORGE_BENCH_EXPERT_LEFT") else "", 0)
+    right<Vec<ExpertWindowLayer>> = read_windows(env_get("VYBFORGE_BENCH_EXPERT_RIGHT") else "", 1)
+    expected<Int> = (env_get("VYBFORGE_BENCH_EXPERT_EMITTED") else "40").to_int()
+    bandwidth<Float> = (env_get("VYBFORGE_BENCH_EXPERT_GB_S") else "226.051").to_float()
+    if (left.len() == 0 || left.len() != right.len() || left.len() % 42 != 0 ||
+        expected < 2 || bandwidth <= 0.0) { return 1 }
+    left_groups<Int> = 0
+    right_groups<Int> = 0
+    layer_max<Int> = 0
+    ideal_max<Int> = 0
+    emitted_total<Int> = 0
+    for (i in 0..left.len() - 1) {
+        l<ExpertWindowLayer> = left.get(i)
+        r<ExpertWindowLayer> = right.get(i)
+        if (l.rows != r.rows || l.emitted != r.emitted || l.assignments + r.assignments != l.rows * 8) { return 2 }
+        a<Int> = 0
+        b<Int> = 0
+        while (a < l.ids.len() && b < r.ids.len()) {
+            x<Int> = l.ids.get(a)
+            y<Int> = r.ids.get(b)
+            if (x == y) { return 2 }
+            if (x < y) { a = a + 1 }
+            else { b = b + 1 }
+        }
+        if (l.layer == 3) { emitted_total = emitted_total + l.emitted }
+        left_groups = left_groups + l.ids.len()
+        right_groups = right_groups + r.ids.len()
+        rank_max<Int> = l.ids.len()
+        if (r.ids.len() > rank_max) { rank_max = r.ids.len() }
+        layer_max = layer_max + rank_max
+        ideal_max = ideal_max + (l.ids.len() + r.ids.len() + 1) / 2
+    }
+    if (emitted_total != expected - 1) { return 3 }
+    expert_bytes<Int> = 12619776
+    bytes<Int> = layer_max * expert_bytes
+    ideal_bytes<Int> = ideal_max * expert_bytes
+    elapsed<Float> = (bytes as Float) / (bandwidth * 1e9)
+    ideal_elapsed<Float> = (ideal_bytes as Float) / (bandwidth * 1e9)
+    println("BENCH_EXPERT_WINDOWS windows=" + (left.len() / 42).to_string() +
+        " emitted_after_seed=" + emitted_total.to_string() + " sampled_bandwidth_gb_s=" + bandwidth.to_string())
+    println("BENCH_EXPERT_WINDOWS_BYTES left=" + (left_groups * expert_bytes).to_string() +
+        " right=" + (right_groups * expert_bytes).to_string() +
+        " sum_of_layer_max=" + (layer_max * expert_bytes).to_string() +
+        " perfectly_balanced_sum=" + (ideal_max * expert_bytes).to_string())
+    println("BENCH_EXPERT_WINDOWS_WEIGHT_ONLY tokens_s=" + (emitted_total / elapsed).to_string_precise() +
+        " perfectly_balanced_tokens_s=" + (emitted_total / ideal_elapsed).to_string_precise() +
+        " estimated_perfect_balance_saved_ms=" + ((elapsed - ideal_elapsed) * 1000.0).to_string_precise())
+    return 0
+}

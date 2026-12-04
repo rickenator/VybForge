@@ -160,6 +160,10 @@ case "$spec_mode:$dfly2_proposal_head" in
 esac
 
 route_traffic=${VYBFORGE_DEVICE_ROUTE_TRAFFIC:-0}
+if [[ $route_traffic == groups && ( $spec_mode != dflash || ${VYBFORGE_DEVICE_HTTP:-0} != 0 ) ]]; then
+    printf 'Expert-group tracing requires single-request DFlash CLI mode\n' >&2
+    exit 2
+fi
 hc_balance=${VYBFORGE_DEVICE_HC_BALANCE:-serial}
 hc_prefetch=${VYBFORGE_DEVICE_HC_PREFETCH:-0}
 hc_defer_norm=${VYBFORGE_DEVICE_HC_DEFER_NORM:-0}
@@ -180,7 +184,7 @@ case "$hc_pair_norm:$hc_columns:$hc_pair:$hc_shared_norm" in
     *) exit 2 ;;
 esac
 case "$route_traffic:$hc_balance" in
-    0:serial|0:parallel|1:serial|1:parallel|0:warp|1:warp) ;;
+    0:serial|0:parallel|1:serial|1:parallel|0:warp|1:warp|groups:warp) ;;
     *) printf "Invalid diagnostics or hyperconnection mode\n" >&2; exit 2 ;;
 esac
 
