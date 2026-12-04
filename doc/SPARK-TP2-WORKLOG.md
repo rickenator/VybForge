@@ -4217,3 +4217,16 @@ code and 16.2914 math accepted tokens/s. Extended context reached
 code and 175–178 ms on math. The highest sampled device use was
 129,872,855,040 bytes on Lefty and 129,872,814,080 bytes on Righty.
 [Paired warp balance serving receipts](benchmarks/2026-12-03-spark-target-layout/vocab-panel-hc-warp-http/)
+
+The four-row tree trial at ac42593 used the DSA panels and
+pre-cast vocabulary projection. Its paired short medians were
+15.1691 code and 14.6252 math, and all 1,280 emitted IDs
+matched greedy. The original linear verifier remained faster
+on the frozen suite.
+
+The exact packed trellis window prototype in 3b7b4ad uses
+32-bit words for the bit operations. The emitted fused EXL3
+module contains 75 64-bit right shifts, down from 141 in the
+preceding build. The paired numerical and serving tests are
+queued. A separate Vyb compiler experiment exposes LLVM's
+funnel-shift instruction for the same two-word bit window.
