@@ -1,0 +1,149 @@
+// Exercise transport and exact reassembly of a relocated expert vector.
+import env::{env_get}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime, cuEventDestroy_v2}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free,
+    tensor_upload_on, tensor_download_on, launch1_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_stream_destroy}
+import device_bf16::{device_parameter_block}
+import glm_device_rank::{glm_device_comm_create, glm_device_comm_destroy}
+import glm_device_token::{ncclAllGather}
+
+struct RelocationPlan {
+    rows<Int>, stream<Int>, comm<Int>, pack<Int>, restore<Int>, combine<Int>,
+    params<Int>, send<Int>, receive<Int>
+}
+
+expert_value(rank<Int>, row<Int>, slot<Int>, column<Int>)<Float> -> {
+    if (column % 17 == 0) {
+        if (slot == 0) { return 1e16 }
+        if (slot == 2) { return -1e16 }
+    }
+    return ((rank * 37 + row * 13 + slot * 7 + column % 101) as Float) / 8.0
+}
+
+submit(plan<their<RelocationPlan> const>, transfer<Bool>)<Int> -> {
+    blocks<Int> = plan.rows * 16
+    if (transfer) {
+        rc<Int> = launch1_on(plan.stream, plan.pack, blocks, 256, plan.params + 144) as Int
+        if (rc != 0) { return rc }
+        freedom {
+            rc = ncclAllGather(plan.send, plan.receive, plan.rows * 4096, 8, plan.comm, plan.stream) as Int
+        }
+        if (rc != 0) { return rc }
+        rc = launch1_on(plan.stream, plan.restore, blocks, 256, plan.params + 216) as Int
+        if (rc != 0) { return rc }
+        return launch1_on(plan.stream, plan.combine, blocks, 256, plan.params + 72) as Int
+    }
+    return launch1_on(plan.stream, plan.combine, blocks, 256, plan.params) as Int
+}
+
+measure(plan<their<RelocationPlan> const>, first<Int>, last<Int>, transfer<Bool>)<Float> -> {
+    freedom { if (cuEventRecord(first, from<loc<CVoid>>(plan.stream)) != 0) { return -1.0 } }
+    for (i in 1..64) {
+        if (submit(plan, transfer) != 0) { return -1.0 }
+    }
+    freedom { if (cuEventRecord(last, from<loc<CVoid>>(plan.stream)) != 0) { return -1.0 } }
+    if (cuda_stream_sync(plan.stream) != 0) { return -1.0 }
+    freedom {
+        ms<Float32> = 0.0
+        if (cuEventElapsedTime(loc(ms), first, last) != 0) { return -1.0 }
+        return (ms as Float) / 64.0
+    }
+}
+
+main()<Int> -> {
+    rank<Int> = (env_get("RANK") else "-1").to_int()
+    rows<Int> = (env_get("VYBFORGE_RELOCATION_ROWS") else "4").to_int()
+    port<Int> = (env_get("PORT") else "18544").to_int()
+    peer<String> = env_get("PEER_IP") else "192.168.192.1"
+    if (rank < 0 || rank > 1 || (rows != 4 && rows != 16) || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    comm<Int> = glm_device_comm_create(rank, peer, port)
+    module_addr<Int> = module_load_path("exl3mv.ptx")
+    if (stream == 0 || comm == 0 || module_addr == 0) { return 2 }
+    span<Int> = rows * 4096 * 8
+    bytes<Int> = 22 * span + rows * 112 + 288
+    device<Int> = dev_alloc(bytes)
+    host<Int> = pinned_alloc(bytes)
+    if (device == 0 || host == 0) { return 2 }
+    physical<Int> = device + 8 * span
+    send<Int> = device + 17 * span
+    receive<Int> = send + span
+    result<Int> = receive + 2 * span
+    weights<Int> = result + 2 * span
+    map<Int> = weights + rows * 64
+    status<Int> = map + rows * 32
+    outbound<Int> = status + rows * 8
+    inbound<Int> = outbound + rows * 4
+    params<Int> = inbound + rows * 4
+    plan<RelocationPlan> = RelocationPlan {
+        rows = rows, stream = stream, comm = comm, params = params, send = send, receive = receive,
+        pack = module_func(module_addr, "exl3_pack_relocated_expert_rows"),
+        restore = module_func(module_addr, "exl3_restore_relocated_expert_rows"),
+        combine = module_func(module_addr, "exl3_combine_batch_rows")
+    }
+    if (plan.pack == 0 || plan.restore == 0 || plan.combine == 0) { return 2 }
+    freedom {
+        for (row in 0..rows - 1) {
+            moved<Int> = (row + 1) % 8
+            enabled<Bool> = row % 3 != 2
+            outgoing<UInt32> = 4294967295 as UInt32
+            incoming<UInt32> = 4294967295 as UInt32
+            if (enabled) {
+                outgoing = (rows * 8 + row) as UInt32
+                incoming = (row * 8 + moved) as UInt32
+            }
+            at(from<loc<UInt32>>(host + outbound - device + row * 4)) = outgoing
+            at(from<loc<UInt32>>(host + inbound - device + row * 4)) = incoming
+            at(from<loc<Float>>(host + status - device + row * 8)) = 0.0
+            for (slot in 0..7) {
+                assignment<Int> = row * 8 + slot
+                at(from<loc<UInt32>>(host + map - device + assignment * 4)) = assignment as UInt32
+                at(from<loc<Float>>(host + weights - device + assignment * 8)) = 1.0
+                for (col in 0..4095) {
+                    offset<Int> = (assignment * 4096 + col) * 8
+                    value<Float> = expert_value(rank, row, slot, col)
+                    at(from<loc<Float>>(host + offset)) = value
+                    if (enabled && slot == moved) { value = -7.0 }
+                    at(from<loc<Float>>(host + 8 * span + offset)) = value
+                }
+            }
+            for (col in 0..4095) {
+                at(from<loc<Float>>(host + 16 * span + (row * 4096 + col) * 8)) =
+                    expert_value(1 - rank, row, moved, col)
+            }
+        }
+    }
+    packed_args<Int> = host + params - device
+    device_parameter_block(packed_args, [device, weights, map, result, status, 0, 0, 0, 0])
+    device_parameter_block(packed_args + 72, [physical, weights, map, result + span, status, 0, 0, 0, 0])
+    device_parameter_block(packed_args + 144, [physical, send, outbound, rows, 0, 0, 0, 0, 0])
+    device_parameter_block(packed_args + 216, [receive + (1 - rank) * span, physical, inbound, rows, 0, 0, 0, 0, 0])
+    if (tensor_upload_on(stream, device, host, 17 * span) != 0 ||
+        tensor_upload_on(stream, weights, host + weights - device, rows * 112 + 288) != 0 ||
+        submit(borrow(plan), false) != 0 || submit(borrow(plan), true) != 0 ||
+        tensor_download_on(stream, host, result, 2 * span) != 0 || cuda_stream_sync(stream) != 0) { return 3 }
+    freedom {
+        for (i in 0..rows * 4096 - 1) {
+            if (at(from<loc<Int>>(host + i * 8)) != at(from<loc<Int>>(host + span + i * 8))) { return 4 }
+        }
+    }
+    println("GLM_EXPERT_RELOCATION_EXACT rank=" + rank.to_string() + " rows=" + rows.to_string() +
+        " values=" + (rows * 4096).to_string())
+    first<Int> = 0
+    last<Int> = 0
+    freedom { if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 5 } }
+    for (trial in 0..5) {
+        transfer<Bool> = trial % 2 == 1
+        ms<Float> = measure(borrow(plan), first, last, transfer)
+        if (ms <= 0.0) { return 6 }
+        println("GLM_EXPERT_RELOCATION_TIME rank=" + rank.to_string() + " rows=" + rows.to_string() +
+            " trial=" + trial.to_string() + " mean_gpu_ms=" + ms.to_string_precise())
+    }
+    freedom { cuEventDestroy_v2(first); cuEventDestroy_v2(last) }
+    pinned_free(host)
+    dev_free(device)
+    glm_device_comm_destroy(comm)
+    cuda_stream_destroy(stream)
+    return 0
+}

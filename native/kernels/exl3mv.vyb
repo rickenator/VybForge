@@ -1868,3 +1868,30 @@ exl3_combine_batch_rows(p<Int>) -> {
     if (col == 0) { sum = sum + ld_f64(status + row * 8) }
     st_f64(result + i * 8, sum)
 }
+
+// Pack one selected expert result per verification row for the peer
+// that owns its place in the reference reduction.
+exl3_pack_relocated_expert_rows(p<Int>) -> { exl3_transfer_expert_rows(p, false) }
+
+// Restore each received vector to its original assignment. The existing
+// combine kernel can then use the original logical owners and slot order.
+exl3_restore_relocated_expert_rows(p<Int>) -> { exl3_transfer_expert_rows(p, true) }
+
+exl3_transfer_expert_rows(p<Int>, restore<Bool>) -> {
+    i<Int> = blk_x() * dim_x() + tid_x()
+    rows<Int> = ld_i64(p + 24)
+    if (i >= rows * 4096) { return }
+    row<Int> = i / 4096
+    column<Int> = i % 4096
+    input<Int> = ld_i64(p)
+    output<Int> = ld_i64(p + 8)
+    map<Int> = ld_i64(p + 16)
+    assignment<UInt32> = ld_u32(map + row * 4)
+    if (assignment == (4294967295 as UInt32)) {
+        if (!restore) { st_i64(output + i * 8, 0) }
+        return
+    }
+    slot<Int> = (assignment as Int) * 4096 + column
+    if (restore) { st_i64(output + slot * 8, ld_i64(input + i * 8)) }
+    else { st_i64(output + i * 8, ld_i64(input + slot * 8)) }
+}
