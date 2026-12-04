@@ -1,0 +1,81 @@
+// Attribute rank-local producer gaps to the routed weight traversal.
+// The paired Nsight table contains local intervals, with no host-clock alignment.
+import env::{env_get}
+import io::{open_read, read_all, close}
+
+read_text(path<String>)<String> -> {
+    match (open_read(path)) {
+        file -> {
+            value<String> = read_all(file) else ""
+            close(file)
+            return value
+        }
+        ? -> { return "" }
+    }
+}
+
+parse_expert_bytes(path<String>, rank<Int>)<Vec<Int>> -> {
+    values<Vec<Int>> = Vec()
+    lines<Vec<String>> = read_text(path).split("\n")
+    for (index in 0..lines.len() - 1) {
+        line<String> = lines.get(index)
+        if (line.index_of("GLM_DEVICE_EXPERT_TRAFFIC ") != 0) { continue }
+        fields<Vec<String>> = line.split(" ")
+        if (fields.len() != 9 || fields.get(1) != "rank=" + rank.to_string() ||
+            fields.get(2) != "layer=" + (values.len() + 3).to_string() ||
+            fields.get(3) != "rows=4" || fields.get(6).index_of("unique_weight_bytes=") != 0) {
+            return Vec<Int>()
+        }
+        field<String> = fields.get(6)
+        bytes<Int> = field.substring(20, field.len()).to_int()
+        if (bytes < 0 || bytes % 12619776 != 0 || field.substring(20, field.len()) != bytes.to_string()) { return Vec<Int>() }
+        values.push(bytes)
+    }
+    return values
+}
+
+main()<Int> -> {
+    left<Vec<Int>> = parse_expert_bytes(env_get("VYBFORGE_BENCH_EXPERT_LEFT") else "", 0)
+    right<Vec<Int>> = parse_expert_bytes(env_get("VYBFORGE_BENCH_EXPERT_RIGHT") else "", 1)
+    path<String> = env_get("VYBFORGE_BENCH_EXPERT_TRACE") else ""
+    if (left.len() != 42 || right.len() != 42) {
+        println("Expected a complete four-row, 42-layer routed expert inventory on each rank")
+        return 1
+    }
+    compared<Int> = 0
+    delays_match<Int> = 0
+    waits_match<Int> = 0
+    tied_bytes<Int> = 0
+    lines<Vec<String>> = read_text(path).split("\n")
+    for (index in 0..lines.len() - 1) {
+        line<String> = lines.get(index)
+        cells<Vec<String>> = line.split("\t")
+        if (cells.len() != 9) { continue }
+        sequence<Int> = cells.get(0).to_int()
+        if (sequence < 8 || sequence > 90 || sequence % 2 != 0) { continue }
+        if (sequence != 2 * compared + 8 || cells.get(7) != "exl3_combine_batch_rows" ||
+            cells.get(8) != "exl3_combine_batch_rows") {
+            println("The expected routed collective sequence does not match on both ranks")
+            return 2
+        }
+        weight_delta<Int> = left.get(compared) - right.get(compared)
+        gap_delta<Float> = cells.get(5).to_float() - cells.get(6).to_float()
+        wait_delta<Float> = cells.get(4).to_float()
+        if (weight_delta == 0) { tied_bytes = tied_bytes + 1 }
+        else {
+            if ((weight_delta as Float) * gap_delta > 0.0) { delays_match = delays_match + 1 }
+            if ((weight_delta as Float) * wait_delta < 0.0) { waits_match = waits_match + 1 }
+        }
+        println("BENCH_ROUTE_SKEW_LAYER layer=" + (compared + 3).to_string() +
+            " left_minus_right_weight_bytes=" + weight_delta.to_string() +
+            " left_minus_right_producer_us=" + gap_delta.to_string_precise() +
+            " left_minus_right_collective_us=" + wait_delta.to_string_precise())
+        compared = compared + 1
+    }
+    if (compared != 42) { return 3 }
+    println("BENCH_ROUTE_SKEW compared=" + compared.to_string() +
+        " equal_weight_bytes=" + tied_bytes.to_string() +
+        " more_bytes_longer_producer=" + delays_match.to_string() +
+        " fewer_bytes_longer_collective=" + waits_match.to_string())
+    return 0
+}
