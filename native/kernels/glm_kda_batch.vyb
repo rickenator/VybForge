@@ -1,10 +1,11 @@
 // Keep a 128 by 32 state panel on chip for every row of a causal window.
 // Preserve the ordered FP64 reductions and publish every rollback slot.
-kda_recur_batch_state(p<Int>) -> { kda_recur_batch(p, 0) }
-kda_recur_batch_record(p<Int>) -> { kda_recur_batch(p, 1) }
-kda_recur_batch_compact(p<Int>) -> { kda_recur_batch(p, 2) }
+kda_recur_batch_state(p<Int>) -> { kda_recur_batch(p, 0, false) }
+kda_recur_batch_record(p<Int>) -> { kda_recur_batch(p, 1, false) }
+kda_recur_batch_compact(p<Int>) -> { kda_recur_batch(p, 2, false) }
+kda_recur_batch_state_phased(p<Int>) -> { kda_recur_batch(p, 0, true) }
 
-kda_recur_batch(p<Int>, mode<Int>) -> {
+kda_recur_batch(p<Int>, mode<Int>, phased<Bool>) -> {
     state<Int> = ld_i64(p)
     steps<Int> = ld_i64(p + 8)
     span<Int> = ld_i64(p + 16)
@@ -45,6 +46,10 @@ kda_recur_batch(p<Int>, mode<Int>) -> {
         st_shared_f64(i, value)
     }
     kernel_barrier()
+    if (phased) {
+        kda_recur_batch_phases(state, steps, span, betas, heads, rows, slot, slots, state_span, head, first)
+        return
+    }
     if (record_only && first == 0) {
         channel<Int> = head * 128 + thread
         for (row in 0..rows - 1) {
@@ -88,6 +93,61 @@ kda_recur_batch(p<Int>, mode<Int>) -> {
     }
 }
 
+
+// The whole CTA decays and updates state. The original warp still
+// accumulates every query and key dot product in sequence order.
+kda_recur_batch_phases(state<Int>, steps<Int>, span<Int>, betas<Int>, heads<Int>, rows<Int>,
+                       slot<Int>, slots<Int>, state_span<Int>, head<Int>, first<Int>) -> {
+    thread<Int> = tid_x()
+    column<Int> = thread % 32
+    base<Int> = head * 128 * 8
+    b<Int> = first + column
+    for (row in 0..rows - 1) {
+        query<Int> = steps + row * 5 * span + base
+        key<Int> = query + span
+        values<Int> = key + span
+        decay<Int> = values + span
+        output<Int> = decay + span
+        for (part in 0..31) {
+            cell<Int> = part * 128 + thread
+            a<Int> = cell / 32
+            st_shared_f64(cell, ld_shared_f64(cell) * ld_f64(decay + a * 8))
+        }
+        kernel_barrier()
+
+        if (thread < 32) {
+            accum<Float> = 0.0
+            for (a in 0..127) {
+                accum = accum + ld_shared_f64(a * 32 + column) * ld_f64(key + a * 8)
+            }
+            beta<Float> = ld_f64(betas + (row * heads + head) * 8)
+            delta<Float> = (ld_f64(values + b * 8) - accum) * beta
+            st_f64(output + b * 8, delta)
+        }
+        kernel_barrier()
+
+        delta<Float> = ld_f64(output + b * 8)
+        next_slot<Int> = (slot + row + 1) % slots
+        next<Int> = state + next_slot * state_span + (head * 16384 + b) * 8
+        for (part in 0..31) {
+            cell<Int> = part * 128 + thread
+            a<Int> = cell / 32
+            updated<Float> = ld_shared_f64(cell) + ld_f64(key + a * 8) * delta
+            st_shared_f64(cell, updated)
+            st_f64(next + a * 128 * 8, updated)
+        }
+        kernel_barrier()
+
+        if (thread < 32) {
+            value<Float> = 0.0
+            for (a in 0..127) {
+                value = value + ld_shared_f64(a * 32 + column) * ld_f64(query + a * 8)
+            }
+            st_f64(output + b * 8, value)
+        }
+        kernel_barrier()
+    }
+}
 
 // Commit only accepted rows using the original ordered scalar updates.
 // Preserve the live state while the verifier considers each proposal.
