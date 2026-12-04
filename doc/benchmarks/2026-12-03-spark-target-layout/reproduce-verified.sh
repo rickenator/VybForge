@@ -51,6 +51,7 @@ rows=${VYBFORGE_BENCH_DFLASH_ROWS:-4}
 adaptive=${VYBFORGE_BENCH_DFLASH_ADAPTIVE:-0}
 case "$rows:$target_k8:$adaptive" in
     4:0:0|4:1:0) spec_mode=dflash; gate_tree=1 ;;
+    4:1:1) spec_mode=dflash-adaptive; gate_tree=0 ;;
     8:0:0|8:1:0) spec_mode=dflash-wide; gate_tree=0 ;;
     8:0:1|8:1:1) spec_mode=dflash-adaptive-wide; gate_tree=0 ;;
     *) exit 2 ;;
