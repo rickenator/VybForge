@@ -4369,3 +4369,10 @@ the complete tree commit. Its four-row windows took
 142.344–152.600 ms. The corresponding uncompressed vector-load
 control ranged from 143.764 to 146.614 ms. The paired serving
 run is queued.
+
+The c8f06be aligned-activation build matched all 1,280 caller
+tokens and completed all requests on each rank. Short medians
+were 16.9771 code and 16.3080 math, up from the portable decoder
+control at 16.8559 and 16.1381. Extended medians were 16.2565
+and 14.9860. The packed shared weight candidate uses the same
+EXL3 activation kernel for its comparison.
