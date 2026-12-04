@@ -18,6 +18,14 @@ The runner checks the pinned compiler digest and both numerical captures
 before serving. See the [per-run timings and rank memory](dsa-panel-http/release-report.log),
 [token receipts](dsa-panel-http/) and [rank gate evidence](dsa-panel-gate/).
 
+The three- and four-row vocabulary projection with activations
+pre-cast to FP32 reached **16.5708 code** and **15.8416 math** at
+`291a2c7665d04b925010ad5b6b4d21ce05396985`. These are the
+highest short-workload medians measured in this suite. The DSA
+panels alone were slightly faster on the two extended prompts.
+Both configurations matched the target gate and all 1,280 tokens.
+[Vocabulary projection receipts](vocab-precast-http/)
+
 ## Earlier measurements
 
 The original batched DSA projections at `1bb1b80` reached 16.0018 code

@@ -4111,3 +4111,21 @@ prefetch ran on the forked stream during the exchange, and
 its integrated result did not improve the matched pre-panel
 baseline. Keep it off in the verified performance variant.
 [Rank captures and HTTP receipts](benchmarks/2026-12-03-spark-target-layout/attention-prefetch-http/)
+
+
+The recovery audit found four completed HTTP trials. All eight
+160-token sequences in each trial matched greedy. The activation
+precast vocabulary head measured 16.5708 code and 15.8416 math,
+with 15.6965 and 14.4724 on longer prompts. The clean DSA panel
+reproduction measured 16.3990 code and 15.7257 math. The Q4
+DFlash draft measured 8.36528 and 8.34347. Native DSpark with
+its Q4 draft MLP measured 10.0237 and 8.62069. DSpark reused
+the target vocabulary tensors after comparing both full tensor
+SHA-256 values on each Spark.
+
+At ac42593, DSpark defaults to BF16 with rank-local MLP shards
+for the next measured run, and the opt-in Q4 kernel uses native
+FP32 loads to keep its draft arithmetic at the intended width.
+The BF16 DSpark trial enables DSA panels. An independent run
+tests corrected Q4 with the original frozen DFlash2 checkpoint.
+The vocabulary precast and DSA panels are also queued together.
