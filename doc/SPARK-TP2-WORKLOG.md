@@ -4129,3 +4129,19 @@ FP32 loads to keep its draft arithmetic at the intended width.
 The BF16 DSpark trial enables DSA panels. An independent run
 tests corrected Q4 with the original frozen DFlash2 checkpoint.
 The vocabulary precast and DSA panels are also queued together.
+
+The BF16 DSpark four-row gate completed both bytewise comparisons
+before the runner was edited in place. The edit invalidated Bash's
+position in the running script, so the first serving phase never
+started. The resumed run uses an immutable script from ac42593 and
+checks the existing numerical files again before starting HTTP.
+The eight-row trial uses the mixed-width gate and a separate run ID.
+
+The previous Q4 draft PTX contained 42 instructions referring to
+FP64. The rebuilt module contains zero. The profiled DSA panel
+window on Lefty used 147.778 ms for the target and verifier, with
+34.901 ms exclusive routed EXL3 work, 12.001 ms exclusive
+hyperconnection projection, and 10.972 ms exclusive NCCL. The
+new aa89add probe keeps each hyperconnection balance cell in a
+register and preserves the ordered FP64 sums via warp shuffles.
+The exact gate is queued for that kernel.
