@@ -4336,3 +4336,9 @@ The evict-first load build at 32f1751 passed both 45-layer
 byte captures, the three rollbacks and the complete tree
 commit. The four-row fixture ranged from 135.510 to 141.647 ms,
 overlapping the streaming pipeline control’s 137.704–139.784 ms.
+
+The Vyb funnel-shift build at 49031b9 passed all 1,280
+caller comparisons, with 16.8500 code and 16.1056 math median
+accepted tokens/s. On this configuration the single PTX shift
+did not improve caller throughput over the portable two-word
+window. Keep it on the compiler experiment branch.
