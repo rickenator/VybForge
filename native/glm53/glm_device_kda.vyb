@@ -321,9 +321,16 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
         recur_name = "kda_recur_step_recompute"
         if (parents != 0) { recur_name = "kda_recur_tree_recompute" }
     }
+    live_state<Bool> = prefix && compact_meta != 0 &&
+        (env_get("VYBFORGE_DEVICE_KDA_STATE_LIVE") else "0") == "1"
+    rms_name<String> = "kda_gated_rms"
+    if (live_state) {
+        conv_name = "kda_prepare_step_rotating_live"
+        rms_name = "kda_gated_rms_live"
+    }
     conv<Int> = module_func(kda_module, conv_name)
     recur<Int> = module_func(kda_module, recur_name)
-    rms<Int> = module_func(kda_module, "kda_gated_rms")
+    rms<Int> = module_func(kda_module, rms_name)
     if (cast == 0 || project == 0 || reduce == 0 || stage == 0 || beta == 0 || conv == 0 || recur == 0 ||
         rms == 0) { return empty }
 
@@ -338,7 +345,7 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
     batch_args<Int> = beta_args + 72
     bytes<Int> = batch_args
     if (batch_recur != 0) { bytes = bytes + 72 }
-    if (compact_meta != 0) { bytes = bytes + 16 }
+    if (compact_meta != 0) { bytes = bytes + 24 }
     params<Int> = dev_alloc(bytes)
     if (params == 0) { return empty }
     host<Int> = pinned_alloc(bytes)
@@ -368,6 +375,7 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
             freedom {
                 at(from<loc<Int>>(host + batch_args + 72)) = records
                 at(from<loc<Int>>(host + batch_args + 80)) = compact_meta
+                at(from<loc<Int>>(host + batch_args + 88)) = live
             }
         }
     }
@@ -441,7 +449,14 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
         }
         device_parameter_block(p + rms_offset, [row_step + 4 * span, gate + row * span, weights.norm,
             normalized + row * span, 0, 0, 0, 0, 0])
-        freedom { at(from<loc<Float>>(p + rms_offset + 32)) = 1e-5 }
+        freedom {
+            at(from<loc<Float>>(p + rms_offset + 32)) = 1e-5
+            if (live_state) {
+                at(from<loc<Int>>(p + conv_offset + 152)) = live
+                at(from<loc<Int>>(p + rms_offset + 40)) = live
+                at(from<loc<Int>>(p + rms_offset + 48)) = row
+            }
+        }
     }
 
     rc<Int> = tensor_upload_on(stream, params, host, bytes)
