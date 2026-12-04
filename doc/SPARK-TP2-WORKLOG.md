@@ -5100,3 +5100,27 @@ The fixture accepts complete balanced routes and rejects duplicate
 ownership. The paired code and math replays will turn the single
 sample of per-layer rank skew into a complete workload inventory.
 [Route inventory source](https://github.com/rickenator/VybForge/commit/c797e5a)
+
+The corrected six-row Inco shortlist run at 50bf85d matched both
+frozen captures and all 1,280 caller token IDs. It used 47 and 49
+short code and math rounds, compared with 55 and 57 for the phased
+KDA control. The wider windows cost more overall. The medians
+were 17.1776 and 16.0285 accepted tokens/s, with extended rates
+of 17.0535 and 14.0997. Retain four rows for the current live path.
+[Six-row exact gate and caller receipts](https://github.com/rickenator/VybForge/tree/1c2b432/doc/benchmarks/2026-12-03-spark-target-layout/six-k8)
+
+Both frozen rank captures passed for the head-local KDA preparation
+at 4e8495b, combined phased KDA and parallel expert route groups at
+f56fbaf, and the four-row Modal target at ae0d1e3. Their full caller
+runs are queued.
+
+Source b63ee60 lets the row-local draft context projection run beside
+the target vocabulary head on an auxiliary CUDA stream. Dependency
+events order the tap reads and KV update. The verifier still decides
+which rows can write the draft KV cache. Host AOT and launcher checks
+passed. The complete paired gate and caller run are queued.
+[Draft context overlap source](https://github.com/rickenator/VybForge/commit/b63ee60)
+
+The standalone EXL3 occupancy probe reached Lefty but its launcher
+passed a literal plus sign to the remote environment command. The
+launcher was corrected at 4e5b0b5 and the probe is queued again.
