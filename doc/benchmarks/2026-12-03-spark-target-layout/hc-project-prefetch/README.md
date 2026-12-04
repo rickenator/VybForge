@@ -24,3 +24,13 @@ VYBFORGE_BENCH_DFLASH_VOCAB_Q4=1 VYBFORGE_BENCH_HC_PREFETCH=1 \
   bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh \
   RUN_TAG vocab-panel-exl-pipeline-hc-dot4a
 ```
+
+The independent repeat at the same source reached 18.1223 tokens/s
+on code and 17.6579 on math. Both numerical captures and all 1,280
+caller IDs matched again.
+
+The fourth code round emitted three tokens on both ranks in the packed
+DFlash baseline trace and with projection prefetch. Exclusive
+projection time fell from 11.615–12.976 ms to 9.552–9.558 ms. The target
+round took 134.469–134.472 ms, compared with 140.957–140.960 ms in the
+baseline trace. Other stages also varied.
