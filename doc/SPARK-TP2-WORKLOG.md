@@ -4725,3 +4725,18 @@ code and math reached 17.7144 and 16.7461, respectively. Every one of the
 requests. The original target vocabulary remains BF16. The same source
 is running through a clean repeat and matched BF16/int4 stage traces.
 [First paired packed DFlash suite](https://github.com/rickenator/VybForge/tree/70b63f1ca35afb384e2bce4be2e987835ca3213e/doc/benchmarks/2026-12-03-spark-target-layout/dflash-q4-vocab)
+
+The resident EXL3 schedule at d1e74d7 preserved all 1,280 caller IDs
+and both numerical captures. The medians were 17.4144 on code and
+17.2249 on math. The target-gate window timings overlapped the
+reference. Retain the original tile grid for the current best
+four-row configuration.
+[Resident expert worker receipts](benchmarks/2026-12-03-spark-target-layout/exl3-workers/)
+
+The opt-in attention relay at 3557bb2 computes the first four ordered
+FP32 partials on rank zero. Rank one receives that sum, continues with
+its four partials, and sends the final value for both ranks to widen.
+Each message carries one FP32 value per output, compared with four in
+each direction for the existing all-gather. The paired launcher is
+checking both numerical outputs and caller throughput before adopting it.
+[Ordered attention exchange implementation](https://github.com/rickenator/VybForge/commit/3557bb2)
