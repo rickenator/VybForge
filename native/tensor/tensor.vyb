@@ -28,6 +28,11 @@ import cuda_binding::{cuInit, cuDeviceGetCount, cuDeviceGet, cuMemHostRegister_v
 import cuda_binding::{cuMemHostAlloc, cuMemFreeHost, cuMemcpyDtoHAsync_v2}
 import io::{open_read, read_all}
 import time::{time_mono_millis}
+import env::{env_get}
+
+share(all)
+cuModuleLoad(handle<loc<loc<CVoid>>>, path<CString>)<CInt>
+
 
 // Initialize the CUDA driver and retain+set the primary context of device 0.
 // Returns 0 on success, else a negative code.
@@ -49,6 +54,16 @@ share(all) tensor_init()<Int> -> {
 // Load a CUmodule from a PTX file (with the NO_BINARY_FOR_GPU-once reload
 // retry). Returns an opaque module handle as Int (0 = failure).
 share(all) module_load_path(path<String>)<Int> -> {
+    if ((env_get("VYBFORGE_DEVICE_SM121") else "0") == "1" && path.ends_with(".ptx")) {
+        cubin<String> = path.substring(0, path.len() - 4) + ".sm121.cubin"
+        freedom {
+            handle<loc<CVoid>> = from<loc<CVoid>>(0)
+            rc<Int> = cuModuleLoad(loc(handle), cubin) as Int
+            if (rc == 0) { return addr(handle) }
+            println("CUDA_IMAGE_LOAD_FAIL path=" + cubin + " rc=" + rc.to_string())
+            return 0
+        }
+    }
     ptx<String> = ""
     match (open_read(path)) { f -> { match (read_all(f)) { g -> { ptx = g } ? -> { return 0 } } } ? -> { return 0 } }
     hmod<Int> = 0

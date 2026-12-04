@@ -253,6 +253,9 @@ if [[ -n $dflash_checkpoint ]]; then
 fi
 ptx=()
 for kernel in "${kernels[@]}"; do ptx+=("native/build/$kernel.ptx"); done
+sm121=${VYBFORGE_DEVICE_SM121:-0}
+case "$sm121" in 0|1) ;; *) exit 2 ;; esac
+printf '%s\n' "$sm121" >"$artifacts/sm121"
 bundle=$(mktemp "/tmp/vybforge-device-$run.XXXXXXXX.tar")
 tar -cf "$bundle" native/{tensor,glm53,torchload,json,tokenizer}/*.vyb     native/host/{glm_device_generate,glm_bench,glm_bench_metrics}.vyb native/exl3/map.bin "${ptx[@]}"
 sha256sum "$bundle" "${ptx[@]}" >"$artifacts/input.sha256"
@@ -272,10 +275,17 @@ for node in "$rank0" "$rank1"; do
     ssh -o ConnectTimeout=5 "$node" "mkdir -p $stage"
     scp -q "$bundle" "$node:$stage/input.tar"
     ssh -o ConnectTimeout=5 "$node" "cd $stage && tar -xf input.tar"
+    if [[ $sm121 == 1 ]]; then
+        ssh -o ConnectTimeout=5 "$node" "cd $stage && bash -s" <scripts/device_assemble_sm121.sh \
+            >"$artifacts/$node.sm121.sha256"
+    fi
 done
+
+if [[ $sm121 == 1 ]]; then cmp "$artifacts/$rank0.sm121.sha256" "$artifacts/$rank1.sm121.sha256"; fi
 
 rank_env=(
     "VYB_STDLIB=$toolchain/stdlib"
+    "VYBFORGE_DEVICE_SM121=$sm121"
     "VYBFORGE_DEVICE_BF16_LAYOUT=$layout"
     "VYBFORGE_DEVICE_KDA_LAYOUT=$kda_layout"
     "VYBFORGE_DEVICE_DSA_LAYOUT=$dsa_layout"

@@ -165,6 +165,9 @@ nodes=("${TP_LEFTY:-lefty.tail62b3b3.ts.net}" "${TP_RIGHTY:-righty.tail62b3b3.ts
 peer=${TP_LEFTY_PEER_IP:-192.168.192.1}
 port=${TP_DEVICE_PORT:-18446}
 ptx=(native/build/{kda_decode,glm_kda_batch,dsa_mla,bfgemm,glm_bf16_row,layer,glm_shared_ffn,glm_route_select,exl3,exl3mv,glm_exl3_stage,glm_exl3_stage_pair,glm_exl3_stage_trellis,glm_exl3_stage_fused,glm_exl3_stage_fused_wide,glm_exl3_stage_fused_reduce,glm_exl3_stage_fused_reduce2,glm_exl3_stage_fused_reduce16,lm_head}.ptx)
+sm121=${VYBFORGE_DEVICE_SM121:-0}
+case "$sm121" in 0|1) ;; *) exit 2 ;; esac
+printf '%s\n' "$sm121" >"$artifacts/sm121"
 bundle=$(mktemp "/tmp/vybforge-device-gate-$run.XXXXXXXX.tar")
 tar -cf "$bundle" native/{tensor,glm53,torchload,json}/*.vyb "$test_source" native/exl3/map.bin "${ptx[@]}"
 sha256sum "$bundle" "${ptx[@]}" >"$artifacts/input.sha256"
@@ -180,10 +183,17 @@ for node in "${nodes[@]}"; do
     ssh -o ConnectTimeout=5 "$node" "mkdir $stage"
     scp -q "$bundle" "$node:$stage/input.tar"
     ssh -o ConnectTimeout=5 "$node" "cd $stage && tar -xf input.tar"
+    if [[ $sm121 == 1 ]]; then
+        ssh -o ConnectTimeout=5 "$node" "cd $stage && bash -s" <scripts/device_assemble_sm121.sh \
+            >"$artifacts/$node.sm121.sha256"
+    fi
 done
+
+if [[ $sm121 == 1 ]]; then cmp "$artifacts/${nodes[0]}.sm121.sha256" "$artifacts/${nodes[1]}.sm121.sha256"; fi
 
 gate_env=(
     "VYB_STDLIB=$toolchain/stdlib"
+    "VYBFORGE_DEVICE_SM121=$sm121"
     "VYBFORGE_DEVICE_BF16_LAYOUT=$layout"
     "VYBFORGE_DEVICE_KDA_LAYOUT=$kda_layout"
     "VYBFORGE_DEVICE_DSA_LAYOUT=$dsa_layout"
