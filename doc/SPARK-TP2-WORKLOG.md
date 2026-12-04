@@ -4021,3 +4021,41 @@ VybForge 62b896b adds a native four-bit panel format solely for
 the draft MLP projections. The separately loaded 45-layer target
 retains the frozen checkpoint and numerical path. The full paired
 suite will measure proposal acceptance and timing together.
+
+### Wider verification and draft acceptance
+
+Live route traffic at 7141e1e recorded 7,433,048,064 unique routed
+weight bytes on Lefty and 7,508,766,720 on Righty for the fourth
+16-row lookup verification round. The two ranks saw 589 and 595
+groups, of which 343 and 323 belonged to one row. The largest group
+contained 15 rows. The fixed 40-token diagnostic completed exactly,
+accepting 2 of 18 proposals across 37 windows. This observed
+window includes padded rows. Its route bytes alone imply 33 ms per
+rank at the measured streaming rate before attention, projections,
+collectives and draft work.
+
+DSA panels at a043f09 matched all 138 tensors on both ranks and
+the tree rollback. Three four-row verification trials took
+147.855, 142.458 and 145.155 ms. The separate 449add6 prefetch
+trials were also byte-exact and took 151.106, 145.422 and 152.280 ms.
+The repeated serving measurements determine whether either is
+worth retaining on the fast path.
+
+Vyb 1f65aa05 rejects a native call with the wrong number of arguments
+before JIT execution or object emission. The draft MLP work
+encountered a call with an omitted argument that passed semantic
+analysis and previously let the compiler emit an incomplete object.
+The regression now exits with a diagnostic and leaves no object.
+
+VybForge 6c6a258 builds a native DSpark block and distributed
+Markov head from the published Flash draft
+RedHatAI/GLM-5.3-Flash-speculator.dspark-preview at
+738c283a7e860d7dafce5785161466bc556e5cae. Its 5,078,630,866-byte
+safetensors image verified against the published SHA-256 on Godzilla.
+The loader uses six target taps and separate 64-head causal draft
+attention. The first paired attempt uses only the proposal prefix
+that fits the pre-existing exact verification window. The checkpoint
+staging script compares both full draft vocabulary tensors with
+the target before sharing their GPU storage. No acceptance rate or
+speed is established yet.
+[Checkpoint and format](https://huggingface.co/RedHatAI/GLM-5.3-Flash-speculator.dspark-preview/tree/738c283a7e860d7dafce5785161466bc556e5cae)
