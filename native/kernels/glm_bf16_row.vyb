@@ -745,8 +745,8 @@ glm_bf16_batch_k8(p<Int>, groups<Int>, prefix<Bool>) -> {
     columns_per_block<Int> = dim_x() / groups
     blocks<Int> = (columns + columns_per_block - 1) / columns_per_block
     split<Int> = blk_x() / blocks
-    column<Int> = blk_x() % blocks * columns_per_block + tid_x() % columns_per_block
-    if (column >= columns) { return }
+    column_block<Int> = blk_x() % blocks
+    column<Int> = column_block * columns_per_block + tid_x() % columns_per_block
     first_row<Int> = tid_x() / columns_per_block * 4
     active<Int> = 4
     if (prefix) {
@@ -754,8 +754,24 @@ glm_bf16_batch_k8(p<Int>, groups<Int>, prefix<Bool>) -> {
         if (live != 0) {
             count<Int> = ld_i64(live)
             if (count > 0 && count < groups * 4) { active = count - first_row }
+            if (groups == 4 && count > 0 && count <= 4) {
+                // A narrow prefix needs only one row group. Reuse the
+                // captured grid while all 256 lanes of each useful CTA
+                // traverse distinct columns. Keep padded partials zero.
+                if (column < columns) {
+                    first_padding<Int> = 4 + tid_x() / columns_per_block * 3
+                    pad<Int> = partials + ((split * 16 + first_padding) * columns + column) * 4
+                    st_f32(pad, 0.0)
+                    st_f32(pad + columns * 4, 0.0)
+                    st_f32(pad + columns * 8, 0.0)
+                }
+                column = column_block * dim_x() + tid_x()
+                first_row = 0
+                active = count
+            }
         }
     }
+    if (column >= columns) { return }
     span<Int> = width / splits
     tile<Int> = split * span / 8
     limit<Int> = tile + span / 8
