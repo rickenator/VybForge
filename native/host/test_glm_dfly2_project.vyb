@@ -1,5 +1,8 @@
 // Compare graph replays with an independent scalar Q4_K decode.
 import env::{env_get}
+import glm_device_collective::{GlmDeviceCollective, glm_device_collective_local,
+    glm_device_collective_create, glm_device_collective_destroy}
+import glm_device_rank::{glm_device_comm_create, glm_device_comm_destroy}
 import dfly2_attention_probe::{dfly2_test_attention}
 import dfly2_moe_probe::{dfly2_test_router, dfly2_test_experts}
 import dfly2_quant_probe::{dfly2_byte, dfly2_half, dfly2_q4_reference}
@@ -454,6 +457,19 @@ main()<Int> -> {
         module_path = "native/build/glm_dfly2_attention.ptx"
         entry_name = "dfly2_q4k_batch6"
     }
+    communication<Int> = 0
+    communicator<Int> = 0
+    collective<GlmDeviceCollective> = glm_device_collective_local(stream)
+    if (rows == 6) {
+        peer<String> = env_get("PEER_IP") else "192.168.192.1"
+        port<Int> = (env_get("PORT") else "18479").to_int()
+        communication = cuda_stream_nonblocking()
+        if (communication == 0) { return 3 }
+        communicator = glm_device_comm_create(rank, peer, port)
+        if (communicator == 0) { return 3 }
+        collective = glm_device_collective_create(stream, communication, communicator)
+        if (collective.comm == 0) { return 3 }
+    }
     module_handle<Int> = module_load_path(module_path)
     kernel<Int> = module_func(module_handle, entry_name)
     arena<Int> = glm_dfly2_stage_weights(borrow(plan), stream)
@@ -487,13 +503,18 @@ main()<Int> -> {
         okay = moe_module != 0 && dfly2_test_router(borrow(plan), stream, moe_module, arena)
         if (okay) { println("GLM_DFLY2_ROUTER_OK rank=" + rank.to_string() + " selections=36") }
         if (okay) {
-            okay = dfly2_test_experts(borrow(plan), stream, module_handle, moe_module, arena)
+            okay = dfly2_test_experts(borrow(plan), stream, module_handle, moe_module, arena, borrow(collective))
             if (okay) { println("GLM_DFLY2_EXPERT_OK rank=" + rank.to_string() + " values=24") }
         }
     }
     if (host != 0) { pinned_free(host) }
     if (device != 0) { dev_free(device) }
     if (arena != 0) { dev_free(arena) }
+    if (communicator != 0) {
+        glm_device_collective_destroy(borrow(collective))
+        glm_device_comm_destroy(communicator)
+        cuda_stream_destroy(communication)
+    }
     cuda_stream_destroy(stream)
     if (!okay) { return 4 }
     trials<Int> = 2

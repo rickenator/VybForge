@@ -48,16 +48,25 @@ glm_device_collective_create(compute<Int>, communication<Int>, comm<Int>)<GlmDev
 
 // Call after scheduling the rank-local output. This returns after submission.
 // The compute stream can run independent work while NCCL reads src.
-share(all)
-glm_device_reduce_enqueue(c<their<GlmDeviceCollective> const>, src<Int>, dst<Int>, count<Int>)<Int> -> {
+device_reduce_enqueue(c<their<GlmDeviceCollective> const>, src<Int>, dst<Int>, count<Int>, dtype<Int>)<Int> -> {
     if (c.produced == 0 || c.reduced == 0 || src == 0 || dst == 0 || count <= 0) { return -1 }
     rc<Int> = cuda_dependency_record(c.compute, c.produced)
     if (rc != 0) { return rc }
     rc = cuda_stream_wait_event(c.communication, c.produced)
     if (rc != 0) { return rc }
-    freedom { rc = ncclAllReduce(src, dst, count, 8, 0, c.comm, c.communication) as Int }
+    freedom { rc = ncclAllReduce(src, dst, count, dtype, 0, c.comm, c.communication) as Int }
     if (rc != 0) { return rc }
     return cuda_dependency_record(c.communication, c.reduced)
+}
+
+share(all)
+glm_device_reduce_enqueue(c<their<GlmDeviceCollective> const>, src<Int>, dst<Int>, count<Int>)<Int> -> {
+    return device_reduce_enqueue(c, src, dst, count, 8)
+}
+
+share(all)
+glm_device_reduce_enqueue_f32(c<their<GlmDeviceCollective> const>, src<Int>, dst<Int>, count<Int>)<Int> -> {
+    return device_reduce_enqueue(c, src, dst, count, 7)
 }
 
 // Place immediately before a consumer of dst or reuse of src. Each collective

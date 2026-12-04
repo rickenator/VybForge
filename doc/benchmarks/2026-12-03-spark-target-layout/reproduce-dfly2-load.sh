@@ -42,7 +42,8 @@ if [[ ${VYBFORGE_DFLY2_PROJECT_PROBE:-0} == 1 ]]; then
     driver=native/host/test_glm_dfly2_project.vyb
     sources[0]=$driver
     sources+=(native/host/dfly2_attention_probe.vyb native/host/dfly2_moe_probe.vyb
-        native/host/dfly2_quant_probe.vyb native/glm53/glm_device_dfly2_moe.vyb)
+        native/host/dfly2_quant_probe.vyb native/glm53/glm_device_dfly2_moe.vyb
+        native/glm53/glm_device_collective.vyb native/glm53/glm_device_rank.vyb)
     mkdir -p native/build
     source=native/kernels/rq4k.vyb
     ptx=native/build/rq4k.ptx
@@ -86,10 +87,12 @@ for rank in 0 1; do
     node=${nodes[$rank]}
     launch=(timeout -k 15s 300s env "RANK=$rank" "VYBFORGE_DFLY2_GGUF=$weights/model.gguf"
         "VYBFORGE_DFLY2_PROJECT_BATCH=$batch"
+        "PEER_IP=${TP_LEFTY_PEER_IP:-192.168.192.1}" "PORT=${TP_DEVICE_PORT:-18479}"
+        "NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0" "NCCL_SOCKET_IFNAME=enp1s0f0np0"
         "VYB_STDLIB=$toolchain/stdlib" "$toolchain/build/vyb"
         --module-path native/gguf --module-path native/glm53 --module-path native/tensor
         --module-path native/torchload --module-path native/json
-        --module-path "$toolchain/bindings/cuda" "$driver")
+        --module-path "$toolchain/bindings/cuda" --module-path "$toolchain/stdlib/network" "$driver")
     printf -v command '%q ' "${launch[@]}"
     ssh -x "$node" "cd $stage && tar -xf input.tar && $command" >"$out/rank$rank.log" 2>&1 &
     pids+=("$!")
@@ -105,6 +108,7 @@ for rank in 0 1; do
         grep -qx "GLM_DFLY2_ATTENTION_OK rank=$rank values=24576 rows=6" "$out/rank$rank.log" || failed=1
         grep -qx "GLM_DFLY2_ROUTER_OK rank=$rank selections=36" "$out/rank$rank.log" || failed=1
         grep -qx "GLM_DFLY2_EXPERT_OK rank=$rank values=24" "$out/rank$rank.log" || failed=1
+        grep -qx "GLM_DFLY2_EXPERT_REDUCE_OK rank=$rank values=24" "$out/rank$rank.log" || failed=1
     fi
 done
 cat "$out"/rank{0,1}.log

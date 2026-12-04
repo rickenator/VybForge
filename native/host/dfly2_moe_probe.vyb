@@ -2,6 +2,7 @@ import io::{open_read, close}
 import dfly2_quant_probe::{dfly2_q4_reference}
 import tensor::{dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on}
 import cuda_graph::{cuda_stream_sync}
+import glm_device_collective::{GlmDeviceCollective, glm_device_reduce_enqueue_f32, glm_device_reduce_join}
 import st_offsets::{st_read_fd}
 import glm_device_dfly2_load::{GlmDfly2Plan, GlmDfly2Weight}
 import glm_device_dfly2_moe::{GlmDfly2Routes, glm_dfly2_router_workspace_bytes, glm_dfly2_router_create,
@@ -123,11 +124,13 @@ dfly2_test_router(plan<their<GlmDfly2Plan> const>, stream<Int>, module_handle<In
 }
 
 dfly2_copy_expert_slice(plan<their<GlmDfly2Plan> const>, file<Int>, name<String>,
-                         host<Int>, relative<Int>, bytes<Int>)<Bool> -> {
+                         host<Int>, expert<Int>, bytes<Int>)<Bool> -> {
     for (index in 0..plan.tensors.len() - 1) {
         item<GlmDfly2Weight> = plan.tensors.get(index)
         if (item.name == name) {
-            return relative + bytes <= item.bytes && st_read_fd(file, item.source + relative, host, bytes)
+            source<Int> = item.source
+            if (expert >= 0) { source = source - plan.rank * item.bytes + expert * bytes }
+            return st_read_fd(file, source, host, bytes)
         }
     }
     return false
@@ -135,15 +138,13 @@ dfly2_copy_expert_slice(plan<their<GlmDfly2Plan> const>, file<Int>, name<String>
 
 dfly2_copy_expert(plan<their<GlmDfly2Plan> const>, file<Int>, expert<Int>, host<Int>)<Bool> -> {
     size<Int> = 4718592
-    relative<Int> = 0
     ending<String> = "_shexp.weight"
     if (expert >= 0) {
-        relative = expert * size
         ending = "_exps.weight"
     }
-    return dfly2_copy_expert_slice(plan, file, "blk.0.ffn_gate" + ending, host, relative, size) &&
-        dfly2_copy_expert_slice(plan, file, "blk.0.ffn_up" + ending, host + size, relative, size) &&
-        dfly2_copy_expert_slice(plan, file, "blk.0.ffn_down" + ending, host + 2 * size, relative, size)
+    return dfly2_copy_expert_slice(plan, file, "blk.0.ffn_gate" + ending, host, expert, size) &&
+        dfly2_copy_expert_slice(plan, file, "blk.0.ffn_up" + ending, host + size, expert, size) &&
+        dfly2_copy_expert_slice(plan, file, "blk.0.ffn_down" + ending, host + 2 * size, expert, size)
 }
 
 dfly2_expert_reference(output<Int>, fixture<Int>, mid<Int>, rank<Int>)<Bool> -> {
@@ -155,7 +156,7 @@ dfly2_expert_reference(output<Int>, fixture<Int>, mid<Int>, rank<Int>)<Bool> -> 
         for (slot in 0..3) {
             group<Int> = (slot + row) % 3
             if (slot == 3) { group = 3 }
-            if ((rank == 0 && group != 2) || (rank == 1 && group == 2)) {
+            if (rank < 0 || (rank == 0 && group != 2) || (rank == 1 && group == 2)) {
                 packed<Int> = fixture + group * 3 * 4718592
                 up<Int> = packed + 4718592
                 down<Int> = up + 4718592
@@ -198,7 +199,7 @@ dfly2_expert_reference(output<Int>, fixture<Int>, mid<Int>, rank<Int>)<Bool> -> 
 
 share(all)
 dfly2_test_experts(plan<their<GlmDfly2Plan> const>, stream<Int>, q4_module<Int>,
-                   moe_module<Int>, arena<Int>)<Bool> -> {
+                   moe_module<Int>, arena<Int>, collective<their<GlmDeviceCollective> const>)<Bool> -> {
     input_bytes<Int> = 6 * 4096 * 4
     ids_bytes<Int> = 6 * 3 * 8
     routes_bytes<Int> = ((ids_bytes + 6 * 3 * 4 + 15) / 16) * 16
@@ -210,14 +211,12 @@ dfly2_test_experts(plan<their<GlmDfly2Plan> const>, stream<Int>, q4_module<Int>,
     okay<Bool> = device != 0 && host != 0
     if (okay) {
         packed<Int> = host + fixture_offset
-        images<[Int;4]> = [0, 63, 0, -1]
+        images<[Int;4]> = [0, 63, 64, -1]
         match (open_read(plan.path)) {
             file -> {
                 for (group in 0..3) {
-                    if ((plan.rank == 0 && group != 2) || (plan.rank == 1 && group == 2)) {
-                        okay = dfly2_copy_expert(plan, file.fd, images[group], packed + group * 3 * 4718592)
-                        if (!okay) { break }
-                    }
+                    okay = dfly2_copy_expert(plan, file.fd, images[group], packed + group * 3 * 4718592)
+                    if (!okay) { break }
                 }
                 close(file)
             }
@@ -247,6 +246,15 @@ dfly2_test_experts(plan<their<GlmDfly2Plan> const>, stream<Int>, q4_module<Int>,
                 tensor_download_on(stream, host + upload_bytes, device + upload_bytes, input_bytes) == 0 &&
                 cuda_stream_sync(stream) == 0 &&
                 dfly2_expert_reference(host + upload_bytes, packed, packed + 4 * 3 * 4718592, plan.rank)
+            if (okay) {
+                result<Int> = device + upload_bytes
+                okay = glm_device_reduce_enqueue_f32(collective, result, result, 6 * 4096) == 0 &&
+                    glm_device_reduce_join(collective) == 0 &&
+                    tensor_download_on(stream, host + upload_bytes, result, input_bytes) == 0 &&
+                    cuda_stream_sync(stream) == 0 &&
+                    dfly2_expert_reference(host + upload_bytes, packed, packed + 4 * 3 * 4718592, -1)
+                if (okay) { println("GLM_DFLY2_EXPERT_REDUCE_OK rank=" + plan.rank.to_string() + " values=24") }
+            }
             glm_dfly2_q4_projection_destroy(graph)
         }
     }
