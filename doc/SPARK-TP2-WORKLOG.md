@@ -5224,3 +5224,46 @@ available to the JIT. VybForge 5fdce26 stages the compiler and
 runtime by digest for the paired AOT benchmark.
 [Quarantine and native-link source](https://github.com/rickenator/Vyb/commit/ad381b81)
 [Paired AOT source](https://github.com/rickenator/VybForge/commit/5fdce26)
+
+### DSpine2 draft and paired acceptance
+
+Adaptive source 7bf6d87 reached 19.9584 accepted tokens/s on code and
+19.3081 on math, with extended-context rates of 18.7451 and 16.7734.
+It passed both 138-tensor, 45-layer captures, mixed-width rollback,
+and every one of the 1,280 greedy output IDs. Peak sampled use was
+128,911,294,464 bytes on Lefty and 129,894,019,072 on Righty.
+[Paired adaptive serving receipts](https://github.com/rickenator/VybForge/tree/fbd7923/doc/benchmarks/2026-12-03-spark-target-layout/adaptive-fast)
+
+The experimental DSpine2 forward pass at bf0194b uses the native Vyb
+draft with adjacent feature injection. Its draft revision is
+2c0a63b99802d00a2f2786adb809b5e5abb47567, with SHA-256
+2987dd110a43d09dd0caf71f308e3b586bd10504eb13b553091cbfe131edc55e.
+Four-row verification matched both numerical captures and all 1,280
+greedy caller IDs. Medians were 16.7578 on code and 16.4177 on math,
+with 15.9947 and 14.8133 at extended context. Code accepted 104
+draft tokens in 55 rounds, and math accepted 102 in 57. This uses a
+sixteen-row draft, with three candidates consumed per target round.
+The wide forward-only and separate device-side discrete refinement
+runs are in progress. The four-row refinement scores up to 16
+candidates per rank, then chooses each next proposal on the GPU.
+[DSpine2 four-row paired receipts](https://github.com/rickenator/VybForge/tree/3b03280922f870c6ef84629a7804d341bef460c3/doc/benchmarks/2026-12-03-spark-target-layout/dspine2)
+[Discrete refinement source](https://github.com/rickenator/VybForge/commit/6ca83c3)
+
+To reproduce the four-row result from a clean checkout of bf0194b,
+stage the pinned draft with stage-dspine2.sh, then run
+reproduce-verified.sh RUN_TAG dspine-two-rank from the same benchmark
+directory. Set VYBFORGE_BENCH_DSPINE_ROWS to 16 for the revised wide
+source or VYBFORGE_BENCH_DSPINE_REFINE to 1 on the refinement branch.
+
+The first paired AOT serving attempt linked cleanly on both ranks
+and passed the separate JIT numerical gate. Its rank zero executable
+returned 1 before the first model-load memory record. A lightweight
+probe on Lefty matched JIT and AOT environment values, fixed code
+prompt length and integer parsing. Source b2a3e13 adds explicit
+input and CUDA failure diagnostics for the next AOT run.
+
+The isolated 64-register EXL3 panel variant matched both 45-layer
+captures and all 40 lookup diagnostic IDs. Rank zero median time
+for a filled 16-row verification was 396.955 ms against 385.088 ms
+with the existing register budget. Its caller diagnostic measured
+5.42005 tokens/s. Keep the existing register budget.
