@@ -8,8 +8,13 @@ The full 45-layer gate matched both frozen rank captures and all eight
 HTTP responses matched the same-target native greedy streams. Each
 request emitted 160 tokens, with 144 included in throughput.
 
-Use `bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-dsa-batch.sh 1bb1b805956cd47847eb1c46549c2e6915134304`
-on Godzilla. The [per-run timings and rank memory](dsa-batch-http/release-report.log),
+Run this on Godzilla with a fresh tag.
+
+```bash
+bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh my-dsa-repeat dsa-batch
+```
+
+The runner checks the pinned compiler digest and both numerical captures before serving. The [per-run timings and rank memory](dsa-batch-http/release-report.log),
 [token receipts](dsa-batch-http/) and [rank gate evidence](dsa-batch-gate/)
 document this run.
 
