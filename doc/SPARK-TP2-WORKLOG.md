@@ -3871,3 +3871,33 @@ prefixes across graph widths. The adaptive DFlash trial starts with
 four target rows and three draft logits, switches to eight rows
 after two full narrow windows, and keeps eight only when at least
 six rows in the last wide window were verified.
+
+The mixed eight/four gate at c428edf finished on both ranks. Its
+138-tensor files matched the pinned reference byte for byte, including
+after a full four-row commit, a full eight-row commit, and partial
+prefixes of three and one rows. Standalone eight-row target windows
+took 237–242 ms on each rank. The live adaptive run at e4f4f34 is
+using that configuration with compact KDA rollback.
+
+Ordered K4 draft projections at 20e16b4 preserved all eight caller
+sequences. The short medians were 15.0849 code and 14.3241 math, with
+13.8183 and 12.7467 on the longer prompts. The warmed trace measured
+23.84–23.85 ms drafting and 1.96–2.29 ms committing context. The
+ordinary draft control measured about 20 ms and 2.6 ms. Leave draft
+K4 opt-in.
+
+Both Sparks report NVIDIA kernel 6.17.0-1014-nvidia, driver 580.142
+and NCCL 2.31.2. The native exchange probe at 116c26d compares
+ordinary in-place AllGather, the zero-CTA policy, and registered
+two-rank puts with stream-ordered receive signals. It uses the same
+RoCE interfaces as the target and checks each received word on both
+ranks with the installed NCCL.
+
+The saved FP8 TensorFold control spent 63.66 ms per decode round on
+code and 60.05 ms on math by its own timers, at 3.058 and 2.565
+outputs per round. Those acceptance rates are close to the native
+four-row path. Round latency accounts for most of the throughput
+gap in the saved comparison. The next control runs the installed
+image with BF16 dense weights and KV cache, serial KDA, the same pinned
+target checkpoint, and a single stream at 512 context. It uses the
+reference installation's own cached draft revision and server clock.
