@@ -316,13 +316,26 @@ dsa_batch_row_params(p<Int>, rows<Int>)<Int> -> {
     return p + 80 + (blk_x() % rows) * 400
 }
 
+// A zero active count selects the full captured width during prefill and gates.
+dsa_batch_active_rows(p<Int>, rows<Int>)<Int> -> {
+    live<Int> = ld_i64(p + 8)
+    if (live != 0) {
+        count<Int> = ld_i64(live)
+        if (count > 0 && count < rows) { return count }
+    }
+    return rows
+}
+
 dsa_mla_append_batch(p<Int>) -> {
     rows<Int> = ld_i64(p)
-    dsa_mla_append_row(dsa_batch_row_params(p, rows), blk_x() / rows)
+    if (blk_x() % rows < dsa_batch_active_rows(p, rows)) {
+        dsa_mla_append_row(dsa_batch_row_params(p, rows), blk_x() / rows)
+    }
 }
 
 dsa_mla_mask_batch(p<Int>) -> {
     rows<Int> = ld_i64(p)
+    if (blk_x() % rows >= dsa_batch_active_rows(p, rows)) { return }
     args<Int> = dsa_batch_row_params(p, rows) + 80
     length<Int> = ld_i64(ld_i64(args + 48))
     if (length >= 1 && length <= ld_i64(args + 64)) {
@@ -340,6 +353,7 @@ dsa_mla_mix_panel(p<Int>) -> { dsa_mla_mix_batch_core(p, true) }
 
 dsa_mla_mix_batch_core(p<Int>, parallel_exp<Bool>) -> {
     rows<Int> = ld_i64(p)
+    if (blk_x() % rows >= dsa_batch_active_rows(p, rows)) { return }
     args<Int> = dsa_batch_row_params(p, rows) + 240
     length<Int> = ld_i64(ld_i64(args + 32))
     if (length >= 1 && length <= ld_i64(args + 56)) {
@@ -366,6 +380,8 @@ dsa_mla_absorb_panel(p<Int>) -> {
     rows<Int> = ld_i64(p)
     panels<Int> = (rows + 3) / 4
     row<Int> = (blk_x() % panels) * 4
+    active<Int> = dsa_batch_active_rows(p, rows)
+    if (row >= active) { return }
     args<Int> = p + 240 + row * 400
     lane<Int> = tid_x() % 32
     index<Int> = (blk_x() / panels) * 8 + tid_x() / 32
@@ -377,9 +393,9 @@ dsa_mla_absorb_panel(p<Int>) -> {
     q1<Int> = 0
     q2<Int> = 0
     q3<Int> = 0
-    if (row + 1 < rows) { q1 = ld_i64(args + 400) + offset }
-    if (row + 2 < rows) { q2 = ld_i64(args + 800) + offset }
-    if (row + 3 < rows) { q3 = ld_i64(args + 1200) + offset }
+    if (row + 1 < active) { q1 = ld_i64(args + 400) + offset }
+    if (row + 2 < active) { q2 = ld_i64(args + 800) + offset }
+    if (row + 3 < active) { q3 = ld_i64(args + 1200) + offset }
     a<Float> = 0.0
     b<Float> = 0.0
     c<Float> = 0.0
@@ -415,14 +431,23 @@ dsa_mla_value_panel(p<Int>) -> {
     head<Int> = tile / 4
     feature<Int> = tile % 4 * 64 + tid_x()
     w<Int> = ld_i64(args + 8) + (head * 512 + 256 + feature) * 1024
+    active<Int> = dsa_batch_active_rows(p, rows)
+    out<Int> = (head * 256 + feature) * 8
+    slot<Int> = active
+    if (slot < row) { slot = row }
+    while (slot < row + 4 && slot < rows) {
+        st_f64(ld_i64(p + 416 + slot * 400) + out, 0.0)
+        slot = slot + 1
+    }
+    if (row >= active) { return }
     offset<Int> = head * 512 * 8
     x0<Int> = ld_i64(args) + offset
     x1<Int> = 0
     x2<Int> = 0
     x3<Int> = 0
-    if (row + 1 < rows) { x1 = ld_i64(args + 400) + offset }
-    if (row + 2 < rows) { x2 = ld_i64(args + 800) + offset }
-    if (row + 3 < rows) { x3 = ld_i64(args + 1200) + offset }
+    if (row + 1 < active) { x1 = ld_i64(args + 400) + offset }
+    if (row + 2 < active) { x2 = ld_i64(args + 800) + offset }
+    if (row + 3 < active) { x3 = ld_i64(args + 1200) + offset }
     a<Float> = 0.0
     b<Float> = 0.0
     c<Float> = 0.0
@@ -434,7 +459,6 @@ dsa_mla_value_panel(p<Int>) -> {
         if (x2 != 0) { c = c + ld_f64(x2 + k * 8) * coefficient }
         if (x3 != 0) { d = d + ld_f64(x3 + k * 8) * coefficient }
     }
-    out<Int> = (head * 256 + feature) * 8
     st_f64(ld_i64(args + 16) + out, a)
     if (x1 != 0) { st_f64(ld_i64(args + 416) + out, b) }
     if (x2 != 0) { st_f64(ld_i64(args + 816) + out, c) }

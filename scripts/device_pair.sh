@@ -221,7 +221,9 @@ dsa_layout=${VYBFORGE_DEVICE_DSA_LAYOUT:-replicated}
 dsa_overlap=${VYBFORGE_DEVICE_DSA_OVERLAP:-0}
 dsa_batch=${VYBFORGE_DEVICE_DSA_BATCH:-0}
 dsa_panel=${VYBFORGE_DEVICE_DSA_PANEL:-0}
+dsa_live=${VYBFORGE_DEVICE_DSA_LIVE:-0}
 case "$dsa_panel:$dsa_batch" in 0:[01]|1:1) ;; *) exit 2 ;; esac
+case "$dsa_live:$dsa_panel" in 0:[01]|1:1) ;; *) exit 2 ;; esac
 case "$dsa_overlap" in 0|1) ;; *) exit 2 ;; esac
 case "$dsa_layout" in
     replicated) ;;
@@ -352,6 +354,7 @@ rank_env=(
     "VYBFORGE_DEVICE_DSA_OVERLAP=$dsa_overlap"
     "VYBFORGE_DEVICE_DSA_BATCH=$dsa_batch"
     "VYBFORGE_DEVICE_DSA_PANEL=$dsa_panel"
+    "VYBFORGE_DEVICE_DSA_LIVE=$dsa_live"
     "VYBFORGE_DEVICE_LOAD_PIPELINE=$load_pipeline"
     "VYBFORGE_DEVICE_FAST_PLAN=$fast_plan"
     "VYBFORGE_DEVICE_STACK_REPLAY=$stack_replay"

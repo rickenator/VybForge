@@ -132,7 +132,7 @@ glm_device_dsa_create_tree(stream<Int>, dsa_module<Int>, scratch<Int>, output<In
 share(all)
 glm_device_dsa_create_batch(stream<Int>, dsa_module<Int>, scratch<Int>, output<Int>,
                             inputs<their<GlmDsaInputs> const>, weights<their<GlmDsaWeights> const>,
-                            cache<their<GlmDsaCache> const>, heads<Int>, rows<Int>)<GlmDeviceDsa> -> {
+                            cache<their<GlmDsaCache> const>, heads<Int>, rows<Int>, live<Int>)<GlmDeviceDsa> -> {
     empty<GlmDeviceDsa> = GlmDeviceDsa { graph = 0, stream = 0, params = 0, output = 0 }
     span<Int> = glm_device_dsa_workspace_bytes(cache.capacity)
     if ((heads != 64 && heads != 32) || rows < 2 || rows > 16 || stream == 0 ||
@@ -148,7 +148,9 @@ glm_device_dsa_create_batch(stream<Int>, dsa_module<Int>, scratch<Int>, output<I
     absorb_blocks<Int> = rows * heads * 64
     value_blocks<Int> = rows * heads
     value_threads<Int> = 256
-    if ((env_get("VYBFORGE_DEVICE_DSA_PANEL") else "0") == "1") {
+    panel<Bool> = (env_get("VYBFORGE_DEVICE_DSA_PANEL") else "0") == "1"
+    if (live != 0 && !panel) { return empty }
+    if (panel) {
         groups<Int> = (rows + 3) / 4
         absorb = module_func(dsa_module, "dsa_mla_absorb_panel")
         mix = module_func(dsa_module, "dsa_mla_mix_panel")
@@ -163,7 +165,7 @@ glm_device_dsa_create_batch(stream<Int>, dsa_module<Int>, scratch<Int>, output<I
     if (params == 0) { return empty }
     host<Int> = pinned_alloc(bytes)
     if (host == 0) { dev_free(params); return empty }
-    device_parameter_block(host, [rows, 0, 0, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host, [rows, live, 0, 0, 0, 0, 0, 0, 0])
     channels<Int> = heads * 256
     for (row in 0..rows - 1) {
         row_inputs<GlmDsaInputs> = GlmDsaInputs {
