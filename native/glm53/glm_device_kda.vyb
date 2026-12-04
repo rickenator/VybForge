@@ -321,6 +321,12 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
         if (parents != 0) { recur_name = "kda_recur_tree_recompute" }
     }
     conv<Int> = module_func(kda_module, conv_name)
+    prepare_batch<Int> = 0
+    if (batch_recur != 0 && compact_meta == 0 &&
+        (env_get("VYBFORGE_DEVICE_KDA_PREPARE_BATCH") else "0") == "1") {
+        prepare_batch = module_func(kda_module, "kda_prepare_batch_rotating")
+        if (prepare_batch == 0) { return empty }
+    }
     recur<Int> = module_func(kda_module, recur_name)
     rms<Int> = module_func(kda_module, "kda_gated_rms")
     if (cast == 0 || project == 0 || reduce == 0 || stage == 0 || beta == 0 || conv == 0 || recur == 0 ||
@@ -338,6 +344,8 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
     bytes<Int> = batch_args
     if (batch_recur != 0) { bytes = bytes + 72 }
     if (compact_meta != 0) { bytes = bytes + 16 }
+    prepare_args<Int> = bytes
+    if (prepare_batch != 0) { bytes = bytes + 72 }
     params<Int> = dev_alloc(bytes)
     if (params == 0) { return empty }
     host<Int> = pinned_alloc(bytes)
@@ -369,6 +377,9 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
                 at(from<loc<Int>>(host + batch_args + 80)) = compact_meta
             }
         }
+    }
+    if (prepare_batch != 0) {
+        device_parameter_block(host + prepare_args, [params + step_offset + conv_offset, row_stride, rows, 0, 0, 0, 0, 0, 0])
     }
     device_parameter_block(host + beta_args, [input, weights.beta, beta_rows, heads, 0, 0, 0, 0, 0])
     device_parameter_block(host, [input, scratch, rows * 4096, 0, 0, 0, 0, 0, 0])
@@ -475,11 +486,14 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
         p<Int> = params + step_offset + row * row_stride
         if (rc == 0) { rc = launch1_on(stream, stage, channels / 256, 256, p) as Int }
         if (rc == 0 && !batch_beta) { rc = launch1_on(stream, beta, beta_blocks, beta_threads, p + 80) as Int }
-        if (rc == 0) { rc = launch1_on(stream, conv, heads, 256, p + conv_offset) as Int }
+        if (rc == 0 && prepare_batch == 0) { rc = launch1_on(stream, conv, heads, 256, p + conv_offset) as Int }
         if (batch_recur == 0) {
             if (rc == 0) { rc = launch1_on(stream, recur, heads, 256, p + recur_offset) as Int }
             if (rc == 0) { rc = launch1_on(stream, rms, heads, 128, p + rms_offset) as Int }
         }
+    }
+    if (prepare_batch != 0 && rc == 0) {
+        rc = launch1_on(stream, prepare_batch, heads, 256, params + prepare_args) as Int
     }
     if (batch_recur != 0 && rc == 0) {
         rc = launch1_on(stream, batch_recur, heads * 4, 128, params + batch_args) as Int

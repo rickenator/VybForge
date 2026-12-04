@@ -132,7 +132,23 @@ kda_prepare_step_rotating(p<Int>) -> { kda_prepare_step_core(p, true, true, fals
 
 kda_prepare_step_tree(p<Int>) -> { kda_prepare_step_core(p, true, true, true) }
 
+// A head owns disjoint convolution-history columns. Process the
+// candidate rows in order within the same CTA.
+kda_prepare_batch_rotating(p<Int>) -> {
+    first<Int> = ld_i64(p)
+    stride<Int> = ld_i64(p + 8)
+    rows<Int> = ld_i64(p + 16)
+    for (row in 0..rows - 1) {
+        kda_prepare_head(first + row * stride, blk_x(), true, true, false)
+        kernel_barrier()
+    }
+}
+
 kda_prepare_step_core(p<Int>, separate_beta<Bool>, rotating<Bool>, tree<Bool>) -> {
+    kda_prepare_head(p, blk_x(), separate_beta, rotating, tree)
+}
+
+kda_prepare_head(p<Int>, head<Int>, separate_beta<Bool>, rotating<Bool>, tree<Bool>) -> {
     q<Int> = ld_i64(p)
     ringq<Int> = ld_i64(p + 8)
     ringk<Int> = ld_i64(p + 16)
@@ -165,7 +181,6 @@ kda_prepare_step_core(p<Int>, separate_beta<Bool>, rotating<Bool>, tree<Bool>) -
     }
     channels<Int> = heads * width
     lane_bytes<Int> = channels * 8
-    head<Int> = blk_x()
     tid<Int> = tid_x()
     index<Int> = head * width + tid
     beta_base<Int> = q + 5 * lane_bytes
