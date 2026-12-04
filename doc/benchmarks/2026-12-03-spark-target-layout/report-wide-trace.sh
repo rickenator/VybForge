@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# -ne 1 || ! -d $1 ]]; then
-    printf "Usage: %s PROFILE_ARTIFACT_DIRECTORY\n" "$0" >&2
+if [[ $# -lt 1 || $# -gt 2 || ! -d $1 ]]; then
+    printf "Usage: %s PROFILE_ARTIFACT_DIRECTORY [lookup|draft]\n" "$0" >&2
     exit 2
 fi
+mode=${2:-lookup}
+case "$mode" in
+    lookup) marker=GLM_DEVICE_LOOKUP_PROFILE; phase=(--target-only) ;;
+    draft) marker=GLM_DEVICE_DFLASH_PROFILE; phase=() ;;
+    *) exit 2 ;;
+esac
 data=$(realpath "$1")
 tag=${data##*/}
 if [[ ! $tag =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
@@ -27,8 +33,8 @@ for rank in 0 1; do
     # The report must be exported by the recorder version or newer.
     ssh -x "${nodes[$rank]}" "nsys export --force-overwrite=true --type sqlite --output $remote/rank$rank.sqlite $remote/rank$rank.nsys-rep"
     scp -q "${nodes[$rank]}:$remote/rank$rank.sqlite" "$scratch/"
-    grep -aF "GLM_DEVICE_LOOKUP_PROFILE rank=$rank " "$data/rank$rank.log"
+    grep -aF "$marker rank=$rank " "$data/rank$rank.log"
 done
 (cd "$data" && sha256sum rank{0,1}.nsys-rep > trace.sha256)
-python3 "$analyzer" --target-only --all --collectives --exclusive "$scratch"/rank{0,1}.sqlite |
+python3 "$analyzer" "${phase[@]}" --all --collectives --exclusive "$scratch"/rank{0,1}.sqlite |
     tee "$data/critical-path.txt"
