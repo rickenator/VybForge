@@ -4868,3 +4868,24 @@ shared-memory allocation. Its public draft SHA is verified locally.
 Staging and the frozen release comparison are in progress. The
 four-row causal proposal graph at b2e321d also builds.
 [Pinned draft configuration](https://huggingface.co/modal-labs/GLM-5.3-Flash-DFlash/blob/dae6d319510889a7f1ac5242d5b7fb2d5d95eb05/config.json)
+
+The packed draft query and output projections at 3f9f77d reached
+18.8531 accepted tokens/s on code and 18.5639 on math. Both frozen
+numerical captures passed and all 1,280 caller IDs matched native
+greedy. Code took 55 verification rounds rather than the control's
+56. Math took 57 instead of 58. Extended math fell to 16.7481
+tokens/s. Repeat the frozen suite from the same source to check
+run-to-run variation.
+[Paired serving receipts](https://github.com/rickenator/VybForge/tree/codex/spark-dflash-q4-query-output/doc/benchmarks/2026-12-03-spark-target-layout/dflash-q4-query-output)
+
+The combined wide path at 65d48d8 matched both paired 45-layer
+captures. At widths 1, 2, 4, 8, 12, and 16, the median paired
+GPU times were 189.558, 207.529, 240.432, 328.559, 385.006, and
+446.623 ms. These are verifier fixture measurements. The
+autoregressive lookup replay is queued.
+
+At d346fac the native packed vocabulary shares each weight load
+over seven proposal logits. The wider Modal verification is
+queued behind the four-row comparison. AOT and PTX builds
+passed. The seven-row kernel assembled with no local spills.
+[Seven-proposal implementation](https://github.com/rickenator/VybForge/commit/d346fac)
