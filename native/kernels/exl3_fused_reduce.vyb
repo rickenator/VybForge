@@ -51,9 +51,11 @@ fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>, 
     warp_word1<UInt32> = 0
     warp_k_tile<Int> = thread / 32
     if (warp_pipeline) {
+        // A stripe is unpacked once per CTA. Reserve cache space for
+        // the activation vectors that serve every column and expert.
         address<Int> = weight + (warp_k_tile * col_tiles + col_tile) * 128 + (thread % 32) * 4
-        warp_word0 = ld_u32(address)
-        warp_word1 = ld_u32(address + 8 * col_tiles * 128)
+        warp_word0 = ld_stream_u32(address)
+        warp_word1 = ld_stream_u32(address + 8 * col_tiles * 128)
     }
     for (block in 0..chunks - 1) {
         next_warp_word0<UInt32> = 0
@@ -61,8 +63,8 @@ fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>, 
         if (warp_pipeline && block + 1 < chunks) {
             next_k_tile<Int> = (block + 1) * 16 + warp_k_tile
             address<Int> = weight + (next_k_tile * col_tiles + col_tile) * 128 + (thread % 32) * 4
-            next_warp_word0 = ld_u32(address)
-            next_warp_word1 = ld_u32(address + 8 * col_tiles * 128)
+            next_warp_word0 = ld_stream_u32(address)
+            next_warp_word1 = ld_stream_u32(address + 8 * col_tiles * 128)
         }
         pending<Int> = block & chunk_mask
         partial_base<Int> = 2112 + pending * 2048
