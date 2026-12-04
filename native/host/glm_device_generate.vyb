@@ -5,6 +5,9 @@ import http::{http_read_head, http_request_path, http_response, http_send_all}
 import network::{socket_open, socket_bind, socket_listen, socket_accept, socket_connect, socket_set_timeout, socket_close}
 import glm_tp_wire::{glm_tp_completion_response, glm_tp_expect_completion}
 import glm_device_memory::{device_memory}
+import glm_device_dfly2_load::{GlmDfly2Plan, glm_dfly2_weight_plan, glm_dfly2_stage_weights}
+import glm_device_dfly2_decode::{GlmDfly2Decode, GlmDfly2Modules, glm_dfly2_decode_create,
+    glm_dfly2_decode_enqueue, glm_dfly2_decode_destroy}
 
 extern "C" {
     cuProfilerStart()<CInt>
@@ -1355,8 +1358,135 @@ device_open_peer(peer<String>, port<Int>, request<String>)<Int> -> {
     return fd
 }
 
+
+struct Dfly2Serving {
+    arena<Int>, draft<GlmDfly2Decode>, controls<Int>, pack<Int>, accept<Int>
+}
+
+dfly2_serving_open(path<String>, stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> const>,
+                   verifier<their<DeviceVerifier> const>, lm<Int>, transfer<Int>, rank<Int>)<Dfly2Serving?> -> {
+    plan<GlmDfly2Plan> = glm_dfly2_weight_plan(path, rank)
+    if (plan.bytes <= 0 || stack.batch_rows != 6) { return Dfly2Serving?() }
+    modules<GlmDfly2Modules> = GlmDfly2Modules {
+        hc = module_load_path("native/build/glm_dfly2_hc.ptx"),
+        attention = module_load_path("native/build/glm_dfly2_attention.ptx"),
+        moe = module_load_path("native/build/glm_dfly2_moe.ptx"),
+        correction = module_load_path("native/build/glm_dfly2_correction.ptx"), vocabulary = lm
+    }
+    pack<Int> = module_func(lm, "glm_mtp_pack_drafts")
+    accept<Int> = module_func(lm, "glm_mtp_accept_greedy")
+    if (pack == 0 || accept == 0 || modules.hc == 0 || modules.attention == 0 ||
+        modules.moe == 0 || modules.correction == 0) { return Dfly2Serving?() }
+    arena<Int> = glm_dfly2_stage_weights(borrow(plan), transfer)
+    if (arena == 0) { return Dfly2Serving?() }
+    draft<GlmDfly2Decode> = glm_dfly2_decode_create(borrow(plan), arena, stack, token, modules)
+    controls<Int> = dev_alloc(232)
+    host<Int> = pinned_alloc(144)
+    okay<Bool> = false
+    if (draft.stream != 0 && controls != 0 && host != 0) {
+        count<Int> = controls + 144
+        device_parameter_block(host, [verifier.memory, draft.ids + 8, count, 6, 0, 0, 0, 0, 0])
+        device_parameter_block(host + 72, [verifier.memory, verifier.head.tokens, count, 6, count + 8, 0, 0, 0, 0])
+        okay = tensor_upload_on(stack.stream, controls, host, 144) == 0
+        okay = cuda_stream_sync(stack.stream) == 0 && okay
+    }
+    if (host != 0) { pinned_free(host) }
+    if (!okay) {
+        glm_dfly2_decode_destroy(borrow(draft))
+        if (controls != 0) { dev_free(controls) }
+        dev_free(arena)
+        return Dfly2Serving?()
+    }
+    return Dfly2Serving?(Dfly2Serving { arena = arena, draft = draft, controls = controls, pack = pack, accept = accept })
+}
+
+dfly2_serving_close(draft<their<Dfly2Serving>>) -> {
+    glm_dfly2_decode_destroy(borrow(draft.draft))
+    dev_free(draft.controls)
+    dev_free(draft.arena)
+}
+
+generate_dfly2(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
+                collective<their<GlmDeviceCollective> const>, serving<their<Dfly2Serving> const>,
+                ids<their<Vec<Int> const>>, host<Int>, limit<Int>, rank<Int>, client<Int>)<Int> -> {
+    width<Int> = 6
+    if (stack.batch_rows != width || ids.len() == 0 || limit < 1 || ids.len() + limit + width - 1 > stack.capacity ||
+        glm_device_stack_reset(stack) != 0) { return -1 }
+    windows<Int> = (ids.len() + width - 1) / width
+    for (i in 0..windows * width - 1) {
+        id<Int> = 0
+        if (i < ids.len()) { id = ids.get(i) }
+        if (id < 0 || id >= 154880) { return -1 }
+        freedom { at(from<loc<Int>>(host + i * 8)) = id }
+    }
+    outputs<Int> = host + stack.capacity * 8
+    requested<Int> = outputs + width * 8
+    report<Int> = requested + 8
+    last<Int> = (ids.len() - 1) % width
+    device_memory(rank, "request_start")
+    if (rank == 0) {
+        println("GLM_DEVICE_CALL started_ms=" + time_mono_millis().to_string() + " prompt_tokens=" + ids.len().to_string())
+    }
+    for (window in 0..windows - 1) {
+        kept<Int> = width
+        if (window == windows - 1) { kept = last + 1 }
+        if (!verify_submit(stack, collective, verifier, host + window * width * 8) ||
+            glm_device_stack_retain_prefix(stack, kept) != 0) { return -1 }
+    }
+    if (!verify_read(stack, verifier, collective.comm, outputs)) { return -1 }
+    seed<Int> = -1
+    freedom { seed = at(from<loc<Int>>(outputs + last * 8)) }
+    if (seed < 0 || seed >= 154880) { return -1 }
+    if (glm_eos(seed)) { return 0 }
+    socket<Int> = emit_token(rank, client, client, seed)
+    emitted<Int> = 1
+    rounds<Int> = 0
+    proposed<Int> = 0
+    accepted<Int> = 0
+    histogram<[Int;6]> = [0, 0, 0, 0, 0, 0]
+    while (emitted < limit) {
+        wanted<Int> = min(5, limit - emitted - 1)
+        anchor<Int> = verifier.head.tokens + last * 8
+        last_hidden<Int> = stack.output + last * 4096 * 8
+        freedom { at(from<loc<Int>>(requested)) = wanted }
+        if (cuda_copy_on(stack.stream, verifier.memory, anchor, 8) != 0 ||
+            tensor_upload_on(stack.stream, serving.controls + 144, requested, 8) != 0) { return -1 }
+        if (wanted > 0 && glm_dfly2_decode_enqueue(borrow(serving.draft), collective,
+            anchor, stack.row_count, last_hidden, wanted) != 0) { return -1 }
+        if (launch1_on(stack.stream, serving.pack, 1, 1, serving.controls) != 0 ||
+            !verify_submit_device(stack, collective, verifier)) { return -1 }
+        verdict<GlmVerifiedTokens> = draft_accept_read(stack, verifier, collective, serving.accept, serving.controls + 72,
+            serving.controls + 152, report, wanted, 0, 0)
+        if (verdict.committed_rows < 1 || verdict.committed_rows > width) { return -1 }
+        count<Int> = 0
+        freedom { count = at(from<loc<Int>>(report)) }
+        last = verdict.committed_rows - 1
+        if (!verdict.stopped && emitted + verdict.emitted.len() < limit &&
+            glm_device_stack_retain_prefix(stack, verdict.committed_rows) != 0) { return -1 }
+        rounds = rounds + 1
+        proposed = proposed + count
+        accepted = accepted + last
+        histogram[last] = histogram[last] + 1
+        for (index in 0..verdict.emitted.len() - 1) {
+            socket = emit_token(rank, socket, client, verdict.emitted.get(index))
+            emitted = emitted + 1
+            if (emitted % 32 == 0) { device_memory(rank, "emitted_" + emitted.to_string()) }
+        }
+        if (verdict.stopped) { break }
+    }
+    if (cuda_stream_sync(stack.stream) != 0) { return -1 }
+    rates<String> = histogram[0].to_string()
+    for (i in 1..5) { rates = rates + "," + histogram[i].to_string() }
+    println("GLM_DEVICE_DFLY2 rank=" + rank.to_string() + " emitted=" + emitted.to_string() +
+        " rounds=" + rounds.to_string() + " proposed=" + proposed.to_string() + " accepted=" + accepted.to_string() +
+        " by_accepted_drafts=" + rates)
+    device_memory(rank, "request_done")
+    return emitted
+}
+
 serve_device(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> const>,
-             verifier<their<DeviceVerifier> const>, mtp<DeviceMtp?>, dflash<DflashServing?>, prefill_stack<their<GlmDeviceStack> const>,
+             verifier<their<DeviceVerifier> const>, mtp<DeviceMtp?>, dflash<DflashServing?>, dfly2<Dfly2Serving?>,
+             prefill_stack<their<GlmDeviceStack> const>,
              prefill_verifier<their<DeviceVerifier> const>, collective<their<GlmDeviceCollective> const>, host<Int>, rank<Int>, port<Int>,
              peer_address<String>, peer_port<Int>, budget<Int>)<Int> -> {
     if (port < 1 || port > 65535 || peer_port < 1 || peer_port > 65535 || budget < 0) { return 7 }
@@ -1386,6 +1516,10 @@ serve_device(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> con
         ? -> { }
     }
     match (dflash) {
+        loaded -> { mode = "speculative" }
+        ? -> { }
+    }
+    match (dfly2) {
         loaded -> { mode = "speculative" }
         ? -> { }
     }
@@ -1426,8 +1560,16 @@ serve_device(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> con
                             host, request.count, rank, fd)
                     }
                     ? -> {
-                        delivered = generate(stack, token, verifier, collective, borrow(request.ids), host,
-                            request.count, rank, fd, borrow(profile))
+                        match (dfly2) {
+                            draft -> {
+                                delivered = generate_dfly2(stack, verifier, collective, borrow(draft), borrow(request.ids),
+                                    host, request.count, rank, fd)
+                            }
+                            ? -> {
+                                delivered = generate(stack, token, verifier, collective, borrow(request.ids), host,
+                                    request.count, rank, fd, borrow(profile))
+                            }
+                        }
                     }
                 }
             }
@@ -1461,7 +1603,7 @@ load_generation_stack(checkpoint<String>, rank<Int>, capacity<Int>, compute<Int>
     if (mode == "mtp") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 2) }
     if (mode == "mtp-wide" || mode == "dflash-wide" || mode == "dspark-wide") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 8) }
     if (mode == "dflash-two") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 2) }
-    if (mode == "dflash-six") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 6) }
+    if (mode == "dflash-six" || mode == "dfly2") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 6) }
     if (mode == "mtp-four" || mode == "dflash" || mode == "dspark") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 4) }
     if (mode == "lookup-sixteen") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 16) }
     if (mode == "lookup") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 4) }
@@ -1486,7 +1628,7 @@ main()<Int> -> {
     dspark<Bool> = mode == "dspark" || mode == "dspark-wide"
     dflash_mode<Bool> = dspark || adaptive || mode == "dflash" || mode == "dflash-two" || mode == "dflash-six" ||
         mode == "dflash-wide" || mode == "dflash-tree"
-    if (mode != "off" && mode != "lookup" && mode != "lookup-hybrid" && mode != "lookup-sixteen" && !mtp_mode && !dflash_mode) { return 1 }
+    if (mode != "off" && mode != "lookup" && mode != "lookup-hybrid" && mode != "lookup-sixteen" && !mtp_mode && !dflash_mode && mode != "dfly2") { return 1 }
     rank<Int> = 0
     if ((env_get("RANK") else "0") == "1") { rank = 1 }
     peer<String> = env_get("PEER_IP") else "192.168.192.1"
@@ -1569,6 +1711,15 @@ main()<Int> -> {
             ? -> { return 4 }
         }
     }
+    dfly2<Dfly2Serving?> = Dfly2Serving?()
+    if (mode == "dfly2") {
+        path<String> = env_get("VYBFORGE_DFLY2_GGUF") else ""
+        dfly2 = dfly2_serving_open(path, borrow(stack), borrow(token), borrow(verifier), lm, transfer, rank)
+        match (dfly2) {
+            loaded -> { device_memory(rank, "dfly2_ready") }
+            ? -> { return 4 }
+        }
+    }
     device_memory(rank, "ready")
     println("GLM_DEVICE_GENERATE_READY rank=" + rank.to_string() + " workload=" + workload + " layers=45")
     emitted<Int> = 0
@@ -1578,7 +1729,7 @@ main()<Int> -> {
         right_cfg<String> = env_get("VYBFORGE_DEVICE_RIGHT_ADDRESS") else "192.168.192.2"
         peer_cfg<String> = env_get("VYBFORGE_DEVICE_PEER_PORT") else "18671"
         budget_cfg<String> = env_get("VYBFORGE_DEVICE_HTTP_REQUESTS") else "0"
-        server_rc = serve_device(borrow(stack), borrow(token), borrow(verifier), mtp, dflash, borrow(owner), borrow(prefill_verifier), borrow(collective), host,
+        server_rc = serve_device(borrow(stack), borrow(token), borrow(verifier), mtp, dflash, dfly2, borrow(owner), borrow(prefill_verifier), borrow(collective), host,
             rank, port_cfg.to_int(), right_cfg, peer_cfg.to_int(), budget_cfg.to_int())
     } else {
         match (mtp) {
@@ -1594,10 +1745,21 @@ main()<Int> -> {
                             borrow(ids), host, limit, rank, -1)
                     }
                     ? -> {
-                        profile<GlmDeviceLayerProfile> = GlmDeviceLayerProfile { events = Vec() }
-                        if ((env_get("VYBFORGE_DEVICE_PROFILE") else "0") == "1") { profile = glm_device_profile_open(stack.layers.len()) }
-                        emitted = generate(borrow(stack), borrow(token), borrow(verifier), borrow(collective), borrow(ids), host, limit, rank, -1, borrow(profile))
-                        glm_device_profile_close(borrow(profile))
+                        match (dfly2) {
+                            draft -> {
+                                emitted = generate_dfly2(borrow(stack), borrow(verifier), borrow(collective), borrow(draft),
+                                    borrow(ids), host, limit, rank, -1)
+                            }
+                            ? -> {
+                                profile<GlmDeviceLayerProfile> = GlmDeviceLayerProfile { events = Vec() }
+                                if ((env_get("VYBFORGE_DEVICE_PROFILE") else "0") == "1") {
+                                    profile = glm_device_profile_open(stack.layers.len())
+                                }
+                                emitted = generate(borrow(stack), borrow(token), borrow(verifier), borrow(collective),
+                                    borrow(ids), host, limit, rank, -1, borrow(profile))
+                                glm_device_profile_close(borrow(profile))
+                            }
+                        }
                     }
                 }
             }
@@ -1609,6 +1771,10 @@ main()<Int> -> {
     }
     match (dflash) {
         draft -> { dflash_serving_close(borrow(draft)) }
+        ? -> { }
+    }
+    match (dfly2) {
+        draft -> { dfly2_serving_close(borrow(draft)) }
         ? -> { }
     }
     if (mixed) {

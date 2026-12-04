@@ -40,7 +40,7 @@ case "$layout" in checkpoint|coalesced) ;; *) printf 'Invalid BF16 layout: %s\n'
 spec_mode=${VYBFORGE_DEVICE_SPEC_MODE:-off}
 case "$spec_mode" in
     off) ;;
-    lookup|lookup-hybrid|lookup-sixteen|dspark|dspark-wide|mtp|mtp-four|mtp-wide|mtp-mixed|mtp-tree|dflash|dflash-two|dflash-six|dflash-wide|dflash-tree|dflash-adaptive|dflash-adaptive-wide|dflash-confidence)
+    lookup|lookup-hybrid|lookup-sixteen|dfly2|dspark|dspark-wide|mtp|mtp-four|mtp-wide|mtp-mixed|mtp-tree|dflash|dflash-two|dflash-six|dflash-wide|dflash-tree|dflash-adaptive|dflash-adaptive-wide|dflash-confidence)
         if [[ $layout != coalesced ]]; then
             printf 'Speculative verification requires coalesced BF16\n' >&2
             exit 2
@@ -54,7 +54,7 @@ case "$spec_mode" in
 esac
 
 mtp_gpu_verify=${VYBFORGE_DEVICE_MTP_VERIFY_GPU:-0}
-case "$mtp_gpu_verify:$spec_mode" in 0:*|1:mtp*|1:dflash*|1:dspark*) ;; *) exit 2 ;; esac
+case "$mtp_gpu_verify:$spec_mode" in 0:*|1:mtp*|1:dflash*|1:dfly2|1:dspark*) ;; *) exit 2 ;; esac
 mtp_probe=${VYBFORGE_DEVICE_MTP_PROBE:-0}
 case "$mtp_probe:$spec_mode:$http" in
     0:*|1:mtp*:0) ;;
@@ -66,7 +66,7 @@ if [[ $spec_mode == *-tree && ($mtp_gpu_verify != 1 || $mtp_probe != 0 ||
     exit 2
 fi
 bench_mode=greedy
-if [[ $spec_mode == mtp* || $spec_mode == dflash* || $spec_mode == dspark* || $spec_mode == lookup-sixteen ]]; then
+if [[ $spec_mode == mtp* || $spec_mode == dflash* || $spec_mode == dspark* || $spec_mode == dfly2 || $spec_mode == lookup-sixteen ]]; then
     bench_mode=speculative
 fi
 dflash_checkpoint=
@@ -142,6 +142,14 @@ elif [[ $spec_mode == dspark* ]]; then
     fi
     dflash_revision=738c283a7e860d7dafce5785161466bc556e5cae
     dflash_sha=ba9fa654442311204a522afd59b0e37ad46aeb686ef41be768b0155970db66d2
+fi
+
+dfly2_checkpoint=
+if [[ $spec_mode == dfly2 ]]; then
+    dfly2_checkpoint=${VYBFORGE_DFLY2_GGUF:-/tmp/vybforge-dfly2-07c46b4b/model.gguf}
+    [[ $dfly2_checkpoint =~ ^/[A-Za-z0-9_./-]+$ ]] || exit 2
+    dfly2_sha=996cd15615e832e1bd2aa647e10c3369851a5b9d45bb6916904d7e8829686673
+    dfly2_revision=07c46b4bab7f1f73e71c4dbcbade6e6485707219
 fi
 
 route_traffic=${VYBFORGE_DEVICE_ROUTE_TRAFFIC:-0}
@@ -316,6 +324,11 @@ if [[ -n $dflash_checkpoint ]]; then
     printf '%s\n' "$dflash_lookahead" >"$artifacts/draft-lookahead"
 fi
 
+if [[ -n $dfly2_checkpoint ]]; then
+    printf '%s  %s\n' "$dfly2_sha" "$dfly2_checkpoint" >"$artifacts/draft.sha256"
+    printf '%s\n' "$dfly2_revision" >"$artifacts/draft-revision"
+fi
+
 kernels=(kda_decode glm_kda_batch dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 glm_exl3_stage_fused_reduce16 lm_head)
 if [[ -n $dflash_checkpoint ]]; then
     kernels+=(glm_dflash_block)
@@ -324,6 +337,9 @@ if [[ -n $dflash_checkpoint ]]; then
         kernels+=(glm_dflash_mma)
     fi
 fi
+if [[ -n $dfly2_checkpoint ]]; then
+    kernels+=(glm_dfly2_attention glm_dfly2_moe glm_dfly2_hc glm_dfly2_correction)
+fi
 ptx=()
 for kernel in "${kernels[@]}"; do ptx+=("native/build/$kernel.ptx"); done
 if [[ $attn_prefetch == 1 ]]; then ptx+=(native/build/glm_attention_prefetch.ptx); fi
@@ -331,7 +347,8 @@ sm121=${VYBFORGE_DEVICE_SM121:-0}
 case "$sm121" in 0|1) ;; *) exit 2 ;; esac
 printf '%s\n' "$sm121" >"$artifacts/sm121"
 bundle=$(mktemp "/tmp/vybforge-device-$run.XXXXXXXX.tar")
-tar -cf "$bundle" native/{tensor,glm53,torchload,json,tokenizer}/*.vyb     native/host/{glm_device_generate,glm_bench,glm_bench_metrics}.vyb native/exl3/map.bin "${ptx[@]}"
+tar -cf "$bundle" native/{tensor,glm53,torchload,json,tokenizer}/*.vyb native/gguf/gguf_index.vyb \
+    native/host/{glm_device_generate,glm_bench,glm_bench_metrics}.vyb native/exl3/map.bin "${ptx[@]}"
 sha256sum "$bundle" "${ptx[@]}" >"$artifacts/input.sha256"
 
 exec 8>/tmp/vybforge_tppair.lock
@@ -346,6 +363,13 @@ for node in "$rank0" "$rank1"; do
         actual=$(ssh -o ConnectTimeout=5 "$node" "sha256sum $dflash_checkpoint")
         if [[ ${actual%% *} != "$dflash_sha" ]]; then
             printf 'Draft digest mismatch on %s for revision %s\n' "$node" "$dflash_revision" >&2
+            exit 3
+        fi
+    fi
+    if [[ -n $dfly2_checkpoint ]]; then
+        actual=$(ssh -o ConnectTimeout=5 "$node" "sha256sum $dfly2_checkpoint")
+        if [[ ${actual%% *} != "$dfly2_sha" ]]; then
+            printf 'DFly2 digest mismatch on %s for revision %s\n' "$node" "$dfly2_revision" >&2
             exit 3
         fi
     fi
@@ -397,6 +421,7 @@ rank_env=(
     "VYBFORGE_DEVICE_KDA_PACK_OUT=$kda_pack_out"
     "VYBFORGE_DEVICE_KDA_OVERLAP=$kda_overlap"
     "VYBFORGE_DEVICE_SPEC_MODE=$spec_mode"
+    "VYBFORGE_DFLY2_GGUF=$dfly2_checkpoint"
     "VYBFORGE_DEVICE_MTP_PROBE=$mtp_probe"
     "VYBFORGE_DEVICE_MTP_VERIFY_GPU=$mtp_gpu_verify"
     "VYBFORGE_DFLASH2_CHECKPOINT=$dflash_checkpoint"
@@ -435,9 +460,11 @@ rank_env=(
     "NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0"
     "NCCL_SOCKET_IFNAME=enp1s0f0np0"
 )
+if [[ -n $dfly2_checkpoint ]]; then rank_env+=(VYBFORGE_DEVICE_DSA_DONATE=1); fi
 rank_program=(
     "$toolchain/build/vyb"
     --module-path native/glm53
+    --module-path native/gguf
     --module-path native/tensor
     --module-path native/torchload
     --module-path native/json
