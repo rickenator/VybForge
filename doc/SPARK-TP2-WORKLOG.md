@@ -3817,3 +3817,33 @@ code and math requests measured 13.9157 and 12.8068 tokens/s. Sampled
 peak device use was 129,907,843,072 bytes on Lefty and 129,799,794,688
 on Righty. See the target-layout benchmark directory for the per-run
 JSON traces, release report, exact numerical SHA256s and shell commands.
+
+The sixteen-row live lookup at b06d4cb matched the first 40 frozen
+code tokens. It emitted 40 tokens in 37 verification rounds after the
+initial token, accepting two of 18 proposals. The short diagnostic
+measured 2.1144 tokens/s over 24 tokens after the first 16, with TTFT
+3.337 s. The release verifier correctly rejected the run length for
+throughput reporting. The native replay across the four full-length
+greedy traces found only 1.074, 1.293, 1.336, and 1.262 emitted tokens
+per width-sixteen pass on code, math, longer code, and longer math.
+Leave this suffix lookup wide mode as a verification diagnostic.
+
+The profiled fourth live round at 9326569 had no matching suffix and
+emitted one token. The full padded verifier took 479.0 ms. Routed EXL3
+summed GPU time was 145.8–147.5 ms, K4 BF16 projections 86.7–91.2 ms,
+and time outside recorded GPU intervals 3.8–3.9 ms. The collective work
+overlaps other GPU work in the same window. These are operation sums,
+so they cannot be added to obtain elapsed wall time. The kernel at
+8765c53 batches multiple consecutive chunks of a singleton expert's
+ordered reduction before each barrier. The paired real-weight
+comparison uses direct warp loads as its control.
+
+The separate BF16 scheduling probe at fe45676 assigned four row
+groups to each 64-column grid tile and matched 524,288 FP32 split
+values on each Spark. The candidate ranged from 0.202 to 0.241 ms on
+Lefty and 0.198 to 0.200 ms on Righty. Controls ranged from 0.227 to
+0.276 ms and from 0.233 to 0.246 ms. The probe duplicated the existing
+eight activation rows to exercise all sixteen physical rows. Mode
+labels identify the control and candidate because both log lines
+carry the candidate's tile width. Keep it as an isolated probe until
+wide target scheduling can avoid mostly padded windows.
