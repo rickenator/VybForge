@@ -4102,3 +4102,12 @@ windows out of 55. Keep the confidence selector opt-in. The
 batch-width choice is measured independently of the faster DSA
 panel result.
 [Fixed gate and HTTP receipts](benchmarks/2026-12-03-spark-target-layout/draft-confidence-fixed-http/)
+
+The 449add6 attention L2 prefetch was byte-exact on both
+45-layer rank captures and matched all 1,280 caller token IDs.
+The paired medians were 15.1054 code and 14.3312 math accepted
+tokens/s. The host and GPU both completed every request. The
+prefetch ran on the forked stream during the exchange, and
+its integrated result did not improve the matched pre-panel
+baseline. Keep it off in the verified performance variant.
+[Rank captures and HTTP receipts](benchmarks/2026-12-03-spark-target-layout/attention-prefetch-http/)
