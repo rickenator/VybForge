@@ -40,7 +40,7 @@ done
 pids=()
 for rank in 0 1; do
     ssh -o ConnectTimeout=5 "${nodes[$rank]}" "cd $stage && tar -xf input.tar &&
-        timeout -k 15s 240s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_HEAD_PTX=layer.ptx RANK=$rank \
+        timeout -k 15s 240s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_DEVICE_ATTN_RELAY=1 NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_SOCKET_IFNAME=enp1s0f0np0 RANK=$rank \
         $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/json \
         --module-path native/torchload --module-path $toolchain/bindings/cuda --module-path $toolchain/stdlib/network \
         native/host/test_glm_attention_relay.vyb" >"$out/rank$rank.log" 2>&1 &
