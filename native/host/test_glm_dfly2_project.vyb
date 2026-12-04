@@ -1,0 +1,132 @@
+// Compare two graph replays with an independent scalar Q4_K decode.
+import env::{env_get}
+import io::{open_read, close}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free,
+    tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_stream_destroy}
+import st_offsets::{st_read_fd}
+import glm_device_dfly2_load::{GlmDfly2Plan, GlmDfly2Weight, glm_dfly2_weight_plan, glm_dfly2_stage_weights}
+import glm_device_dfly2_projection::{GlmDfly2Projection, glm_dfly2_q4_projection_create,
+    glm_dfly2_q4_projection_enqueue, glm_dfly2_q4_projection_destroy}
+
+dfly2_byte(address<Int>)<Int> -> {
+    freedom { return at(from<loc<UInt8>>(address)) as Int }
+    return 0
+}
+
+dfly2_half(address<Int>)<Float> -> {
+    word<Int> = dfly2_byte(address) | (dfly2_byte(address + 1) << 8)
+    exponent<Int> = (word >> 10) & 31
+    fraction<Int> = word & 1023
+    power<Int> = -24
+    if (exponent != 0) { fraction = fraction + 1024; power = exponent - 25 }
+    value<Float> = fraction as Float
+    if (power <= 0) { value = value / ((1 << -power) as Float) }
+    else { value = value * ((1 << power) as Float) }
+    if ((word & 32768) != 0) { return -value }
+    return value
+}
+
+dfly2_q4_reference(row<Int>, feature<Int>)<Float32> -> {
+    block<Int> = row + (feature / 256) * 144
+    item<Int> = feature % 256
+    group<Int> = item / 32
+    scale<Int> = 0
+    minimum<Int> = 0
+    if (group < 4) {
+        scale = dfly2_byte(block + 4 + group) & 63
+        minimum = dfly2_byte(block + 8 + group) & 63
+    } else {
+        mixed<Int> = dfly2_byte(block + 8 + group)
+        scale = (mixed & 15) | ((dfly2_byte(block + group) >> 6) << 4)
+        minimum = (mixed >> 4) | ((dfly2_byte(block + 4 + group) >> 6) << 4)
+    }
+    packed<Int> = dfly2_byte(block + 16 + (item / 64) * 32 + item % 32)
+    code<Int> = (packed >> ((group % 2) * 4)) & 15
+    value<Float> = dfly2_half(block) * (scale * code) as Float -
+        dfly2_half(block + 2) * (minimum as Float)
+    return value as Float32
+}
+
+dfly2_test_projection(plan<their<GlmDfly2Plan> const>, weight<their<GlmDfly2Weight> const>,
+                      stream<Int>, arena<Int>, kernel<Int>, device<Int>, host<Int>)<Bool> -> {
+    width<Int> = weight.dims.get(0)
+    columns<Int> = weight.dims.get(1)
+    input_bytes<Int> = width * 4
+    result_bytes<Int> = columns * 4
+    output<Int> = device + input_bytes
+    observed<Int> = host + input_bytes
+    packed<Int> = observed + result_bytes
+    match (open_read(plan.path)) {
+        file -> {
+            complete<Bool> = st_read_fd(file.fd, weight.source, packed, weight.bytes)
+            close(file)
+            if (!complete) { return false }
+        }
+        ? -> { return false }
+    }
+    projection<GlmDfly2Projection> = glm_dfly2_q4_projection_create(stream, kernel, arena + weight.target,
+        device, output, width, columns)
+    if (projection.graph == 0) { return false }
+    okay<Bool> = true
+    features<[Int;2]> = [0, width - 1]
+    for (trial in 0..1) {
+        feature<Int> = features[trial]
+        freedom {
+            for (i in 0..width - 1) { at(from<loc<UInt32>>(host + i * 4)) = 0 }
+            at(from<loc<Float32>>(host + feature * 4)) = 1.0
+        }
+        okay = tensor_upload_on(stream, device, host, input_bytes) == 0 &&
+            glm_dfly2_q4_projection_enqueue(projection) == 0 &&
+            tensor_download_on(stream, observed, output, result_bytes) == 0 &&
+            cuda_stream_sync(stream) == 0
+        if (!okay) { break }
+        row_bytes<Int> = width / 256 * 144
+        for (i in 0..columns - 1) {
+            expected<Float32> = dfly2_q4_reference(packed + i * row_bytes, feature)
+            actual<Float32> = 0.0
+            freedom { actual = at(from<loc<Float32>>(observed + i * 4)) }
+            if (actual != expected) {
+                println("GLM_DFLY2_PROJECTION_MISMATCH feature=" + feature.to_string() + " row=" + i.to_string())
+                okay = false
+                break
+            }
+        }
+        if (!okay) { break }
+    }
+    glm_dfly2_q4_projection_destroy(projection)
+    return okay
+}
+
+main()<Int> -> {
+    path<String> = env_get("VYBFORGE_DFLY2_GGUF") else ""
+    rank<Int> = (env_get("RANK") else "-1").to_int()
+    plan<GlmDfly2Plan> = glm_dfly2_weight_plan(path, rank)
+    if (plan.bytes <= 0 || tensor_init() != 0) { return 1 }
+    index<Int> = 0
+    while (index < plan.tensors.len()) {
+        entry<GlmDfly2Weight> = plan.tensors.get(index)
+        if (entry.name == "blk.0.attn_q_a.weight") { break }
+        index = index + 1
+    }
+    if (index == plan.tensors.len()) { return 2 }
+    weight<GlmDfly2Weight> = plan.tensors.get(index)
+    if (weight.dtype != 12 || weight.dims.len() != 2 || weight.dims.get(0) != 4096 || weight.dims.get(1) != 1536) { return 2 }
+    stream<Int> = cuda_stream_nonblocking()
+    if (stream == 0) { return 3 }
+    module_handle<Int> = module_load_path("native/build/rq4k.ptx")
+    kernel<Int> = module_func(module_handle, "gemv_q4k_v")
+    arena<Int> = glm_dfly2_stage_weights(borrow(plan), stream)
+    io_bytes<Int> = (4096 + 1536) * 4
+    device<Int> = dev_alloc(io_bytes)
+    host<Int> = pinned_alloc(io_bytes + weight.bytes)
+    okay<Bool> = kernel != 0 && arena != 0 && device != 0 && host != 0 &&
+        dfly2_test_projection(borrow(plan), borrow(weight), stream, arena, kernel, device, host)
+    if (host != 0) { pinned_free(host) }
+    if (device != 0) { dev_free(device) }
+    if (arena != 0) { dev_free(arena) }
+    cuda_stream_destroy(stream)
+    if (!okay) { return 4 }
+    println("GLM_DFLY2_PROJECTION_OK rank=" + rank.to_string() + " values=3072")
+    return 0
+}

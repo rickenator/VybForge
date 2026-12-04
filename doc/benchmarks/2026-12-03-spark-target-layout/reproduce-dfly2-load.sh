@@ -31,6 +31,22 @@ sources=(
     native/torchload/*.vyb
     native/json/*.vyb
 )
+proof=GLM_DFLY2_UPLOAD_OK
+details='tensors=93 '
+if [[ ${VYBFORGE_DFLY2_PROJECT_PROBE:-0} == 1 ]]; then
+    compiler=/tmp/vyb-multiline-borrow/build/vyb-short-circuit
+    expected_compiler=0f544e9efaaa5cc16b860e1d57ad95ac566764f4c344a4ed2775fa59911273bb
+    actual=$(sha256sum "$compiler")
+    [[ ${actual%% *} == "$expected_compiler" ]]
+    driver=native/host/test_glm_dfly2_project.vyb
+    sources[0]=$driver
+    ptx=native/build/rq4k.ptx
+    mkdir -p "$(dirname "$ptx")"
+    VYB_STDLIB=/tmp/vyb-multiline-borrow/stdlib "$compiler" --kernel native/kernels/rq4k.vyb --ptx "$ptx"
+    sources+=(native/glm53/glm_device_dfly2_projection.vyb "$ptx")
+    proof=GLM_DFLY2_PROJECTION_OK
+    details='values=3072$'
+fi
 tar -cf "$bundle" "${sources[@]}"
 sha256sum "$bundle" "$driver" >"$out/input.sha256"
 
@@ -68,7 +84,7 @@ done
 failed=0
 for rank in 0 1; do
     wait "${pids[$rank]}" || failed=1
-    grep -q "^GLM_DFLY2_UPLOAD_OK rank=$rank tensors=93 " "$out/rank$rank.log" || failed=1
+    grep -q "^$proof rank=$rank $details" "$out/rank$rank.log" || failed=1
 done
 cat "$out"/rank{0,1}.log
 exit "$failed"
