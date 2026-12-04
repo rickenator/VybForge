@@ -380,10 +380,92 @@ bench_parity(label<String>, greedy_path<String>, candidate_path<String>, candida
     return 0
 }
 
+bench_coverage_trace(path<String>, engine<String>, limit<Int>)<Vec<Int>> -> {
+    raw<String> = ""
+    match (open_read(path)) {
+        f -> { raw = read_all(f) else ""; close(f) }
+        ? -> { return Vec<Int>() }
+    }
+    prefix<String> = "GLM_DEVICE_DRAFT_COVERAGE mode=" + engine + " "
+    rows<Vec<Int>> = Vec()
+    rows.push(0)
+    while (raw.len() > 0) {
+        end<Int> = raw.index_of("\n")
+        if (end < 0) { end = raw.len() }
+        line<String> = raw.substring(0, end)
+        if (line.starts_with(prefix)) {
+            position<Int> = bench_cli_field(line, " position=")
+            proposed<Int> = bench_cli_field(line, " proposed=")
+            matched<Int> = bench_cli_field(line, " matched=")
+            if (position != rows.len() || position >= limit || proposed < 0 ||
+                proposed > min(3, limit - position - 1) || matched < 0 || matched > proposed) { return Vec<Int>() }
+            rows.push(matched)
+        }
+        if (end == raw.len()) { break }
+        raw = raw.substring(end + 1, raw.len())
+    }
+    if (rows.len() != limit) { return Vec<Int>() }
+    return rows
+}
+
+// An oracle may commit any prefix that the selected draft verified.
+// Use the best reachable following context instead of always taking
+// the longest available prefix.
+bench_coverage_min_rounds(matched<their<Vec<Int> const>>)<Int> -> {
+    limit<Int> = matched.len()
+    best<Vec<Int>> = Vec()
+    for (position in 0..limit) { best.push(0) }
+    position<Int> = limit - 1
+    while (position >= 1) {
+        rounds<Int> = limit
+        advance<Int> = min(1 + matched.get(position), limit - position)
+        for (kept in 1..advance) {
+            rounds = min(rounds, 1 + best.get(position + kept))
+        }
+        best.set(position, rounds)
+        position = position - 1
+    }
+    return best.get(1)
+}
+
+bench_draft_coverage(label<String>, dflash_path<String>, mtp_path<String>)<Int> -> {
+    limit<Int> = 160
+    dflash<Vec<Int>> = bench_coverage_trace(dflash_path, "dflash", limit)
+    mtp<Vec<Int>> = bench_coverage_trace(mtp_path, "mtp", limit)
+    if (dflash.len() != limit || mtp.len() != limit) { return 2 }
+    better<Vec<Int>> = Vec()
+    better.push(0)
+    dflash_more<Int> = 0
+    mtp_more<Int> = 0
+    no_match<Int> = 0
+    for (position in 1..limit - 1) {
+        left<Int> = dflash.get(position)
+        right<Int> = mtp.get(position)
+        if (left > right) { dflash_more = dflash_more + 1 }
+        if (right > left) { mtp_more = mtp_more + 1 }
+        if (left == 0 && right == 0) { no_match = no_match + 1 }
+        better.push(max(left, right))
+    }
+    dflash_rounds<Int> = bench_coverage_min_rounds(borrow(dflash))
+    mtp_rounds<Int> = bench_coverage_min_rounds(borrow(mtp))
+    oracle_rounds<Int> = bench_coverage_min_rounds(borrow(better))
+    println("BENCH_DRAFT_COVERAGE workload=" + label + " positions=" + (limit - 1).to_string() +
+        " dflash_better=" + dflash_more.to_string() + " mtp_better=" + mtp_more.to_string() +
+        " both_miss_first=" + no_match.to_string() + " dflash_min_rounds=" + dflash_rounds.to_string() +
+        " mtp_min_rounds=" + mtp_rounds.to_string() + " oracle_min_rounds=" + oracle_rounds.to_string())
+    return 0
+}
+
 main()<Int> -> {
     mode<String> = env_get("VYBFORGE_BENCH_MODE") else "greedy"
     if (mode != "greedy" && mode != "speculative") { println("Benchmark mode must be greedy or speculative"); return 2 }
     label<String> = env_get("VYBFORGE_BENCH_WORKLOAD") else ""
+    coverage_dflash<String> = env_get("VYBFORGE_BENCH_COVERAGE_DFLASH") else ""
+    coverage_mtp<String> = env_get("VYBFORGE_BENCH_COVERAGE_MTP") else ""
+    if (coverage_dflash != "" || coverage_mtp != "") {
+        if (coverage_dflash == "" || coverage_mtp == "" || glm53_benchmark_ids(label).len() == 0) { return 2 }
+        return bench_draft_coverage(label, coverage_dflash, coverage_mtp)
+    }
     cli<String> = env_get("VYBFORGE_BENCH_FROM_NATIVE_LOG") else ""
     if (cli != "") {
         out<String> = env_get("VYBFORGE_BENCH_TRACE") else ""
