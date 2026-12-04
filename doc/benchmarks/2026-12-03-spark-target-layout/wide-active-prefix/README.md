@@ -12,6 +12,7 @@ each rank. Every diagnostic output ID matched the frozen greedy prefix.
 | Active shared and dense FFN projections | 3724b9c | 3.81801 | 24 |
 | Active packed KDA projections | d95e91a | 3.86225 | 24 |
 | Active DSA cache and attention | a989523 | 4.08094 | 24 |
+| Active KDA state updates | 42daa88 | 4.83578 | 24 |
 
 For each candidate, cleanly build its source commit and run
 `bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-wide-dsa-panel.sh RUN_TAG`
