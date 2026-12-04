@@ -445,6 +445,21 @@ gemm32_r(p<Int>) -> {
 
 // Split-K GEMM in f32, pass 3 of 3: widen to the f64 C the layer reads. The one working f32->f64
 // idiom is a plain f32 load feeding an f64 store; keep it isolated here. Params: +0 src, +8 dst, +16 n.
+// Continue the ordered eight-part sum on the second rank. Sending
+// this FP32 prefix retains the same intermediate rounding as gemm32_r.
+attention_relay_sum4(p<Int>) -> {
+    source<Int> = ld_i64(p)
+    wire<Int> = ld_i64(p + 8)
+    elements<Int> = ld_i64(p + 16)
+    rank<Int> = ld_i64(p + 24)
+    i<Int> = blk_x() * dim_x() + tid_x()
+    if (i >= elements) { return }
+    sum<Float32> = 0.0
+    if (rank == 1) { sum = ld_f32(wire + i * 4) }
+    for (partial in 0..3) { sum = sum + ld_f32(source + (partial * elements + i) * 4) }
+    st_f32(wire + i * 4, sum)
+}
+
 widen32(p<Int>) -> {
     SRC<Int> = ld_i64(p + 0)
     DST<Int> = ld_i64(p + 8)

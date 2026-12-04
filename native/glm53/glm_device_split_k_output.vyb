@@ -1,49 +1,103 @@
-// Join four original FP32 partials from each rank, preserving split order.
+// Join the original FP32 attention partials in rank and split order.
+import env::{env_get}
 import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_stream_sync}
 import device_bf16::{device_parameter_block}
 import glm_device_token::{ncclAllGather}
 
+ncclSend(source<Int>, count<Int>, dtype<CInt>, peer<CInt>, comm<Int>, stream<Int>)<CInt>
+ncclRecv(dest<Int>, count<Int>, dtype<CInt>, peer<CInt>, comm<Int>, stream<Int>)<CInt>
+
 share(all)
 struct GlmDeviceSplitKOutput {
-    stream<Int>, local<Int>, gathered<Int>, params<Int>, reduce<Int>, elements<Int>, blocks<Int>
+    stream<Int>, local<Int>, gathered<Int>, params<Int>, reduce<Int>, elements<Int>, blocks<Int>,
+    relay_rank<Int>, widen<Int>
 }
 
 share(all)
 glm_device_split_k_output_empty()<GlmDeviceSplitKOutput> -> {
     return GlmDeviceSplitKOutput {
-        stream = 0, local = 0, gathered = 0, params = 0, reduce = 0, elements = 0, blocks = 0
+        stream = 0, local = 0, gathered = 0, params = 0, reduce = 0, elements = 0, blocks = 0,
+        relay_rank = -1, widen = 0
     }
 }
 
 share(all)
 glm_device_split_k_output_create(stream<Int>, layer<Int>, out<Int>, rows<Int>, columns<Int>)<GlmDeviceSplitKOutput> -> {
+    return glm_device_split_k_output_create_ranked(stream, layer, out, rows, columns, -1)
+}
+
+share(all)
+glm_device_split_k_output_create_ranked(stream<Int>, layer<Int>, out<Int>, rows<Int>, columns<Int>,
+                                        rank<Int>)<GlmDeviceSplitKOutput> -> {
     empty<GlmDeviceSplitKOutput> = glm_device_split_k_output_empty()
     if (stream == 0 || layer == 0 || out == 0 || rows < 1 || rows > 16 || columns < 1) { return empty }
-    reduce<Int> = module_func(layer, "gemm32_r")
-    if (reduce == 0) { return empty }
-    elements<Int> = rows * columns * 4
+    relay<Bool> = rank >= 0 && rank <= 1 && (env_get("VYBFORGE_DEVICE_ATTN_RELAY") else "0") == "1"
+    reduce<Int> = 0
+    widen<Int> = 0
+    count<Int> = rows * columns
+    elements<Int> = count * 4
     span<Int> = elements * 4
-    local<Int> = dev_alloc(3 * span + 72)
+    exchange_bytes<Int> = 2 * span
+    arg_bytes<Int> = 72
+    relay_rank<Int> = -1
+    if (relay) {
+        reduce = module_func(layer, "attention_relay_sum4")
+        widen = module_func(layer, "widen32")
+        if (widen == 0) { return empty }
+        exchange_bytes = count * 4
+        arg_bytes = 144
+        relay_rank = rank
+    } else {
+        reduce = module_func(layer, "gemm32_r")
+    }
+    if (reduce == 0) { return empty }
+    local<Int> = dev_alloc(span + exchange_bytes + arg_bytes)
     if (local == 0) { return empty }
-    host<Int> = pinned_alloc(72)
+    host<Int> = pinned_alloc(arg_bytes)
     if (host == 0) { dev_free(local); return empty }
     gathered<Int> = local + span
-    params<Int> = gathered + 2 * span
-    device_parameter_block(host, [gathered, out, rows, columns, 0, 0, 8, 0, 0])
-    rc<Int> = tensor_upload_on(stream, params, host, 72)
+    params<Int> = gathered + exchange_bytes
+    if (relay) {
+        device_parameter_block(host, [local, gathered, count, rank, 0, 0, 0, 0, 0])
+        device_parameter_block(host + 72, [gathered, out, count, 0, 0, 0, 0, 0, 0])
+    } else {
+        device_parameter_block(host, [gathered, out, rows, columns, 0, 0, 8, 0, 0])
+    }
+    rc<Int> = tensor_upload_on(stream, params, host, arg_bytes)
     ready<Int> = cuda_stream_sync(stream)
     pinned_free(host)
     if (rc != 0 || ready != 0) { dev_free(local); return empty }
     return GlmDeviceSplitKOutput { stream = stream, local = local, gathered = gathered, params = params,
-        reduce = reduce, elements = elements, blocks = (rows * columns + 255) / 256 }
+        reduce = reduce, elements = elements, blocks = (count + 255) / 256, relay_rank = relay_rank, widen = widen }
 }
 
 share(all)
 glm_device_split_k_output_enqueue(output<their<GlmDeviceSplitKOutput> const>, comm<Int>)<Int> -> {
     if (output.local == 0 || comm == 0) { return -1 }
-    rc<Int> = -1
-    freedom { rc = ncclAllGather(output.local, output.gathered, output.elements, 7, comm, output.stream) as Int }
+    rc<Int> = 0
+    if (output.relay_rank < 0) {
+        freedom { rc = ncclAllGather(output.local, output.gathered, output.elements, 7, comm, output.stream) as Int }
+        if (rc != 0) { return rc }
+        return launch1_on(output.stream, output.reduce, output.blocks, 256, output.params) as Int
+    }
+    wire<Int> = output.gathered
+    count<Int> = output.elements / 4
+    stream<Int> = output.stream
+    if (output.relay_rank == 0) {
+        rc = launch1_on(stream, output.reduce, output.blocks, 256, output.params) as Int
+        if (rc != 0) { return rc }
+        freedom {
+            rc = ncclSend(wire, count, 7, 1, comm, stream) as Int
+            if (rc == 0) { rc = ncclRecv(wire, count, 7, 1, comm, stream) as Int }
+        }
+    } else {
+        freedom { rc = ncclRecv(wire, count, 7, 0, comm, stream) as Int }
+        if (rc != 0) { return rc }
+        rc = launch1_on(stream, output.reduce, output.blocks, 256, output.params) as Int
+        if (rc != 0) { return rc }
+        freedom { rc = ncclSend(wire, count, 7, 0, comm, stream) as Int }
+    }
     if (rc != 0) { return rc }
-    return launch1_on(output.stream, output.reduce, output.blocks, 256, output.params) as Int
+    return launch1_on(stream, output.widen, output.blocks, 256, output.params + 72) as Int
 }
