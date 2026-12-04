@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# != 2 || ! $2 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
-    printf 'Usage: %s SOURCE_COMMIT RUN_TAG\n' "$0" >&2
+if [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+    printf 'Usage: %s SOURCE_COMMIT RUN_TAG [4|8]\n' "$0" >&2
     exit 2
 fi
 tag=$2
+width=${3:-4}
+case "$width" in
+    4) spec_mode=dspark; tree=1; mixed=0 ;;
+    8) spec_mode=dspark-wide; tree=0; mixed=1 ;;
+    *) exit 2 ;;
+esac
 root=$(mktemp -d /tmp/vybforge-integrated-frozen.XXXXXXXX)
 work=$(cat /tmp/vybforge-batched-experts.path)
 git -C "$work" worktree add --detach "$root" "$1"
@@ -27,13 +33,13 @@ export VYBFORGE_DEVICE_FFN_K4=1 VYBFORGE_DEVICE_ATTN_K4=1
 export VYBFORGE_DEVICE_DENSE_SHARDS=1 VYBFORGE_DEVICE_EXL3_WARP_LOAD=1
 export VYBFORGE_DEVICE_KDA_BATCH_STATE=1 VYBFORGE_DEVICE_DSA_BATCH=1 VYBFORGE_DEVICE_DSA_PANEL=1
 gate="$base/device-$tag-gate"
-VYBFORGE_DEVICE_GATE_TREE=1 VYBFORGE_DEVICE_GATE_ROWS=4 VYBFORGE_DEVICE_GATE_ROLLBACK=1 \
+VYBFORGE_DEVICE_GATE_TREE="$tree" VYBFORGE_DEVICE_GATE_MIXED="$mixed" VYBFORGE_DEVICE_GATE_ROWS="$width" VYBFORGE_DEVICE_GATE_ROLLBACK=1 \
     bash scripts/device_gate_pair.sh "$tag-gate" "$gate"
 for rank in 0 1; do
     cmp "$base/device-numeric-v1/rank$rank.numeric" "$gate/rank$rank.numeric"
 done
 trial="$base/device-$tag-http"
-export VYBFORGE_DEVICE_HTTP=1 VYBFORGE_DEVICE_SPEC_MODE=dspark VYBFORGE_DEVICE_MTP_VERIFY_GPU=1
+export VYBFORGE_DEVICE_HTTP=1 VYBFORGE_DEVICE_SPEC_MODE="$spec_mode" VYBFORGE_DEVICE_MTP_VERIFY_GPU=1
 export VYBFORGE_DEVICE_ARTIFACTS="$trial"
 bash scripts/device_pair.sh code 160 "$tag-http"
 verify() {
