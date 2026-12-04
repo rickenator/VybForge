@@ -1,0 +1,100 @@
+// Integer fixtures make every group scale exactly one or zero. The
+// independent CPU dot products then require exact logits from Q4 x Q8.
+import env::{env_get}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free,
+    tensor_upload_on, tensor_download_on, launch1_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_stream_destroy}
+import device_bf16::{device_parameter_block}
+
+fixture_input(i<Int>)<Int> -> {
+    if (i / 32 % 7 == 0) { return 0 }
+    if (i % 32 == 0) { return -127 }
+    return (i * 37 + 11) % 255 - 127
+}
+
+fixture_weight(word<Int>, i<Int>)<Int> -> {
+    if ((word + i / 32) % 11 == 0) { return 0 }
+    if (i % 32 == 0) { return 7 }
+    return (word * 3 + i * 5 + 7) % 15 - 7
+}
+
+exercise(host<Int>, gpu<Int>, stream<Int>, lm<Int>, rank<Int>)<Int> -> {
+    words<Int> = 16
+    weight_bytes<Int> = words * 4096 * 2
+    input_bytes<Int> = 4096 * 8
+    packed<Int> = gpu + weight_bytes + input_bytes
+    activation<Int> = packed + words * 2560
+    logits<Int> = activation + 128 * 36
+    pairs<Int> = logits + words * 8
+    args<Int> = pairs + 4 * 16
+    host_args<Int> = host + weight_bytes + input_bytes
+    pack<Int> = module_func(lm, "glm_draft_vocab_pack")
+    input<Int> = module_func(lm, "glm_draft_vocab_activation")
+    project<Int> = module_func(lm, "glm_draft_vocab_project")
+    pick<Int> = module_func(lm, "glm_head_pick")
+    if (pack == 0 || input == 0 || project == 0 || pick == 0) { return 2 }
+    freedom {
+        for (i in 0..4095) { at(from<loc<Float>>(host + weight_bytes + i * 8)) = fixture_input(i) as Float }
+        for (word in 0..words - 1) {
+            for (i in 0..4095) {
+                at(from<loc<Float32>>(host_args)) = fixture_weight(word, i) as Float32
+                bits<UInt32> = at(from<loc<UInt32>>(host_args))
+                at(from<loc<UInt16>>(host + (word * 4096 + i) * 2)) = (bits >> 16) as UInt16
+            }
+        }
+    }
+    first_word<Int> = rank * 77440
+    device_parameter_block(host_args, [gpu, packed, 0, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host_args + 72, [gpu + weight_bytes, activation, 0, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host_args + 144, [activation, packed, pairs, 4096, words, first_word, logits, 1, 0])
+    device_parameter_block(host_args + 216, [pairs, pairs + 32, words / 8, 0, 0, 0, 0, 0, 0])
+    if (tensor_upload_on(stream, gpu, host, weight_bytes + input_bytes) != 0 ||
+        tensor_upload_on(stream, args, host_args, 288) != 0 ||
+        launch1_on(stream, pack, words * 16, 256, args) != 0 ||
+        launch1_on(stream, input, 16, 256, args + 72) != 0 ||
+        launch1_on(stream, project, words / 8, 256, args + 144) != 0 ||
+        launch1_on(stream, pick, 1, 256, args + 216) != 0 ||
+        tensor_download_on(stream, host, logits, words * 8) != 0 ||
+        tensor_download_on(stream, host + words * 8, pairs + 32, 16) != 0 ||
+        cuda_stream_sync(stream) != 0) { return 3 }
+    best_score<Int> = -10000000
+    best_word<Int> = 0
+    for (word in 0..words - 1) {
+        expected<Int> = 0
+        for (i in 0..4095) { expected = expected + fixture_input(i) * fixture_weight(word, i) }
+        reported<Float> = 0.0
+        freedom { reported = at(from<loc<Float>>(host + word * 8)) }
+        if (reported != (expected as Float)) {
+            println("GLM_DRAFT_VOCAB_MISMATCH token=" + word.to_string() + " got=" +
+                reported.to_string_precise() + " expected=" + expected.to_string())
+            return 4
+        }
+        if (expected > best_score) {
+            best_score = expected
+            best_word = word
+        }
+    }
+    freedom {
+        if (at(from<loc<Float>>(host + words * 8)) != ((first_word + best_word) as Float) ||
+            at(from<loc<Float>>(host + words * 8 + 8)) != (best_score as Float)) { return 5 }
+    }
+    println("GLM_DRAFT_VOCAB_EXACT rank=" + rank.to_string() + " logits=" + words.to_string())
+    return 0
+}
+
+main()<Int> -> {
+    path<String> = env_get("VYBFORGE_HEAD_PTX") else "native/build/lm_head.ptx"
+    rank<Int> = (env_get("RANK") else "0").to_int()
+    if (rank < 0 || rank > 1 || tensor_init() != 0) { return 1 }
+    lm<Int> = module_load_path(path)
+    stream<Int> = cuda_stream_nonblocking()
+    bytes<Int> = 16 * (4096 * 2 + 2560 + 8) + 4096 * 8 + 128 * 36 + 352
+    gpu<Int> = dev_alloc(bytes)
+    host<Int> = pinned_alloc(16 * 4096 * 2 + 4096 * 8 + 288)
+    rc<Int> = 1
+    if (lm != 0 && stream != 0 && gpu != 0 && host != 0) { rc = exercise(host, gpu, stream, lm, rank) }
+    if (stream != 0) { cuda_stream_sync(stream); cuda_stream_destroy(stream) }
+    if (host != 0) { pinned_free(host) }
+    if (gpu != 0) { dev_free(gpu) }
+    return rc
+}
