@@ -66,6 +66,14 @@ kernels=(glm53-ptx)
 if ((draft_q4)); then kernels+=(glm53-draft-q4-ptx); fi
 if [[ $variant == dspine-two-rank ]]; then kernels+=(glm53-dspine-ptx); fi
 make -j3 -f native/Makefile VYB="$compiler" "${kernels[@]}"
+if [[ ${VYBFORGE_BENCH_DSPINE_MMA:-0} == 1 ]]; then
+    [[ $variant == dspine-two-rank ]]
+    mma_toolchain=${VYBFORGE_BENCH_DSPINE_MMA_TOOLCHAIN:-$(cat /tmp/vyb-dflash-mma.path)}
+    mma_actual=$(sha256sum "$mma_toolchain/build/vyb")
+    [[ ${mma_actual%% *} == c1b185f93276be38cadd41a4095a5508d2e5127397f24355a3e6634c90a574e9 ]]
+    VYB_STDLIB="$mma_toolchain/stdlib" make -f native/Makefile \
+        VYB="$mma_toolchain/build/vyb" glm53-dflash-mma-ptx
+fi
 
 native=(
     env -i "HOME=$HOME" "PATH=$PATH" "VYB_STDLIB=$stdlib"
@@ -96,6 +104,7 @@ native=(
     "VYBFORGE_DEVICE_HEAD_PRECAST=$head_precast"
     "VYBFORGE_DFLASH2_Q4_MLP=$draft_q4"
     "VYBFORGE_DSPINE_REFINE=${VYBFORGE_BENCH_DSPINE_REFINE:-0}"
+    "VYBFORGE_DFLASH2_MMA=${VYBFORGE_BENCH_DSPINE_MMA:-0}"
     "VYBFORGE_DEVICE_DSA_BATCH=$dsa_batch"
     "VYBFORGE_DEVICE_DSA_PANEL=$dsa_panel"
     VYBFORGE_DEVICE_DSA_OVERLAP=1

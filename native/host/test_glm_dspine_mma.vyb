@@ -1,0 +1,78 @@
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync}
+import tensor::{tensor_init, dev_alloc, dev_free, pinned_alloc, pinned_free, module_load_path, module_func,
+    tensor_upload_on, tensor_download_on, launch1_on}
+import device_bf16::{device_bf16_params_rows, device_bf16_enqueue_tiled_rows}
+
+dspine_fixture_activation(row<Int>, k<Int>)<Int> -> { return (row * 7 + k * 13 + row * k) % 31 - 15 }
+dspine_fixture_weight(column<Int>, k<Int>)<Int> -> { return (column * 13 + k * 19 + column * k) % 37 - 18 }
+
+main()<Int> -> {
+    if (tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    kernel_module<Int> = module_load_path("native/build/glm_dflash_mma.ptx")
+    reductions<Int> = module_load_path("native/build/layer.ptx")
+    if (stream == 0 || kernel_module == 0 || reductions == 0) { return 2 }
+    project<Int> = module_func(kernel_module, "glm_dflash_mma16_k4")
+    reduce<Int> = module_func(reductions, "gemm32_r")
+    if (project == 0 || reduce == 0) { return 2 }
+
+    rows<Int> = 16
+    width<Int> = 256
+    columns<Int> = 384
+    inputs<Int> = rows * width * 2
+    weights<Int> = width * columns * 2
+    partials<Int> = rows * columns * 8 * 4
+    outputs<Int> = rows * columns * 8
+    resident<Int> = dev_alloc(inputs + weights + partials + outputs + 160)
+    host<Int> = pinned_alloc(inputs + weights + outputs + 160)
+    if (resident == 0 || host == 0) { return 3 }
+    weight_base<Int> = host + inputs
+    output_base<Int> = weight_base + weights
+    parameter_base<Int> = output_base + outputs
+    out_device<Int> = resident + inputs + weights + partials
+    parameters<Int> = out_device + outputs
+
+    freedom {
+        for (row in 0..rows - 1) {
+            for (k in 0..width - 1) {
+                at(from<loc<Float32>>(output_base)) = dspine_fixture_activation(row, k) as Float32
+                bits<UInt16> = (at(from<loc<UInt32>>(output_base)) >> 16) as UInt16
+                at(from<loc<UInt16>>(host + (row * width + k) * 2)) = bits
+            }
+        }
+        for (column in 0..columns - 1) {
+            for (k in 0..width - 1) {
+                at(from<loc<Float32>>(output_base)) = dspine_fixture_weight(column, k) as Float32
+                bits<UInt16> = (at(from<loc<UInt32>>(output_base)) >> 16) as UInt16
+                offset<Int> = ((k / 4) * columns + column) * 8 + k % 4 * 2
+                at(from<loc<UInt16>>(weight_base + offset)) = bits
+            }
+        }
+    }
+    device_bf16_params_rows(parameter_base, resident, resident + inputs, resident + inputs + weights,
+        out_device, width, columns, rows)
+    if (tensor_upload_on(stream, resident, host, inputs + weights) != 0 ||
+        tensor_upload_on(stream, parameters, parameter_base, 160) != 0 ||
+        device_bf16_enqueue_tiled_rows(stream, project, reduce, parameters, columns, rows, 128) != 0 ||
+        tensor_download_on(stream, output_base, out_device, outputs) != 0 ||
+        cuda_stream_sync(stream) != 0) { return 4 }
+    failures<Int> = 0
+    freedom {
+        for (row in 0..rows - 1) {
+            for (column in 0..columns - 1) {
+                expected<Int> = 0
+                for (k in 0..width - 1) {
+                    expected = expected + dspine_fixture_activation(row, k) * dspine_fixture_weight(column, k)
+                }
+                got<Float> = at(from<loc<Float>>(output_base + (row * columns + column) * 8))
+                if (got != expected as Float) { failures = failures + 1 }
+            }
+        }
+    }
+    pinned_free(host)
+    dev_free(resident)
+    println("GLM_DSPINE_MMA_FIXTURE rows=" + rows.to_string() + " columns=" + columns.to_string() +
+        " checked=" + (rows * columns).to_string() + " mismatches=" + failures.to_string())
+    if (failures != 0) { return 5 }
+    return 0
+}

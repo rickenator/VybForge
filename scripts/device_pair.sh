@@ -134,7 +134,7 @@ if [[ $spec_mode == dflash* ]]; then
             ;;
         2c0a63b99802d00a2f2786adb809b5e5abb47567)
             [[ $spec_mode == dflash || $spec_mode == dflash-sixteen ]] || exit 2
-            [[ $dflash_q4_mlp == 0 && $dflash_mma == 0 && $dflash_selector == 0 ]] || exit 2
+            [[ $dflash_q4_mlp == 0 && $dflash_selector == 0 && ( $dflash_mma == 0 || ${VYBFORGE_DEVICE_K4_COLUMNS:-0} == 0 ) ]] || exit 2
             dflash_dspine=1
             dflash_sha=2987dd110a43d09dd0caf71f308e3b586bd10504eb13b553091cbfe131edc55e
             ;;
