@@ -4587,3 +4587,30 @@ verification and JIT execution. The Vyb runner passed 75 ownership
 tests and 46 basic tests using compiler SHA-256
 b84e8eeee0bc774e4e2f3323e55fdbed16e290b4e8ba1f531a373e07110322d5.
 [Vyb compiler fix](https://github.com/rickenator/Vyb/commit/87a148e4)
+
+The six-row packed query projection shares each Q4_K decode across
+the six activation rows. CUDA-event medians on Lefty and Righty
+were 18.45 and 18.45 microseconds, compared with 74.95 and
+73.82 microseconds for six single-row graphs. Each rank checked
+27,648 values against the scalar reference.
+[Projection timings](https://github.com/rickenator/VybForge/tree/7a234eb/doc/benchmarks/2026-12-03-spark-target-layout/dfly2-probes/device-dfly2-batch6-profile-v1)
+
+The target now retains group selections alongside the committed
+latents from layers 35, 39 and 43 when DSA donation is enabled.
+The paired 45-layer gate checked the selected groups and live latents
+at committed position 22 and matched both frozen numerical captures.
+Replay with
+`bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-dfly2-donation-gate.sh TAG`
+on the DFly2 branch.
+[Target donation gate](https://github.com/rickenator/VybForge/tree/ab6b7db/doc/benchmarks/2026-12-03-spark-target-layout/dfly2-probes/device-dfly2-donation-gate-v1)
+
+The DFly2 branch captures the complete six-row attention computation,
+including Q4_K query, provisional KV and output projections, Q8_0
+key absorption and value expansion, and device-resident softmax over
+the selected target latents. The first graph used a bidirectional draft
+block. The pinned checkpoint's conversion contract specifies a causal
+draft block, so aad332b limits each query to its own provisional prefix.
+Both Sparks confirmed that changing the final draft row leaves the
+first five rows byte-identical. Each rank also matched the scalar
+router on 36 expert selections and mixture weights.
+[Attention and router receipts](https://github.com/rickenator/VybForge/tree/080298b/doc/benchmarks/2026-12-03-spark-target-layout/dfly2-probes)
