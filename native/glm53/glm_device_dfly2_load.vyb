@@ -1,0 +1,80 @@
+// Load native DFly2 weights in their packed GGUF representation.
+import io::{open_read, close}
+import gguf_index::{GgufIndex, GgufTensor, gguf_read_index}
+import tensor::{dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on}
+import cuda_graph::{cuda_stream_sync}
+import st_offsets::{st_read_fd}
+
+share(all)
+struct GlmDfly2Weight {
+    name<String>, dims<Vec<Int>>, dtype<Int>, source<Int>, target<Int>, bytes<Int>
+}
+
+share(all)
+struct GlmDfly2Plan {
+    path<String>, rank<Int>, bytes<Int>, tensors<Vec<GlmDfly2Weight>>
+}
+
+share(all)
+glm_dfly2_weight_plan(path<String>, rank<Int>)<GlmDfly2Plan> -> {
+    empty<GlmDfly2Plan> = GlmDfly2Plan { path = "", rank = -1, bytes = 0, tensors = Vec() }
+    if (path == "" || rank < 0 || rank > 1) { return empty }
+    index<GgufIndex> = gguf_read_index(path, 5875173568)
+    if (index.architecture != "dfly2" || index.tensors.len() != 93) { return empty }
+    plan<GlmDfly2Plan> = GlmDfly2Plan { path = path, rank = rank, bytes = 0, tensors = Vec() }
+    experts<Int> = 0
+    for (i in 0..index.tensors.len() - 1) {
+        tensor<GgufTensor> = index.tensors.get(i)
+        source<Int> = tensor.offset
+        bytes<Int> = tensor.bytes
+        dims<Vec<Int>> = tensor.dims
+        if (tensor.name.index_of("_exps.weight") >= 0) {
+            if (tensor.dtype != 12 || dims.len() != 3 || dims.get(2) != 128 || bytes % 2 != 0) { return empty }
+            bytes = bytes / 2
+            source = source + rank * bytes
+            dims.set(2, 64)
+            experts = experts + 1
+        }
+        target<Int> = (plan.bytes + 127) / 128 * 128
+        plan.tensors.push(GlmDfly2Weight { name = tensor.name, dims = dims, dtype = tensor.dtype,
+            source = source, target = target, bytes = bytes })
+        plan.bytes = target + bytes
+    }
+    if (experts != 9) { return empty }
+    return plan
+}
+
+share(all)
+glm_dfly2_stage_weights(plan<their<GlmDfly2Plan> const>, stream<Int>)<Int> -> {
+    if (stream == 0 || plan.tensors.len() != 93 || plan.bytes <= 0) { return 0 }
+    arena<Int> = dev_alloc(plan.bytes)
+    if (arena == 0) { return 0 }
+    chunk<Int> = 8 * 1048576
+    pinned<Int> = pinned_alloc(chunk)
+    if (pinned == 0) { dev_free(arena); return 0 }
+    okay<Bool> = false
+    match (open_read(plan.path)) {
+        file -> {
+            okay = true
+            for (i in 0..plan.tensors.len() - 1) {
+                tensor<GlmDfly2Weight> = plan.tensors.get(i)
+                done<Int> = 0
+                while (done < tensor.bytes && okay) {
+                    part<Int> = tensor.bytes - done
+                    if (part > chunk) { part = chunk }
+                    okay = st_read_fd(file.fd, tensor.source + done, pinned, part) &&
+                        tensor_upload_on(stream, arena + tensor.target + done, pinned, part) == 0 &&
+                        cuda_stream_sync(stream) == 0
+                    done = done + part
+                }
+                if (!okay) { break }
+            }
+            close(file)
+        }
+        ? -> { okay = false }
+    }
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(pinned)
+    if (!okay || ready != 0) { dev_free(arena); return 0 }
+    return arena
+}

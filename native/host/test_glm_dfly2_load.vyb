@@ -1,0 +1,58 @@
+// Exercise the real rank-local packed upload and verify its boundaries.
+import env::{env_get}
+import io::{open_read, close}
+import glm_device_dfly2_load::{GlmDfly2Plan, GlmDfly2Weight, glm_dfly2_weight_plan, glm_dfly2_stage_weights}
+import st_offsets::{st_read_fd}
+import tensor::{tensor_init, pinned_alloc, pinned_free, dev_free, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_stream_destroy}
+
+tensor_edges(plan<their<GlmDfly2Plan> const>, stream<Int>, arena<Int>, host<Int>)<Bool> -> {
+    match (open_read(plan.path)) {
+        file -> {
+            for (i in 0..plan.tensors.len() - 1) {
+                tensor<GlmDfly2Weight> = plan.tensors.get(i)
+                for (edge in 0..1) {
+                    offset<Int> = 0
+                    if (edge == 1) { offset = tensor.bytes - 4 }
+                    if (!st_read_fd(file.fd, tensor.source + offset, host, 4) ||
+                        tensor_download_on(stream, host + 4, arena + tensor.target + offset, 4) != 0 ||
+                        cuda_stream_sync(stream) != 0) { close(file); return false }
+                    match_word<Bool> = false
+                    freedom {
+                        match_word = at(from<loc<UInt32>>(host)) == at(from<loc<UInt32>>(host + 4))
+                    }
+                    if (!match_word) { close(file); return false }
+                }
+            }
+            close(file)
+            return true
+        }
+        ? -> { return false }
+    }
+    return false
+}
+
+main()<Int> -> {
+    path<String> = env_get("VYBFORGE_DFLY2_GGUF") else ""
+    rank<Int> = (env_get("RANK") else "-1").to_int()
+    plan<GlmDfly2Plan> = glm_dfly2_weight_plan(path, rank)
+    if (plan.bytes <= 0 || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    if (stream == 0) { return 2 }
+    arena<Int> = glm_dfly2_stage_weights(borrow(plan), stream)
+    host<Int> = pinned_alloc(8)
+    if (arena == 0 || host == 0) {
+        if (arena != 0) { dev_free(arena) }
+        if (host != 0) { pinned_free(host) }
+        cuda_stream_destroy(stream)
+        return 3
+    }
+    exact<Bool> = tensor_edges(borrow(plan), stream, arena, host)
+    pinned_free(host)
+    dev_free(arena)
+    cuda_stream_destroy(stream)
+    if (!exact) { return 4 }
+    println("GLM_DFLY2_UPLOAD_OK rank=" + rank.to_string() + " tensors=" + plan.tensors.len().to_string() +
+        " resident_bytes=" + plan.bytes.to_string())
+    return 0
+}

@@ -19,7 +19,7 @@ index_empty()<GgufIndex> -> {
     return GgufIndex { architecture = "", data_offset = 0, tensors = Vec() }
 }
 
-take(c<their<GgufCursor>>, count<Int>)<Int> -> {
+gguf_take(c<their<GgufCursor>>, count<Int>)<Int> -> {
     start<Int> = c.pos
     if (!c.valid || count < 0 || count > c.data.len() - start) {
         c.valid = false
@@ -29,8 +29,8 @@ take(c<their<GgufCursor>>, count<Int>)<Int> -> {
     return start
 }
 
-integer(c<their<GgufCursor>>, width<Int>)<Int> -> {
-    start<Int> = take(c, width)
+gguf_integer(c<their<GgufCursor>>, width<Int>)<Int> -> {
+    start<Int> = gguf_take(c, width)
     if (!c.valid) { return 0 }
     value<Int> = 0
     for (i in 0..width - 1) {
@@ -40,14 +40,14 @@ integer(c<their<GgufCursor>>, width<Int>)<Int> -> {
     return value
 }
 
-text(c<their<GgufCursor>>)<String> -> {
-    length<Int> = integer(c, 8)
-    start<Int> = take(c, length)
+gguf_text(c<their<GgufCursor>>)<String> -> {
+    length<Int> = gguf_integer(c, 8)
+    start<Int> = gguf_take(c, length)
     if (!c.valid || length == 0) { return "" }
     return c.data.substring(start, start + length)
 }
 
-number_width(kind<Int>)<Int> -> {
+gguf_number_width(kind<Int>)<Int> -> {
     if (kind == 0 || kind == 1 || kind == 7) { return 1 }
     if (kind == 2 || kind == 3) { return 2 }
     if (kind == 4 || kind == 5 || kind == 6) { return 4 }
@@ -55,37 +55,37 @@ number_width(kind<Int>)<Int> -> {
     return 0
 }
 
-skip_value(c<their<GgufCursor>>, kind<Int>)<Bool> -> {
+gguf_skip_value(c<their<GgufCursor>>, kind<Int>)<Bool> -> {
     if (kind == 8) {
-        length<Int> = integer(c, 8)
-        take(c, length)
+        length<Int> = gguf_integer(c, 8)
+        gguf_take(c, length)
         return c.valid
     }
     if (kind == 9) {
-        inner<Int> = integer(c, 4)
-        count<Int> = integer(c, 8)
-        width<Int> = number_width(inner)
+        inner<Int> = gguf_integer(c, 4)
+        count<Int> = gguf_integer(c, 8)
+        width<Int> = gguf_number_width(inner)
         if (!c.valid || count < 0 || (width == 0 && inner != 8)) { return false }
         if (width != 0) {
             if (count > (c.data.len() - c.pos) / width) { return false }
-            take(c, count * width)
+            gguf_take(c, count * width)
         } else {
             if (count > (c.data.len() - c.pos) / 8) { return false }
             i<Int> = 0
             while (i < count && c.valid) {
-                take(c, integer(c, 8))
+                gguf_take(c, gguf_integer(c, 8))
                 i = i + 1
             }
         }
         return c.valid
     }
-    width2<Int> = number_width(kind)
+    width2<Int> = gguf_number_width(kind)
     if (width2 == 0) { return false }
-    take(c, width2)
+    gguf_take(c, width2)
     return c.valid
 }
 
-tensor_bytes(dtype<Int>, dims<their<Vec<Int> const>>, available<Int>)<Int> -> {
+gguf_tensor_bytes(dtype<Int>, dims<their<Vec<Int> const>>, available<Int>)<Int> -> {
     block<Int> = 1
     bytes<Int> = 0
     if (dtype == 0) { bytes = 4 }
@@ -122,38 +122,38 @@ gguf_read_index(path<String>, declared_bytes<Int>)<GgufIndex> -> {
     if (data.len() < 24) { return empty }
     cursor<GgufCursor> = GgufCursor { data = data, pos = 0, valid = true }
     c<their<GgufCursor>> = borrow(cursor)
-    if (integer(c, 4) != 1179993927 || integer(c, 4) != 3) { return empty }
-    tensors<Int> = integer(c, 8)
-    fields<Int> = integer(c, 8)
+    if (gguf_integer(c, 4) != 1179993927 || gguf_integer(c, 4) != 3) { return empty }
+    tensors<Int> = gguf_integer(c, 8)
+    fields<Int> = gguf_integer(c, 8)
     if (tensors < 1 || tensors > 16384 || fields < 0 || fields > 4096) { return empty }
     result<GgufIndex> = index_empty()
     alignment<Int> = 32
     field<Int> = 0
     while (field < fields) {
-        key<String> = text(c)
-        kind<Int> = integer(c, 4)
+        key<String> = gguf_text(c)
+        kind<Int> = gguf_integer(c, 4)
         if (!c.valid || key == "") { return empty }
         if (key == "general.architecture") {
             if (kind != 8 || result.architecture != "") { return empty }
-            result.architecture = text(c)
+            result.architecture = gguf_text(c)
         } else if (key == "general.alignment") {
             if (kind != 4) { return empty }
-            alignment = integer(c, 4)
+            alignment = gguf_integer(c, 4)
             if (alignment < 1 || alignment > 4096 || (alignment & (alignment - 1)) != 0) { return empty }
-        } else if (!skip_value(c, kind)) { return empty }
+        } else if (!gguf_skip_value(c, kind)) { return empty }
         field = field + 1
     }
     if (!c.valid || result.architecture == "") { return empty }
     for (i in 0..tensors - 1) {
-        name<String> = text(c)
-        count<Int> = integer(c, 4)
+        name<String> = gguf_text(c)
+        count<Int> = gguf_integer(c, 4)
         if (!c.valid || name == "" || count < 1 || count > 4) { return empty }
         dims<Vec<Int>> = Vec()
-        for (d in 0..count - 1) { dims.push(integer(c, 8)) }
-        dtype<Int> = integer(c, 4)
-        offset<Int> = integer(c, 8)
+        for (d in 0..count - 1) { dims.push(gguf_integer(c, 8)) }
+        dtype<Int> = gguf_integer(c, 4)
+        offset<Int> = gguf_integer(c, 8)
         if (!c.valid || offset < 0 || offset % alignment != 0 || offset >= declared_bytes) { return empty }
-        bytes<Int> = tensor_bytes(dtype, borrow(dims), declared_bytes - offset)
+        bytes<Int> = gguf_tensor_bytes(dtype, borrow(dims), declared_bytes - offset)
         if (bytes == 0) { return empty }
         result.tensors.push(GgufTensor { name = name, dims = dims, dtype = dtype, offset = offset, bytes = bytes })
     }
