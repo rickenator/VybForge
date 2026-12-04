@@ -4710,3 +4710,9 @@ trial at d1e74d7 uses a fixed grid over the device-selected prefix of
 expert groups and preserves the original reduction inside each tile.
 [Hyperconnection receipts](benchmarks/2026-12-03-spark-target-layout/wide-active-prefix/hc-live/gate/)
 [EXL3 worker implementation](https://github.com/rickenator/VybForge/commit/d1e74d7)
+
+At 591182e the router projects and selects only real candidates in the
+wide verifier. The paired gate matched both numerical references and
+all 40 CLI tokens matched greedy. The short code diagnostic measured
+5.27357 tokens/s over 24 timed arrivals, with p50/p95 of 186/198 ms.
+[Active router receipts](benchmarks/2026-12-03-spark-target-layout/wide-active-prefix/router-live/)
