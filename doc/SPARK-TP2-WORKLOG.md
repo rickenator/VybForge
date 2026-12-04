@@ -4769,3 +4769,16 @@ matched at that position. Its activity timestamps are for diagnostic
 replay. The comparison uses draft coverage and exact emitted IDs.
 [Packed MTP serving receipts](benchmarks/2026-12-03-spark-target-layout/mtp-q4-vocab/)
 [Per-prefix diagnostic implementation](https://github.com/rickenator/VybForge/commit/c1bbe3f)
+
+The ordered KDA input-sharing experiment at 713b647 passed both full
+captures, tree rollback and all 1,280 greedy token comparisons. Its
+medians of 17.7844 code and 17.4039 math fell slightly below the
+packed DFlash repeat. Keep the current baseline kernel.
+[KDA warp-input receipts](benchmarks/2026-12-03-spark-target-layout/kda-warp-inputs/)
+
+The paired draft probe verified 159 consecutive identical positions
+per prompt and 640 exact emitted IDs. Even with hindsight, choosing
+between DFlash and native MTP reduces the minimum verifier rounds from
+53 to 51 on code and from 57 to 52 on math, before either draft's cost
+is counted. The small reduction redirects work to target verification.
+[Matched draft coverage](benchmarks/2026-12-03-spark-target-layout/draft-coverage/)
