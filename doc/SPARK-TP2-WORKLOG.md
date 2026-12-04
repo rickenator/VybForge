@@ -4499,3 +4499,23 @@ between two coefficient warps in the same CTA and keeps each
 dot product’s original FP64 lane and shuffle order. Its host
 and device builds passed. The paired numerical gate and
 serving check are queued with the original launch as control.
+
+The split exchange at 7be7f11 matched all eight caller
+streams and ran at 16.9811 code and 16.3729 math. Its matched
+fused-exchange control reached 16.9771 and 16.3080. Keep
+the split path opt-in pending a measured reduction in
+exposed communication.
+
+The shared-denominator CTA at 44fbd60 matched both 45-layer
+captures and the tree and retained-prefix tests. Its four-row
+fixture ranged from 142.893 to 145.365 ms. The full caller
+run is queued.
+
+Both Sparks report identical checkpoint indices for physical
+loading. Expert order makes 6,006 and 5,935 backwards offset
+moves for ranks zero and one. Physical order removes them
+and changes the grouped read counts from 12,195/12,096 to
+11,952/11,927. The optional loader at 9188006 starts DMA from
+the same two pinned buffers and keeps the exact expert pointer
+table. The paired numeric and load-time comparison is queued.
+[Checkpoint range inventory](benchmarks/2026-12-03-spark-target-layout/expert-load-order/).
