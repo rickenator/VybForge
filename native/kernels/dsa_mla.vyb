@@ -53,7 +53,7 @@ dsa_tree_row(live<Int>, width<Int>, position<Int>, tree<Int>, field<Int>)<Int> -
 // absorbed[head, latent], ckv[rows, latent], mask[rows],
 // mix[head, latent], rows, latent width, scale (f64).
 // One CTA per head, using scores in shared memory (up to 512 rows).
-dsa_mla_mix_rows(p<Int>, rows<Int>, tree<Int>, head<Int>) -> {
+dsa_mla_mix_rows(p<Int>, rows<Int>, tree<Int>, head<Int>, parallel_exp<Bool>) -> {
     q<Int> = ld_i64(p)
     ckv<Int> = ld_i64(p + 8)
     mask<Int> = ld_i64(p + 16)
@@ -95,19 +95,45 @@ dsa_mla_mix_rows(p<Int>, rows<Int>, tree<Int>, head<Int>) -> {
             }
             i = i + 1
         }
-        total<Float> = 0.0
-        i = 0
-        while (i < rows) {
-            if (ld_f64(mask + i * 8) != 0.0) {
-                prob<Float> = vexp(ld_shared_f64(i) - mx)
-                st_shared_f64(i, prob)
-                total = total + prob
+        if (parallel_exp) { st_shared_f64(rows, mx) }
+        else {
+            total<Float> = 0.0
+            i = 0
+            while (i < rows) {
+                if (ld_f64(mask + i * 8) != 0.0) {
+                    prob<Float> = vexp(ld_shared_f64(i) - mx)
+                    st_shared_f64(i, prob)
+                    total = total + prob
+                }
+                i = i + 1
             }
-            i = i + 1
+            st_shared_f64(rows, total)
         }
-        st_shared_f64(rows, total)
     }
     kernel_barrier()
+    if (parallel_exp) {
+        // Evaluate each exponent independently, then sum in the same
+        // causal position order used by the scalar softmax.
+        mx<Float> = ld_shared_f64(rows)
+        i<Int> = tid
+        while (i < rows) {
+            if (ld_f64(mask + i * 8) != 0.0) {
+                st_shared_f64(i, vexp(ld_shared_f64(i) - mx))
+            }
+            i = i + dim_x()
+        }
+        kernel_barrier()
+        if (tid == 0) {
+            total<Float> = 0.0
+            for (position in 0..rows - 1) {
+                if (ld_f64(mask + position * 8) != 0.0) {
+                    total = total + ld_shared_f64(position)
+                }
+            }
+            st_shared_f64(rows, total)
+        }
+        kernel_barrier()
+    }
     denom<Float> = ld_shared_f64(rows)
     j<Int> = tid
     while (j < rows) {
@@ -238,7 +264,7 @@ dsa_mla_mask_rows(p<Int>, rows<Int>, tree<Int>, group<Int>) -> {
 }
 
 // The reference path supplies a fixed row count in the parameter image.
-dsa_mla_mix(p<Int>) -> { dsa_mla_mix_rows(p, ld_i64(p + 32), 0, blk_x()) }
+dsa_mla_mix(p<Int>) -> { dsa_mla_mix_rows(p, ld_i64(p + 32), 0, blk_x(), false) }
 dsa_mla_index_mask(p<Int>) -> { dsa_mla_mask_rows(p, ld_i64(p + 48), 0, blk_x()) }
 
 // The resident path loads a request-wide row count. Each replay appends
@@ -267,7 +293,7 @@ dsa_mla_append_row(p<Int>, block<Int>) -> {
 
 dsa_mla_mix_live(p<Int>) -> {
     rows<Int> = ld_i64(ld_i64(p + 32))
-    if (rows >= 1 && rows <= ld_i64(p + 56)) { dsa_mla_mix_rows(p, rows, 0, blk_x()) }
+    if (rows >= 1 && rows <= ld_i64(p + 56)) { dsa_mla_mix_rows(p, rows, 0, blk_x(), false) }
 }
 
 dsa_mla_mask_live(p<Int>) -> {
@@ -276,7 +302,7 @@ dsa_mla_mask_live(p<Int>) -> {
 }
 dsa_mla_mix_tree(p<Int>) -> {
     rows<Int> = ld_i64(ld_i64(p + 32))
-    if (rows >= 1 && rows <= ld_i64(p + 56)) { dsa_mla_mix_rows(p, rows, ld_i64(p + 64), blk_x()) }
+    if (rows >= 1 && rows <= ld_i64(p + 56)) { dsa_mla_mix_rows(p, rows, ld_i64(p + 64), blk_x(), false) }
 }
 
 dsa_mla_mask_tree(p<Int>) -> {
@@ -309,18 +335,110 @@ dsa_mla_absorb_batch(p<Int>) -> {
     dsa_mla_absorb_core(dsa_batch_row_params(p, rows) + 160, true, blk_x() / rows)
 }
 
-dsa_mla_mix_batch(p<Int>) -> {
+dsa_mla_mix_batch(p<Int>) -> { dsa_mla_mix_batch_core(p, false) }
+dsa_mla_mix_panel(p<Int>) -> { dsa_mla_mix_batch_core(p, true) }
+
+dsa_mla_mix_batch_core(p<Int>, parallel_exp<Bool>) -> {
     rows<Int> = ld_i64(p)
     args<Int> = dsa_batch_row_params(p, rows) + 240
     length<Int> = ld_i64(ld_i64(args + 32))
     if (length >= 1 && length <= ld_i64(args + 56)) {
-        dsa_mla_mix_rows(args, length, 0, blk_x() / rows)
+        dsa_mla_mix_rows(args, length, 0, blk_x() / rows, parallel_exp)
     }
 }
 
 dsa_mla_value_batch(p<Int>) -> {
     rows<Int> = ld_i64(p)
     dsa_mla_value_core(dsa_batch_row_params(p, rows) + 320, true, blk_x() / rows)
+}
+
+dsa_panel_warp_sum(value<Float>)<Float> -> {
+    total<Float> = value + shfl_down_f64(value, 16)
+    total = total + shfl_down_f64(total, 8)
+    total = total + shfl_down_f64(total, 4)
+    total = total + shfl_down_f64(total, 2)
+    return total + shfl_down_f64(total, 1)
+}
+
+// Reuse every exact BF16 coefficient across a group of up to four
+// causal rows. Each accumulator follows its original FP64 dot order.
+dsa_mla_absorb_panel(p<Int>) -> {
+    rows<Int> = ld_i64(p)
+    panels<Int> = (rows + 3) / 4
+    row<Int> = (blk_x() % panels) * 4
+    args<Int> = p + 240 + row * 400
+    lane<Int> = tid_x() % 32
+    index<Int> = (blk_x() / panels) * 8 + tid_x() / 32
+    head<Int> = index / 512
+    feature<Int> = index % 512
+    w<Int> = ld_i64(args + 8) + (head * 512 * 512 + feature) * 2
+    offset<Int> = head * 256 * 8
+    q0<Int> = ld_i64(args) + offset
+    q1<Int> = 0
+    q2<Int> = 0
+    q3<Int> = 0
+    if (row + 1 < rows) { q1 = ld_i64(args + 400) + offset }
+    if (row + 2 < rows) { q2 = ld_i64(args + 800) + offset }
+    if (row + 3 < rows) { q3 = ld_i64(args + 1200) + offset }
+    a<Float> = 0.0
+    b<Float> = 0.0
+    c<Float> = 0.0
+    d<Float> = 0.0
+    k<Int> = lane
+    while (k < 256) {
+        coefficient<Float> = ld_bf16(w + k * 1024)
+        a = a + ld_f64(q0 + k * 8) * coefficient
+        if (q1 != 0) { b = b + ld_f64(q1 + k * 8) * coefficient }
+        if (q2 != 0) { c = c + ld_f64(q2 + k * 8) * coefficient }
+        if (q3 != 0) { d = d + ld_f64(q3 + k * 8) * coefficient }
+        k = k + 32
+    }
+    a = dsa_panel_warp_sum(a)
+    if (q1 != 0) { b = dsa_panel_warp_sum(b) }
+    if (q2 != 0) { c = dsa_panel_warp_sum(c) }
+    if (q3 != 0) { d = dsa_panel_warp_sum(d) }
+    if (lane == 0) {
+        index = index * 8
+        st_f64(ld_i64(args + 16) + index, a)
+        if (q1 != 0) { st_f64(ld_i64(args + 416) + index, b) }
+        if (q2 != 0) { st_f64(ld_i64(args + 816) + index, c) }
+        if (q3 != 0) { st_f64(ld_i64(args + 1216) + index, d) }
+    }
+}
+
+dsa_mla_value_panel(p<Int>) -> {
+    rows<Int> = ld_i64(p)
+    panels<Int> = (rows + 3) / 4
+    row<Int> = (blk_x() % panels) * 4
+    args<Int> = p + 400 + row * 400
+    tile<Int> = blk_x() / panels
+    head<Int> = tile / 4
+    feature<Int> = tile % 4 * 64 + tid_x()
+    w<Int> = ld_i64(args + 8) + (head * 512 + 256 + feature) * 1024
+    offset<Int> = head * 512 * 8
+    x0<Int> = ld_i64(args) + offset
+    x1<Int> = 0
+    x2<Int> = 0
+    x3<Int> = 0
+    if (row + 1 < rows) { x1 = ld_i64(args + 400) + offset }
+    if (row + 2 < rows) { x2 = ld_i64(args + 800) + offset }
+    if (row + 3 < rows) { x3 = ld_i64(args + 1200) + offset }
+    a<Float> = 0.0
+    b<Float> = 0.0
+    c<Float> = 0.0
+    d<Float> = 0.0
+    for (k in 0..511) {
+        coefficient<Float> = ld_bf16(w + k * 2)
+        a = a + ld_f64(x0 + k * 8) * coefficient
+        if (x1 != 0) { b = b + ld_f64(x1 + k * 8) * coefficient }
+        if (x2 != 0) { c = c + ld_f64(x2 + k * 8) * coefficient }
+        if (x3 != 0) { d = d + ld_f64(x3 + k * 8) * coefficient }
+    }
+    out<Int> = (head * 256 + feature) * 8
+    st_f64(ld_i64(args + 16) + out, a)
+    if (x1 != 0) { st_f64(ld_i64(args + 416) + out, b) }
+    if (x2 != 0) { st_f64(ld_i64(args + 816) + out, c) }
+    if (x3 != 0) { st_f64(ld_i64(args + 1216) + out, d) }
 }
 
 // Materialize only each node's ancestry indices and causal length.

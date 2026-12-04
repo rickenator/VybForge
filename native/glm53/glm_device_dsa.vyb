@@ -3,6 +3,7 @@
 import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
 import device_bf16::{device_parameter_block}
+import env::{env_get}
 
 share(all)
 struct GlmDsaInputs {
@@ -144,6 +145,18 @@ glm_device_dsa_create_batch(stream<Int>, dsa_module<Int>, scratch<Int>, output<I
     absorb<Int> = module_func(dsa_module, "dsa_mla_absorb_batch")
     mix<Int> = module_func(dsa_module, "dsa_mla_mix_batch")
     value<Int> = module_func(dsa_module, "dsa_mla_value_batch")
+    absorb_blocks<Int> = rows * heads * 64
+    value_blocks<Int> = rows * heads
+    value_threads<Int> = 256
+    if ((env_get("VYBFORGE_DEVICE_DSA_PANEL") else "0") == "1") {
+        groups<Int> = (rows + 3) / 4
+        absorb = module_func(dsa_module, "dsa_mla_absorb_panel")
+        mix = module_func(dsa_module, "dsa_mla_mix_panel")
+        value = module_func(dsa_module, "dsa_mla_value_panel")
+        absorb_blocks = groups * heads * 64
+        value_blocks = groups * heads * 4
+        value_threads = 64
+    }
     if (append == 0 || mask == 0 || absorb == 0 || mix == 0 || value == 0) { return empty }
     bytes<Int> = 80 + rows * 400
     params<Int> = dev_alloc(bytes)
@@ -171,9 +184,9 @@ glm_device_dsa_create_batch(stream<Int>, dsa_module<Int>, scratch<Int>, output<I
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
     rc = launch1_on(stream, append, rows * 3, 256, params) as Int
     if (rc == 0) { rc = launch1_on(stream, mask, rows * ((cache.capacity + 3) / 4), 256, params) as Int }
-    if (rc == 0) { rc = launch1_on(stream, absorb, rows * heads * 64, 256, params) as Int }
+    if (rc == 0) { rc = launch1_on(stream, absorb, absorb_blocks, 256, params) as Int }
     if (rc == 0) { rc = launch1_on(stream, mix, rows * heads, 256, params) as Int }
-    if (rc == 0) { rc = launch1_on(stream, value, rows * heads, 256, params) as Int }
+    if (rc == 0) { rc = launch1_on(stream, value, value_blocks, value_threads, params) as Int }
     graph<Int> = cuda_graph_end(stream, rc)
     if (graph == 0) { dev_free(params); return empty }
     return GlmDeviceDsa { graph = graph, stream = stream, params = params, output = output }
