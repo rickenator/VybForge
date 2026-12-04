@@ -27,7 +27,7 @@ export VYBFORGE_DEVICE_KDA_COMPACT=1
 export VYBFORGE_DEVICE_ROUTE_PREFIX=1
 export VYBFORGE_DEVICE_DENSE_SHARDS=1 VYBFORGE_DEVICE_EXL3_WARP_LOAD=1
 export VYBFORGE_DEVICE_DSA_BATCH=1 VYBFORGE_DEVICE_DSA_PANEL=1
-export VYBFORGE_DEVICE_HEAD_WIDE_PACKED=1 VYBFORGE_DEVICE_FFN_LIVE=1
+export VYBFORGE_DEVICE_HEAD_WIDE_PACKED=1 VYBFORGE_DEVICE_FFN_LIVE=1 VYBFORGE_DEVICE_KDA_LIVE=1
 gate="$base/$tag-gate"
 VYBFORGE_DEVICE_GATE_ROWS=16 VYBFORGE_DEVICE_GATE_ROLLBACK=1 \
     bash scripts/device_gate_pair.sh "$tag-gate" "$gate"
@@ -36,5 +36,6 @@ VYBFORGE_DEVICE_GATE_ROWS=16 VYBFORGE_DEVICE_GATE_ROLLBACK=1 \
 
 export VYBFORGE_DEVICE_SPEC_MODE=lookup-sixteen
 VYBFORGE_DEVICE_ARTIFACTS="$base/$tag-cli" bash scripts/device_pair.sh code 40 "$tag-cli"
+bash doc/benchmarks/2026-12-03-spark-target-layout/report-wide-cli.sh "$base/$tag-cli"
 VYBFORGE_DEVICE_NSYS=1 VYBFORGE_DEVICE_ARTIFACTS="$base/$tag-profile" \
     bash scripts/device_pair.sh code 40 "$tag-profile"

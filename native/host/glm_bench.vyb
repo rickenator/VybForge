@@ -7,7 +7,7 @@ import time::{time_mono_millis}
 import json_parse
 import glm53_benchmark_fixture::{glm53_benchmark_ids}
 
-import glm_bench_metrics::{GlmBenchMetrics, glm_bench_metrics}
+import glm_bench_metrics::{GlmBenchMetrics, glm_bench_metrics, glm_bench_metrics_minimum}
 
 bench_token(frame<their<String> const>)<Int> -> {
     prefix<String> = "{\"token_id\":"
@@ -161,7 +161,7 @@ bench_cli_field(line<String>, key<String>)<Int> -> {
 }
 
 // Use native process emission stamps for diagnostic CLI comparisons.
-bench_cli_trace(source<String>, output<String>, label<String>, mode<String>)<Int> -> {
+bench_cli_trace(source<String>, output<String>, label<String>, mode<String>, expected<Int>)<Int> -> {
     fixture<String> = glm53_benchmark_ids(label)
     if (fixture == "" || output == "" || source == output) { return 2 }
     raw<String> = ""
@@ -199,13 +199,15 @@ bench_cli_trace(source<String>, output<String>, label<String>, mode<String>)<Int
             if (done != tokens.len()) { return 4 }
         }
     }
-    if (started < 0 || done <= 0) { return 4 }
+    if (started < 0 || done <= 0 || (expected > 0 && done != expected)) { return 4 }
     trace<String> = "{\"complete\":true,\"workload\":\"" + label + "\",\"mode\":\"" + mode +
         "\",\"timing_source\":\"native_cli\",\"context_tokens\":" + context.to_string() +
         ",\"started_ms\":" + started.to_string() + ",\"token_ids\":" + bench_numbers(borrow(tokens)) +
         ",\"arrival_ms\":" + bench_numbers(borrow(arrivals)) + "}\n"
     if (!bench_write(output, trace)) { return 2 }
-    m<GlmBenchMetrics> = glm_bench_metrics(borrow(arrivals), started)
+    minimum<Int> = 144
+    if (expected > 0) { minimum = expected }
+    m<GlmBenchMetrics> = glm_bench_metrics_minimum(borrow(arrivals), started, minimum)
     if (m.measured == 0) { return 5 }
     bench_print(label + "-native-cli", borrow(m))
     return 0
@@ -363,20 +365,22 @@ bench_trace_ids(path<String>, label<String>, mode<String>)<Vec<Int>> -> {
     return Vec<Int>()
 }
 
-bench_parity(label<String>, greedy_path<String>, candidate_path<String>, candidate_mode<String>)<Int> -> {
+bench_parity(label<String>, greedy_path<String>, candidate_path<String>, candidate_mode<String>, prefix<Int>)<Int> -> {
     greedy<Vec<Int>> = bench_trace_ids(greedy_path, label, "greedy")
     candidate<Vec<Int>> = bench_trace_ids(candidate_path, label, candidate_mode)
-    if (greedy.len() == 0 || greedy.len() != candidate.len()) {
+    count<Int> = greedy.len()
+    if (prefix > 0 && prefix <= greedy.len()) { count = prefix }
+    if (count == 0 || count != candidate.len() || (prefix > 0 && prefix != count)) {
         println("BENCH_PARITY_FAIL missing trace or different token counts"); return 1
     }
     i<Int> = 0
-    while (i < greedy.len()) {
+    while (i < count) {
         if (greedy.get(i) != candidate.get(i)) {
             println("BENCH_PARITY_FAIL token=" + i.to_string()); return 1
         }
         i = i + 1
     }
-    println("BENCH_PARITY_OK workload=" + label + " tokens=" + greedy.len().to_string())
+    println("BENCH_PARITY_OK workload=" + label + " tokens=" + count.to_string())
     return 0
 }
 
@@ -387,7 +391,13 @@ main()<Int> -> {
     cli<String> = env_get("VYBFORGE_BENCH_FROM_NATIVE_LOG") else ""
     if (cli != "") {
         out<String> = env_get("VYBFORGE_BENCH_TRACE") else ""
-        return bench_cli_trace(cli, out, label, mode)
+        exact<String> = env_get("VYBFORGE_BENCH_CLI_TOKENS") else ""
+        expected<Int> = 0
+        if (exact != "") {
+            expected = exact.to_int()
+            if (expected < 17 || expected > 160) { return 2 }
+        }
+        return bench_cli_trace(cli, out, label, mode, expected)
     }
     greedy_path<String> = env_get("VYBFORGE_BENCH_PARITY_GREEDY") else ""
     spec_path<String> = env_get("VYBFORGE_BENCH_PARITY_SPECULATIVE") else ""
@@ -395,7 +405,13 @@ main()<Int> -> {
         if (glm53_benchmark_ids(label).len() == 0 || greedy_path == "" || spec_path == "") { return 2 }
         candidate_mode<String> = env_get("VYBFORGE_BENCH_PARITY_CANDIDATE_MODE") else "speculative"
         if (candidate_mode != "speculative" && candidate_mode != "greedy") { return 2 }
-        return bench_parity(label, greedy_path, spec_path, candidate_mode)
+        requested_prefix<String> = env_get("VYBFORGE_BENCH_PARITY_PREFIX") else ""
+        prefix<Int> = 0
+        if (requested_prefix != "") {
+            prefix = requested_prefix.to_int()
+            if (prefix < 1 || prefix > 160) { return 2 }
+        }
+        return bench_parity(label, greedy_path, spec_path, candidate_mode, prefix)
     }
     report<String> = env_get("VYBFORGE_BENCH_REPORT_DIR") else ""
     if (report != "") {
