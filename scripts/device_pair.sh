@@ -14,6 +14,10 @@ root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 cd "$root"
 toolchain=${TP_VYB_DIR:-/srv/models/vybforge/toolchains/vyb-d78b0f69}
 toolchain_hash=${TP_VYB_SHA256:-6784618e01b581af52cbcdbc42a6569e564ba500b96be542fc6510747f12d99f}
+aot_runtime_sha=${VYBFORGE_DEVICE_AOT_RUNTIME_SHA:-}
+if [[ -n $aot_runtime_sha ]]; then
+    [[ $aot_runtime_sha =~ ^[0-9a-f]{64}$ && $toolchain =~ ^/tmp/vybforge-aot-runtime-[0-9a-f]{8,40}$ ]] || exit 2
+fi
 rank0=${TP_LEFTY:-lefty.tail62b3b3.ts.net}
 rank1=${TP_RIGHTY:-righty.tail62b3b3.ts.net}
 peer=${TP_LEFTY_PEER_IP:-192.168.192.1}
@@ -393,6 +397,16 @@ for node in "$rank0" "$rank1"; do
             exit 3
         fi
     fi
+    if [[ -n $aot_runtime_sha ]]; then
+        actual=$(ssh -o ConnectTimeout=5 "$node" "sha256sum $toolchain/runtime/vyb_runtime.c")
+        if [[ ${actual%% *} != "$aot_runtime_sha" ]]; then
+            printf 'AOT runtime digest mismatch on %s\n' "$node" >&2
+            exit 3
+        fi
+        printf '%s\n' "$actual" >"$artifacts/$node.runtime.sha256"
+        ssh -o ConnectTimeout=5 "$node" "cat $toolchain/runtime.commit" >"$artifacts/$node.runtime.commit"
+        grep -Eq '^[0-9a-f]{40}$' "$artifacts/$node.runtime.commit"
+    fi
     ssh -o ConnectTimeout=5 "$node" "mkdir -p $stage"
     scp -q "$bundle" "$node:$stage/input.tar"
     ssh -o ConnectTimeout=5 "$node" "cd $stage && tar -xf input.tar"
@@ -501,6 +515,16 @@ rank_program=(
     --module-path "$toolchain/bindings/cuda"
     native/host/glm_device_generate.vyb
 )
+
+if [[ -n $aot_runtime_sha ]]; then
+    printf -v native_build '%q ' timeout 300s env "VYB_STDLIB=$toolchain/stdlib" \
+        "${rank_program[@]}" --build "$stage/glm_device_aot" --link cuda --link nccl
+    for node in "$rank0" "$rank1"; do
+        ssh -o ConnectTimeout=5 "$node" "cd $stage && $native_build" >"$artifacts/$node.aot-build.log" 2>&1
+        ssh -o ConnectTimeout=5 "$node" "sha256sum $stage/glm_device_aot" >"$artifacts/$node.aot.sha256"
+    done
+    rank_program=("$stage/glm_device_aot")
+fi
 
 # Clean up only the timeout groups launched in this run's staging directory.
 # A faulted rank can leave its peer blocked inside a CUDA collective.

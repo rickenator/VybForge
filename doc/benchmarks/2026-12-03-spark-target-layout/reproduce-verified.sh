@@ -91,6 +91,8 @@ make -j3 -f native/Makefile VYB="$compiler" "${kernels[@]}"
 native=(
     env -i "HOME=$HOME" "PATH=$PATH" "VYB_STDLIB=$stdlib"
     TP_DEVICE_LOCK_WAIT=7200
+    "TP_VYB_DIR=${TP_VYB_DIR:-/srv/models/vybforge/toolchains/vyb-d78b0f69}"
+    "VYBFORGE_DEVICE_AOT_RUNTIME_SHA=${VYBFORGE_BENCH_AOT_RUNTIME_SHA:-}"
     VYBFORGE_DEVICE_BF16_LAYOUT=coalesced
     VYBFORGE_DEVICE_EXL3_STAGE=paired-fused-reduce
     VYBFORGE_DEVICE_EXL3_WARP_HADAMARD=1
