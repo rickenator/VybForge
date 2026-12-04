@@ -4819,3 +4819,17 @@ longer producer time and shorter time in NCCL in 34 of the 38
 unequal-traffic layers, counted separately. This quantifies the
 producer imbalance behind much of the observed NCCL time.
 [Collective and routed traffic receipts](benchmarks/2026-12-03-spark-target-layout/paired-collective-skew/)
+
+The four-row K8 target at a49e7ee completed the paired release suite.
+Code reached 18.4924 accepted tokens/s and math 18.0429.
+Long code and math reached 18.2579 and 17.1612. Both target captures
+and tree rollback passed. Each of the 1,280 caller tokens matched
+native greedy. A repeat from the same source is queued.
+[K8 serving evidence](https://github.com/rickenator/VybForge/tree/453c4ef/doc/benchmarks/2026-12-03-spark-target-layout/bf16-k8-target)
+
+Source a2d730a passed both full sixteen-row captures with K8.
+The true lookup generation replay and changing-prefix gate at
+0ad8fab are queued. The expert relocation probe packs a selected
+expert output per row, transports it, restores its original assignment,
+and calls the ordinary ordered combine. It will measure exactness and
+incremental exchange cost at four and sixteen rows.
