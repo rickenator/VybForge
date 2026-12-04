@@ -4475,3 +4475,15 @@ original per-split accumulation in FP32. Both the host and
 PTX builds passed. Its paired gate and performance test
 will check whether the added collective call is offset by
 the inferred overlap.
+
+
+The strip pipeline and warp-register hyperconnections with
+integer-dot drafting at 04770d0 attained 17.5417 code and
+17.4250 math median accepted tokens/s. Longer code reached
+17.7362 and longer math 16.0321. Both captures matched byte
+for byte and all 1,280 caller IDs matched. The highest
+sampled device use was 129,872,875,520 bytes on Lefty and
+129,504,833,536 on Righty. The reproducer supports
+`vocab-panel-exl-pipeline-hc-dot4a`. The BF16 draft remains
+slightly faster on short code at 17.5996.
+[Combined integer-dot serving receipts](benchmarks/2026-12-03-spark-target-layout/vocab-panel-exl-pipeline-hc-dot4a-http/).

@@ -1,16 +1,17 @@
 # Paired target layout and weight traffic
 
-The four-row routed EXL3 pipeline with warp hyperconnections has the
-highest short-code median on Lefty and Righty. The integer-dot draft
-configuration has the highest short-math median. These are single-stream native GLM-5.3 Flash
-results in accepted caller tokens per second.
+The four-row EXL3 pipeline with warp hyperconnections and integer-dot
+drafting has the strongest paired code and math result on one
+configuration. These are single-stream native GLM-5.3 Flash results in
+accepted caller tokens per second on Lefty and Righty.
 
 | Build | Code median | Math median | Longer code | Longer math |
 |---|---:|---:|---:|---:|
+| [EXL3 pipeline with integer-dot drafting](vocab-panel-exl-pipeline-hc-dot4a-http/) at `04770d0` | 17.5417 | **17.4250** | **17.7362** | **16.0321** |
 | [EXL3 pipeline with warp hyperconnections](vocab-panel-exl-pipeline-hc-warp-http/) at `04770d0` | **17.5996** | 16.8520 | 16.7930 | 15.4905 |
 | [Evict-first EXL3 pipeline](vocab-panel-exl-stream-http/) at `32f1751` | 17.5695 | 16.7910 | 16.7073 | 15.4308 |
 | [Routed EXL3 pipeline](vocab-panel-exl-pipeline-http/) at `04770d0` | 17.3473 | 16.6186 | 16.5157 | 15.2964 |
-| [Integer-dot draft](vocab-panel-hc-dot4a-http/) at `5a9295f` | 17.0900 | **16.9992** | **17.2848** | **15.6284** |
+| [Integer-dot draft](vocab-panel-hc-dot4a-http/) at `5a9295f` | 17.0900 | 16.9992 | 17.2848 | 15.6284 |
 | [Warp hyperconnections](vocab-panel-hc-warp-http/) at `aa89add` | 16.9912 | 16.2914 | 16.1308 | 14.9782 |
 
 Each short median uses three runs. Each request emitted 160 tokens with
@@ -24,7 +25,7 @@ Run on Godzilla with fresh tags.
 bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh \
     repeat-pipeline-warp vocab-panel-exl-pipeline-hc-warp
 bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh \
-    repeat-integer-dot vocab-panel-hc-dot4a
+    repeat-pipeline-integer-dot vocab-panel-exl-pipeline-hc-dot4a
 ```
 
 The reproduction script checks the pinned compiler and numerical captures
