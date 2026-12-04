@@ -53,6 +53,20 @@ case "$draft_vocab_q4" in
         ;;
     *) exit 2 ;;
 esac
+spec_mode=dflash
+mtp_q4=0
+case "${VYBFORGE_BENCH_MTP_HEAD:-}" in
+    "") ;;
+    bf16|q4)
+        [[ -z $(git -C "$repo" status --porcelain) ]]
+        commit=$(git -C "$repo" rev-parse HEAD)
+        spec_mode=mtp-four
+        draft_q4=0
+        draft_vocab_q4=0
+        if [[ $VYBFORGE_BENCH_MTP_HEAD == q4 ]]; then mtp_q4=1; fi
+        ;;
+    *) exit 2 ;;
+esac
 artifacts=$(realpath -m "${VYBFORGE_BENCH_ARTIFACT_ROOT:-$repo/artifacts/tp2}")
 draft=${VYBFORGE_BENCH_DRAFT_PATH:-/tmp/vybforge-dflash-context-dflash-context-v1/model.safetensors}
 compiler=$(realpath "${VYBFORGE_BENCH_BUILD_VYB:-/tmp/vyb-multiline-borrow/build/vyb-short-circuit}")
@@ -101,6 +115,7 @@ native=(
     "VYBFORGE_DEVICE_HEAD_PRECAST=$head_precast"
     "VYBFORGE_DFLASH2_Q4_MLP=$draft_q4"
     "VYBFORGE_DFLASH2_VOCAB_Q4=$draft_vocab_q4"
+    "VYBFORGE_DEVICE_MTP_PROPOSAL_Q4=$mtp_q4"
     "VYBFORGE_DEVICE_DSA_BATCH=$dsa_batch"
     "VYBFORGE_DEVICE_DSA_PANEL=$dsa_panel"
     VYBFORGE_DEVICE_DSA_OVERLAP=1
@@ -115,7 +130,7 @@ gate="$artifacts/$tag-gate"
 (cd "$gate" && sha256sum -c "$receipt/target-gate/numeric.sha256") | tee "$gate/numeric-check.log"
 
 trial="$artifacts/$tag-http"
-"${native[@]}" VYBFORGE_DEVICE_HTTP=1 VYBFORGE_DEVICE_SPEC_MODE=dflash VYBFORGE_DEVICE_MTP_VERIFY_GPU=1 \
+"${native[@]}" VYBFORGE_DEVICE_HTTP=1 "VYBFORGE_DEVICE_SPEC_MODE=$spec_mode" VYBFORGE_DEVICE_MTP_VERIFY_GPU=1 \
     "VYBFORGE_DFLASH2_CHECKPOINT=$draft" "VYBFORGE_DEVICE_ARTIFACTS=$trial" \
     bash scripts/device_pair.sh code 160 "$tag-http"
 

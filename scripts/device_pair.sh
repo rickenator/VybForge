@@ -433,6 +433,7 @@ rank_env=(
     "VYBFORGE_DFLY2_PROPOSAL_HEAD=$dfly2_proposal_head"
     "VYBFORGE_DEVICE_MTP_PROBE=$mtp_probe"
     "VYBFORGE_DEVICE_MTP_VERIFY_GPU=$mtp_gpu_verify"
+    "VYBFORGE_DEVICE_MTP_PROPOSAL_Q4=${VYBFORGE_DEVICE_MTP_PROPOSAL_Q4:-0}"
     "VYBFORGE_DFLASH2_CHECKPOINT=$dflash_checkpoint"
     "VYBFORGE_DSPARK_CHECKPOINT=$dflash_checkpoint"
     "VYBFORGE_DFLASH2_SELECTOR=$dflash_selector"

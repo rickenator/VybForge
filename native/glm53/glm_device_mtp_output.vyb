@@ -1,4 +1,5 @@
 // Native layer-45 routed FFN and the shared, sharded vocabulary head.
+import env::{env_get}
 import tensor::{module_load_path, module_func, dev_alloc, dev_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_stream_sync}
 import gx::{GxLoc, gx_read_index, gx_resolve}
@@ -15,7 +16,7 @@ import glm_device_moe::{glm_device_moe_enqueue}
 import glm_device_collective::{GlmDeviceCollective}
 import glm_device_mtp_attention::{GlmDeviceMtpAttention}
 import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_head_empty, glm_device_head_from_normalized,
-    glm_device_head_batch_enqueue, glm_device_head_batch_destroy}
+    glm_device_head_draft_q4_create, glm_device_head_batch_enqueue, glm_device_head_batch_destroy}
 
 share(all)
 struct GlmDeviceMtpOutput {
@@ -92,7 +93,12 @@ glm_device_mtp_output_create(checkpoint<String>, shards<Int>, rank<Int>, lm<Int>
     out.experts = glm_device_experts_create(borrow(workspace), borrow(out.route), attention.output, packed.table, lut, routed)
     out.shared = glm_device_mtp_shared_create(stream, bf16, layer, shared_module, work, attention.output,
         ffn.gate, ffn.up, ffn.down, shared_out, reduced, attention.residual, residual)
-    out.head = glm_device_head_from_normalized(target, lm, activation, capture)
+    proposal_q4<Bool> = (env_get("VYBFORGE_DEVICE_MTP_PROPOSAL_Q4") else "0") == "1"
+    if (proposal_q4 && !capture) {
+        out.head = glm_device_head_draft_q4_create(target, lm, activation, 1, false)
+    } else {
+        out.head = glm_device_head_from_normalized(target, lm, activation, capture)
+    }
     if (out.route.graph == 0 || out.experts.graph == 0 || out.shared.graph == 0 || out.head.graph == 0) {
         glm_device_mtp_output_destroy(borrow(out))
         return out
