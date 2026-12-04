@@ -247,18 +247,23 @@ mtp_propose(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> c
     return true
 }
 
-draft_accept_read(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
-                  collective<their<GlmDeviceCollective> const>, accept<Int>, args<Int>, report<Int>,
-                  host<Int>, wanted<Int>, postcheck<Int>, post_args<Int>)<GlmVerifiedTokens> -> {
-    bad<GlmVerifiedTokens> = GlmVerifiedTokens { emitted = Vec(), committed_rows = 0, stopped = true }
-    stream<Int> = stack.stream
-    if (glm_device_head_batch_enqueue(borrow(verifier.head), collective.comm) != 0) { return bad }
-    return draft_read_verdict(stream, stack.batch_rows, accept, args, report, host, wanted, postcheck, post_args)
+// The report lives in caller-owned pinned memory until the next round.
+struct DeviceVerdict {
+    count<Int>, tokens<Int>, committed_rows<Int>, stopped<Bool>
 }
 
-draft_read_verdict(stream<Int>, rows<Int>, accept<Int>, args<Int>, report<Int>, host<Int>, wanted<Int>,
-                   postcheck<Int>, post_args<Int>)<GlmVerifiedTokens> -> {
-    bad<GlmVerifiedTokens> = GlmVerifiedTokens { emitted = Vec(), committed_rows = 0, stopped = true }
+read_linear_accept(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
+                  collective<their<GlmDeviceCollective> const>, accept<Int>, args<Int>, report<Int>,
+                  host<Int>, wanted<Int>, postcheck<Int>, post_args<Int>)<DeviceVerdict> -> {
+    bad<DeviceVerdict> = DeviceVerdict { count = 0, tokens = 0, committed_rows = 0, stopped = true }
+    stream<Int> = stack.stream
+    if (glm_device_head_batch_enqueue(borrow(verifier.head), collective.comm) != 0) { return bad }
+    return read_linear_verdict(stream, stack.batch_rows, accept, args, report, host, wanted, postcheck, post_args)
+}
+
+read_linear_verdict(stream<Int>, rows<Int>, accept<Int>, args<Int>, report<Int>, host<Int>, wanted<Int>,
+                   postcheck<Int>, post_args<Int>)<DeviceVerdict> -> {
+    bad<DeviceVerdict> = DeviceVerdict { count = 0, tokens = 0, committed_rows = 0, stopped = true }
     if (launch1_on(stream, accept, 1, 1, args) != 0) { return bad }
     words<Int> = 4 + rows
     if (postcheck != 0) {
@@ -279,21 +284,13 @@ draft_read_verdict(stream<Int>, rows<Int>, accept<Int>, args<Int>, report<Int>, 
     }
     if (proposed < 0 || proposed > wanted || committed < 1 || committed > proposed + 1 ||
         count < 0 || count > committed || stop < 0 || stop > 1 || count + stop != committed) { return bad }
-    tokens<Vec<Int>> = Vec()
-    if (count > 0) {
-        for (i in 0..count - 1) {
-            token<Int> = -1
-            freedom { token = at(from<loc<Int>>(host + 32 + i * 8)) }
-            tokens.push(token)
-        }
-    }
-    return GlmVerifiedTokens { emitted = tokens, committed_rows = committed, stopped = stop == 1 }
+    return DeviceVerdict { count = count, tokens = host + 32,
+        committed_rows = committed, stopped = stop == 1 }
 }
 
-
-tree_accept_read(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
-              collective<their<GlmDeviceCollective> const>, accept<Int>, args<Int>, host<Int>)<GlmVerifiedTokens> -> {
-    bad<GlmVerifiedTokens> = GlmVerifiedTokens { emitted = Vec(), committed_rows = 0, stopped = true }
+read_tree_accept(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
+              collective<their<GlmDeviceCollective> const>, accept<Int>, args<Int>, host<Int>)<DeviceVerdict> -> {
+    bad<DeviceVerdict> = DeviceVerdict { count = 0, tokens = 0, committed_rows = 0, stopped = true }
     stream<Int> = stack.stream
     width<Int> = stack.batch_rows
     if (glm_device_head_batch_enqueue(borrow(verifier.head), collective.comm) != 0 ||
@@ -310,15 +307,33 @@ tree_accept_read(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifi
     }
     if (committed < 1 || committed > width || count < 0 || stop < 0 || stop > 1 ||
         count + stop != committed) { return bad }
+    return DeviceVerdict { count = count, tokens = host + (4 + width) * 8,
+        committed_rows = committed, stopped = stop == 1 }
+}
+
+// The other generators still use the shared host draft representation.
+materialize_verdict(verdict<DeviceVerdict>)<GlmVerifiedTokens> -> {
     tokens<Vec<Int>> = Vec()
-    if (count > 0) {
-        for (i in 0..count - 1) {
+    if (verdict.count > 0) {
+        for (i in 0..verdict.count - 1) {
             token<Int> = -1
-            freedom { token = at(from<loc<Int>>(host + (4 + width + i) * 8)) }
+            freedom { token = at(from<loc<Int>>(verdict.tokens + i * 8)) }
             tokens.push(token)
         }
     }
-    return GlmVerifiedTokens { emitted = tokens, committed_rows = committed, stopped = stop == 1 }
+    return GlmVerifiedTokens { emitted = tokens, committed_rows = verdict.committed_rows, stopped = verdict.stopped }
+}
+
+draft_accept_read(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
+                  collective<their<GlmDeviceCollective> const>, accept<Int>, args<Int>, report<Int>,
+                  host<Int>, wanted<Int>, postcheck<Int>, post_args<Int>)<GlmVerifiedTokens> -> {
+    return materialize_verdict(read_linear_accept(stack, verifier, collective, accept, args,
+        report, host, wanted, postcheck, post_args))
+}
+
+tree_accept_read(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
+                 collective<their<GlmDeviceCollective> const>, accept<Int>, args<Int>, host<Int>)<GlmVerifiedTokens> -> {
+    return materialize_verdict(read_tree_accept(stack, verifier, collective, accept, args, host))
 }
 
 
@@ -989,7 +1004,7 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
         }
         reuse_lookahead = false
         if (narrow) { narrow_rounds = narrow_rounds + 1 }
-        verified<GlmVerifiedTokens> = GlmVerifiedTokens { emitted = Vec(), committed_rows = 0, stopped = true }
+        verified<DeviceVerdict> = DeviceVerdict { count = 0, tokens = 0, committed_rows = 0, stopped = true }
         if (stack.tree.active) {
             if (wanted >= 2) {
                 if (cuda_copy_on(stack.stream, draft.tree.scores, draft.model.head.candidates, 16) != 0 ||
@@ -1001,11 +1016,11 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
             }
             if (launch1_on(stack.stream, draft.pack, 1, 1, pack_args) != 0 ||
                 !dflash_target_window(stack, verifier, collective, borrow(draft.tree.taps))) { return -1 }
-            verified = tree_accept_read(stack, verifier, collective, draft.accept, draft.params + 80, report)
+            verified = read_tree_accept(stack, verifier, collective, draft.accept, draft.params + 80, report)
         } else if (narrow) {
             if (launch1_on(stack.stream, draft.pack, 1, 1, draft.narrow.args) != 0 ||
                 !dflash_target_window(stack, verifier, collective, borrow(draft.narrow.taps))) { return -1 }
-            verified = draft_accept_read(stack, verifier, collective, draft.accept,
+            verified = read_linear_accept(stack, verifier, collective, draft.accept,
                 draft.narrow.args + 80, draft.report, report, wanted, 0, 0)
         } else {
             if (launch1_on(stack.stream, draft.pack, 1, 1, pack_args) != 0 ||
@@ -1013,10 +1028,10 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
             check_tail<Bool> = postcheck != 0 && postcheck == draft.lookahead.check
             if (check_tail && draft.lookahead.joint_accept != 0) {
                 if (glm_dflash_joint_head_enqueue(borrow(draft.lookahead.joint), collective.comm) != 0) { return -1 }
-                verified = draft_read_verdict(stack.stream, width, draft.accept, draft.lookahead.joint_accept,
+                verified = read_linear_verdict(stack.stream, width, draft.accept, draft.lookahead.joint_accept,
                     draft.report, report, wanted, postcheck, post_args)
             } else {
-                verified = draft_accept_read(prefill, prefill_verifier, collective, draft.accept,
+                verified = read_linear_accept(prefill, prefill_verifier, collective, draft.accept,
                     draft.params + 80, draft.report, report, wanted, postcheck, post_args)
             }
             if (check_tail) {
@@ -1056,7 +1071,7 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
             narrow_next = full_narrow_windows < 2
             if (!narrow) { narrow_next = verified.committed_rows < 6 }
         }
-        if (!verified.stopped && emitted + verified.emitted.len() < limit) {
+        if (!verified.stopped && emitted + verified.count < limit) {
             commit_report<Int> = draft.report
             if (stack.tree.active) {
                 commit_report = stack.tree.report
@@ -1074,16 +1089,16 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
             if (cuda_stream_sync(stack.stream) != 0) { return -1 }
             freedom { if (cuProfilerStop() != 0) { return -1 } }
             println("GLM_DEVICE_DFLASH_PROFILE rank=" + rank.to_string() + " round=3 rows=" +
-                window_width.to_string() + " emitted=" + verified.emitted.len().to_string())
+                window_width.to_string() + " emitted=" + verified.count.to_string())
         }
         if (traffic && rounds == 4) {
             if (narrow || stack.tree.active) {
                 if (!glm_device_stack_report_experts(stack, rank)) { return -1 }
             } else if (!glm_device_stack_report_experts(prefill, rank)) { return -1 }
         }
-        if (verified.emitted.len() > 0) {
-            for (row in 0..verified.emitted.len() - 1) {
-                seed = verified.emitted.get(row)
+        if (verified.count > 0) {
+            for (row in 0..verified.count - 1) {
+                freedom { seed = at(from<loc<Int>>(verified.tokens + row * 8)) }
                 socket = emit_token(rank, socket, client, seed)
                 emitted = emitted + 1
                 if (emitted % 32 == 0) { device_memory(rank, "emitted_" + emitted.to_string()) }
