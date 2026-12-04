@@ -1,0 +1,80 @@
+// Replay a full draft body with the live target cache and embedding.
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime, cuEventDestroy_v2}
+import tensor::{module_load_path, dev_alloc, dev_free, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_sync}
+import glm_device_collective::{GlmDeviceCollective}
+import glm_device_stack::{GlmDeviceStack, GlmDsaDonation, glm_device_stack_dsa_donation}
+import glm_device_dfly2_load::{GlmDfly2Plan}
+import glm_device_dfly2_projection::{GlmDfly2AttentionContext}
+import glm_device_dfly2_edges::{GlmDfly2EdgeInput}
+import glm_device_dfly2_body::{GlmDfly2Body, glm_dfly2_body_create, glm_dfly2_body_enqueue, glm_dfly2_body_destroy}
+
+share(all)
+dfly2_live_body_gate(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
+                    plan<their<GlmDfly2Plan> const>, arena<Int>, embedding<Int>, host<Int>,
+                    committed<Int>, anchor<Int>)<Bool> -> {
+    control<Int> = dev_alloc(16)
+    if (control == 0) { return false }
+    context<[GlmDfly2AttentionContext;3]> = [
+        GlmDfly2AttentionContext { latent = 0, selection = 0, committed = control, capacity = 0 },
+        GlmDfly2AttentionContext { latent = 0, selection = 0, committed = control, capacity = 0 },
+        GlmDfly2AttentionContext { latent = 0, selection = 0, committed = control, capacity = 0 }
+    ]
+    for (index in 0..2) {
+        donor<GlmDsaDonation> = glm_device_stack_dsa_donation(stack, 35 + index * 4)
+        context[index] = GlmDfly2AttentionContext { latent = donor.latent, selection = donor.selection,
+            committed = control, capacity = donor.capacity }
+    }
+    attn<Int> = module_load_path("native/build/glm_dfly2_attention.ptx")
+    moe<Int> = module_load_path("native/build/glm_dfly2_moe.ptx")
+    hc<Int> = module_load_path("native/build/glm_dfly2_hc.ptx")
+    sources<GlmDfly2EdgeInput> = GlmDfly2EdgeInput { embeddings = embedding, anchor = control + 8,
+        target_hidden = stack.output + (stack.batch_rows - 1) * 4096 * 8, mask = 154821 }
+    body<GlmDfly2Body> = glm_dfly2_body_create(plan, arena, stack.stream, hc, attn, moe, sources, context)
+    freedom {
+        at(from<loc<Int>>(host)) = committed
+        at(from<loc<Int>>(host + 8)) = anchor
+    }
+    first<Int> = 0
+    last<Int> = 0
+    freedom {
+        if (cuEventCreate(loc(first), 0) == 0) { cuEventCreate(loc(last), 0) }
+    }
+    okay<Bool> = body.stream != 0 && first != 0 && last != 0 && tensor_upload_on(stack.stream, control, host, 16) == 0
+    if (okay) { okay = glm_dfly2_body_enqueue(borrow(body), collective) == 0 }
+    if (okay) { freedom { okay = cuEventRecord(first, from<loc<CVoid>>(stack.stream)) == 0 } }
+    for (trial in 1..3) {
+        if (!okay) { break }
+        okay = glm_dfly2_body_enqueue(borrow(body), collective) == 0
+    }
+    if (okay) { freedom { okay = cuEventRecord(last, from<loc<CVoid>>(stack.stream)) == 0 } }
+    if (okay) {
+        okay = tensor_download_on(stack.stream, host, body.hidden, 6 * 4096 * 4) == 0 && cuda_stream_sync(stack.stream) == 0
+    }
+    millis<Float32> = 0.0
+    digest<UInt64> = 2166136261 as UInt64
+    if (okay) {
+        freedom {
+            energy<Float> = 0.0
+            for (i in 0..6 * 4096 - 1) {
+                value<UInt32> = at(from<loc<UInt32>>(host + i * 4))
+                x<Float> = at(from<loc<Float32>>(host + i * 4)) as Float
+                energy = energy + x * x
+                digest = (digest ^ (value as UInt64)) * (1099511628211 as UInt64)
+            }
+            okay = energy > 0.0 && energy - energy == 0.0 && cuEventElapsedTime(loc(millis), first, last) == 0
+        }
+    }
+    if (okay) {
+        println("GLM_DFLY2_LIVE_BODY_TIME rank=" + plan.rank.to_string() + " gpu_ms=" + ((millis as Float) / 3.0).to_string_precise())
+        println("GLM_DFLY2_LIVE_BODY_OK rank=" + plan.rank.to_string() + " committed=" + committed.to_string() +
+            " digest=" + digest.to_string())
+    }
+    glm_dfly2_body_destroy(borrow(body))
+    freedom {
+        if (last != 0) { cuEventDestroy_v2(last) }
+        if (first != 0) { cuEventDestroy_v2(first) }
+    }
+    dev_free(control)
+    return okay
+}

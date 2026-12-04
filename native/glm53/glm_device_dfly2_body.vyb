@@ -1,0 +1,60 @@
+// Compose embedding/fusion, the three-layer drafter and final normalization.
+import tensor::{dev_alloc, dev_free}
+import cuda_graph::{cuda_stream_sync}
+import glm_device_collective::{GlmDeviceCollective}
+import glm_device_dfly2_load::{GlmDfly2Plan}
+import glm_device_dfly2_projection::{GlmDfly2AttentionContext}
+import glm_device_dfly2_layer::{GlmDfly2Trunk, glm_dfly2_trunk_create, glm_dfly2_trunk_enqueue, glm_dfly2_trunk_destroy}
+import glm_device_dfly2_edges::{GlmDfly2Edges, GlmDfly2EdgeInput, glm_dfly2_edges_create,
+    glm_dfly2_edges_prepare, glm_dfly2_edges_finish, glm_dfly2_edges_destroy}
+
+share(all)
+struct GlmDfly2Body {
+    trunk<GlmDfly2Trunk>, edges<GlmDfly2Edges>, stream<Int>, workspace<Int>, hidden<Int>
+}
+
+share(all)
+glm_dfly2_body_destroy(body<their<GlmDfly2Body>>) -> {
+    if (body.stream == 0) { return }
+    cuda_stream_sync(body.stream)
+    glm_dfly2_edges_destroy(borrow(body.edges))
+    glm_dfly2_trunk_destroy(borrow(body.trunk))
+    if (body.workspace != 0) { dev_free(body.workspace) }
+    body.stream = 0
+    body.workspace = 0
+    body.hidden = 0
+}
+
+share(all)
+glm_dfly2_body_create(plan<their<GlmDfly2Plan> const>, arena<Int>, stream<Int>, hc_module<Int>, attn_module<Int>,
+                       moe_module<Int>, sources<GlmDfly2EdgeInput>,
+                       contexts<[GlmDfly2AttentionContext;3]>)<GlmDfly2Body> -> {
+    result<GlmDfly2Body> = GlmDfly2Body {
+        trunk = GlmDfly2Trunk { layers = Vec(), intermediates = 0, stream = 0 },
+        edges = GlmDfly2Edges { prepare = 0, finish = 0, params = 0, scratch = 0, stream = 0 },
+        stream = 0, workspace = 0, hidden = 0
+    }
+    if (arena == 0 || stream == 0) { return result }
+    row_bytes<Int> = 6 * 4096 * 4
+    result.workspace = dev_alloc(9 * row_bytes)
+    if (result.workspace == 0) { return result }
+    result.stream = stream
+    input<Int> = result.workspace
+    output<Int> = input + 4 * row_bytes
+    result.hidden = output + 4 * row_bytes
+    result.trunk = glm_dfly2_trunk_create(plan, arena, stream, hc_module, attn_module, moe_module, contexts, input, output)
+    if (result.trunk.stream != 0) {
+        result.edges = glm_dfly2_edges_create(plan, arena, stream, attn_module, hc_module, sources, input, output, result.hidden)
+    }
+    if (result.edges.stream == 0) { glm_dfly2_body_destroy(borrow(result)) }
+    return result
+}
+
+share(all)
+glm_dfly2_body_enqueue(body<their<GlmDfly2Body> const>, collective<their<GlmDeviceCollective> const>)<Int> -> {
+    if (body.stream == 0 || body.stream != collective.compute) { return -1 }
+    rc<Int> = glm_dfly2_edges_prepare(borrow(body.edges))
+    if (rc == 0) { rc = glm_dfly2_trunk_enqueue(borrow(body.trunk), collective) }
+    if (rc == 0) { rc = glm_dfly2_edges_finish(borrow(body.edges)) }
+    return rc
+}
