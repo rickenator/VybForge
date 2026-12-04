@@ -34,7 +34,7 @@ glm_block_draft_load_layer(index<their<StIndex> const>, layer<Int>, stream<Int>,
     first<[Int;15]> = [1024, 4096, 1024, 1024, 4096, 1024, 12288, 12288, 4096, 4096, 4096, 128, 128, 2, 2]
     second<[Int;15]> = [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 12288, 0, 0, 0, 0, 2, 2]
     third<[Int;15]> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4096, 4096]
-    if (host == 0 || stream == 0 || layout.scratch == 0 || layer < 0 || layer >= 5 || mlp_rank < -1 || mlp_rank > 1) { return empty }
+    if (host == 0 || stream == 0 || layout.scratch == 0 || layer < 0 || layer >= 6 || mlp_rank < -1 || mlp_rank > 1) { return empty }
     q4_pack<Int> = 0
     q4_project<Int> = 0
     quantize<Int> = 0
@@ -126,7 +126,7 @@ share(all)
 struct GlmDflashLayerInput {
     stream<Int>, block_module<Int>, mma_module<Int>, bf16<Int>, layer_module<Int>, ffn<Int>,
     hidden<Int>, context<Int>, cursor<Int>, kept<Int>, rope<Int>,
-    workspace<Int>, output<Int>, context_rows<Int>, proposal_rows<Int>, capacity<Int>
+    workspace<Int>, output<Int>, context_rows<Int>, proposal_rows<Int>, capacity<Int>, attention_window<Int>, causal<Bool>
 }
 
 share(all)
@@ -217,6 +217,12 @@ glm_dflash_rope_create(module_handle<Int>, stream<Int>, positions<Int>)<Int> -> 
 
 share(all)
 glm_block_draft_rope_create(module_handle<Int>, stream<Int>, positions<Int>, dspark<Bool>)<Int> -> {
+    return glm_block_draft_rope_create_configured(module_handle, stream, positions, dspark, 9.210340371976184)
+}
+
+share(all)
+glm_block_draft_rope_create_configured(module_handle<Int>, stream<Int>, positions<Int>,
+                                      dspark<Bool>, log_theta<Float>)<Int> -> {
     if (module_handle == 0 || stream == 0 || positions < 8) { return 0 }
     pairs<Int> = 64
     name<String> = "glm_dflash_rope_table"
@@ -228,6 +234,7 @@ glm_block_draft_rope_create(module_handle<Int>, stream<Int>, positions<Int>, dsp
     if (host == 0) { dev_free(rope); return 0 }
     function<Int> = module_func(module_handle, name)
     device_parameter_block(host, [rope, positions, 0, 0, 0, 0, 0, 0, 0])
+    freedom { at(from<loc<Float>>(host + 16)) = log_theta }
     rc<Int> = -1
     if (function != 0) { rc = tensor_upload_on(stream, rope + rope_bytes, host, 72) }
     if (rc == 0) { rc = launch1_on(stream, function, (positions * pairs + 255) / 256, 256, rope + rope_bytes) as Int }
@@ -304,7 +311,9 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
     rotate_query<Int> = module_func(input.block_module, "glm_dflash_rotate_query")
     rotate_key<Int> = module_func(input.block_module, "glm_dflash_rotate_key")
     write_values<Int> = module_func(input.block_module, "glm_dflash_write_values")
-    attend<Int> = module_func(input.block_module, "glm_dflash_block_attention")
+    attention_name<String> = "glm_dflash_block_attention"
+    if (input.causal) { attention_name = "glm_dflash_causal_block_attention" }
+    attend<Int> = module_func(input.block_module, attention_name)
     if (weights.dspark) {
         rotate_query = module_func(input.block_module, "glm_dspark_rotate_query")
         rotate_key = module_func(input.block_module, "glm_dspark_rotate_key")
@@ -343,7 +352,7 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
         [value, cache_value, input.cursor, rows, input.capacity, 0, 0, 0, 0])
 
     dflash_command(borrow(draft), attend, rows * query_heads, 256,
-        [rotated, cache_key, cache_value, attention, input.cursor, rows, input.capacity, 2048, 0])
+        [rotated, cache_key, cache_value, attention, input.cursor, rows, input.capacity, input.attention_window, 0])
     dflash_cast(borrow(draft), attention, rows * width)
     dflash_project(borrow(draft), weights.attention_out, normalized, width, width, rows, 0)
     if (weights.dspark) {

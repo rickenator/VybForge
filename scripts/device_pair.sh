@@ -132,6 +132,9 @@ if [[ $spec_mode == dflash* ]]; then
         4d4e6faa8c02a378921d2a819f9c222e12e6fc4f)
             dflash_sha=ad025341c4ee1fc297b9f2bb95351c7ef5727d1232696b3e26c671d0faabc2a1
             ;;
+        dae6d319510889a7f1ac5242d5b7fb2d5d95eb05)
+            dflash_sha=3860c574465b7c7523896a22a3cc83dc4b9c14e019a6755061de2b8a4b061539
+            ;;
         *) printf 'Unsupported DFlash2 checkpoint revision\n' >&2; exit 2 ;;
     esac
 elif [[ $spec_mode == dspark* ]]; then
@@ -439,6 +442,7 @@ rank_env=(
     "VYBFORGE_DEVICE_MTP_PROBE=$mtp_probe"
     "VYBFORGE_DEVICE_MTP_VERIFY_GPU=$mtp_gpu_verify"
     "VYBFORGE_DFLASH2_CHECKPOINT=$dflash_checkpoint"
+    "VYBFORGE_DFLASH2_REVISION=${dflash_revision:-}"
     "VYBFORGE_DSPARK_CHECKPOINT=$dflash_checkpoint"
     "VYBFORGE_DFLASH2_SELECTOR=$dflash_selector"
     "VYBFORGE_DFLASH2_MMA=$dflash_mma"

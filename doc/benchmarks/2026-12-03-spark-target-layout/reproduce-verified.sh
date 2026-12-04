@@ -58,6 +58,7 @@ case "$draft_vocab_q4" in
 esac
 artifacts=$(realpath -m "${VYBFORGE_BENCH_ARTIFACT_ROOT:-$repo/artifacts/tp2}")
 draft=${VYBFORGE_BENCH_DRAFT_PATH:-/tmp/vybforge-dflash-context-dflash-context-v1/model.safetensors}
+draft_revision=${VYBFORGE_BENCH_DRAFT_REVISION:-7d74cdd881ed7e32c31175984a67823127b66cfe}
 compiler=$(realpath "${VYBFORGE_BENCH_BUILD_VYB:-/tmp/vyb-multiline-borrow/build/vyb-short-circuit}")
 stdlib=$(realpath "${VYBFORGE_BENCH_BUILD_STDLIB:-/tmp/vyb-multiline-borrow/stdlib}")
 compiler_sha=0f544e9efaaa5cc16b860e1d57ad95ac566764f4c344a4ed2775fa59911273bb
@@ -122,7 +123,8 @@ gate="$artifacts/$tag-gate"
 
 trial="$artifacts/$tag-http"
 "${native[@]}" VYBFORGE_DEVICE_HTTP=1 VYBFORGE_DEVICE_SPEC_MODE=dflash VYBFORGE_DEVICE_MTP_VERIFY_GPU=1 \
-    "VYBFORGE_DFLASH2_CHECKPOINT=$draft" "VYBFORGE_DEVICE_ARTIFACTS=$trial" \
+    "VYBFORGE_DFLASH2_CHECKPOINT=$draft" "VYBFORGE_DFLASH2_REVISION=$draft_revision" \
+    "VYBFORGE_DEVICE_ARTIFACTS=$trial" \
     bash scripts/device_pair.sh code 160 "$tag-http"
 
 verify=("$compiler" --module-path native/json --module-path native/tokenizer

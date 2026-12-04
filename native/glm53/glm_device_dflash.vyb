@@ -9,7 +9,7 @@ import glm_device_stack::{GlmDeviceStack, GlmDraftTaps, glm_device_stack_open_ta
 import glm_device_dflash_context::{GlmDflashContext, glm_dflash_context_create, glm_dflash_context_enqueue,
     glm_dflash_context_destroy, glm_dflash_tensor_offset}
 import glm_device_dflash_layer::{GlmDflashLayerImage, GlmDflashLayerInput, GlmDflashLayer, glm_block_draft_load_layer,
-    glm_block_draft_rope_create, glm_dflash_layer_create, glm_block_draft_workspace_bytes,
+    glm_block_draft_rope_create_configured, glm_dflash_layer_create, glm_block_draft_workspace_bytes,
     glm_dflash_layer_append, glm_dflash_layer_propose, glm_dflash_layer_destroy}
 import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_head_empty, glm_device_head_batch_enqueue,
     glm_device_head_batch_destroy, glm_device_head_normalized_rows_create, glm_device_head_draft_q4_create}
@@ -59,9 +59,23 @@ dflash_open(model<their<GlmDeviceDflash>>, checkpoint<String>, stack<their<GlmDe
     model.advance = module_func(block_module, "glm_dflash_advance_context")
     if (model.embed == 0 || model.norm == 0 || model.advance == 0) { return false }
 
+    modal<Bool> = !dspark &&
+        (env_get("VYBFORGE_DFLASH2_REVISION") else "") == "dae6d319510889a7f1ac5242d5b7fb2d5d95eb05"
+    draft_layers<Int> = 5
+    attention_window<Int> = 2048
+    rope_log_theta<Float> = 9.210340371976184
     layers<[Int;5]> = [5, 14, 24, 33, 42]
     selected<Vec<Int>> = Vec()
     for (i in 0..4) { selected.push(layers[i]) }
+    if (modal) {
+        // The published DFlash2 config names these zero-based target layers.
+        draft_layers = 6
+        attention_window = 4096
+        rope_log_theta = 14.508657738524219
+        selected = Vec()
+        target_layers<[Int;6]> = [23, 27, 31, 35, 39, 43]
+        for (i in 0..5) { selected.push(target_layers[i]) }
+    }
     if (dspark) {
         // Speculators records hidden-state indices. The stack taps outputs of zero-based layers.
         selected = Vec()
@@ -73,7 +87,8 @@ dflash_open(model<their<GlmDeviceDflash>>, checkpoint<String>, stack<their<GlmDe
     model.context = glm_dflash_context_create(checkpoint, model.stream, lm, bf16, layer_module, borrow(model.taps))
     if (model.context.arena == 0) { return false }
     capacity<Int> = stack.capacity + 8
-    model.rope = glm_block_draft_rope_create(block_module, model.stream, capacity, dspark)
+    model.rope = glm_block_draft_rope_create_configured(block_module, model.stream, capacity,
+        dspark, rope_log_theta)
     if (model.rope == 0) { return false }
     width<Int> = 4096
     block_bytes<Int> = 8 * width * 8
@@ -113,7 +128,7 @@ dflash_open(model<their<GlmDeviceDflash>>, checkpoint<String>, stack<their<GlmDe
         model.proposal_rows = 4
     }
     okay<Bool> = true
-    for (i in 0..4) {
+    for (i in 0..draft_layers - 1) {
         weights<GlmDflashLayerImage> = glm_block_draft_load_layer(borrow(index), i, model.stream, host, layout, mlp_rank, dspark)
         if (weights.arena == 0) { okay = false; break }
         model.weights.push(weights.arena)
@@ -123,7 +138,8 @@ dflash_open(model<their<GlmDeviceDflash>>, checkpoint<String>, stack<their<GlmDe
         inputs<GlmDflashLayerInput> = GlmDflashLayerInput { stream = model.stream, block_module = block_module, mma_module = mma_module,
             bf16 = bf16, layer_module = layer_module, ffn = ffn, hidden = src, output = dst, context = model.context.output,
             cursor = model.cursor, kept = model.kept, rope = model.rope, workspace = model.arena,
-            context_rows = stack.batch_rows, proposal_rows = model.proposal_rows, capacity = capacity }
+            context_rows = stack.batch_rows, proposal_rows = model.proposal_rows, capacity = capacity,
+            attention_window = attention_window, causal = modal }
         graph<GlmDflashLayer> = glm_dflash_layer_create(borrow(inputs), borrow(weights))
         if (graph.arena == 0) { okay = false; break }
         model.layers.push(graph)
@@ -131,7 +147,9 @@ dflash_open(model<their<GlmDeviceDflash>>, checkpoint<String>, stack<their<GlmDe
     dev_free(layout.scratch)
     if (!okay) { pinned_free(host); return false }
     device_parameter_block(host, [target.arena, anchor, first, 0, 0, 0, 0, 0, 0])
-    device_parameter_block(host + 80, [second, norm_weight, normalized, 0, 0, 0, 0, 0, 0])
+    final_hidden<Int> = second
+    if (draft_layers % 2 == 0) { final_hidden = first }
+    device_parameter_block(host + 80, [final_hidden, norm_weight, normalized, 0, 0, 0, 0, 0, 0])
     device_parameter_block(host + 160, [model.cursor, model.kept, capacity, 0, 0, 0, 0, 0, 0])
     rc<Int> = tensor_upload_on(model.stream, model.params, host, 240)
     ready<Int> = cuda_stream_sync(model.stream)

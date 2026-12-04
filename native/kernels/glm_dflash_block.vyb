@@ -27,11 +27,13 @@ glm_dflash_grouped_conv(p<Int>) -> {
 // The caller provides already normalized and rotated Q and K. The cache
 // contains committed context followed by this block's provisional keys.
 // One CTA owns a query and a head, and each warp evaluates one key at a time.
-glm_dflash_block_attention(p<Int>) -> { dflash_block_attention(p, false) }
+glm_dflash_block_attention(p<Int>) -> { dflash_block_attention(p, false, false) }
 
-glm_dspark_block_attention(p<Int>) -> { dflash_block_attention(p, true) }
+glm_dflash_causal_block_attention(p<Int>) -> { dflash_block_attention(p, false, true) }
 
-dflash_block_attention(p<Int>, dspark<Bool>) -> {
+glm_dspark_block_attention(p<Int>) -> { dflash_block_attention(p, true, true) }
+
+dflash_block_attention(p<Int>, dspark<Bool>, causal<Bool>) -> {
     queries<Int> = ld_i64(p)
     keys<Int> = ld_i64(p + 8)
     values<Int> = ld_i64(p + 16)
@@ -55,11 +57,11 @@ dflash_block_attention(p<Int>, dspark<Bool>) -> {
     row<Int> = blk_x() / heads
     head<Int> = blk_x() % heads
     if (past < 0 || rows < 1 || rows > 8 || row >= rows || past + rows > capacity ||
-        window < 1 || window > 2048) { return }
+        window < 1 || window > 4096) { return }
     first<Int> = past + row - window + 1
     if (first < 0) { first = 0 }
     count<Int> = past + rows - first
-    if (dspark) { count = past + row + 1 - first }
+    if (causal) { count = past + row + 1 - first }
     t<Int> = tid_x()
     lane<Int> = t % 32
     warp<Int> = t / 32
@@ -91,7 +93,7 @@ dflash_block_attention(p<Int>, dspark<Bool>) -> {
         i = i + 8
     }
     kernel_barrier()
-    scratch<Int> = 2056 * 4
+    scratch<Int> = (window + 8) * 4
     peak<Float32> = -1e30 as Float32
     i = t
     while (i < count) {
@@ -155,7 +157,7 @@ dflash_rope_table(p<Int>, pairs<Int>) -> {
     row<Int> = item / pairs
     if (row >= positions) { return }
     pair<Int> = item % pairs
-    theta<Float> = (row as Float) * vexp(-9.210340371976184 * (pair as Float) / (pairs as Float))
+    theta<Float> = (row as Float) * vexp(-ld_f64(p + 16) * (pair as Float) / (pairs as Float))
     st_f64(output + item * 16, vcos(theta))
     st_f64(output + item * 16 + 8, vsin(theta))
 }
