@@ -4072,3 +4072,12 @@ for math. Peak sampled device memory was 129,549,729,792 bytes on
 Lefty and 129,783,205,888 bytes on Righty. The new best matched the
 frozen greedy sequences for each repeated run.
 [Per-run, gate and reproduction receipts](benchmarks/2026-12-03-spark-target-layout/)
+
+The earlier DFlash2 checkpoint bf582e4eacc1810f76656d1811693ff6c6737d2a
+completed all eight requests and preserved all 1,280 native greedy IDs.
+The matched configuration averaged 56 code and 57 math verification
+rounds per short request. The original 7d74 checkpoint used 54 and 57.
+The earlier draft reached medians of 14.7707 code and 14.3042 math
+accepted tokens/s, with 14.1135 and 11.8675 on extended contexts.
+Keep the original DFlash2 checkpoint for the baseline.
+[Paired response receipts](benchmarks/2026-12-03-spark-target-layout/reference-draft-http/)
