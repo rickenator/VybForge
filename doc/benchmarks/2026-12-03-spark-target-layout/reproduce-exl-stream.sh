@@ -9,19 +9,22 @@ receipt=$(cd "$(dirname "$0")" && pwd)
 repo=$(git -C "$receipt" rev-parse --show-toplevel)
 greedy="$repo/doc/benchmarks/2026-12-02-spark-paired-fixed-http"
 commit=$(cat "$receipt/vocab-panel-exl-stream-gate/commit")
-export VYB_STDLIB=${VYBFORGE_BENCH_BUILD_STDLIB:-/tmp/vybforge-vyb-arch-validation/stdlib}
-compiler=${VYBFORGE_BENCH_BUILD_VYB:-/tmp/vybforge-vyb-stream-bin/vyb}
+export VYB_STDLIB=$(realpath "${VYBFORGE_BENCH_BUILD_STDLIB:-/tmp/vybforge-vyb-arch-validation/stdlib}")
+compiler=$(realpath "${VYBFORGE_BENCH_BUILD_VYB:-/tmp/vybforge-vyb-stream-bin/vyb}")
 expected=cc216acca170b7ca0ea08fffd53b25127cf70777def81ee466f01f74744dbaed
 actual=$(sha256sum "$compiler")
 if [[ ${actual%% *} != "$expected" ]]; then
     printf 'Vyb compiler digest does not match %s\n' "$expected" >&2
     exit 2
 fi
+if ! git -C "$repo" cat-file -e "$commit^{commit}" 2>/dev/null; then
+    git -C "$repo" fetch origin codex/spark-exl3-stream
+fi
+base=$(realpath -m "${VYBFORGE_BENCH_ARTIFACT_ROOT:-$repo/artifacts/tp2}")
 root=$(mktemp -d /tmp/vybforge-integrated-frozen.XXXXXXXX)
 git -C "$repo" worktree add --detach "$root" "$commit"
 cd "$root"
 make -j3 -f native/Makefile VYB="$compiler" glm53-ptx
-base=${VYBFORGE_BENCH_ARTIFACT_ROOT:-"$repo/artifacts/tp2"}
 export TP_DEVICE_LOCK_WAIT=7200 VYBFORGE_DEVICE_BF16_LAYOUT=coalesced
 export VYBFORGE_DEVICE_EXL3_STAGE=paired-fused-reduce VYBFORGE_DEVICE_HC_BALANCE=parallel
 export VYBFORGE_DEVICE_KDA_LAYOUT=head-sharded VYBFORGE_DEVICE_DSA_LAYOUT=head-sharded

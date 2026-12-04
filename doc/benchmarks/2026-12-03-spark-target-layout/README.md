@@ -1,33 +1,39 @@
 # Paired target layout and weight traffic
 
-The fastest verified single-stream build combines batched DSA panels
-with FP32 vocabulary activation staging and register-based
-hyperconnection balancing at `aa89add4db2a9c886b01c7817975d03821839635`. On Lefty and Righty,
-three-run medians were **16.9912 code** and **16.2914 math** accepted
-tokens/s. The longer prompts reached 16.1308 and 14.9782 tokens/s.
-Both 45-layer numerical files and all 1,280 emitted token IDs matched
-the native greedy baseline. Each request emitted 160 tokens, with
-144 included in throughput.
+The four-row routed EXL3 pipeline with evict-first weight loads has the
+highest short-code median on Lefty and Righty. The integer-dot draft configuration has the
+highest short-math median. These are single-stream native GLM-5.3 Flash
+results in accepted caller tokens per second.
 
-Run this on Godzilla with a fresh tag.
+| Build | Code median | Math median | Longer code | Longer math |
+|---|---:|---:|---:|---:|
+| [Evict-first EXL3 pipeline](vocab-panel-exl-stream-http/) at `32f1751` | **17.5695** | 16.7910 | 16.7073 | 15.4308 |
+| [Routed EXL3 pipeline](vocab-panel-exl-pipeline-http/) at `04770d0` | 17.3473 | 16.6186 | 16.5157 | 15.2964 |
+| [Integer-dot draft](vocab-panel-hc-dot4a-http/) at `5a9295f` | 17.0900 | **16.9992** | **17.2848** | **15.6284** |
+| [Warp hyperconnections](vocab-panel-hc-warp-http/) at `aa89add` | 16.9912 | 16.2914 | 16.1308 | 14.9782 |
+
+Each short median uses three runs. Each request emitted 160 tokens with
+144 timed after warmup. Each build matched both 45-layer numerical
+captures and all 1,280 caller token IDs against native greedy. The
+completion threshold is 100 accepted tokens/s on each short workload.
+
+Run on Godzilla with fresh tags.
 
 ```bash
-bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh my-vocab-panel-repeat vocab-panel-hc-warp
+bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-exl-stream.sh \
+    repeat-exl-stream
+bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh \
+    repeat-integer-dot vocab-panel-hc-dot4a
 ```
 
-The runner checks the pinned compiler digest and captures before
-serving. The detailed receipts contain each run, first-token time,
-decode percentiles, and peak device use.
-[Serving receipts](vocab-panel-hc-warp-http/) and [rank captures](hc-warp-gate/).
+Both reproduction scripts check the pinned compiler and numerical captures
+before serving. The receipts contain the source commit, each run,
+first-token time, decode percentiles, and peak memory per rank.
 
-The optional Q4 draft on the same target configuration reached
-16.5746 code and **16.4797 math**, with all 1,280 tokens matching.
-Use the runner variant `vocab-panel-q4` with a fresh tag to reproduce it.
-[Q4 combination receipts](vocab-panel-q4-http/)
-
-The DSA panels and vocabulary path at ac42593 reached 16.8697
-code and 16.1489 math with the original hyperconnection kernel.
-[Combined DSA and vocabulary receipts](vocab-panel-http/)
+The DSA panels and vocabulary path at `ac42593` reached 16.8697 code
+and 16.1489 math with the original hyperconnection kernel. The matching
+Q4 configuration reached 16.5746 code and 16.4797 math.
+[BF16 draft receipts](vocab-panel-http/) and [Q4 draft receipts](vocab-panel-q4-http/).
 
 ## Earlier measurements
 

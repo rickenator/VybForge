@@ -4376,3 +4376,14 @@ were 16.9771 code and 16.3080 math, up from the portable decoder
 control at 16.8559 and 16.1381. Extended medians were 16.2565
 and 14.9860. The packed shared weight candidate uses the same
 EXL3 activation kernel for its comparison.
+
+
+The evict-first EXL3 pipeline at 32f1751 reached 17.5695 code
+and 16.7910 math accepted tokens/s. Both 45-layer captures
+were byte-identical and all 1,280 emitted IDs matched.
+The extended workloads reached 16.7073 and 15.4308.
+The corresponding unhinted pipeline measured 17.3473 and
+16.6186. This is a caller improvement of 1.28% and 1.04%
+for the tested suite. Sampled peak device use reached
+129,009,143,808 bytes on Lefty and 129,734,385,664 on Righty.
+[Evict-first paired serving receipts](benchmarks/2026-12-03-spark-target-layout/vocab-panel-exl-stream-http/).
