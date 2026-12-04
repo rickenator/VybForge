@@ -56,27 +56,15 @@ VYBFORGE_BENCH_EXPERT_TRACE="$ARCHIVE/deferred/collective-pairs.tsv" \
 ```
 
 The exact BF16 serving run used 56 verifier passes to emit 159 code
-
 tokens after the initial token, and 58 passes to emit 159 math tokens.
-
 At those acceptance rates, 100 output tokens/s would require
-
 28.393 ms per pass on code and 27.414 ms on math, including drafting,
-
 verification and synchronization.
 
-
-
 The measured four-row routed inventory sums to 7.054 GB when taking
-
 the larger rank-local read at each layer. At 226.051 GB/s that is
-
 31.207 ms of routed weight reads under the current inter-layer
-
 dependencies and one off-chip read of each active expert. A perfectly
-
 balanced split of those same weights would still take 27.104 ms
-
 before dense weights, attention, drafting or communication. These are
-
 conditional bandwidth estimates for this four-row sample.
