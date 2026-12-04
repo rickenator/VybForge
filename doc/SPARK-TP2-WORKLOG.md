@@ -4758,3 +4758,14 @@ caller IDs matched greedy. The four-row medians were 17.7602 code and
 The paired link fixture independently checks rank-ordered cancellation
 and exchange latency at one, four, eight, and sixteen rows.
 [Ordered attention serving receipts](benchmarks/2026-12-03-spark-target-layout/ordered-attention-relay/)
+
+The native MTP candidate at 39e751e uses the packed draft-only vocabulary
+while the target still uses its frozen EXL3 and BF16 weights. The paired
+gate matched both numerical files. All eight requests completed on both
+Sparks and matched all 1,280 greedy IDs. Code reached 15.1947 and math
+15.6182. The per-prefix diagnostic at c1bbe3f advances the exact target
+one token per round and records how many additional tokens each draft
+matched at that position. Its activity timestamps are for diagnostic
+replay. The comparison uses draft coverage and exact emitted IDs.
+[Packed MTP serving receipts](benchmarks/2026-12-03-spark-target-layout/mtp-q4-vocab/)
+[Per-prefix diagnostic implementation](https://github.com/rickenator/VybForge/commit/c1bbe3f)
