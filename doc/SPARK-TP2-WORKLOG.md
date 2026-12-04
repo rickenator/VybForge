@@ -4614,3 +4614,20 @@ Both Sparks confirmed that changing the final draft row leaves the
 first five rows byte-identical. Each rank also matched the scalar
 router on 36 expert selections and mixture weights.
 [Attention and router receipts](https://github.com/rickenator/VybForge/tree/080298b/doc/benchmarks/2026-12-03-spark-target-layout/dfly2-probes)
+
+The packed expert fixture matched an independent scalar reference
+for each rank’s owned routes and for the FP32 NCCL sum. The three
+draft layers with hyperconnections then replayed in 12.56 ms with
+matching output digests on both Sparks.
+[Three-layer replay](https://github.com/rickenator/VybForge/tree/e6212d9/doc/benchmarks/2026-12-03-spark-target-layout/dfly2-probes/device-dfly2-trunk-v1)
+
+With the full 45-layer target and the 3,157,257,472-byte local draft
+arena both resident, the body used live DSA selections and latents
+at position 24, real token embeddings, and the target’s last hidden
+row. It replayed in 14.95 ms and matched across the two Sparks.
+Both 138-tensor target captures still matched the frozen reference.
+The full correction and shared-head draft chain reproduced the six
+IDs 198,220,1509,220,16,13 on both ranks in 52.43 ms. These are an
+anchor and five candidate IDs. Serving commit c2d5ef1 passes them
+through the native six-row greedy verifier in the frozen caller suite.
+[Live paired proposal receipts](https://github.com/rickenator/VybForge/tree/4361a51/doc/benchmarks/2026-12-03-spark-target-layout/dfly2-probes/device-dfly2-live-decode-v1)
