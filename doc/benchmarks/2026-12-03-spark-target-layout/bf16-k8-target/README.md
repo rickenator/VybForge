@@ -23,3 +23,7 @@ VYBFORGE_BENCH_DFLASH_VOCAB_Q4=1 VYBFORGE_BENCH_HC_DEFER_NORM=1 \
   bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh \
   RUN_TAG vocab-panel-exl-pipeline-hc-dot4a
 ```
+
+The clean repeat matched both captures and all 1,280 caller IDs.
+The code median was 18.5019 tokens/s.
+The math median was 18.1223 tokens/s.
