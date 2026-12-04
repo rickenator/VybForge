@@ -3,12 +3,13 @@
 import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
 
+import env::{env_get}
 import glm_device_token::{ncclAllGather}
 import device_bf16::{device_bf16_k4_name, device_parameter_block, device_bf16_params_rows, device_bf16_enqueue_rows}
 
 share(all)
 struct GlmDeviceShared {
-    graph<Int>, stream<Int>, params<Int>, residual<Int>, reduced<Int>, rows<Int>, exchange<Int>, unpack<Int>, prefetch<Int>
+    graph<Int>, stream<Int>, params<Int>, residual<Int>, reduced<Int>, rows<Int>, exchange<Int>, unpack<Int>, prefetch<Int>, split_exchange<Bool>
 }
 
 share(all)
@@ -97,7 +98,7 @@ glm_device_shared_shard_create(stream<Int>, bf16_module<Int>, layer_module<Int>,
 device_ffn_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared_module<Int>, scratch<Int>,
                   hidden<Int>, gate_weight<Int>, up_weight<Int>, down_weight<Int>, ffn_out<Int>,
                   reduced<Int>, streams<Int>, coefficients<Int>, output<Int>, intermediate<Int>, bound<Float>, rows<Int>, plain<Bool>, split_output<Bool>, exchange<Int>, k4<Bool>, packed_base<Int>)<GlmDeviceShared> -> {
-    empty<GlmDeviceShared> = GlmDeviceShared { graph = 0, stream = 0, params = 0, residual = 0, reduced = 0, rows = 0, exchange = 0, unpack = 0, prefetch = 0 }
+    empty<GlmDeviceShared> = GlmDeviceShared { graph = 0, stream = 0, params = 0, residual = 0, reduced = 0, rows = 0, exchange = 0, unpack = 0, prefetch = 0, split_exchange = false }
     if (stream == 0 || bf16_module == 0 || layer_module == 0 || shared_module == 0 || scratch == 0 ||
         hidden == 0 || gate_weight == 0 || up_weight == 0 || down_weight == 0 || ffn_out == 0 ||
         rows < 1 || rows > 16 || (!split_output && (streams == 0 || output == 0 ||
@@ -125,9 +126,12 @@ device_ffn_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared_modul
     residual<Int> = module_func(shared_module, residual_name)
     if (cast == 0 || project == 0 || reduce == 0 || swiglu == 0 || residual == 0) { return empty }
     dense_shard<Bool> = exchange != 0 && reduced == 0
+    split_exchange<Bool> = exchange != 0 && !dense_shard &&
+        (env_get("VYBFORGE_DEVICE_FFN_SPLIT_EXCHANGE") else "0") == "1"
     unpack<Int> = 0
     if (exchange != 0) {
         if (dense_shard) { unpack = reduce }
+        else if (split_exchange) { unpack = module_func(shared_module, "glm_shared_exchange_unpack_split") }
         else { unpack = module_func(shared_module, "glm_shared_exchange_unpack") }
         if (unpack == 0) { return empty }
     }
@@ -189,7 +193,7 @@ device_ffn_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared_modul
     }
     graph<Int> = cuda_graph_end(stream, rc)
     if (graph == 0) { dev_free(params); return empty }
-    return GlmDeviceShared { graph = graph, stream = stream, params = params, residual = residual, reduced = reduced, rows = rows, exchange = exchange, unpack = unpack, prefetch = 0 }
+    return GlmDeviceShared { graph = graph, stream = stream, params = params, residual = residual, reduced = reduced, rows = rows, exchange = exchange, unpack = unpack, prefetch = 0, split_exchange = split_exchange }
 }
 
 share(all)
@@ -241,7 +245,31 @@ glm_device_shared_exchange_enqueue(shared<their<GlmDeviceShared> const>, comm<In
             words, 7, comm, shared.stream) as Int
     }
     if (rc != 0) { return rc }
-    return launch1_on(shared.stream, shared.unpack, elements / 256, 256, shared.params + 800) as Int
+    return glm_device_shared_exchange_finish(shared)
+}
+
+// Partition the standard send arena into shared split-K values and
+// routed FP64 sums. Receives are grouped by contribution then by rank.
+share(all)
+glm_device_shared_exchange_partition(shared<their<GlmDeviceShared> const>,
+                                     comm<Int>, stream<Int>, down<Bool>)<Int> -> {
+    if (!shared.split_exchange || comm == 0 || stream == 0) { return -1 }
+    elements<Int> = shared.rows * 4096
+    send<Int> = shared.exchange
+    receive<Int> = send + elements * 24
+    words<Int> = elements * 2
+    if (down) {
+        send = send + elements * 8
+        receive = receive + elements * 16
+        words = elements * 4
+    }
+    freedom { return ncclAllGather(send, receive, words, 7, comm, stream) as Int }
+    return -1
+}
+
+share(all)
+glm_device_shared_exchange_finish(shared<their<GlmDeviceShared> const>)<Int> -> {
+    return launch1_on(shared.stream, shared.unpack, shared.rows * 16, 256, shared.params + 800) as Int
 }
 
 // Call after the shared graph and the dependency wait for reduced output.

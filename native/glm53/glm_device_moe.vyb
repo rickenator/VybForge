@@ -1,9 +1,10 @@
 // The MoE sublayer consumes normalized activations and residual streams
 // from device memory and publishes the next residuals on the compute stream.
-import cuda_graph::{cuda_graph_enqueue}
+import cuda_graph::{cuda_graph_enqueue, cuda_dependency_record, cuda_stream_wait_event}
 import glm_device_route::{GlmDeviceRoute, GlmDeviceBatchRoute}
 import glm_device_experts::{GlmDeviceExperts, glm_device_experts_enqueue}
-import glm_device_shared::{GlmDeviceShared, glm_device_shared_enqueue, glm_device_residual_enqueue, glm_device_shared_exchange_enqueue}
+import glm_device_shared::{GlmDeviceShared, glm_device_shared_enqueue, glm_device_residual_enqueue,
+    glm_device_shared_exchange_enqueue, glm_device_shared_exchange_partition, glm_device_shared_exchange_finish}
 import glm_device_collective::{GlmDeviceCollective, glm_device_reduce_enqueue, glm_device_reduce_join,
     glm_device_overlap_enqueue, glm_device_overlap_join}
 
@@ -32,16 +33,35 @@ moe_submit(stream<Int>, route<Int>, experts<their<GlmDeviceExperts> const>,
         (!distributed && experts.output != shared.reduced) || (distributed && stream != collective.compute) ||
         (exchange && (!distributed || experts.output != shared.exchange))) { return -1 }
 
+    if (shared.split_exchange && (!overlap || shared.prefetch != 0)) { return -1 }
+
     // Both graphs read the normalized input. Publish that dependency
     // before routing so the shared expert can run during selection.
     if (overlap) {
         started<Int> = glm_device_overlap_enqueue(collective, shared.graph)
         if (started != 0) { return started }
+        if (shared.split_exchange) {
+            down<Int> = glm_device_shared_exchange_partition(shared, collective.comm, collective.shared_stream, true)
+            if (down != 0) { return down }
+        }
     }
     rc<Int> = cuda_graph_enqueue(route, stream)
     if (rc == 0) { rc = glm_device_experts_enqueue(experts) }
     if (rc == 0 && distributed && !exchange) {
         rc = glm_device_reduce_enqueue(collective, experts.output, shared.reduced, 4096 * shared.rows)
+    }
+    if (shared.split_exchange) {
+        if (rc != 0) { return rc }
+        // The earlier collective can run during routing. The routed
+        // collective starts after both the earlier one and its own producer.
+        rc = cuda_dependency_record(stream, collective.produced)
+        if (rc == 0) { rc = cuda_stream_wait_event(collective.shared_stream, collective.produced) }
+        if (rc == 0) { rc = glm_device_shared_exchange_partition(shared, collective.comm, collective.shared_stream, false) }
+        if (rc == 0) { rc = cuda_dependency_record(collective.shared_stream, collective.reduced) }
+        if (rc == 0) { rc = glm_device_reduce_join(collective) }
+        if (rc == 0) { rc = glm_device_shared_exchange_finish(shared) }
+        if (rc != 0) { return rc }
+        return glm_device_residual_enqueue(shared)
     }
     if (overlap) {
         joined<Int> = glm_device_overlap_join(collective)

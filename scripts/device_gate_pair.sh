@@ -80,6 +80,11 @@ router_warps=${VYBFORGE_DEVICE_ROUTER_WARPS:-0}
 case "$router_stage:$router_warps" in 0:0|0:1|1:0|1:1) ;; *) exit 2 ;; esac
 shared_overlap=${VYBFORGE_DEVICE_SHARED_OVERLAP:-0}
 shared_shards=${VYBFORGE_DEVICE_SHARED_SHARDS:-0}
+ffn_split_exchange=${VYBFORGE_DEVICE_FFN_SPLIT_EXCHANGE:-0}
+case "$ffn_split_exchange:$shared_shards:$shared_overlap" in
+    0:*|1:1:1) ;;
+    *) exit 2 ;;
+esac
 case "$shared_overlap" in 0|1) ;; *) exit 2 ;; esac
 attn_prefetch=${VYBFORGE_DEVICE_ATTN_PREFETCH:-0}
 case "$attn_prefetch" in
@@ -116,6 +121,7 @@ printf "%s\n" "$stack_replay" >"$artifacts/stack-replay"
 printf "%s\n" "$shared_overlap" >"$artifacts/shared-overlap"
 printf '%s\n' "$attn_prefetch" >"$artifacts/attn-prefetch"
 printf "%s\n" "$shared_shards" >"$artifacts/shared-shards"
+printf "%s\n" "$ffn_split_exchange" >"$artifacts/ffn-split-exchange"
 printf "%s\n" "$shared_packed" >"$artifacts/shared-packed"
 printf "%s:%s\n" "$router_stage" "$router_warps" >"$artifacts/router-mode"
 printf "%s\n" "$router_products" >"$artifacts/router-products"
@@ -228,6 +234,7 @@ gate_env=(
     "VYBFORGE_DEVICE_SHARED_OVERLAP=$shared_overlap"
     "VYBFORGE_DEVICE_ATTN_PREFETCH=$attn_prefetch"
     "VYBFORGE_DEVICE_SHARED_SHARDS=$shared_shards"
+    "VYBFORGE_DEVICE_FFN_SPLIT_EXCHANGE=$ffn_split_exchange"
     "VYBFORGE_DEVICE_ROUTER_STAGE=$router_stage"
     "VYBFORGE_DEVICE_ROUTER_PRODUCTS=$router_products"
     "VYBFORGE_DEVICE_ROUTE_PREFIX=$route_prefix"
