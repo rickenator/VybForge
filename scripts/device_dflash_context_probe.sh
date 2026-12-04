@@ -27,6 +27,12 @@ if [[ -n $fixture ]]; then
     test_kind=layer
     marker=GLM_DFLASH_LAYER_OK
 fi
+mlp_shards=${VYBFORGE_DFLASH2_MLP_SHARDS:-0}
+case "$mlp_shards:$test_kind" in
+    0:*) ;;
+    1:layer) marker=GLM_DFLASH_LAYER_TP_EXACT ;;
+    *) exit 2 ;;
+esac
 mkdir "$out"
 git rev-parse HEAD >"$out/commit"
 git status --short >"$out/source-status"
@@ -87,10 +93,14 @@ for rank in 0 1; do
         "VYB_STDLIB=$toolchain/stdlib" \
         "VYBFORGE_DFLASH2_CHECKPOINT=$stage/model.safetensors" \
         "VYBFORGE_DFLASH2_FIXTURE=$stage/layer.fixture" \
+        "VYBFORGE_DFLASH2_MLP_SHARDS=$mlp_shards" \
+        "NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0" "NCCL_SOCKET_IFNAME=enp1s0f0np0" \
+        "PORT=${TP_DEVICE_PORT:-18578}" "PEER_IP=${TP_LEFTY_PEER_IP:-192.168.192.1}" \
         "RANK=$rank" "${probe_program[@]}"
     ssh -o ConnectTimeout=5 "${nodes[rank]}" "cd $remote_stage && $launch" \
         >"$out/rank$rank.log" 2>&1 &
     pids+=("$!")
+    if [[ $mlp_shards == 1 && $rank == 0 ]]; then sleep 4; fi
 done
 rc=0
 for rank in 0 1; do

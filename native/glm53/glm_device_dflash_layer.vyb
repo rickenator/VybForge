@@ -5,20 +5,21 @@ import cuda_graph::{cuda_stream_sync, cuda_graph_begin_on, cuda_graph_end, cuda_
 import device_bf16::{GlmBf16Layout, device_bf16_k4_name, device_bf16_stage, device_parameter_block}
 import glm_device_kda_load::{glm_device_read_slice}
 import glm_device_dflash_context::{glm_dflash_tensor_offset}
+import glm_device_token::{ncclAllGather}
 
 share(all)
 struct GlmDflashLayerImage {
     arena<Int>, attention_conv<Int>, query<Int>, key<Int>, value<Int>, attention_out<Int>,
     mlp_conv<Int>, gate<Int>, up<Int>, down<Int>, input_norm<Int>, post_attention_norm<Int>,
-    qnorm<Int>, knorm<Int>, attention_base<Int>, mlp_base<Int>, k4<Bool>
+    qnorm<Int>, knorm<Int>, attention_base<Int>, mlp_base<Int>, k4<Bool>, sharded<Bool>
 }
 
 share(all)
 glm_dflash_load_layer(index<their<StIndex> const>, layer<Int>, stream<Int>,
-                      host<Int>, layout<GlmBf16Layout>)<GlmDflashLayerImage> -> {
+                      host<Int>, layout<GlmBf16Layout>, mlp_rank<Int>)<GlmDflashLayerImage> -> {
     empty<GlmDflashLayerImage> = GlmDflashLayerImage { arena = 0, attention_conv = 0, query = 0, key = 0, value = 0,
         attention_out = 0, mlp_conv = 0, gate = 0, up = 0, down = 0, input_norm = 0, post_attention_norm = 0,
-        qnorm = 0, knorm = 0, attention_base = 0, mlp_base = 0, k4 = false }
+        qnorm = 0, knorm = 0, attention_base = 0, mlp_base = 0, k4 = false, sharded = false }
     names<[String;15]> = ["attention_conv.kernel_projection.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
         "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp_conv.kernel_projection.weight", "mlp.gate_proj.weight",
         "mlp.up_proj.weight", "mlp.down_proj.weight", "input_layernorm.weight", "post_attention_layernorm.weight",
@@ -26,7 +27,7 @@ glm_dflash_load_layer(index<their<StIndex> const>, layer<Int>, stream<Int>,
     first<[Int;15]> = [1024, 4096, 1024, 1024, 4096, 1024, 12288, 12288, 4096, 4096, 4096, 128, 128, 2, 2]
     second<[Int;15]> = [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 12288, 0, 0, 0, 0, 2, 2]
     third<[Int;15]> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4096, 4096]
-    if (host == 0 || stream == 0 || layout.scratch == 0 || layer < 0 || layer >= 5) { return empty }
+    if (host == 0 || stream == 0 || layout.scratch == 0 || layer < 0 || layer >= 5 || mlp_rank < -1 || mlp_rank > 1) { return empty }
     prefix<String> = "layers." + layer.to_string() + "."
     file_offsets<Vec<Int>> = Vec()
     device_offsets<Vec<Int>> = Vec()
@@ -38,6 +39,10 @@ glm_dflash_load_layer(index<their<StIndex> const>, layer<Int>, stream<Int>,
         span<Int> = first[i] * 2
         if (second[i] != 0) { span = span * second[i] }
         if (third[i] != 0) { span = span * third[i] }
+        if (mlp_rank >= 0 && i >= 6 && i <= 8) {
+            span = span / 2
+            position = position + span * mlp_rank
+        }
         file_offsets.push(position)
         device_offsets.push(bytes)
         sizes.push(span)
@@ -50,7 +55,9 @@ glm_dflash_load_layer(index<their<StIndex> const>, layer<Int>, stream<Int>,
         target<Int> = arena + device_offsets.get(i)
         if (!glm_device_read_slice(index.path, file_offsets.get(i), host, span)) { dev_free(arena); return empty }
         if (i < 9) {
-            if (device_bf16_stage(layout, stream, target, host, second[i], first[i]) != 0) { dev_free(arena); return empty }
+            columns<Int> = first[i]
+            if (mlp_rank >= 0 && i >= 6) { columns = columns / 2 }
+            if (device_bf16_stage(layout, stream, target, host, second[i], columns) != 0) { dev_free(arena); return empty }
         } else {
             rc<Int> = tensor_upload_on(stream, target, host, span)
             ready<Int> = cuda_stream_sync(stream)
@@ -62,7 +69,7 @@ glm_dflash_load_layer(index<their<StIndex> const>, layer<Int>, stream<Int>,
         mlp_conv = arena + device_offsets.get(5), gate = arena + device_offsets.get(6), up = arena + device_offsets.get(7),
         down = arena + device_offsets.get(8), input_norm = arena + device_offsets.get(9),
         post_attention_norm = arena + device_offsets.get(10), qnorm = arena + device_offsets.get(11),
-        knorm = arena + device_offsets.get(12), attention_base = arena + device_offsets.get(13), mlp_base = arena + device_offsets.get(14), k4 = layout.k4 }
+        knorm = arena + device_offsets.get(12), attention_base = arena + device_offsets.get(13), mlp_base = arena + device_offsets.get(14), k4 = layout.k4, sharded = mlp_rank >= 0 }
 }
 
 share(all)
@@ -74,7 +81,8 @@ struct GlmDflashLayerInput {
 
 share(all)
 struct GlmDflashLayer {
-    arena<Int>, stream<Int>, proposal_graph<Int>, append_graph<Int>
+    arena<Int>, stream<Int>, proposal_graph<Int>, down_graph<Int>, finish_graph<Int>, append_graph<Int>,
+    expand_local<Int>, expand_gathered<Int>, expand_count<Int>, output_local<Int>, output_gathered<Int>, output_count<Int>
 }
 
 struct DflashCommands {
@@ -150,10 +158,13 @@ glm_dflash_rope_create(module_handle<Int>, stream<Int>, positions<Int>)<Int> -> 
 
 share(all)
 glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<GlmDflashLayerImage> const>)<GlmDflashLayer> -> {
-    empty<GlmDflashLayer> = GlmDflashLayer { arena = 0, stream = 0, proposal_graph = 0, append_graph = 0 }
+    empty<GlmDflashLayer> = GlmDflashLayer { arena = 0, stream = 0, proposal_graph = 0, down_graph = 0, finish_graph = 0,
+        append_graph = 0, expand_local = 0, expand_gathered = 0, expand_count = 0,
+        output_local = 0, output_gathered = 0, output_count = 0 }
     if (weights.arena == 0 || input.stream == 0 || input.hidden == 0 || input.context == 0 ||
         input.cursor == 0 || input.kept == 0 || input.rope == 0 || input.workspace == 0 || input.output == 0 ||
-        input.capacity < 8 || input.context_rows < 2 || input.context_rows > 8) { return empty }
+        input.capacity < 8 || input.context_rows < 2 || input.context_rows > 8 ||
+        (weights.sharded && input.mma_module != 0)) { return empty }
 
     width<Int> = 4096
     expanded<Int> = 12288
@@ -164,7 +175,9 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
     kv_bytes<Int> = rows * kv_width * 8
     cache_bytes<Int> = input.capacity * kv_width * 8
     params_bytes<Int> = 48 * 80
-    arena<Int> = dev_alloc(cache_bytes * 2 + params_bytes * 2)
+    graph_slots<Int> = 2
+    if (weights.sharded) { graph_slots = 4 }
+    arena<Int> = dev_alloc(cache_bytes * 2 + params_bytes * graph_slots)
     if (arena == 0) { return empty }
     staging<Int> = pinned_alloc(params_bytes)
     if (staging == 0) { dev_free(arena); return empty }
@@ -202,6 +215,8 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
     attend<Int> = module_func(input.block_module, "glm_dflash_block_attention")
     swiglu<Int> = module_func(input.ffn, "glm_shared_swiglu")
     add<Int> = module_func(input.block_module, "glm_dflash_add_residual")
+    join<Int> = 0
+    if (weights.sharded) { join = module_func(input.block_module, "glm_dflash_join_rank_rows") }
 
     draft<DflashCommands> = dflash_commands(staging, params, cast, project, reduce, input.workspace)
     if (input.mma_module != 0) {
@@ -237,20 +252,38 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
     dflash_project(borrow(draft), weights.mlp_conv, coefficients, width, kv_width, rows)
     dflash_command(borrow(draft), mix, rows * 16, 256, [normalized, weights.mlp_base, coefficients, mixed, rows, 0, 0, 0, 0])
     dflash_cast(borrow(draft), mixed, rows * width)
-    dflash_project(borrow(draft), weights.gate, gate, width, expanded, rows)
-    dflash_project(borrow(draft), weights.up, up, width, expanded, rows)
-    dflash_command(borrow(draft), swiglu, rows * 48, 256, [gate, up, activated, rows * expanded, 0, 0, 0, 0, 0])
+    local_expanded<Int> = expanded
+    local_output<Int> = width
+    if (weights.sharded) { local_expanded = expanded / 2; local_output = width / 2 }
+    dflash_project(borrow(draft), weights.gate, gate, width, local_expanded, rows)
+    dflash_project(borrow(draft), weights.up, up, width, local_expanded, rows)
+    dflash_command(borrow(draft), swiglu, rows * local_expanded / 256, 256,
+        [gate, up, activated, rows * local_expanded, 0, 0, 0, 0, 0])
 
+    proposal_graph<Int> = 0
+    down_graph<Int> = 0
+    finish_graph<Int> = 0
+    if (weights.sharded) {
+        proposal_graph = dflash_capture(borrow(draft), input.stream)
+        draft = dflash_commands(staging, params + params_bytes, cast, project, reduce, input.workspace)
+        dflash_command(borrow(draft), join, rows * expanded / 256, 256, [gate, activated, rows, expanded, 0, 0, 0, 0, 0])
+    }
     dflash_cast(borrow(draft), activated, rows * expanded)
-    dflash_project(borrow(draft), weights.down, normalized, expanded, width, rows)
+    dflash_project(borrow(draft), weights.down, normalized, expanded, local_output, rows)
+    if (weights.sharded) {
+        down_graph = dflash_capture(borrow(draft), input.stream)
+        draft = dflash_commands(staging, params + 2 * params_bytes, cast, project, reduce, input.workspace)
+        dflash_command(borrow(draft), join, rows * width / 256, 256, [attention, normalized, rows, width, 0, 0, 0, 0, 0])
+    }
     dflash_command(borrow(draft), mix, rows * 16, 256, [normalized, weights.mlp_base, coefficients, mixed, rows, 1, 0, 0, 0])
     dflash_command(borrow(draft), add, rows * 16, 256, [mixed, residual, input.output, rows * width, 0, 0, 0, 0, 0])
-
-    proposal_graph<Int> = dflash_capture(borrow(draft), input.stream)
-    if (proposal_graph == 0) { pinned_free(staging); dev_free(arena); return empty }
+    tail<Int> = dflash_capture(borrow(draft), input.stream)
+    if (weights.sharded) { finish_graph = tail }
+    else { proposal_graph = tail }
 
     context_rows<Int> = input.context_rows
-    append<DflashCommands> = dflash_commands(staging, params + params_bytes, cast, module_func(input.bf16, append_project), reduce, input.workspace)
+    append<DflashCommands> = dflash_commands(staging, params + (graph_slots - 1) * params_bytes,
+        cast, module_func(input.bf16, append_project), reduce, input.workspace)
     dflash_cast(borrow(append), input.context, context_rows * width)
     dflash_project(borrow(append), weights.key, key, width, kv_width, context_rows)
     dflash_project(borrow(append), weights.value, value, width, kv_width, context_rows)
@@ -260,14 +293,29 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
         [value, cache_value, input.cursor, context_rows, input.capacity, input.kept, 0, 0, 0])
     append_graph<Int> = dflash_capture(borrow(append), input.stream)
     pinned_free(staging)
-    if (append_graph == 0) { cuda_graph_release(proposal_graph, 0); dev_free(arena); return empty }
-    return GlmDflashLayer { arena = arena, stream = input.stream, proposal_graph = proposal_graph, append_graph = append_graph }
+    layer<GlmDflashLayer> = GlmDflashLayer { arena = arena, stream = input.stream, proposal_graph = proposal_graph,
+        down_graph = down_graph, finish_graph = finish_graph, append_graph = append_graph,
+        expand_local = activated, expand_gathered = gate, expand_count = rows * local_expanded,
+        output_local = normalized, output_gathered = attention, output_count = rows * local_output }
+    if (append_graph == 0 || proposal_graph == 0 || (weights.sharded && (down_graph == 0 || finish_graph == 0))) {
+        glm_dflash_layer_destroy(borrow(layer))
+        return empty
+    }
+    return layer
 }
 
 share(all)
-glm_dflash_layer_propose(layer<their<GlmDflashLayer> const>)<Int> -> {
-    if (layer.proposal_graph == 0) { return -1 }
-    return cuda_graph_enqueue(layer.proposal_graph, layer.stream)
+glm_dflash_layer_propose(layer<their<GlmDflashLayer> const>, comm<Int>)<Int> -> {
+    if (layer.proposal_graph == 0 || (layer.down_graph != 0 && comm == 0)) { return -1 }
+    rc<Int> = cuda_graph_enqueue(layer.proposal_graph, layer.stream)
+    if (rc != 0 || layer.down_graph == 0) { return rc }
+    freedom { rc = ncclAllGather(layer.expand_local, layer.expand_gathered, layer.expand_count, 8, comm, layer.stream) as Int }
+    if (rc != 0) { return rc }
+    rc = cuda_graph_enqueue(layer.down_graph, layer.stream)
+    if (rc != 0) { return rc }
+    freedom { rc = ncclAllGather(layer.output_local, layer.output_gathered, layer.output_count, 8, comm, layer.stream) as Int }
+    if (rc != 0) { return rc }
+    return cuda_graph_enqueue(layer.finish_graph, layer.stream)
 }
 
 share(all)
@@ -281,9 +329,13 @@ glm_dflash_layer_destroy(layer<their<GlmDflashLayer>>) -> {
     if (layer.arena == 0) { return }
     cuda_stream_sync(layer.stream)
     cuda_graph_release(layer.append_graph, 0)
+    cuda_graph_release(layer.finish_graph, 0)
+    cuda_graph_release(layer.down_graph, 0)
     cuda_graph_release(layer.proposal_graph, 0)
     dev_free(layer.arena)
     layer.arena = 0
     layer.append_graph = 0
     layer.proposal_graph = 0
+    layer.down_graph = 0
+    layer.finish_graph = 0
 }

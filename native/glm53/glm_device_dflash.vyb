@@ -97,9 +97,11 @@ dflash_open(model<their<GlmDeviceDflash>>, checkpoint<String>, stack<their<GlmDe
         if (layout.transpose == 0) { dev_free(layout.scratch); pinned_free(host); return false }
         layout.k4 = true
     }
+    mlp_rank<Int> = -1
+    if ((env_get("VYBFORGE_DFLASH2_MLP_SHARDS") else "0") == "1") { mlp_rank = target.first_vocab / 77440 }
     okay<Bool> = true
     for (i in 0..4) {
-        weights<GlmDflashLayerImage> = glm_dflash_load_layer(borrow(index), i, model.stream, host, layout)
+        weights<GlmDflashLayerImage> = glm_dflash_load_layer(borrow(index), i, model.stream, host, layout, mlp_rank)
         if (weights.arena == 0) { okay = false; break }
         model.weights.push(weights.arena)
         src<Int> = first
@@ -158,7 +160,7 @@ glm_device_dflash_propose(model<their<GlmDeviceDflash> const>, comm<Int>, short<
     for (i in 0..4) {
         if (rc != 0) { return rc }
         layer<GlmDflashLayer> = model.layers.get(i)
-        rc = glm_dflash_layer_propose(borrow(layer))
+        rc = glm_dflash_layer_propose(borrow(layer), comm)
     }
     if (rc != 0) { return rc }
     rc = launch1_on(model.stream, model.norm, 8, 256, model.params + 80) as Int

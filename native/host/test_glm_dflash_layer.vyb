@@ -5,6 +5,7 @@ import tensor::{tensor_init, module_load_path, module_func, dev_alloc, dev_free,
 import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_stream_destroy}
 import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_bf16_k4_transpose_name}
 import glm_device_kda_load::{glm_device_read_slice}
+import glm_device_rank::{glm_device_comm_create, glm_device_comm_destroy}
 import glm_device_dflash_layer::{GlmDflashLayerImage, GlmDflashLayerInput, GlmDflashLayer, glm_dflash_load_layer,
     glm_dflash_rope_create, glm_dflash_layer_create, glm_dflash_layer_workspace_bytes,
     glm_dflash_layer_append, glm_dflash_layer_propose, glm_dflash_layer_destroy}
@@ -14,6 +15,15 @@ main()<Int> -> {
     fixture<String> = env_get("VYBFORGE_DFLASH2_FIXTURE") else ""
     rank<String> = env_get("RANK") else "0"
     if (checkpoint == "" || fixture == "" || tensor_init() != 0) { return 1 }
+    sharded<Bool> = (env_get("VYBFORGE_DFLASH2_MLP_SHARDS") else "0") == "1"
+    comm<Int> = 0
+    if (sharded) {
+        if (rank != "0" && rank != "1") { return 2 }
+        port<Int> = (env_get("PORT") else "18578").to_int()
+        peer<String> = env_get("PEER_IP") else "192.168.192.1"
+        comm = glm_device_comm_create(rank.to_int(), peer, port)
+        if (comm == 0) { return 2 }
+    }
     stream<Int> = cuda_stream_nonblocking()
     block_module<Int> = module_load_path("native/build/glm_dflash_block.ptx")
     bf16<Int> = module_load_path("native/build/glm_bf16_row.ptx")
@@ -36,7 +46,7 @@ main()<Int> -> {
     layout<GlmBf16Layout> = device_bf16_layout_create(bf16, weights_bytes, host + weights_bytes)
     if (layout.transpose == 0) { return 3 }
     index<StIndex> = st_open(checkpoint)
-    weights<GlmDflashLayerImage> = glm_dflash_load_layer(borrow(index), 0, stream, host, layout)
+    weights<GlmDflashLayerImage> = glm_dflash_load_layer(borrow(index), 0, stream, host, layout, -1)
     if (weights.arena == 0 || !glm_device_read_slice(fixture, 0, host, expected_bytes)) { return 4 }
     context<Int> = arena + hidden_bytes
     output<Int> = context + context_bytes
@@ -59,7 +69,7 @@ main()<Int> -> {
     }
     if (tensor_upload_on(stream, arena, host, hidden_bytes + context_bytes) != 0 ||
         tensor_upload_on(stream, cursor, counts, 16) != 0 || glm_dflash_layer_append(borrow(layer)) != 0 ||
-        tensor_upload_on(stream, cursor, counts + 16, 8) != 0 || glm_dflash_layer_propose(borrow(layer)) != 0 ||
+        tensor_upload_on(stream, cursor, counts + 16, 8) != 0 || glm_dflash_layer_propose(borrow(layer), comm) != 0 ||
         tensor_download_on(stream, observed, output, hidden_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 6 }
     peak<Float> = 0.0
     reference_peak<Float> = 0.0
@@ -88,24 +98,30 @@ main()<Int> -> {
     if (reference_peak <= 0.0 || peak / reference_peak > 2e-5 || relative > 1e-9) { return 7 }
     glm_dflash_layer_destroy(borrow(layer))
     dev_free(weights.arena)
-    layout.transpose = module_func(bf16, device_bf16_k4_transpose_name())
-    layout.k4 = true
+    mlp_rank<Int> = -1
+    if (sharded) { mlp_rank = rank.to_int() }
+    else {
+        layout.transpose = module_func(bf16, device_bf16_k4_transpose_name())
+        layout.k4 = true
+    }
     if (layout.transpose == 0) { return 8 }
-    packed<GlmDflashLayerImage> = glm_dflash_load_layer(borrow(index), 0, stream, host, layout)
+    packed<GlmDflashLayerImage> = glm_dflash_load_layer(borrow(index), 0, stream, host, layout, mlp_rank)
     dev_free(layout.scratch)
     if (packed.arena == 0) { return 8 }
     layer = glm_dflash_layer_create(borrow(input), borrow(packed))
     if (layer.arena == 0) { return 8 }
     // Loading reuses pinned scratch. Save the baseline outside that region.
     if (tensor_upload_on(stream, cursor, counts, 16) != 0 || glm_dflash_layer_append(borrow(layer)) != 0 ||
-        tensor_upload_on(stream, cursor, counts + 16, 8) != 0 || glm_dflash_layer_propose(borrow(layer)) != 0 ||
+        tensor_upload_on(stream, cursor, counts + 16, 8) != 0 || glm_dflash_layer_propose(borrow(layer), comm) != 0 ||
         tensor_download_on(stream, host, output, hidden_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 8 }
     freedom {
         for (i in 0..values - 1) {
             if (at(from<loc<Int>>(host + i * 8)) != at(from<loc<Int>>(observed + i * 8))) { return 9 }
         }
     }
-    println("GLM_DFLASH_LAYER_K4_EXACT rank=" + rank + " values=" + values.to_string())
+    kind<String> = "K4"
+    if (sharded) { kind = "TP" }
+    println("GLM_DFLASH_LAYER_" + kind + "_EXACT rank=" + rank + " values=" + values.to_string())
     glm_dflash_layer_destroy(borrow(layer))
     dev_free(packed.arena)
     pinned_free(comparison)
@@ -114,6 +130,7 @@ main()<Int> -> {
     dev_free(arena)
     pinned_free(host)
     cuda_stream_destroy(stream)
+    if (comm != 0 && glm_device_comm_destroy(comm) != 0) { return 10 }
     println("GLM_DFLASH_LAYER_OK rank=" + rank + " values=32768 retained_context=3")
     return 0
 }
