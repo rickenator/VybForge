@@ -1,5 +1,20 @@
 # Paired target layout and weight traffic
 
+The fastest verified single-stream run is the batched DSA path at
+`1bb1b805956cd47847eb1c46549c2e6915134304`. On Lefty and Righty, the
+three-run medians were **16.0018 code** and **15.3289 math** accepted
+tokens/s. The longer prompts measured 15.1451 code and 13.9847 math.
+The full 45-layer gate matched both frozen rank captures and all eight
+HTTP responses matched the same-target native greedy streams. Each
+request emitted 160 tokens, with 144 included in throughput.
+
+Use `bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-dsa-batch.sh 1bb1b805956cd47847eb1c46549c2e6915134304`
+on Godzilla. The [per-run timings and rank memory](dsa-batch-http/release-report.log),
+[token receipts](dsa-batch-http/) and [rank gate evidence](dsa-batch-gate/)
+document this run.
+
+## Earlier measurements
+
 The formatted launcher reproduced the draft block controls on both Sparks.
 Rotating KDA recomputation matched the 45-layer branch and rollback fixture
 byte-for-byte. Its DFlash2 HTTP run reached 13.8782 accepted tokens/s on

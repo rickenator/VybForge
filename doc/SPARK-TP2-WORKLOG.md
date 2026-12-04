@@ -3972,3 +3972,52 @@ in the preceding full fixture. The separate a043f09 probe also reuses
 packed BF16 coefficients across four query rows, and evaluates
 softmax exponentials in parallel while keeping the sum in causal
 order. Its gate and serving checks use the same frozen fixture.
+
+The sharded DFlash MLP at 309e219 completed all eight paired HTTP
+requests and matched every emitted token. Median throughput was
+14.9502 code and 14.2730 math, with 14.0283 and 12.9125 tokens/s on
+the longer prompts. Keep it available as a measured variant.
+
+The independent TensorFold BF16 control diverged from native greedy
+on both fresh fixed prompts. Code shared 184 text characters and
+math shared 144. The response token digests differed. This control
+measures an alternative implementation of the same named target.
+Native greedy and native speculative outputs are compared directly
+at the token-ID level for every acceptance request.
+
+Nsight interval accounting confirms 13.115 ms on Lefty and
+11.150 ms on Righty of exclusive NCCL work during the warmed
+four-row target window. The apparent GPU overlap in the earlier
+aggregate report came from computation. Vyb 04bd6af6 adds an
+explicit device L2 prefetch intrinsic and emits verified PTX.
+VybForge 449add6 tests a separate stream prefetching the start of
+the next attention projection during the FFN all-gather. The
+default path and target arithmetic are unchanged. The opt-in
+full numerical and HTTP trials are queued.
+
+The first live confidence-directed decode at 021874a hit a GPU
+null-write fault on both ranks. The target-only gate had passed.
+The draft loader put narrow verifier parameters inside the margin
+allocation and overwrote pinned input before its async upload was
+known complete. VybForge 8bdac90 reserves disjoint device and
+pinned-host parameter ranges. The same full serving test is queued
+from the corrected commit under a fresh artifact tag.
+
+### Paired batched DSA serving result
+
+The clean 1bb1b805956cd47847eb1c46549c2e6915134304 trial finished all
+eight requests on both Sparks and matched 1,280 native greedy token
+IDs. Repeating each short workload three times gave 16.0018 code and
+15.3289 math accepted tokens/s. The longer prompts reached 15.1451 code
+and 13.9847 math. Each request timed 144 of 160 emitted tokens. Code
+TTFT ranged from 2.207 to 2.224 s, and math TTFT ranged from 3.126
+to 3.140 s. Short p95 decode latencies were 185–186 ms for code
+and 188 ms for math. Peak sampled device use was 129,869,746,176
+bytes on Lefty and 129,530,634,240 bytes on Righty. See
+doc/benchmarks/2026-12-03-spark-target-layout/dsa-batch-http for
+raw logs, the source commit and every token receipt.
+
+VybForge 62b896b adds a native four-bit panel format solely for
+the draft MLP projections. The separately loaded 45-layer target
+retains the frozen checkpoint and numerical path. The full paired
+suite will measure proposal acceptance and timing together.

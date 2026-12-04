@@ -15,7 +15,7 @@ def active_time(intervals: list[tuple[int, int]]) -> int:
     return covered
 
 
-def report(path: Path, all_operations: bool, target_only: bool) -> None:
+def report(path: Path, all_operations: bool, target_only: bool, collectives: bool) -> None:
     with sqlite3.connect(path) as conn:
         kernels = conn.execute("""
             SELECT start, end, value FROM CUPTI_ACTIVITY_KIND_KERNEL K
@@ -47,16 +47,23 @@ def report(path: Path, all_operations: bool, target_only: bool) -> None:
     for phase, begin, end in phases:
         print(f"{phase}: {(end - begin) / 1e6:.3f} ms elapsed")
         totals = Counter()
-        intervals = []
+        nccl = []
+        other = []
         for start, stop, name in kernels + transfers:
             first, last = max(begin, start), min(end, stop)
             if first < last:
                 totals[name] += last - first
+                intervals = nccl if name.lower().startswith("nccl") else other
                 intervals.append((first, last))
-        active = active_time(intervals)
+        active = active_time(nccl + other)
         overlap = sum(totals.values()) - active
         print(f"  {active / 1e6:.3f} ms covered by GPU work, including {overlap / 1e6:.3f} ms of overlapping operations")
         print(f"  {(end - begin - active) / 1e6:.3f} ms outside recorded GPU work")
+        if collectives:
+            nccl_active = active_time(nccl)
+            nccl_overlap = nccl_active + active_time(other) - active
+            print(f"  {(nccl_active - nccl_overlap) / 1e6:.3f} ms NCCL only, "
+                  f"{nccl_overlap / 1e6:.3f} ms NCCL overlapped by another GPU operation")
         for name, elapsed in totals.most_common(None if all_operations else 6):
             print(f"  {name} {elapsed / 1e6:.3f} ms summed GPU operations")
 
@@ -65,10 +72,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--all", action="store_true", help="report every operation")
     parser.add_argument("--target-only", action="store_true", help="trace a native lookup window")
+    parser.add_argument("--collectives", action="store_true", help="show NCCL time with and without overlap")
     parser.add_argument("traces", nargs="+", type=Path)
     args = parser.parse_args()
     for trace in args.traces:
-        report(trace, args.all, args.target_only)
+        report(trace, args.all, args.target_only, args.collectives)
 
 
 if __name__ == "__main__":
