@@ -4230,3 +4230,18 @@ module contains 75 64-bit right shifts, down from 141 in the
 preceding build. The paired numerical and serving tests are
 queued. A separate Vyb compiler experiment exposes LLVM's
 funnel-shift instruction for the same two-word bit window.
+
+The routed EXL3 warp-load pipeline at 04770d0 matched all
+138 captured tensors on each Spark, the three prefix rollbacks,
+and all 45 tree commit layers. Its four-row fixture took
+137.704–139.784 ms. The matched DSA panel and vocabulary gate
+took 143.797–149.457 ms. The paired caller benchmark is queued.
+
+Vyb aa87b454 adds a native packed-word funnel shift. The kernel
+fixture emits one PTX shf.r.wrap.b32 and passes ptxas. The
+Godzilla binary used by the experiment has SHA-256
+f55f985664f9da7887c0e5784923497b5ea5290ce7a0ebfca93749b76657a87c.
+VybForge 49031b931487a445a24c2ef75e6b59e3c590b94e on
+codex/spark-exl3-funnel uses that instruction in the same routed
+trellis decoder. The experimental branch leaves the portable
+kernel available to the pinned compiler used for other runs.
