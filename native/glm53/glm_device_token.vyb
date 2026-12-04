@@ -160,23 +160,29 @@ glm_device_head_empty()<GlmDeviceHeadBatch> -> {
 share(all)
 glm_device_head_batch_create(state<their<GlmDeviceToken> const>, lm<Int>, residual<Int>,
                              rows<Int>, capture<Bool>)<GlmDeviceHeadBatch> -> {
-    return glm_device_head_rows_create(state, lm, residual, rows, capture, false)
+    return glm_device_head_rows_create(state, lm, residual, rows, capture, false, 0)
 }
 
 share(all)
 glm_device_head_from_normalized(state<their<GlmDeviceToken> const>, lm<Int>, activation<Int>,
                                  capture<Bool>)<GlmDeviceHeadBatch> -> {
-    return glm_device_head_rows_create(state, lm, activation, 1, capture, true)
+    return glm_device_head_rows_create(state, lm, activation, 1, capture, true, 0)
 }
 
 share(all)
 glm_device_head_normalized_rows_create(state<their<GlmDeviceToken> const>, lm<Int>,
                                          activation<Int>, rows<Int>, capture<Bool>)<GlmDeviceHeadBatch> -> {
-    return glm_device_head_rows_create(state, lm, activation, rows, capture, true)
+    return glm_device_head_rows_create(state, lm, activation, rows, capture, true, 0)
+}
+
+share(all)
+glm_device_head_batch_active_create(state<their<GlmDeviceToken> const>, lm<Int>, residual<Int>,
+                                    rows<Int>, live<Int>)<GlmDeviceHeadBatch> -> {
+    return glm_device_head_rows_create(state, lm, residual, rows, false, false, live)
 }
 
 glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residual<Int>,
-                             rows<Int>, capture<Bool>, normalized<Bool>)<GlmDeviceHeadBatch> -> {
+                             rows<Int>, capture<Bool>, normalized<Bool>, live<Int>)<GlmDeviceHeadBatch> -> {
     empty<GlmDeviceHeadBatch> = glm_device_head_empty()
     if (state.arena == 0 || residual == 0 || lm == 0 || rows < 1 || rows > 16 || (rows == 1 && !normalized)) { return empty }
     normalize<Int> = module_func(lm, "glm_head_normalize_one")
@@ -196,6 +202,14 @@ glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residua
         vocab_tile = 16
         precast = module_func(lm, "glm_head_precast")
         if (precast == 0) { return empty }
+    }
+    active<Int> = 0
+    if (rows == 16 && (env_get("VYBFORGE_DEVICE_HEAD_WIDE_PACKED") else "0") == "1") {
+        project_name = "glm_head_project_precast_sixteen"
+        vocab_tile = 16
+        precast = module_func(lm, "glm_head_precast")
+        if (precast == 0) { return empty }
+        active = live
     }
     project<Int> = module_func(lm, project_name)
     local_pick<Int> = module_func(lm, "glm_head_pick")
@@ -232,7 +246,7 @@ glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residua
         activation = converted
     }
     device_parameter_block(host + 80, [activation, state.head_weights, blocks_out, 4096, words,
-        state.first_vocab, logits, rows, 0])
+        state.first_vocab, logits, rows, active])
     device_parameter_block(host + 160, [blocks_out, candidates, blocks, 0, 0, 0, 0, 0, 0])
     device_parameter_block(host + 240, [gathered, tokens, rows, 0, 0, 0, 0, 0, 0])
     stream<Int> = state.stream
