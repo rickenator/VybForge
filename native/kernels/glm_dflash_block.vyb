@@ -370,6 +370,85 @@ dflash_topk_tile(p<Int>, raw<Bool>) -> {
     }
 }
 
+// The packed vocabulary widens its FP32 scores on write. Convert them
+// back to ordered 32-bit keys and preserve the lower-token tie break.
+glm_dflash_topk_packed_logits(p<Int>) -> { dflash_topk_packed_tile(p, true) }
+glm_dflash_topk_packed_merge(p<Int>) -> { dflash_topk_packed_tile(p, false) }
+
+dflash_topk_packed_tile(p<Int>, raw<Bool>) -> {
+    input<Int> = ld_i64(p)
+    output<Int> = ld_i64(p + 8)
+    count<Int> = ld_i64(p + 16)
+    blocks<Int> = ld_i64(p + 24)
+    row<Int> = blk_x() / blocks
+    tile<Int> = blk_x() % blocks
+    lane<Int> = tid_x()
+    index<Int> = tile * 256 + lane
+    sign<UInt32> = 2147483648 as UInt32
+    invalid<UInt32> = 4294967295 as UInt32
+    id<UInt32> = invalid
+    key<UInt32> = 0
+    if (index < count) {
+        score<Float32> = 0.0
+        if (raw) {
+            id = (ld_i64(p + 32) + index) as UInt32
+            score = ld_f64(input + (row * count + index) * 8) as Float32
+        } else {
+            pair<Int> = input + (row * count + index) * 16
+            token<Int> = ld_f64(pair) as Int
+            if (token >= 0) { id = token as UInt32 }
+            score = ld_f64(pair + 8) as Float32
+        }
+        bits<UInt32> = f32_bits(score)
+        magnitude<UInt32> = bits & (2147483647 as UInt32)
+        if (magnitude >= (2139095040 as UInt32)) { id = invalid }
+        if (id != invalid) {
+            if (magnitude == 0) { bits = 0 }
+            key = bits ^ sign
+            if ((bits & sign) != 0) { key = bits ^ invalid }
+        }
+    }
+
+    group<Int> = 2
+    while (group <= 256) {
+        distance<Int> = group / 2
+        while (distance > 0) {
+            other_id<UInt32> = invalid
+            other_key<UInt32> = 0
+            peer<Int> = lane ^ distance
+            if (distance < 32) {
+                other_id = shfl_idx_u32(id, peer % 32)
+                other_key = shfl_idx_u32(key, peer % 32)
+            } else {
+                st_shared_u32(lane * 8, id)
+                st_shared_u32(lane * 8 + 4, key)
+                kernel_barrier()
+                other_id = ld_shared_u32(peer * 8)
+                other_key = ld_shared_u32(peer * 8 + 4)
+                kernel_barrier()
+            }
+            high<Bool> = ((lane & group) == 0) == ((lane & distance) == 0)
+            better<Bool> = other_key > key || (other_key == key && other_id < id)
+            worse<Bool> = other_key < key || (other_key == key && other_id > id)
+            if ((high && better) || (!high && worse)) { id = other_id; key = other_key }
+            distance = distance / 2
+        }
+        group = group * 2
+    }
+    if (lane < 16) {
+        dst<Int> = output + ((row * blocks + tile) * 16 + lane) * 16
+        if (id == invalid) {
+            st_f64(dst, -1.0)
+            st_f64(dst + 8, -1e30)
+        } else {
+            bits<UInt32> = key ^ sign
+            if ((key & sign) == 0) { bits = key ^ invalid }
+            st_f64(dst, id as Float)
+            st_f64(dst + 8, f32_from_bits(bits) as Float)
+        }
+    }
+}
+
 // Merge the two sorted rank lists. Each proposal position has an
 // independent top-16 candidate set before the learned walk.
 glm_dflash_topk_join(p<Int>) -> {
