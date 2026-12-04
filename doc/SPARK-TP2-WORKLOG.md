@@ -4407,3 +4407,29 @@ The short-code median narrowly leads the evict-first trial
 at 17.5695. The clean reproducer accepts
 `vocab-panel-exl-pipeline-hc-warp`.
 [Combined paired serving receipts](benchmarks/2026-12-03-spark-target-layout/vocab-panel-exl-pipeline-hc-warp-http/).
+
+
+The wide route fixture at 552ff7c checked active prefixes of
+one, nine, fifteen and sixteen on Lefty and Righty with the
+correct rank-local table on each node. One active row assigned
+four experts per rank, down from 64 assignments when all
+sixteen rows were active. All live assignments matched and
+all padded routing entries were cleared. The same source
+passed both full 45-layer captures and retained-prefix
+rollback at width sixteen. The autoregressive lookup run
+will compare the checkpoint outputs with the native greedy
+trace while pruning actual padded rows.
+[Paired routing fixture](benchmarks/2026-12-03-spark-target-layout/route-prefix/).
+
+The Lablup agentic DFlash2 checkpoint is an independent
+draft acceptance experiment. Its pinned revision is
+`4d4e6faa8c02a378921d2a819f9c222e12e6fc4f`.
+The downloaded 2,342,169,824-byte safetensors file matched
+`ad025341c4ee1fc297b9f2bb95351c7ef5727d1232696b3e26c671d0faabc2a1`.
+All 81 tensor names, dtypes and dimensions matched the Inco
+baseline's manifest. The five target taps and trained block
+width match the native DFlash implementation. Staging and
+the frozen four-row caller suite are queued. The verifier
+continues to use the same target weights and native greedy
+receipts.
+[Lablup model card](https://huggingface.co/lablup/GLM-5.3-Flash-DFlash2-Agentic)
