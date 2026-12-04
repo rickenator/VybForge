@@ -95,3 +95,131 @@ glm_dflash_q4_mlp(params<Int>) -> {
     st_f32(result + columns * 24, sum6)
     st_f32(result + columns * 28, sum7)
 }
+
+// One warp quantizes a group of 64 draft features for every projection
+// that consumes it. Each word packs alternating input lanes.
+glm_dflash_q8_activation(p<Int>) -> {
+    group<Int> = blk_x()
+    lane<Int> = tid_x()
+    input<Int> = ld_i64(p) + group * 256
+    output<Int> = ld_i64(p + 8) + group * 68
+    a<Float32> = ld_f32n(input + lane * 8)
+    b<Float32> = ld_f32n(input + lane * 8 + 4)
+    if (a < 0.0) { a = -a }
+    if (b < 0.0) { b = -b }
+    peak<Float32> = a
+    if (b > peak) { peak = b }
+    shift<Int> = 16
+    while (shift > 0) {
+        candidate<Float32> = shfl_down_f32(peak, shift)
+        if (candidate > peak) { peak = candidate }
+        shift = shift / 2
+    }
+    peak = shfl_idx_f32(peak, 0)
+    scale<Float32> = peak / 127.0
+    inverse<Float32> = 0.0
+    if (scale != 0.0) { inverse = 1.0 / scale }
+    if (lane == 0) { st_f32(output, scale) }
+    if (lane < 8) {
+        even<UInt32> = 0
+        odd<UInt32> = 0
+        for (i in 0..3) {
+            k<Int> = lane * 8 + i * 2
+            even = even | (q8_activation_byte(ld_f32n(input + k * 4), inverse) << ((i * 8) as UInt32))
+            odd = odd | (q8_activation_byte(ld_f32n(input + k * 4 + 4), inverse) << ((i * 8) as UInt32))
+        }
+        st_u32(output + 4 + lane * 8, even)
+        st_u32(output + 8 + lane * 8, odd)
+    }
+}
+
+q8_activation_byte(x<Float32>, inverse<Float32>)<UInt32> -> {
+    rounded<Float32> = x * inverse
+    if (rounded < 0.0) { rounded = rounded - 0.5 }
+    else { rounded = rounded + 0.5 }
+    return ((rounded as Int) as UInt32) & 255
+}
+
+q4_signed_bytes(packed<UInt32>)<UInt32> -> {
+    // The high bit absorbs the per-byte borrow when subtracting eight.
+    digits<UInt32> = packed & (252645135 as UInt32)
+    high_bits<UInt32> = 2155905152 as UInt32
+    return (((digits | high_bits) - (134744072 as UInt32)) ^ high_bits)
+}
+
+glm_dflash_q4_dot4a(p<Int>) -> {
+    input<Int> = ld_i64(p)
+    packed<Int> = ld_i64(p + 8)
+    partial<Int> = ld_i64(p + 16)
+    columns<Int> = ld_i64(p + 32)
+    groups<Int> = ld_i64(p + 40) / 64
+    panels<Int> = columns / 256
+    panel<Int> = blk_x() % panels
+    split<Int> = blk_x() / panels
+    per_split<Int> = groups / 8
+    group<Int> = split * per_split
+    end<Int> = group + per_split
+    weight<Int> = packed + ((panel * groups + group) * 9 * 256 + tid_x()) * 4
+    stride<Int> = groups * 68
+    sum0<Float32> = 0.0
+    sum1<Float32> = 0.0
+    sum2<Float32> = 0.0
+    sum3<Float32> = 0.0
+    sum4<Float32> = 0.0
+    sum5<Float32> = 0.0
+    sum6<Float32> = 0.0
+    sum7<Float32> = 0.0
+    while (group < end) {
+        activation<Int> = input + group * 68
+        dot0<CInt> = 0
+        dot1<CInt> = 0
+        dot2<CInt> = 0
+        dot3<CInt> = 0
+        dot4<CInt> = 0
+        dot5<CInt> = 0
+        dot6<CInt> = 0
+        dot7<CInt> = 0
+        for (word in 0..7) {
+            q<UInt32> = ld_u32(weight + (word + 1) * 1024)
+            low<UInt32> = q4_signed_bytes(q)
+            high<UInt32> = q4_signed_bytes(q >> 4)
+            x<Int> = activation + 4 + word * 8
+            dot0 = dp4a_s32(low, ld_u32(x + stride * 0), dot0)
+            dot0 = dp4a_s32(high, ld_u32(x + stride * 0 + 4), dot0)
+            dot1 = dp4a_s32(low, ld_u32(x + stride * 1), dot1)
+            dot1 = dp4a_s32(high, ld_u32(x + stride * 1 + 4), dot1)
+            dot2 = dp4a_s32(low, ld_u32(x + stride * 2), dot2)
+            dot2 = dp4a_s32(high, ld_u32(x + stride * 2 + 4), dot2)
+            dot3 = dp4a_s32(low, ld_u32(x + stride * 3), dot3)
+            dot3 = dp4a_s32(high, ld_u32(x + stride * 3 + 4), dot3)
+            dot4 = dp4a_s32(low, ld_u32(x + stride * 4), dot4)
+            dot4 = dp4a_s32(high, ld_u32(x + stride * 4 + 4), dot4)
+            dot5 = dp4a_s32(low, ld_u32(x + stride * 5), dot5)
+            dot5 = dp4a_s32(high, ld_u32(x + stride * 5 + 4), dot5)
+            dot6 = dp4a_s32(low, ld_u32(x + stride * 6), dot6)
+            dot6 = dp4a_s32(high, ld_u32(x + stride * 6 + 4), dot6)
+            dot7 = dp4a_s32(low, ld_u32(x + stride * 7), dot7)
+            dot7 = dp4a_s32(high, ld_u32(x + stride * 7 + 4), dot7)
+        }
+        scale<Float32> = ld_f32n(weight)
+        sum0 = sum0 + (dot0 as Float32) * scale * ld_f32n(activation + stride * 0)
+        sum1 = sum1 + (dot1 as Float32) * scale * ld_f32n(activation + stride * 1)
+        sum2 = sum2 + (dot2 as Float32) * scale * ld_f32n(activation + stride * 2)
+        sum3 = sum3 + (dot3 as Float32) * scale * ld_f32n(activation + stride * 3)
+        sum4 = sum4 + (dot4 as Float32) * scale * ld_f32n(activation + stride * 4)
+        sum5 = sum5 + (dot5 as Float32) * scale * ld_f32n(activation + stride * 5)
+        sum6 = sum6 + (dot6 as Float32) * scale * ld_f32n(activation + stride * 6)
+        sum7 = sum7 + (dot7 as Float32) * scale * ld_f32n(activation + stride * 7)
+        weight = weight + 9 * 1024
+        group = group + 1
+    }
+    result<Int> = partial + (split * 8 * columns + panel * 256 + tid_x()) * 4
+    st_f32(result + columns * 0, sum0)
+    st_f32(result + columns * 4, sum1)
+    st_f32(result + columns * 8, sum2)
+    st_f32(result + columns * 12, sum3)
+    st_f32(result + columns * 16, sum4)
+    st_f32(result + columns * 20, sum5)
+    st_f32(result + columns * 24, sum6)
+    st_f32(result + columns * 28, sum7)
+}
