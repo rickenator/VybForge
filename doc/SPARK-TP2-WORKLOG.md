@@ -3946,3 +3946,29 @@ diagnostic on unsupported input, and still emits PTX for sm_86 and
 honors the CLI override of VYB_KERNEL_GPU. VybForge b0692f5 stages
 portable Vyb PTX and uses the Spark's assembler to load GB10 images
 explicitly. Both rank assemblers produced the same CUBIN manifest.
+
+The preassembled GB10 path at b0692f5 matched both 138-tensor files
+and all 1,280 caller tokens. It reached 15.0612 code and 14.2900 math
+accepted tokens/s. The ordinary JIT path remains the fastest measured
+configuration. The assembler manifests were identical for both ranks,
+and the binaries came from the same Vyb PTX.
+
+The native TP draft at 309e219 matched all 32,768 isolated layer
+outputs on each Spark with a three-token retained context. Its warm
+draft phase took 17.41 ms on both ranks, versus 20.0 ms for the
+replicated control. The two all-gathers per draft layer and the
+row joins are included in that timing. The HTTP trial is in the pair
+queue. A separate trial at 4775ece compares the older DFlash2
+checkpoint used by the reference stack, using the full BF16 draft
+weights and the unchanged Vyb target.
+
+The batched DSA implementation at 1bb1b80 appends candidate cache
+rows together and runs the mask, absorbed query, attention mix and
+value projection across the causal window. Each row has a separate
+cursor and scratch region. Both full 45-layer captures matched byte
+for byte, including the mixed tree gate and rollback. Four-row
+verification took 142.95–152.15 ms, compared with 153.83–154.76 ms
+in the preceding full fixture. The separate a043f09 probe also reuses
+packed BF16 coefficients across four query rows, and evaluates
+softmax exponentials in parallel while keeping the sum in causal
+order. Its gate and serving checks use the same frozen fixture.
