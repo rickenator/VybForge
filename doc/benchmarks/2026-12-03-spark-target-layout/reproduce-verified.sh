@@ -96,6 +96,7 @@ native=(
     "VYBFORGE_DEVICE_HEAD_PRECAST=$head_precast"
     "VYBFORGE_DFLASH2_Q4_MLP=$draft_q4"
     "VYBFORGE_DSPINE_REFINE=${VYBFORGE_BENCH_DSPINE_REFINE:-0}"
+    "VYBFORGE_DSPINE_ADAPTIVE_PREFIX=${VYBFORGE_BENCH_DSPINE_ADAPTIVE_PREFIX:-0}"
     "VYBFORGE_DEVICE_DSA_BATCH=$dsa_batch"
     "VYBFORGE_DEVICE_DSA_PANEL=$dsa_panel"
     VYBFORGE_DEVICE_DSA_OVERLAP=1
@@ -116,6 +117,11 @@ if [[ $gate_active == 1 ]]; then
         VYBFORGE_DEVICE_ROUTE_PREFIX=1
         VYBFORGE_DEVICE_HC_LIVE=1
     )
+fi
+
+if [[ ${VYBFORGE_BENCH_DSPINE_ADAPTIVE_PREFIX:-0} == 1 ]]; then
+    [[ $variant == dspine-two-rank && $spec_mode == dflash-sixteen ]]
+    native+=(VYBFORGE_DEVICE_HEAD_WIDE_PACKED=1)
 fi
 
 gate="$artifacts/$tag-gate"

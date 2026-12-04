@@ -649,7 +649,7 @@ struct DflashMargins {
 }
 
 struct DflashServing {
-    model<GlmDeviceDflash>, pack<Int>, accept<Int>, params<Int>, count<Int>, report<Int>, anchor<Int>, copy<DflashCopy>, tree<DflashTree>, narrow<DflashNarrow>, lookahead<DflashLookahead>, margins<DflashMargins>
+    model<GlmDeviceDflash>, pack<Int>, accept<Int>, params<Int>, count<Int>, report<Int>, anchor<Int>, copy<DflashCopy>, tree<DflashTree>, narrow<DflashNarrow>, lookahead<DflashLookahead>, margins<DflashMargins>, adaptive_prefix<Bool>
 }
 
 dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<GlmDeviceToken> const>,
@@ -669,6 +669,11 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
     if (cache && (stack.tree.active || adaptive || history || prefill.batch_rows != 4)) { return DflashServing?() }
     if ((stack.tree.active || cache) && (env_get("VYBFORGE_DFLASH2_SELECTOR") else "0") != "0") { return DflashServing?() }
     if (pack == 0 || accept == 0) { return DflashServing?() }
+    adaptive_prefix<Bool> = (env_get("VYBFORGE_DSPINE_ADAPTIVE_PREFIX") else "0") == "1"
+    if (adaptive_prefix && (adaptive || dspark || stack.tree.active || prefill.batch_rows != 16 ||
+        prefill.route_rows == 0 || (env_get("VYBFORGE_DFLASH2_DSPINE") else "0") != "1")) {
+        return DflashServing?()
+    }
     trace_margins<Bool> = (env_get("VYBFORGE_DFLASH2_MARGIN_TRACE") else "0") == "1"
     adaptive_margins<Bool> = (env_get("VYBFORGE_DEVICE_SPEC_MODE") else "") == "dflash-confidence"
     margin_rows<Int> = 0
@@ -835,7 +840,7 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
         return DflashServing?()
     }
     return DflashServing?(DflashServing { model = model, pack = pack, accept = accept, params = params, count = count,
-        report = report, anchor = anchor, copy = copy, tree = tree, narrow = narrow, lookahead = lookahead, margins = margins })
+        report = report, anchor = anchor, copy = copy, tree = tree, narrow = narrow, lookahead = lookahead, margins = margins, adaptive_prefix = adaptive_prefix })
 }
 
 dflash_serving_close(draft<their<DflashServing>>) -> {
@@ -920,6 +925,8 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
     adaptive_wide<Bool> = draft.model.short_head.arena != 0
     full_narrow_windows<Int> = 0
     narrow_next<Bool> = adaptive_wide
+    next_prefix<Int> = 4
+    prefix_histogram<[Int;4]> = [0, 0, 0, 0]
     nsys<Bool> = (env_get("VYBFORGE_DEVICE_NSYS") else "0") == "1"
     traffic<Bool> = (env_get("VYBFORGE_DEVICE_ROUTE_TRAFFIC") else "0") == "1"
     while (emitted < limit) {
@@ -935,6 +942,7 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
             (narrow_next || ((adaptive_wide || draft.margins.adaptive) && limit - emitted <= stack.batch_rows))
         window_width<Int> = width
         if (narrow) { window_width = stack.batch_rows }
+        if (draft.adaptive_prefix) { window_width = next_prefix }
         wanted<Int> = window_width - 1
         if (limit - emitted < window_width) { wanted = limit - emitted - 1 }
         freedom {
@@ -1031,6 +1039,23 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
         accepted_drafts<Int> = verified.committed_rows - 1
         accepted = accepted + accepted_drafts
         accepted_histogram[accepted_drafts] = accepted_histogram[accepted_drafts] + 1
+        if (draft.adaptive_prefix) {
+            slot<Int> = 0
+            if (window_width == 4) { slot = 1 }
+            else if (window_width == 8) { slot = 2 }
+            else if (window_width == 16) { slot = 3 }
+            prefix_histogram[slot] = prefix_histogram[slot] + 1
+            // Change width only when this round used the full planned prefix.
+            if (wanted + 1 == window_width) {
+                if (verified.committed_rows == window_width && window_width < width) {
+                    next_prefix = window_width * 2
+                } else if (verified.committed_rows == 1) {
+                    next_prefix = 2
+                } else if (verified.committed_rows <= window_width / 2 && window_width > 2) {
+                    next_prefix = window_width / 2
+                }
+            }
+        }
         if (rank == 0 && draft.margins.runner != 0 && !draft.margins.adaptive && wanted > 0) {
             freedom {
                 gap0<Float> = at(from<loc<Float>>(copy_flag))
@@ -1105,6 +1130,11 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
         histogram = histogram + accepted_histogram[i].to_string()
     }
     println("GLM_DEVICE_DFLASH_ACCEPTANCE rank=" + rank.to_string() + " by_accepted_drafts=" + histogram)
+    if (draft.adaptive_prefix) {
+        println("GLM_DEVICE_DFLASH_PREFIX rank=" + rank.to_string() + " rows_2=" + prefix_histogram[0].to_string() +
+            " rows_4=" + prefix_histogram[1].to_string() + " rows_8=" + prefix_histogram[2].to_string() +
+            " rows_16=" + prefix_histogram[3].to_string())
+    }
     device_memory(rank, "request_done")
     return emitted
 }
