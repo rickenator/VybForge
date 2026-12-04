@@ -1,0 +1,171 @@
+// Read a bounded GGUF v3 index without loading any tensor payload.
+import io::{open_read, read_at, close}
+
+share(all)
+struct GgufTensor {
+    name<String>, dims<Vec<Int>>, dtype<Int>, offset<Int>, bytes<Int>
+}
+
+share(all)
+struct GgufIndex {
+    architecture<String>, data_offset<Int>, tensors<Vec<GgufTensor>>
+}
+
+struct GgufCursor {
+    data<String>, pos<Int>, valid<Bool>
+}
+
+index_empty()<GgufIndex> -> {
+    return GgufIndex { architecture = "", data_offset = 0, tensors = Vec() }
+}
+
+take(c<their<GgufCursor>>, count<Int>)<Int> -> {
+    start<Int> = c.pos
+    if (!c.valid || count < 0 || count > c.data.len() - start) {
+        c.valid = false
+        return 0
+    }
+    c.pos = start + count
+    return start
+}
+
+integer(c<their<GgufCursor>>, width<Int>)<Int> -> {
+    start<Int> = take(c, width)
+    if (!c.valid) { return 0 }
+    value<Int> = 0
+    for (i in 0..width - 1) {
+        part<Int> = (c.data.char_at(start + i) as Int) & 255
+        value = value | (part << (i * 8))
+    }
+    return value
+}
+
+text(c<their<GgufCursor>>)<String> -> {
+    length<Int> = integer(c, 8)
+    start<Int> = take(c, length)
+    if (!c.valid || length == 0) { return "" }
+    return c.data.substring(start, start + length)
+}
+
+number_width(kind<Int>)<Int> -> {
+    if (kind == 0 || kind == 1 || kind == 7) { return 1 }
+    if (kind == 2 || kind == 3) { return 2 }
+    if (kind == 4 || kind == 5 || kind == 6) { return 4 }
+    if (kind == 10 || kind == 11 || kind == 12) { return 8 }
+    return 0
+}
+
+skip_value(c<their<GgufCursor>>, kind<Int>)<Bool> -> {
+    if (kind == 8) {
+        length<Int> = integer(c, 8)
+        take(c, length)
+        return c.valid
+    }
+    if (kind == 9) {
+        inner<Int> = integer(c, 4)
+        count<Int> = integer(c, 8)
+        width<Int> = number_width(inner)
+        if (!c.valid || count < 0 || (width == 0 && inner != 8)) { return false }
+        if (width != 0) {
+            if (count > (c.data.len() - c.pos) / width) { return false }
+            take(c, count * width)
+        } else {
+            if (count > (c.data.len() - c.pos) / 8) { return false }
+            i<Int> = 0
+            while (i < count && c.valid) {
+                take(c, integer(c, 8))
+                i = i + 1
+            }
+        }
+        return c.valid
+    }
+    width2<Int> = number_width(kind)
+    if (width2 == 0) { return false }
+    take(c, width2)
+    return c.valid
+}
+
+tensor_bytes(dtype<Int>, dims<their<Vec<Int> const>>, available<Int>)<Int> -> {
+    block<Int> = 1
+    bytes<Int> = 0
+    if (dtype == 0) { bytes = 4 }
+    if (dtype == 30) { bytes = 2 }
+    if (dtype == 8) { block = 32; bytes = 34 }
+    if (dtype == 12) { block = 256; bytes = 144 }
+    if (bytes == 0 || dims.get(0) % block != 0) { return 0 }
+    first<Int> = dims.get(0) / block
+    if (first <= 0 || first > available / bytes) { return 0 }
+    bytes = bytes * first
+    i<Int> = 1
+    while (i < dims.len()) {
+        dim<Int> = dims.get(i)
+        if (dim <= 0 || dim > available / bytes) { return 0 }
+        bytes = bytes * dim
+        i = i + 1
+    }
+    return bytes
+}
+
+// The declared size comes from the caller's pinned checkpoint manifest.
+// Accepts a prefix file for metadata checks or the complete checkpoint.
+share(all)
+gguf_read_index(path<String>, declared_bytes<Int>)<GgufIndex> -> {
+    empty<GgufIndex> = index_empty()
+    if (declared_bytes < 24) { return empty }
+    header_bytes<Int> = 1048576
+    if (declared_bytes < header_bytes) { header_bytes = declared_bytes }
+    data<String> = ""
+    match (open_read(path)) {
+        file -> { data = read_at(file, 0, header_bytes) else ""; close(file) }
+        ? -> { return empty }
+    }
+    if (data.len() < 24) { return empty }
+    cursor<GgufCursor> = GgufCursor { data = data, pos = 0, valid = true }
+    c<their<GgufCursor>> = borrow(cursor)
+    if (integer(c, 4) != 1179993927 || integer(c, 4) != 3) { return empty }
+    tensors<Int> = integer(c, 8)
+    fields<Int> = integer(c, 8)
+    if (tensors < 1 || tensors > 16384 || fields < 0 || fields > 4096) { return empty }
+    result<GgufIndex> = index_empty()
+    alignment<Int> = 32
+    field<Int> = 0
+    while (field < fields) {
+        key<String> = text(c)
+        kind<Int> = integer(c, 4)
+        if (!c.valid || key == "") { return empty }
+        if (key == "general.architecture") {
+            if (kind != 8 || result.architecture != "") { return empty }
+            result.architecture = text(c)
+        } else if (key == "general.alignment") {
+            if (kind != 4) { return empty }
+            alignment = integer(c, 4)
+            if (alignment < 1 || alignment > 4096 || (alignment & (alignment - 1)) != 0) { return empty }
+        } else if (!skip_value(c, kind)) { return empty }
+        field = field + 1
+    }
+    if (!c.valid || result.architecture == "") { return empty }
+    for (i in 0..tensors - 1) {
+        name<String> = text(c)
+        count<Int> = integer(c, 4)
+        if (!c.valid || name == "" || count < 1 || count > 4) { return empty }
+        dims<Vec<Int>> = Vec()
+        for (d in 0..count - 1) { dims.push(integer(c, 8)) }
+        dtype<Int> = integer(c, 4)
+        offset<Int> = integer(c, 8)
+        if (!c.valid || offset < 0 || offset % alignment != 0 || offset >= declared_bytes) { return empty }
+        bytes<Int> = tensor_bytes(dtype, borrow(dims), declared_bytes - offset)
+        if (bytes == 0) { return empty }
+        result.tensors.push(GgufTensor { name = name, dims = dims, dtype = dtype, offset = offset, bytes = bytes })
+    }
+    result.data_offset = (c.pos + alignment - 1) / alignment * alignment
+    first_after<Int> = result.data_offset
+    for (i in 0..tensors - 1) {
+        tensor<GgufTensor> = result.tensors.get(i)
+        if (tensor.offset > declared_bytes - result.data_offset) { return empty }
+        tensor.offset = tensor.offset + result.data_offset
+        if (tensor.offset < first_after || tensor.bytes > declared_bytes - tensor.offset) { return empty }
+        first_after = tensor.offset + tensor.bytes
+        result.tensors.set(i, tensor)
+    }
+    return result
+}
