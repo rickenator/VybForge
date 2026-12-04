@@ -38,11 +38,18 @@ export VYBFORGE_DEVICE_HEAD_PACKED=1 VYBFORGE_DEVICE_HEAD_WIDE_PACKED=1 VYBFORGE
 export VYBFORGE_DEVICE_SPEC_MODE=lookup-sixteen VYBFORGE_DEVICE_HTTP=0 VYBFORGE_DEVICE_ORACLE_IDS="$line"
 base=${VYBFORGE_BENCH_ARTIFACT_ROOT:-$HOME/Projects/VybForge/artifacts/tp2/native-diagnostics-20261201}
 out="$base/$tag"
+export VYBFORGE_DEVICE_ORACLE_TRAFFIC=${VYBFORGE_BENCH_ORACLE_TRAFFIC:-0}
 VYBFORGE_DEVICE_ARTIFACTS="$out" bash scripts/device_pair.sh "$workload" 160 "$tag"
 for rank in 0 1; do
     grep -q "^GLM_DEVICE_ORACLE_DIAGNOSTIC rank=$rank rows=16$" "$out/rank$rank.log"
     grep -q "^GLM_DEVICE_GENERATE_DONE rank=$rank emitted=160" "$out/rank$rank.log"
 done
+if [[ $VYBFORGE_DEVICE_ORACLE_TRAFFIC == 1 ]]; then
+    VYBFORGE_BENCH_EXPERT_LEFT="$out/rank0.log" VYBFORGE_BENCH_EXPERT_RIGHT="$out/rank1.log" \
+        VYBFORGE_BENCH_EXPERT_EMITTED=160 "$compiler" native/host/glm_bench_expert_windows.vyb |
+        tee "$out/oracle-weight-traffic.log"
+    exit
+fi
 VYBFORGE_BENCH_MODE=oracle VYBFORGE_BENCH_CLI_TOKENS=160 \
     VYBFORGE_BENCH_FROM_NATIVE_LOG="$out/rank0.log" VYBFORGE_BENCH_TRACE="$out/oracle.json" \
     "${bench[@]}" | tee "$out/oracle-timing.log"

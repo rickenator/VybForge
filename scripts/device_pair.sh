@@ -39,6 +39,8 @@ case "$layout" in checkpoint|coalesced) ;; *) printf 'Invalid BF16 layout: %s\n'
 
 spec_mode=${VYBFORGE_DEVICE_SPEC_MODE:-off}
 oracle_ids=${VYBFORGE_DEVICE_ORACLE_IDS:-}
+oracle_traffic=${VYBFORGE_DEVICE_ORACLE_TRAFFIC:-0}
+[[ $oracle_traffic == 0 || ( $oracle_traffic == 1 && -n $oracle_ids ) ]] || exit 2
 if [[ -n $oracle_ids ]]; then
     [[ $http == 0 && $spec_mode == lookup-sixteen && $oracle_ids =~ ^[0-9]+(\ [0-9]+)*$ ]] || exit 2
 fi
@@ -400,6 +402,7 @@ rank_env=(
     "VYBFORGE_DEVICE_KDA_OVERLAP=$kda_overlap"
     "VYBFORGE_DEVICE_SPEC_MODE=$spec_mode"
     "VYBFORGE_DEVICE_ORACLE_IDS=$oracle_ids"
+    "VYBFORGE_DEVICE_ORACLE_TRAFFIC=$oracle_traffic"
     "VYBFORGE_DEVICE_MTP_PROBE=$mtp_probe"
     "VYBFORGE_DEVICE_MTP_VERIFY_GPU=$mtp_gpu_verify"
     "VYBFORGE_DFLASH2_DSPINE=$dflash_dspine"
