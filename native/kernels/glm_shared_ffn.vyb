@@ -129,6 +129,43 @@ glm_hc_packed_project_core(p<Int>, shared_norm<Bool>) -> {
     }
 }
 
+// Two coefficient columns share each FP64 activation load and norm.
+// Both dot products retain the original accumulation and shuffle order.
+glm_hc_packed_project_columns(p<Int>) -> {
+    hidden<Int> = ld_i64(p)
+    packed<Int> = ld_i64(p + 8)
+    output<Int> = ld_i64(p + 16)
+    eps<Float> = ld_f64(p + 24)
+    group<Int> = blk_x()
+    lane<Int> = tid_x()
+    x<Int> = hidden + group / 12 * 16384 * 8
+    first<Int> = packed + group % 12 * 2 * 16384 * 2
+    second<Int> = first + 16384 * 2
+    dot0<Float> = 0.0
+    dot1<Float> = 0.0
+    squares<Float> = 0.0
+    k<Int> = lane
+    while (k < 16384) {
+        value<Float> = ld_f64(x + k * 8)
+        dot0 = dot0 + value * ld_bf16(first + k * 2)
+        dot1 = dot1 + value * ld_bf16(second + k * 2)
+        squares = squares + value * value
+        k = k + 32
+    }
+    shift<Int> = 16
+    while (shift > 0) {
+        dot0 = dot0 + shfl_down_f64(dot0, shift)
+        dot1 = dot1 + shfl_down_f64(dot1, shift)
+        squares = squares + shfl_down_f64(squares, shift)
+        shift = shift / 2
+    }
+    if (lane == 0) {
+        norm<Float> = vsqrt(squares / 16384.0 + eps, 40)
+        st_f64(output + group * 16, dot0 / norm)
+        st_f64(output + group * 16 + 8, dot1 / norm)
+    }
+}
+
 // The two rows share the BF16 load and keep their original FP64 lane sums.
 glm_hc_packed_project_pair(p<Int>) -> {
     hidden<Int> = ld_i64(p)

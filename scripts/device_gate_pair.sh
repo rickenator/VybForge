@@ -29,6 +29,8 @@ case "$hc_pair:$hc_shared_norm" in
     *) exit 2 ;;
 esac
 case "$hc_shared_norm" in 0|1) ;; *) exit 2 ;; esac
+hc_columns=${VYBFORGE_DEVICE_HC_COLUMNS:-0}
+case "$hc_columns:$hc_pair:$hc_shared_norm" in 0:*|1:0:0) ;; *) exit 2 ;; esac
 case "$route_traffic:$hc_balance" in
     0:serial|0:parallel|1:serial|1:parallel) ;;
     *) printf "Invalid diagnostics or hyperconnection mode\n" >&2; exit 2 ;;
@@ -117,6 +119,7 @@ printf "%s\n" "$ffn_k4" >"$artifacts/ffn-k4"
 printf "%s\n" "$attn_k4" >"$artifacts/attn-k4"
 printf "%s\n" "$k4_columns" >"$artifacts/k4-columns"
 printf "%s\n" "$hc_pair" >"$artifacts/hc-pair"
+printf '%s\n' "$hc_columns" >"$artifacts/hc-columns"
 printf "%s\n" "$dense_shards" >"$artifacts/dense-shards"
 printf "%s\n" "$kda_rotate" >"$artifacts/kda-rotate"
 printf "%s\n" "$kda_batch_state" >"$artifacts/kda-batch-state"
@@ -243,6 +246,7 @@ gate_env=(
     "VYBFORGE_DEVICE_HC_BALANCE=$hc_balance"
     "VYBFORGE_DEVICE_HC_SHARED_NORM=$hc_shared_norm"
     "VYBFORGE_DEVICE_HC_PAIR=$hc_pair"
+    "VYBFORGE_DEVICE_HC_COLUMNS=$hc_columns"
     "VYBFORGE_DEVICE_DENSE_SHARDS=$dense_shards"
     "VYBFORGE_DEVICE_GATE_ROWS=$rows"
     "VYBFORGE_DEVICE_GATE_ROLLBACK=$rollback"
