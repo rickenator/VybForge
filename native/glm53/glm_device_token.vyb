@@ -146,13 +146,13 @@ glm_device_logits_enqueue(state<their<GlmDeviceToken> const>)<Int> -> {
 share(all)
 struct GlmDeviceHeadBatch {
     arena<Int>, graph<Int>, stream<Int>, params<Int>, rows<Int>,
-    pick<Int>, candidates<Int>, gathered<Int>, tokens<Int>, logits<Int>
+    pick<Int>, candidates<Int>, gathered<Int>, tokens<Int>, logits<Int>, packed_weights<Int>
 }
 
 share(all)
 glm_device_head_empty()<GlmDeviceHeadBatch> -> {
     return GlmDeviceHeadBatch { arena = 0, graph = 0, stream = 0, params = 0,
-        rows = 0, pick = 0, candidates = 0, gathered = 0, tokens = 0, logits = 0 }
+        rows = 0, pick = 0, candidates = 0, gathered = 0, tokens = 0, logits = 0, packed_weights = 0 }
 }
 
 // Share the loaded vocabulary shard with the decode graph. Keep the batch
@@ -160,19 +160,19 @@ glm_device_head_empty()<GlmDeviceHeadBatch> -> {
 share(all)
 glm_device_head_batch_create(state<their<GlmDeviceToken> const>, lm<Int>, residual<Int>,
                              rows<Int>, capture<Bool>)<GlmDeviceHeadBatch> -> {
-    return glm_device_head_rows_create(state, lm, residual, rows, capture, false, false)
+    return glm_device_head_rows_create(state, lm, residual, rows, capture, false, false, 0)
 }
 
 share(all)
 glm_device_head_from_normalized(state<their<GlmDeviceToken> const>, lm<Int>, activation<Int>,
                                  capture<Bool>)<GlmDeviceHeadBatch> -> {
-    return glm_device_head_rows_create(state, lm, activation, 1, capture, true, false)
+    return glm_device_head_rows_create(state, lm, activation, 1, capture, true, false, 0)
 }
 
 share(all)
 glm_device_head_normalized_rows_create(state<their<GlmDeviceToken> const>, lm<Int>,
                                          activation<Int>, rows<Int>, capture<Bool>)<GlmDeviceHeadBatch> -> {
-    return glm_device_head_rows_create(state, lm, activation, rows, capture, true, false)
+    return glm_device_head_rows_create(state, lm, activation, rows, capture, true, false, 0)
 }
 
 // Called only by proposal generators. Exact target logits use the BF16 head.
@@ -180,11 +180,22 @@ share(all)
 glm_device_head_draft_q4_create(state<their<GlmDeviceToken> const>, lm<Int>, activation<Int>,
                                 rows<Int>, capture<Bool>)<GlmDeviceHeadBatch> -> {
     if (rows != 1 && rows != 3 && rows != 7) { return glm_device_head_empty() }
-    return glm_device_head_rows_create(state, lm, activation, rows, capture, true, true)
+    return glm_device_head_rows_create(state, lm, activation, rows, capture, true, true, 0)
+}
+
+// The wide head owns the packed shard. Destroy the short head first.
+share(all)
+glm_device_head_draft_q4_prefix(state<their<GlmDeviceToken> const>, lm<Int>, activation<Int>,
+                                wide<their<GlmDeviceHeadBatch> const>)<GlmDeviceHeadBatch> -> {
+    if (wide.graph == 0 || wide.packed_weights == 0 || wide.stream != state.stream || wide.rows != 7) {
+        return glm_device_head_empty()
+    }
+    return glm_device_head_rows_create(state, lm, activation, 3, false, true, true, wide.packed_weights)
 }
 
 glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residual<Int>,
-                             rows<Int>, capture<Bool>, normalized<Bool>, draft_q4<Bool>)<GlmDeviceHeadBatch> -> {
+                             rows<Int>, capture<Bool>, normalized<Bool>, draft_q4<Bool>,
+                             shared_weights<Int>)<GlmDeviceHeadBatch> -> {
     empty<GlmDeviceHeadBatch> = glm_device_head_empty()
     if (state.arena == 0 || residual == 0 || lm == 0 || rows < 1 || rows > 16 || (rows == 1 && !normalized)) { return empty }
     normalize<Int> = module_func(lm, "glm_head_normalize_one")
@@ -215,14 +226,15 @@ glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residua
         if (precast == 0) { return empty }
     }
     pack<Int> = 0
+    build_pack<Bool> = draft_q4 && shared_weights == 0
     if (draft_q4) {
         project_name = "glm_draft_vocab_project"
         if (rows == 3) { project_name = "glm_draft_vocab_project_three" }
         if (rows == 7) { project_name = "glm_draft_vocab_project_seven" }
         vocab_tile = 8
         precast = module_func(lm, "glm_draft_vocab_activation")
-        pack = module_func(lm, "glm_draft_vocab_pack")
-        if (precast == 0 || pack == 0) { return empty }
+        if (build_pack) { pack = module_func(lm, "glm_draft_vocab_pack") }
+        if (precast == 0 || (build_pack && pack == 0)) { return empty }
     }
     project<Int> = module_func(lm, project_name)
     local_pick<Int> = module_func(lm, "glm_head_pick")
@@ -238,14 +250,14 @@ glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residua
     if (precast != 0) { prep_bytes = rows * 4096 * 4 + 80 }
     packed_bytes<Int> = 0
     if (draft_q4) {
-        prep_bytes = rows * 128 * 36 + 160
-        packed_bytes = words * 2560
+        prep_bytes = rows * 128 * 36 + 80
+        if (build_pack) { prep_bytes = prep_bytes + 80; packed_bytes = words * 2560 }
     }
     arena<Int> = dev_alloc(act_bytes + block_bytes + rows * 56 + 320 + logits_bytes + prep_bytes + packed_bytes)
     if (arena == 0) { return empty }
     arg_bytes<Int> = 320
     if (precast != 0) { arg_bytes = 400 }
-    if (draft_q4) { arg_bytes = 480 }
+    if (build_pack) { arg_bytes = 480 }
     host<Int> = pinned_alloc(arg_bytes)
     if (host == 0) { dev_free(arena); return empty }
     blocks_out<Int> = arena + act_bytes
@@ -266,7 +278,8 @@ glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residua
     }
     weights<Int> = state.head_weights
     pack_args<Int> = 0
-    if (draft_q4) {
+    if (shared_weights != 0) { weights = shared_weights }
+    if (build_pack) {
         weights = activation + rows * 128 * 36
         pack_args = weights + packed_bytes
         device_parameter_block(host + 400, [state.head_weights, weights, 0, 0, 0, 0, 0, 0, 0])
@@ -278,7 +291,7 @@ glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residua
     stream<Int> = state.stream
     rc<Int> = tensor_upload_on(stream, params, host, 320)
     if (rc == 0 && precast != 0) { rc = tensor_upload_on(stream, precast_args, host + 320, 80) }
-    if (rc == 0 && draft_q4) {
+    if (rc == 0 && build_pack) {
         rc = tensor_upload_on(stream, pack_args, host + 400, 80)
         if (rc == 0) { rc = launch1_on(stream, pack, words * 16, 256, pack_args) as Int }
     }
@@ -291,8 +304,10 @@ glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residua
     if (rc == 0) { rc = launch1_on(stream, local_pick, rows, 256, params + 160) as Int }
     graph<Int> = cuda_graph_end(stream, rc)
     if (graph == 0) { dev_free(arena); return empty }
+    packed<Int> = 0
+    if (draft_q4) { packed = weights }
     return GlmDeviceHeadBatch { arena = arena, graph = graph, stream = stream, params = params, rows = rows,
-        pick = state.pick_fn, candidates = candidates, gathered = gathered, tokens = tokens, logits = logits }
+        pick = state.pick_fn, candidates = candidates, gathered = gathered, tokens = tokens, logits = logits, packed_weights = packed }
 }
 
 share(all)
