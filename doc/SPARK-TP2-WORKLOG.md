@@ -4664,3 +4664,22 @@ vocabulary experiment keeps the correction stage and compresses only its
 proposal head. The target retains its original BF16 vocabulary shard.
 [Parallel proposal head receipts](https://github.com/rickenator/VybForge/tree/fb1522d/doc/benchmarks/2026-12-03-spark-target-layout/dfly2-body-head-http)
 [Draft-only cache implementation](https://github.com/rickenator/VybForge/commit/b71b46c)
+
+The draft-only packed vocabulary at b71b46c stores signed int4 codes
+with one FP32 scale per 32 weights. The decoder quantizes draft
+activations per group and projects with DP4A. This experiment retains
+the sequential correction and leaves target weights, routing, and
+acceptance unchanged. At four rows, the paired caller suite matched
+all 1,280 reference IDs and sustained 13.1916 tokens/s on code and
+11.1188 on math. The six short runs each timed 144 of 160 emitted IDs.
+The longer prompts reached 12.5359 and 10.8189. Peak sampled device
+use was 129,762,516,992 bytes on Lefty and 129,623,355,392 on Righty.
+[Packed DFly2 receipts](https://github.com/rickenator/VybForge/tree/ee2e0c7/doc/benchmarks/2026-12-03-spark-target-layout/dfly2-q4-head-http)
+
+The same packed representation is now used by an opt-in three-row
+DFlash head at 6d2b1d4. It shares each packed load across the three
+proposal logits. The frozen four-row EXL3 target and reference
+reproducer remain in the verification path. The native harness is
+running the numerical gate and eight paired requests with
+`VYBFORGE_BENCH_DFLASH_VOCAB_Q4=1 bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh TAG vocab-panel-exl-pipeline-hc-dot4a`.
+[Three-row draft implementation](https://github.com/rickenator/VybForge/commit/6d2b1d4)
