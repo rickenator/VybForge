@@ -108,6 +108,8 @@ case "$load_pipeline" in 0|1) ;; *) exit 2 ;; esac
 dsa_layout=${VYBFORGE_DEVICE_DSA_LAYOUT:-replicated}
 dsa_overlap=${VYBFORGE_DEVICE_DSA_OVERLAP:-0}
 dsa_batch=${VYBFORGE_DEVICE_DSA_BATCH:-0}
+dsa_donate=${VYBFORGE_DEVICE_DSA_DONATE:-0}
+case "$dsa_donate" in 0|1) ;; *) exit 2 ;; esac
 dsa_panel=${VYBFORGE_DEVICE_DSA_PANEL:-0}
 case "$dsa_panel:$dsa_batch" in 0:[01]|1:1) ;; *) exit 2 ;; esac
 case "$dsa_overlap" in 0|1) ;; *) exit 2 ;; esac
@@ -192,6 +194,8 @@ case "$tree" in
     1) [[ $rows == 4 && $rollback == 1 && $kda_rotate == 1 && $mixed == 0 && $stack_replay == 0 ]] || exit 2 ;;
     *) exit 2 ;;
 esac
+if [[ $dsa_donate == 1 && ( $tree == 1 || $rows == 1 ) ]]; then exit 2; fi
+printf '%s\n' "$dsa_donate" >"$artifacts/dsa-donate"
 printf '%s\n' "$tree" >"$artifacts/tree"
 stage="/tmp/vybforge-device-gate-$run"
 toolchain=${TP_VYB_DIR:-/srv/models/vybforge/toolchains/vyb-d78b0f69}
@@ -235,6 +239,7 @@ gate_env=(
     "VYBFORGE_DEVICE_DSA_LAYOUT=$dsa_layout"
     "VYBFORGE_DEVICE_DSA_OVERLAP=$dsa_overlap"
     "VYBFORGE_DEVICE_DSA_BATCH=$dsa_batch"
+    "VYBFORGE_DEVICE_DSA_DONATE=$dsa_donate"
     "VYBFORGE_DEVICE_DSA_PANEL=$dsa_panel"
     "VYBFORGE_DEVICE_LOAD_PIPELINE=$load_pipeline"
     "VYBFORGE_DEVICE_LOAD_ORDER=$load_order"
@@ -308,6 +313,8 @@ done
 rc=0
 for rank in 0 1; do
     if ! wait "${pids[rank]}"; then rc=1; fi
+    if [[ $dsa_donate == 1 ]] &&
+        ! grep -qx "GLM_DEVICE_DSA_DONATION_GATE_OK rank=$rank layers=35,39,43 committed=22" "$artifacts/rank$rank.log"; then rc=1; fi
     if ! grep -q "^GLM_DEVICE_GATE_CAPTURE_OK rank=$rank tensors=138$" "$artifacts/rank$rank.log"; then rc=1; fi
     if scp -q "${nodes[rank]}:$stage/rank$rank.numeric" "$artifacts/rank$rank.numeric.partial"; then
         mv -- "$artifacts/rank$rank.numeric.partial" "$artifacts/rank$rank.numeric" || rc=1
