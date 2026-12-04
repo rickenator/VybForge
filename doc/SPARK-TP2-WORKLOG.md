@@ -4396,3 +4396,14 @@ against the prior 17.3473 and 16.6186. Extended throughput was
 16.5441 and 15.3191. Both ranks completed all requests and the
 release verifier returned 2 for the two unmet throughput gates.
 [Independent serving receipts](benchmarks/2026-12-03-spark-target-layout/vocab-panel-exl-pipeline-repeat-http/).
+
+
+The routed strip pipeline with warp-register hyperconnections
+at 04770d0 reached 17.5996 code and 16.8520 math median accepted
+tokens/s. The extended workloads reached 16.7930 and 15.4905.
+Both 45-layer numeric captures and all 1,280 caller tokens
+matched. The four-row paired fixture took 134.101–138.781 ms.
+The short-code median narrowly leads the evict-first trial
+at 17.5695. The clean reproducer accepts
+`vocab-panel-exl-pipeline-hc-warp`.
+[Combined paired serving receipts](benchmarks/2026-12-03-spark-target-layout/vocab-panel-exl-pipeline-hc-warp-http/).

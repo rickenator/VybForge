@@ -1,13 +1,14 @@
 # Paired target layout and weight traffic
 
-The four-row routed EXL3 pipeline with evict-first weight loads has the
-highest short-code median on Lefty and Righty. The integer-dot draft configuration has the
-highest short-math median. These are single-stream native GLM-5.3 Flash
+The four-row routed EXL3 pipeline with warp hyperconnections has the
+highest short-code median on Lefty and Righty. The integer-dot draft
+configuration has the highest short-math median. These are single-stream native GLM-5.3 Flash
 results in accepted caller tokens per second.
 
 | Build | Code median | Math median | Longer code | Longer math |
 |---|---:|---:|---:|---:|
-| [Evict-first EXL3 pipeline](vocab-panel-exl-stream-http/) at `32f1751` | **17.5695** | 16.7910 | 16.7073 | 15.4308 |
+| [EXL3 pipeline with warp hyperconnections](vocab-panel-exl-pipeline-hc-warp-http/) at `04770d0` | **17.5996** | 16.8520 | 16.7930 | 15.4905 |
+| [Evict-first EXL3 pipeline](vocab-panel-exl-stream-http/) at `32f1751` | 17.5695 | 16.7910 | 16.7073 | 15.4308 |
 | [Routed EXL3 pipeline](vocab-panel-exl-pipeline-http/) at `04770d0` | 17.3473 | 16.6186 | 16.5157 | 15.2964 |
 | [Integer-dot draft](vocab-panel-hc-dot4a-http/) at `5a9295f` | 17.0900 | **16.9992** | **17.2848** | **15.6284** |
 | [Warp hyperconnections](vocab-panel-hc-warp-http/) at `aa89add` | 16.9912 | 16.2914 | 16.1308 | 14.9782 |
@@ -20,13 +21,13 @@ completion threshold is 100 accepted tokens/s on each short workload.
 Run on Godzilla with fresh tags.
 
 ```bash
-bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-exl-stream.sh \
-    repeat-exl-stream
+bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh \
+    repeat-pipeline-warp vocab-panel-exl-pipeline-hc-warp
 bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh \
     repeat-integer-dot vocab-panel-hc-dot4a
 ```
 
-Both reproduction scripts check the pinned compiler and numerical captures
+The reproduction script checks the pinned compiler and numerical captures
 before serving. The receipts contain the source commit, each run,
 first-token time, decode percentiles, and peak memory per rank.
 
