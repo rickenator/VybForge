@@ -12,7 +12,7 @@ import glm_device_dflash_layer::{GlmDflashLayerImage, GlmDflashLayerInput, GlmDf
     glm_block_draft_rope_create, glm_dflash_layer_create, glm_block_draft_workspace_bytes,
     glm_dflash_layer_append, glm_dflash_layer_propose, glm_dflash_layer_destroy}
 import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_head_empty, glm_device_head_batch_enqueue,
-    glm_device_head_batch_destroy, glm_device_head_normalized_rows_create}
+    glm_device_head_batch_destroy, glm_device_head_normalized_rows_create, glm_device_head_draft_q4_create}
 
 import glm_device_dspark::{GlmDsparkHead, glm_dspark_head_empty, glm_dspark_head_create,
     glm_dspark_head_enqueue, glm_dspark_head_destroy}
@@ -144,7 +144,13 @@ dflash_open(model<their<GlmDeviceDflash>>, checkpoint<String>, stack<their<GlmDe
     if (dspark) { proposals = normalized }
     proposal_rows<Int> = stack.batch_rows - 1
     if (lookahead) { proposal_rows = 7 }
-    model.head = glm_device_head_normalized_rows_create(target, lm, proposals, proposal_rows, use_selector || capture_logits || dspark)
+    draft_q4<Bool> = (env_get("VYBFORGE_DFLASH2_VOCAB_Q4") else "0") == "1"
+    if (draft_q4) {
+        if (proposal_rows != 3 || use_selector || capture_logits || dspark) { return false }
+        model.head = glm_device_head_draft_q4_create(target, lm, proposals, 3, false)
+    } else {
+        model.head = glm_device_head_normalized_rows_create(target, lm, proposals, proposal_rows, use_selector || capture_logits || dspark)
+    }
     if (model.head.arena == 0) { return false }
     model.tokens = model.head.tokens
     if (dspark) {

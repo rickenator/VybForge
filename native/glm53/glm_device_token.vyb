@@ -178,8 +178,9 @@ glm_device_head_normalized_rows_create(state<their<GlmDeviceToken> const>, lm<In
 // Called only by proposal generators. Exact target logits use the BF16 head.
 share(all)
 glm_device_head_draft_q4_create(state<their<GlmDeviceToken> const>, lm<Int>, activation<Int>,
-                                capture<Bool>)<GlmDeviceHeadBatch> -> {
-    return glm_device_head_rows_create(state, lm, activation, 1, capture, true, true)
+                                rows<Int>, capture<Bool>)<GlmDeviceHeadBatch> -> {
+    if (rows != 1 && rows != 3) { return glm_device_head_empty() }
+    return glm_device_head_rows_create(state, lm, activation, rows, capture, true, true)
 }
 
 glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residual<Int>,
@@ -216,6 +217,7 @@ glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residua
     pack<Int> = 0
     if (draft_q4) {
         project_name = "glm_draft_vocab_project"
+        if (rows == 3) { project_name = "glm_draft_vocab_project_three" }
         vocab_tile = 8
         precast = module_func(lm, "glm_draft_vocab_activation")
         pack = module_func(lm, "glm_draft_vocab_pack")
@@ -235,7 +237,7 @@ glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residua
     if (precast != 0) { prep_bytes = rows * 4096 * 4 + 80 }
     packed_bytes<Int> = 0
     if (draft_q4) {
-        prep_bytes = 128 * 36 + 160
+        prep_bytes = rows * 128 * 36 + 160
         packed_bytes = words * 2560
     }
     arena<Int> = dev_alloc(act_bytes + block_bytes + rows * 56 + 320 + logits_bytes + prep_bytes + packed_bytes)
@@ -264,7 +266,7 @@ glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residua
     weights<Int> = state.head_weights
     pack_args<Int> = 0
     if (draft_q4) {
-        weights = activation + 128 * 36
+        weights = activation + rows * 128 * 36
         pack_args = weights + packed_bytes
         device_parameter_block(host + 400, [state.head_weights, weights, 0, 0, 0, 0, 0, 0, 0])
     }

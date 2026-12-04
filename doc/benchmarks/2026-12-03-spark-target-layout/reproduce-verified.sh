@@ -43,6 +43,16 @@ case "$variant" in
     *) printf 'Unknown verification variant %s\n' "$variant" >&2; exit 2 ;;
 esac
 commit=$(cat "$receipt/$variant-http/commit")
+draft_vocab_q4=${VYBFORGE_BENCH_DFLASH_VOCAB_Q4:-0}
+case "$draft_vocab_q4" in
+    0) ;;
+    1)
+        [[ $variant == vocab-panel-exl-pipeline-hc-dot4a ]]
+        [[ -z $(git -C "$repo" status --porcelain) ]]
+        commit=$(git -C "$repo" rev-parse HEAD)
+        ;;
+    *) exit 2 ;;
+esac
 artifacts=$(realpath -m "${VYBFORGE_BENCH_ARTIFACT_ROOT:-$repo/artifacts/tp2}")
 draft=${VYBFORGE_BENCH_DRAFT_PATH:-/tmp/vybforge-dflash-context-dflash-context-v1/model.safetensors}
 compiler=$(realpath "${VYBFORGE_BENCH_BUILD_VYB:-/tmp/vyb-multiline-borrow/build/vyb-short-circuit}")
@@ -90,6 +100,7 @@ native=(
     VYBFORGE_DEVICE_HEAD_PACKED=1
     "VYBFORGE_DEVICE_HEAD_PRECAST=$head_precast"
     "VYBFORGE_DFLASH2_Q4_MLP=$draft_q4"
+    "VYBFORGE_DFLASH2_VOCAB_Q4=$draft_vocab_q4"
     "VYBFORGE_DEVICE_DSA_BATCH=$dsa_batch"
     "VYBFORGE_DEVICE_DSA_PANEL=$dsa_panel"
     VYBFORGE_DEVICE_DSA_OVERLAP=1
@@ -116,6 +127,7 @@ for name in code-1 code-2 code-3 math-1 math-2 math-3 code-context-1 math-contex
         VYBFORGE_BENCH_PARITY_GREEDY="$greedy/$name.json" \
         VYBFORGE_BENCH_PARITY_SPECULATIVE="$trial/$name.json" \
         "${verify[@]}" | tee "$trial/$name.parity.log"
+    grep -q "^BENCH_PARITY_OK " "$trial/$name.parity.log"
 done
 VYBFORGE_BENCH_MODE=speculative VYBFORGE_BENCH_REPORT_DIR="$trial" \
     "${verify[@]}" | tee "$trial/release-report.log"

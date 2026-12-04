@@ -1014,7 +1014,22 @@ draft_vocab_q4_bytes(packed<UInt32>)<UInt32> -> {
     return ((digits | high) - (134744072 as UInt32)) ^ high
 }
 
-glm_draft_vocab_project(p<Int>) -> {
+glm_draft_vocab_project(p<Int>) -> { draft_vocab_project(p, false) }
+glm_draft_vocab_project_three(p<Int>) -> { draft_vocab_project(p, true) }
+
+draft_vocab_dot4(low<UInt32>, high<UInt32>, x<Int>, dot<CInt>)<CInt> -> {
+    return dp4a_s32(high, ld_u32(x + 4), dp4a_s32(low, ld_u32(x), dot))
+}
+
+draft_vocab_reduce(value<Float32>)<Float32> -> {
+    sum<Float32> = value + shfl_down_f32(value, 16)
+    sum = sum + shfl_down_f32(sum, 8)
+    sum = sum + shfl_down_f32(sum, 4)
+    sum = sum + shfl_down_f32(sum, 2)
+    return sum + shfl_down_f32(sum, 1)
+}
+
+draft_vocab_project(p<Int>, three<Bool>) -> {
     activation<Int> = ld_i64(p)
     packed<Int> = ld_i64(p + 8)
     pairs<Int> = ld_i64(p + 16)
@@ -1026,38 +1041,64 @@ glm_draft_vocab_project(p<Int>) -> {
     token<Int> = blk_x() * 8 + warp
     weight<Int> = packed + token * 2560
     sum<Float32> = 0.0
+    sum1<Float32> = 0.0
+    sum2<Float32> = 0.0
+    vector_bytes<Int> = 128 * 36
     group<Int> = lane
     while (group < 128) {
         x<Int> = activation + group * 36
         w<Int> = weight + group * 4
         dot<CInt> = 0
+        dot1<CInt> = 0
+        dot2<CInt> = 0
         for (i in 0..3) {
             code<UInt32> = ld_u32(w + (i + 1) * 512)
-            dot = dp4a_s32(draft_vocab_q4_bytes(code), ld_u32(x + 4 + i * 8), dot)
-            dot = dp4a_s32(draft_vocab_q4_bytes(code >> 4), ld_u32(x + 8 + i * 8), dot)
+            low<UInt32> = draft_vocab_q4_bytes(code)
+            high<UInt32> = draft_vocab_q4_bytes(code >> 4)
+            feature<Int> = x + 4 + i * 8
+            dot = draft_vocab_dot4(low, high, feature, dot)
+            if (three) {
+                dot1 = draft_vocab_dot4(low, high, feature + vector_bytes, dot1)
+                dot2 = draft_vocab_dot4(low, high, feature + 2 * vector_bytes, dot2)
+            }
         }
-        sum = sum + (dot as Float32) * ld_f32(w) * ld_f32(x)
+        scale<Float32> = ld_f32(w)
+        sum = sum + (dot as Float32) * scale * ld_f32(x)
+        if (three) {
+            sum1 = sum1 + (dot1 as Float32) * scale * ld_f32(x + vector_bytes)
+            sum2 = sum2 + (dot2 as Float32) * scale * ld_f32(x + 2 * vector_bytes)
+        }
         group = group + 32
     }
-    sum = sum + shfl_down_f32(sum, 16)
-    sum = sum + shfl_down_f32(sum, 8)
-    sum = sum + shfl_down_f32(sum, 4)
-    sum = sum + shfl_down_f32(sum, 2)
-    sum = sum + shfl_down_f32(sum, 1)
-    if (lane == 0) { head_packed_record(0, warp, (first + token) as Float, sum as Float, logits, token, 77440) }
+    sum = draft_vocab_reduce(sum)
+    if (three) {
+        sum1 = draft_vocab_reduce(sum1)
+        sum2 = draft_vocab_reduce(sum2)
+    }
+    if (lane == 0) {
+        id<Float> = (first + token) as Float
+        head_packed_record(0, warp, id, sum as Float, logits, token, ld_i64(p + 32))
+        if (three) {
+            head_packed_record(1, warp, id, sum1 as Float, logits, token, ld_i64(p + 32))
+            head_packed_record(2, warp, id, sum2 as Float, logits, token, ld_i64(p + 32))
+        }
+    }
     kernel_barrier()
-    if (thread == 0) {
+    rows<Int> = 1
+    if (three) { rows = 3 }
+    if (thread < rows) {
         best<Float> = -2.0
         score<Float> = 0.0
         for (i in 0..7) {
-            candidate<Float> = ld_shared_f64(i * 2)
-            value<Float> = ld_shared_f64(i * 2 + 1)
+            candidate<Float> = ld_shared_f64(thread * 32 + i * 2)
+            value<Float> = ld_shared_f64(thread * 32 + i * 2 + 1)
             if (pick_head_pair(candidate, value, best, score)) {
                 best = candidate
                 score = value
             }
         }
-        st_f64(pairs + blk_x() * 16, best)
-        st_f64(pairs + blk_x() * 16 + 8, score)
+        out<Int> = pairs + (thread * (ld_i64(p + 32) / 8) + blk_x()) * 16
+        st_f64(out, best)
+        st_f64(out + 8, score)
     }
 }
