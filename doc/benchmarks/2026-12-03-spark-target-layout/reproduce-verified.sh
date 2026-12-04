@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ $# -lt 1 || $# -gt 2 || ! $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
-    printf 'Usage: %s RUN_TAG [vocab-panel-hc-warp|vocab-panel|vocab-panel-q4|vocab-precast|dsa-panel|dsa-batch|kda-dense-warp]\n' "$0" >&2
+    printf 'Usage: %s RUN_TAG [vocab-panel-exl-pipeline|vocab-panel-hc-warp|vocab-panel|vocab-panel-q4|vocab-precast|dsa-panel|dsa-batch|kda-dense-warp]\n' "$0" >&2
     exit 2
 fi
 tag=$1
@@ -14,11 +14,13 @@ dsa_panel=0
 head_precast=0
 draft_q4=0
 hc_balance=parallel
+exl3_warp_load=1
 case "$variant" in
     kda-dense-warp) dsa_batch=0 ;;
     dsa-batch) dsa_batch=1 ;;
     dsa-panel) dsa_batch=1; dsa_panel=1 ;;
     vocab-precast) dsa_batch=1; head_precast=1 ;;
+    vocab-panel-exl-pipeline) dsa_batch=1; dsa_panel=1; head_precast=1; exl3_warp_load=2 ;;
     vocab-panel-hc-warp) dsa_batch=1; dsa_panel=1; head_precast=1; hc_balance=warp ;;
     vocab-panel) dsa_batch=1; dsa_panel=1; head_precast=1 ;;
     vocab-panel-q4) dsa_batch=1; dsa_panel=1; head_precast=1; draft_q4=1 ;;
@@ -50,7 +52,7 @@ native=(
     VYBFORGE_DEVICE_BF16_LAYOUT=coalesced
     VYBFORGE_DEVICE_EXL3_STAGE=paired-fused-reduce
     VYBFORGE_DEVICE_EXL3_WARP_HADAMARD=1
-    VYBFORGE_DEVICE_EXL3_WARP_LOAD=1
+    "VYBFORGE_DEVICE_EXL3_WARP_LOAD=$exl3_warp_load"
     VYBFORGE_DEVICE_DENSE_SHARDS=1
     VYBFORGE_DEVICE_FFN_K4=1
     VYBFORGE_DEVICE_ATTN_K4=1

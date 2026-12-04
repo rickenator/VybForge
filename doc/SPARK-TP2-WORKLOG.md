@@ -4262,3 +4262,23 @@ Verification round and acceptance counts matched on the short
 and extended workloads. The faster target combination with
 DSA panels, vocabulary activation staging and warp
 hyperconnection balance is queued from the same source.
+
+
+The routed strip pipeline at 04770d0 completed the frozen native
+HTTP suite on Lefty and Righty. It reached 17.3473 code and 16.6186
+math accepted tokens/s, with 16.5157 and 15.2964 on the extended
+contexts. All 1,280 caller token IDs matched native greedy. The
+short workloads measured 144 tokens per run with three runs each.
+Short p95 token gaps were 172–173 ms, and the highest sampled
+device use was 129,095,020,544 bytes on Lefty and 129,905,954,816
+bytes on Righty. The reproducer accepts `vocab-panel-exl-pipeline`.
+[Pipeline caller and numerical receipts](benchmarks/2026-12-03-spark-target-layout/vocab-panel-exl-pipeline-http/).
+
+The portable 32-bit trellis decoder at 3b7b4ad passed both
+45-layer byte comparisons, all prefix checks and the complete
+tree commit. Its four-row fixture took 143.989–150.358 ms, close
+to the previous direct-warp control's 143.797–149.457 ms. The
+serving test is running. The vector-load variant at c8f06be
+passes ptxas and emits two aligned 128-bit activation loads per
+eight-term routed dot without altering the arithmetic order.
+Its paired numerical gate is queued.
