@@ -4631,3 +4631,19 @@ IDs 198,220,1509,220,16,13 on both ranks in 52.43 ms. These are an
 anchor and five candidate IDs. Serving commit c2d5ef1 passes them
 through the native six-row greedy verifier in the frozen caller suite.
 [Live paired proposal receipts](https://github.com/rickenator/VybForge/tree/4361a51/doc/benchmarks/2026-12-03-spark-target-layout/dfly2-probes/device-dfly2-live-decode-v1)
+
+The six-row native DFly2 serving run matched all 1,280 frozen greedy
+tokens and sustained 10.4522 tokens/s on code and 8.96303 on math.
+The four-row variant also matched all 1,280 tokens and increased the
+medians to 12.2428 on code and 10.488 on math. The published four-row
+DFlash configuration remains ahead at 17.5717 and 17.4736.
+[Six-row serving](https://github.com/rickenator/VybForge/tree/4a92006/doc/benchmarks/2026-12-03-spark-target-layout/dfly2-six-http)
+[Four-row serving](https://github.com/rickenator/VybForge/tree/10bd167/doc/benchmarks/2026-12-03-spark-target-layout/dfly2-four-http)
+
+With the frozen target gate still byte-exact on both ranks, CUDA events
+put the six-row DFly2 body at 14.07 ms, its five correction steps at
+6.57–6.66 ms combined, and its five sequential vocabulary projections at
+31.16–31.26 ms combined. The independent proposal experiment collapses
+those vocabulary scans by projecting the draft body rows together.
+Each emitted token still goes through exact EXL3 target verification.
+[Paired stage profile](https://github.com/rickenator/VybForge/tree/2b6ffa5cdd27af86a1ad02c421d3ee44427fbe70/doc/benchmarks/2026-12-03-spark-target-layout/dfly2-probes/device-dfly2-profile-six-v1)
