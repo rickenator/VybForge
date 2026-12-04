@@ -30,3 +30,26 @@ VYBFORGE_BENCH_KDA_PHASED=1 \
   bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh \
   RUN_TAG vocab-panel-exl-pipeline-hc-dot4a
 ```
+
+## Live four-row trace
+
+Both ranks emitted three tokens in the fourth verification round.
+The full target and verifier took 131.460 ms on Lefty and 131.465 ms
+on Righty. The phased recurrent-state kernel accounted for 4.350 ms
+and 4.317 ms. The earlier K8 trace measured 5.698 ms and 5.532 ms
+for recurrent state in the same round. The earlier trace also used a
+different draft projection configuration. All 40 generated code token
+IDs in this trace matched the frozen greedy prefix.
+
+From a clean checkout of `a408745`, export the trace launcher from
+`7e1b769` to keep the measured source checkout clean:
+
+```bash
+git show 7e1b769:doc/benchmarks/2026-12-03-spark-target-layout/reproduce-hc-profile.sh \
+  > /tmp/vybforge-kda-profile.sh
+bash /tmp/vybforge-kda-profile.sh device-kda-phased-v1-trace kda-phased
+```
+
+The artifact directory contains the full Nsight captures. The
+[critical-path report](trace/critical-path.txt) and
+[capture hashes](trace/trace.sha256) are recorded here.
