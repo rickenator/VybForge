@@ -133,3 +133,32 @@ dfly2_q4k_batch6(p<Int>) -> {
         st_f32(output + (5 * columns + column) * 4, sum5)
     }
 }
+
+// One warp normalizes each of the six packed projection outputs in place.
+dfly2_query_rms6(p<Int>) -> {
+    values<Int> = ld_i64(p)
+    weights<Int> = ld_i64(p + 8)
+    width<Int> = ld_i64(p + 16)
+    epsilon<Float32> = ld_f32(p + 24)
+    lane<Int> = tid_x()
+    row<Int> = values + blk_x() * width * 4
+    sum<Float32> = 0.0
+    i<Int> = lane
+    while (i < width) {
+        x<Float32> = ld_f32(row + i * 4)
+        sum = sum + x * x
+        i = i + 32
+    }
+    sum = sum + shfl_xor_f32(sum, 16)
+    sum = sum + shfl_xor_f32(sum, 8)
+    sum = sum + shfl_xor_f32(sum, 4)
+    sum = sum + shfl_xor_f32(sum, 2)
+    sum = sum + shfl_xor_f32(sum, 1)
+    scale<Float32> = (1.0 as Float32) / sqrt_f32(sum / (width as Float32) + epsilon)
+    i = lane
+    while (i < width) {
+        x<Float32> = ld_f32(row + i * 4)
+        st_f32(row + i * 4, x * scale * ld_f32(weights + i * 4))
+        i = i + 32
+    }
+}

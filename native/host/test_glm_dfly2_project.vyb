@@ -8,7 +8,7 @@ import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_stream_destr
 import st_offsets::{st_read_fd}
 import glm_device_dfly2_load::{GlmDfly2Plan, GlmDfly2Weight, glm_dfly2_weight_plan, glm_dfly2_stage_weights}
 import glm_device_dfly2_projection::{GlmDfly2Projection, glm_dfly2_q4_projection_create,
-    glm_dfly2_q4_projection_enqueue, glm_dfly2_q4_projection_destroy}
+    glm_dfly2_q4_projection_enqueue, glm_dfly2_q4_projection_destroy, GlmDfly2QueryWeights, glm_dfly2_query_create}
 
 dfly2_byte(address<Int>)<Int> -> {
     freedom { return at(from<loc<UInt8>>(address)) as Int }
@@ -194,6 +194,110 @@ dfly2_test_projection(plan<their<GlmDfly2Plan> const>, weight<their<GlmDfly2Weig
     return okay
 }
 
+dfly2_query_fixture(plan<their<GlmDfly2Plan> const>, down<their<GlmDfly2Weight> const>,
+                    norm<their<GlmDfly2Weight> const>, up<their<GlmDfly2Weight> const>, host<Int>)<Bool> -> {
+    match (open_read(plan.path)) {
+        file -> {
+            complete<Bool> = st_read_fd(file.fd, down.source, host, down.bytes) &&
+                st_read_fd(file.fd, norm.source, host + down.bytes, norm.bytes) &&
+                st_read_fd(file.fd, up.source, host + down.bytes + norm.bytes, up.bytes)
+            close(file)
+            return complete
+        }
+        ? -> { return false }
+    }
+}
+
+dfly2_query_check(observed<Int>, down<Int>, norm<Int>, up<Int>, workspace<Int>)<Bool> -> {
+    columns<[Int;6]> = [0, 255, 2048, 8191, 8192, 16383]
+    for (row in 0..5) {
+        feature<Int> = row * 769
+        norm_square<Float> = 0.0
+        for (i in 0..1535) {
+            value<Float> = dfly2_q4_reference(down + i * 2304, feature) as Float
+            norm_square = norm_square + value * value
+            freedom { at(from<loc<Float>>(workspace + i * 8)) = value }
+        }
+        scale<Float> = 1.0 / sqrt(norm_square / 1536.0 + 0.00001)
+        freedom {
+            for (i in 0..1535) {
+                slot<loc<Float>> = from<loc<Float>>(workspace + i * 8)
+                coefficient<Float> = at(from<loc<Float32>>(norm + i * 4)) as Float
+                at(slot) = at(slot) * scale * coefficient
+            }
+        }
+        for (index in 0..5) {
+            column<Int> = columns[index]
+            expected<Float> = 0.0
+            for (i in 0..1535) {
+                weight<Float> = dfly2_q4_reference(up + column * 864, i) as Float
+                freedom { expected = expected + weight * at(from<loc<Float>>(workspace + i * 8)) }
+            }
+            actual<Float> = 0.0
+            freedom { actual = at(from<loc<Float32>>(observed + (row * 16384 + column) * 4)) as Float }
+            tolerance<Float> = 0.00002
+            if (expected >= 1.0) { tolerance = tolerance * expected }
+            if (expected <= -1.0) { tolerance = tolerance * -expected }
+            difference<Float> = actual - expected
+            if (!(difference >= -tolerance && difference <= tolerance)) {
+                println("GLM_DFLY2_QUERY_MISMATCH row=" + row.to_string() + " column=" + column.to_string() +
+                    " expected=" + expected.to_string_precise() + " actual=" + actual.to_string_precise())
+                return false
+            }
+        }
+    }
+    return true
+}
+
+dfly2_test_query(plan<their<GlmDfly2Plan> const>, down<their<GlmDfly2Weight> const>,
+                 stream<Int>, module_handle<Int>, arena<Int>)<Bool> -> {
+    norm_index<Int> = -1
+    up_index<Int> = -1
+    for (index in 0..plan.tensors.len() - 1) {
+        item<GlmDfly2Weight> = plan.tensors.get(index)
+        if (item.name == "blk.0.attn_q_a_norm.weight") { norm_index = index }
+        if (item.name == "blk.0.attn_q_b.weight") { up_index = index }
+    }
+    if (norm_index < 0 || up_index < 0) { return false }
+    norm<GlmDfly2Weight> = plan.tensors.get(norm_index)
+    up<GlmDfly2Weight> = plan.tensors.get(up_index)
+    if (norm.dtype != 0 || norm.bytes != 1536 * 4 || up.dtype != 12 ||
+        up.dims.len() != 2 || up.dims.get(0) != 1536 || up.dims.get(1) != 16384) { return false }
+    input_bytes<Int> = 6 * 4096 * 4
+    output_bytes<Int> = 6 * 16384 * 4
+    device<Int> = dev_alloc(input_bytes + 6 * 1536 * 4 + output_bytes)
+    host<Int> = pinned_alloc(input_bytes + output_bytes + down.bytes + norm.bytes + up.bytes + 1536 * 8)
+    okay<Bool> = false
+    if (device != 0 && host != 0) {
+        packed<Int> = host + input_bytes + output_bytes
+        okay = dfly2_query_fixture(plan, down, borrow(norm), borrow(up), packed)
+        if (okay) {
+            weights<GlmDfly2QueryWeights> = GlmDfly2QueryWeights {
+                down = arena + down.target, norm = arena + norm.target, up = arena + up.target
+            }
+            latent<Int> = device + input_bytes
+            output<Int> = latent + 6 * 1536 * 4
+            query<GlmDfly2Projection> = glm_dfly2_query_create(stream, module_handle, weights, device, latent, output)
+            freedom {
+                for (i in 0..6 * 4096 - 1) { at(from<loc<UInt32>>(host + i * 4)) = 0 }
+                for (row in 0..5) { at(from<loc<Float32>>(host + (row * 4096 + row * 769) * 4)) = 1.0 }
+            }
+            okay = query.graph != 0 && tensor_upload_on(stream, device, host, input_bytes) == 0 &&
+                glm_dfly2_q4_projection_enqueue(query) == 0 &&
+                tensor_download_on(stream, host + input_bytes, output, output_bytes) == 0 &&
+                cuda_stream_sync(stream) == 0
+            if (okay) {
+                okay = dfly2_query_check(host + input_bytes, packed, packed + down.bytes,
+                    packed + down.bytes + norm.bytes, packed + down.bytes + norm.bytes + up.bytes)
+            }
+            glm_dfly2_q4_projection_destroy(query)
+        }
+    }
+    if (host != 0) { pinned_free(host) }
+    if (device != 0) { dev_free(device) }
+    return okay
+}
+
 main()<Int> -> {
     path<String> = env_get("VYBFORGE_DFLY2_GGUF") else ""
     rank<Int> = (env_get("RANK") else "-1").to_int()
@@ -226,6 +330,10 @@ main()<Int> -> {
     host<Int> = pinned_alloc(io_bytes + weight.bytes)
     okay<Bool> = kernel != 0 && arena != 0 && device != 0 && host != 0 &&
         dfly2_test_projection(borrow(plan), borrow(weight), stream, arena, kernel, device, host, rows)
+    if (okay && rows == 6) {
+        okay = dfly2_test_query(borrow(plan), borrow(weight), stream, module_handle, arena)
+        if (okay) { println("GLM_DFLY2_QUERY_OK rank=" + rank.to_string() + " checked_values=36") }
+    }
     if (host != 0) { pinned_free(host) }
     if (device != 0) { dev_free(device) }
     if (arena != 0) { dev_free(arena) }

@@ -1,5 +1,5 @@
 // A fixed-address packed Q4_K projection for the DFly2 query path.
-import tensor::{dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
 import device_bf16::{device_parameter_block}
 
@@ -45,4 +45,41 @@ glm_dfly2_q4_projection_destroy(projection<GlmDfly2Projection>) -> {
     cuda_stream_sync(projection.stream)
     cuda_graph_release(projection.graph, 0)
     dev_free(projection.params)
+}
+
+share(all)
+struct GlmDfly2QueryWeights {
+    down<Int>, norm<Int>, up<Int>
+}
+
+// The output contains six contiguous rows of 64 query heads by 256 values.
+// The caller owns the fixed-address FP32 buffers through replay and release.
+share(all)
+glm_dfly2_query_create(stream<Int>, module_handle<Int>, weights<GlmDfly2QueryWeights>,
+                       input<Int>, latent<Int>, output<Int>)<GlmDfly2Projection> -> {
+    empty<GlmDfly2Projection> = GlmDfly2Projection { graph = 0, params = 0, stream = 0 }
+    if (stream == 0 || module_handle == 0 || input == 0 || latent == 0 || output == 0 ||
+        weights.down == 0 || weights.norm == 0 || weights.up == 0) { return empty }
+    project<Int> = module_func(module_handle, "dfly2_q4k_batch6")
+    normalize<Int> = module_func(module_handle, "dfly2_query_rms6")
+    if (project == 0 || normalize == 0) { return empty }
+    bytes<Int> = 3 * 72
+    params<Int> = dev_alloc(bytes)
+    if (params == 0) { return empty }
+    host<Int> = pinned_alloc(bytes)
+    if (host == 0) { dev_free(params); return empty }
+    device_parameter_block(host, [weights.down, input, latent, 0, 1536, 4096, 0, 0, 0])
+    device_parameter_block(host + 72, [latent, weights.norm, 1536, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 144, [weights.up, latent, output, 0, 16384, 1536, 0, 0, 0])
+    freedom { at(from<loc<Float32>>(host + 72 + 24)) = 0.00001 }
+    rc<Int> = tensor_upload_on(stream, params, host, bytes)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
+    rc = launch1_on(stream, project, 96, 512, params) as Int
+    if (rc == 0) { rc = launch1_on(stream, normalize, 6, 32, params + 72) as Int }
+    if (rc == 0) { rc = launch1_on(stream, project, 1024, 512, params + 144) as Int }
+    graph<Int> = cuda_graph_end(stream, rc)
+    if (graph == 0) { dev_free(params); return empty }
+    return GlmDfly2Projection { graph = graph, params = params, stream = stream }
 }
