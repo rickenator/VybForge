@@ -3847,3 +3847,27 @@ eight activation rows to exercise all sixteen physical rows. Mode
 labels identify the control and candidate because both log lines
 carry the candidate's tile width. Keep it as an isolated probe until
 wide target scheduling can avoid mostly padded windows.
+
+The published paired reproducer ran again from the frozen source. Both
+138-tensor numerical files matched and all eight HTTP requests matched
+all 160 greedy tokens. Over three runs per short workload with 144
+measured tokens each, the medians were 15.1213 code and 14.3756 math
+accepted tokens/s. Longer code and math measured 13.8608 and 12.7569.
+The tool exited 2 because both short medians were below 100. Per-run
+TTFT, p50/p95, memory peaks and raw receipts are in the reproduction
+directories.
+
+The DFlash K4 load and split-K schedule at 20e16b4 produced all 32,768
+identical layer outputs on both Sparks after a three-row context
+append. The full native profile and HTTP test are running. The
+singleton routed reduction at 8765c53 matched the four-row expert
+output in the paired real-checkpoint probe, with timings overlapping
+the direct warp-load control around 2.0–2.1 ms. Keep it opt-in.
+
+c428edf captures eight- and four-row causal target graphs on the
+same resident weights, rotating KDA state, and DSA cache. Its mixed
+width gate alternates windows, retaining both complete and partial
+prefixes across graph widths. The adaptive DFlash trial starts with
+four target rows and three draft logits, switches to eight rows
+after two full narrow windows, and keeps eight only when at least
+six rows in the last wide window were verified.
