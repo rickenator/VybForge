@@ -197,6 +197,7 @@ case "$kda_beta_stage" in 0|1|products) ;; *) exit 2 ;; esac
 router_stage=${VYBFORGE_DEVICE_ROUTER_STAGE:-0}
 router_products=${VYBFORGE_DEVICE_ROUTER_PRODUCTS:-0}
 route_prefix=${VYBFORGE_DEVICE_ROUTE_PREFIX:-0}
+wide_target_k8=${VYBFORGE_DEVICE_WIDE_TARGET_K8:-0}
 case "$route_prefix" in 0|1) ;; *) exit 2 ;; esac
 case "$router_products" in 0|1) ;; *) exit 2 ;; esac
 router_warps=${VYBFORGE_DEVICE_ROUTER_WARPS:-0}
@@ -269,6 +270,7 @@ printf "%s\n" "$shared_packed" >"$artifacts/shared-packed"
 printf "%s:%s\n" "$router_stage" "$router_warps" >"$artifacts/router-mode"
 printf "%s\n" "$router_products" >"$artifacts/router-products"
 printf "%s\n" "$route_prefix" >"$artifacts/route-prefix"
+printf "%s\n" "$wide_target_k8" >"$artifacts/wide-target-k8"
 printf "%s\n" "$kda_beta_stage" >"$artifacts/kda-beta-stage"
 printf "%s\n" "$exl3_prefetch" >"$artifacts/exl3-prefetch"
 printf "%s\n" "$exl3_warp_load" >"$artifacts/exl3-warp-load"
@@ -368,6 +370,7 @@ rank_env=(
     "VYBFORGE_DEVICE_ROUTER_PRODUCTS=$router_products"
     "VYBFORGE_DEVICE_ROUTER_LIVE=${VYBFORGE_DEVICE_ROUTER_LIVE:-0}"
     "VYBFORGE_DEVICE_ROUTE_PREFIX=$route_prefix"
+    "VYBFORGE_DEVICE_WIDE_TARGET_K8=$wide_target_k8"
     "VYBFORGE_DEVICE_ROUTER_WARPS=$router_warps"
     "VYBFORGE_DEVICE_KDA_BETA_STAGE=$kda_beta_stage"
     "VYBFORGE_DEVICE_FFN_K4=$ffn_k4"

@@ -4,7 +4,7 @@ import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, ten
 import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
 
 import glm_device_token::{ncclAllGather}
-import device_bf16::{device_bf16_k4_name, device_parameter_block, device_bf16_params_rows, device_bf16_enqueue_rows}
+import device_bf16::{device_bf16_k4_name, device_parameter_block, device_bf16_params_rows, device_bf16_enqueue_tiled_rows, device_bf16_wide_k8}
 
 share(all)
 struct GlmDeviceShared {
@@ -106,16 +106,24 @@ device_ffn_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared_modul
     project_name<String> = "bfgemm_p"
     if (rows > 1) { project_name = "glm_bf16_batch_p" }
     if (rows > 4) { project_name = "glm_bf16_batch_wide_p" }
+    projection_tile<Int> = 256
     if (k4) {
         project_name = device_bf16_k4_name(rows)
+        if (device_bf16_wide_k8(rows)) {
+            project_name = "glm_bf16_batch_sixteen_k8"
+            projection_tile = 64
+        }
         if (project_name == "") { return empty }
         if (rows == 16 && live != 0 && packed_base == 0) { project_name = project_name + "_live" }
     }
     project<Int> = module_func(bf16_module, project_name)
     gate_project<Int> = project
+    gate_tile<Int> = projection_tile
     if (packed_base != 0) {
         if (!k4 || !split_output) { return empty }
-        name<String> = project_name.substring(0, project_name.index_of("_k4")) + "_lossless_bitpair"
+        base<String> = device_bf16_k4_name(rows)
+        name<String> = base.substring(0, base.index_of("_k4")) + "_lossless_bitpair"
+        gate_tile = 256
         gate_project = module_func(bf16_module, name)
         if (gate_project == 0) { return empty }
     }
@@ -187,13 +195,13 @@ device_ffn_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared_modul
     pinned_free(host)
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
     rc = launch1_on(stream, cast, rows * 16, 256, params) as Int
-    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, gate_project, reduce, params + 80, intermediate, rows) }
-    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, gate_project, reduce, params + 240, intermediate, rows) }
+    if (rc == 0) { rc = device_bf16_enqueue_tiled_rows(stream, gate_project, reduce, params + 80, intermediate, rows, gate_tile) }
+    if (rc == 0) { rc = device_bf16_enqueue_tiled_rows(stream, gate_project, reduce, params + 240, intermediate, rows, gate_tile) }
     if (rc == 0) { rc = launch1_on(stream, swiglu, rows * intermediate / 256, 256, params + 400) as Int }
     if (rc == 0) { rc = launch1_on(stream, cast, rows * intermediate / 256, 256, params + 480) as Int }
     if (rc == 0) {
-        if (split_output) { rc = launch1_on(stream, project, 4 * 16, 256, params + 560) as Int }
-        else { rc = device_bf16_enqueue_rows(stream, project, reduce, params + 560, 4096, rows) }
+        if (split_output) { rc = launch1_on(stream, project, 4 * (4096 / projection_tile), 256, params + 560) as Int }
+        else { rc = device_bf16_enqueue_tiled_rows(stream, project, reduce, params + 560, 4096, rows, projection_tile) }
     }
     graph<Int> = cuda_graph_end(stream, rc)
     if (graph == 0) { dev_free(params); return empty }
