@@ -4750,3 +4750,11 @@ target remained roughly 137–141 ms. Both profiled rounds emitted
 three tokens. The proposal scan accounts for a small share of the
 remaining end-to-end latency.
 [Independent repeat and matched traces](https://github.com/rickenator/VybForge/tree/9195ceedeaa01824f7b7ee69f5ab67a9f595c2e0/doc/benchmarks/2026-12-03-spark-target-layout/dflash-q4-vocab)
+
+The ordered attention relay at 3557bb2 completed both 45-layer numeric
+captures, tree rollback, and all eight paired HTTP requests. All 1,280
+caller IDs matched greedy. The four-row medians were 17.7602 code and
+17.3494 math. Retain AllGather for the current packed-DFlash baseline.
+The paired link fixture independently checks rank-ordered cancellation
+and exchange latency at one, four, eight, and sixteen rows.
+[Ordered attention serving receipts](benchmarks/2026-12-03-spark-target-layout/ordered-attention-relay/)
