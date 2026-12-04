@@ -4487,3 +4487,15 @@ sampled device use was 129,872,875,520 bytes on Lefty and
 `vocab-panel-exl-pipeline-hc-dot4a`. The BF16 draft remains
 slightly faster on short code at 17.5996.
 [Combined integer-dot serving receipts](benchmarks/2026-12-03-spark-target-layout/vocab-panel-exl-pipeline-hc-dot4a-http/).
+
+The split shared-expert exchange at 7be7f11 matched both
+45-layer captures, three retained prefixes and tree commit.
+Its four-row fixture ranged from 140.298 to 149.505 ms,
+overlapping the matched fused-exchange control. The paired
+serving check is queued.
+
+The 44fbd60 hyperconnection candidate shares one denominator
+between two coefficient warps in the same CTA and keeps each
+dot product’s original FP64 lane and shuffle order. Its host
+and device builds passed. The paired numerical gate and
+serving check are queued with the original launch as control.
