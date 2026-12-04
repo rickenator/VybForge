@@ -11,6 +11,12 @@ fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>, 
 share(all)
 fused_k_reduce_with_panel(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>,
                           load_mode<Int>, singleton_mask<Int>, panel_rows<Int>) -> {
+    fused_k_reduce_with_panel_threads(p, grouped, column_major, rolling_window, load_mode, singleton_mask, panel_rows, 256)
+}
+
+share(all)
+fused_k_reduce_with_panel_threads(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>,
+                                  load_mode<Int>, singleton_mask<Int>, panel_rows<Int>, threads<Int>) -> {
     columns<Int> = ld_i64(p + 24)
     width<Int> = ld_i64(p + 176)
     col_tiles<Int> = columns / 16
@@ -36,7 +42,7 @@ fused_k_reduce_with_panel(p<Int>, grouped<Bool>, column_major<Bool>, rolling_win
     if (panel_rows > 0) { partial_stride = partial_stride + 16 }
     if (panel_rows == 0 || rows <= panel_rows) {
         fused_k_reduce_panel(weight, input, output, columns, width, col_tile, origin, rows,
-            column_major, rolling_window, load_mode, singleton_mask, partial_stride)
+            column_major, rolling_window, load_mode, singleton_mask, partial_stride, threads)
         return
     }
     end<Int> = origin + rows
@@ -44,7 +50,7 @@ fused_k_reduce_with_panel(p<Int>, grouped<Bool>, column_major<Bool>, rolling_win
         count<Int> = end - origin
         if (count > panel_rows) { count = panel_rows }
         fused_k_reduce_panel(weight, input, output, columns, width, col_tile, origin, count,
-            column_major, rolling_window, load_mode, singleton_mask, partial_stride)
+            column_major, rolling_window, load_mode, singleton_mask, partial_stride, threads)
         origin = origin + count
     }
 }
@@ -53,7 +59,7 @@ fused_k_reduce_with_panel(p<Int>, grouped<Bool>, column_major<Bool>, rolling_win
 // sees the reference dot products and the same ordered split reduction.
 fused_k_reduce_panel(weight<Int>, input<Int>, output<Int>, columns<Int>, width<Int>, col_tile<Int>,
                      origin<Int>, rows<Int>, column_major<Bool>, rolling_window<Bool>,
-                     load_mode<Int>, singleton_mask<Int>, partial_stride<Int>) -> {
+                     load_mode<Int>, singleton_mask<Int>, partial_stride<Int>, threads<Int>) -> {
     col_tiles<Int> = columns / 16
     thread<Int> = tid_x()
     col<Int> = thread % 16
@@ -124,8 +130,9 @@ fused_k_reduce_panel(weight<Int>, input<Int>, output<Int>, columns<Int>, width<I
             word2 = ld_v4_u32(src, 2)
             word3 = ld_v4_u32(src, 3)
         }
-        for (half in 0..1) {
-            split<Int> = thread / 16 + half * 16
+        splits_per_phase<Int> = threads / 16
+        for (half in 0..32 / splits_per_phase - 1) {
+            split<Int> = thread / 16 + half * splits_per_phase
             packed<Int> = split / 2 * 132
             col_offset<Int> = 7 - (split & 1) * 2 - (col & 7) * 32 - (col / 8) * 4
             w0<Float32> = 0.0
