@@ -4253,3 +4253,12 @@ Both 45-layer numerical files and all 1,280 emitted IDs passed.
 Medians were 14.6030 code and 13.3506 math, compared with
 14.6327 and 13.3730 before shortening the draft. This isolates
 query-row work as a small part of that BF16 draft's cost.
+
+The DP4A draft at 5a9295f preserved both numerical files and
+all eight native greedy sequences. On the same DSA batch
+configuration as the FP32 Q4 variant, medians increased from
+15.7154 to 15.9169 on code and 15.6573 to 15.8120 on math.
+Verification round and acceptance counts matched on the short
+and extended workloads. The faster target combination with
+DSA panels, vocabulary activation staging and warp
+hyperconnection balance is queued from the same source.
