@@ -5267,3 +5267,40 @@ captures and all 40 lookup diagnostic IDs. Rank zero median time
 for a filled 16-row verification was 396.955 ms against 385.088 ms
 with the existing register budget. Its caller diagnostic measured
 5.42005 tokens/s. Keep the existing register budget.
+
+The sixteen-row DSpine2 control at 6eebacc matched both complete
+45-layer captures and all 1,280 output IDs. It reached 8.16743 tokens/s
+on code and 8.25215 on math. The code request used 45 rounds and 114
+accepted draft tokens, compared with 55 rounds and 104 accepted at
+four rows. Math used 44 rounds and 115 accepted, compared with 57 and
+102. Median positive code gaps were 448–451 ms with the wide target
+and 165–167 ms with four rows.
+[Sixteen-row receipts](https://github.com/rickenator/VybForge/tree/747faea/doc/benchmarks/2026-12-03-spark-target-layout/dspine2/http-wide)
+
+The discrete predecessor refinement at 6ca83c3 matched both complete
+captures and all 1,280 output IDs with the four-row target. Code
+reached 16.0018 tokens/s and used 57 rounds. Math reached 17.3745
+and used 54 rounds. With the same draft, keep both refinement settings
+available until the wide and adaptive controls finish.
+[Four-row refinement receipts](https://github.com/rickenator/VybForge/tree/79984e0/doc/benchmarks/2026-12-03-spark-target-layout/dspine2-refine/http-four)
+
+Adaptive source 3c1eac1 chooses 2, 4, 8 or 16 active target rows
+from the last accepted prefix using resident graphs. The paired gate
+and caller suite are running. Its child candidate 2f6f50d also skips
+the unused rows in the draft vocabulary projection
+and limits discrete refinement to the requested proposals.
+Both compile to native Vyb and the new device code passes ptxas.
+[Adaptive target source](https://github.com/rickenator/VybForge/commit/3c1eac1)
+[Draft prefix source](https://github.com/rickenator/VybForge/commit/2f6f50d)
+
+A diagnostic at 484ba77 drives the actual sixteen-row GPU verifier
+with perfect proposals from a frozen trace. It checks each emitted
+ID and labels its timing as oracle diagnostic. The Vyb verifier
+rejects oracle logs as evidence for the serving benchmark. Use this
+test to isolate the target cost before investment in longer drafts.
+[Verifier oracle source](https://github.com/rickenator/VybForge/commit/484ba77)
+
+A standalone AOT executable on Lefty initialized CUDA with return code
+zero. A separate build using the server entry guards also accepted
+the intended mode and 60-token prompt. The complete instrumented AOT
+benchmark at d0ea34c is queued on both ranks.
