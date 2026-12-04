@@ -403,8 +403,53 @@ rank_program=(
     native/host/glm_device_generate.vyb
 )
 
-rank=0
+# Clean up only the timeout groups launched in this run's staging directory.
+# A faulted rank can leave its peer blocked inside a CUDA collective.
+stop_device_pair() {
+    local node pid
+    local stop_pids=()
+    for node in "$rank0" "$rank1"; do
+        ssh -o ConnectTimeout=5 "$node" "bash -s -- $remote_stage" <<'STOP_RANK' &
+stage=$1
+IFS= read -r pid <"$stage/run.pid" || exit 0
+[[ $pid =~ ^[0-9]+$ && $pid -gt 1 ]] || exit 0
+owns_group() {
+    [[ $(readlink "/proc/$pid/cwd") == "$stage" && $(ps -o comm= -p "$pid") == timeout ]]
+}
+owns_group || exit 0
+kill -TERM -- "-$pid" 2>/dev/null || exit 0
+for ((attempt = 0; attempt < 4; attempt++)); do
+    kill -0 -- "-$pid" 2>/dev/null || exit 0
+    sleep 1
+done
+owns_group && kill -KILL -- "-$pid" 2>/dev/null
+exit 0
+STOP_RANK
+        stop_pids+=("$!")
+    done
+    for pid in "${stop_pids[@]}"; do wait "$pid" || true; done
+}
+
 pids=()
+pair_active=1
+printf -v remote_stage '%q' "$stage"
+cleanup_device_pair() {
+    local result=$? pid
+    if ((pair_active)); then
+        stop_device_pair
+        for pid in "${pids[@]}"; do
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" || true
+        done
+        tail -n 12 "$artifacts"/rank{0,1}.log || true
+    fi
+    return "$result"
+}
+trap cleanup_device_pair EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+rank=0
 for node in "$rank0" "$rank1"; do
     profile_cmd=()
     if [[ $trace == 1 ]]; then
@@ -414,8 +459,8 @@ for node in "$rank0" "$rank1"; do
         )
     fi
     printf -v launch '%q ' timeout -k 30s 2400s env "${rank_env[@]}" "RANK=$rank" "${profile_cmd[@]}" "${rank_program[@]}"
-    printf -v remote_stage '%q' "$stage"
-    ssh -o ConnectTimeout=5 "$node" "cd $remote_stage && $launch" >"$artifacts/rank$rank.log" 2>&1 &
+    ssh -o ConnectTimeout=5 "$node" "cd $remote_stage && printf '%s\n' \"\$\$\" >run.pid && exec $launch" \
+        >"$artifacts/rank$rank.log" 2>&1 &
     pids+=("$!")
     if [[ $rank == 0 ]]; then sleep 4; fi
     rank=$((rank + 1))
@@ -426,7 +471,6 @@ if [[ $http == 1 ]]; then
     until grep -q '^GLM_DEVICE_SERVER_READY rank=0 ' "$artifacts/rank0.log" &&
           grep -q '^GLM_DEVICE_SERVER_READY rank=1 ' "$artifacts/rank1.log"; do
         if (( SECONDS >= deadline )) || ! kill -0 "${pids[0]}" || ! kill -0 "${pids[1]}"; then
-            tail -n 12 "$artifacts"/rank{0,1}.log
             exit 4
         fi
         sleep 6
@@ -437,12 +481,16 @@ if [[ $http == 1 ]]; then
         for ((trial = 1; trial <= trials; trial++)); do
             trace="$case-$trial.json"
             if ! ssh -o ConnectTimeout=5 "$rank0"                 "cd $stage && env VYB_STDLIB=$toolchain/stdlib VYBFORGE_BENCH_WORKLOAD=$case VYBFORGE_BENCH_MODE=$bench_mode VYBFORGE_BENCH_PORT=$http_port VYBFORGE_BENCH_TRACE=$stage/$trace $toolchain/build/vyb --module-path native/json --module-path native/tokenizer --module-path $toolchain/stdlib/network native/host/glm_bench.vyb"\
-                | tee "$artifacts/$case-$trial.client.log"; then rc=1; fi
-            scp -q "$rank0:$stage/$trace" "$artifacts/$trace" || rc=1
+                | tee "$artifacts/$case-$trial.client.log"; then
+                scp -q "$rank0:$stage/$trace" "$artifacts/$trace" || true
+                exit 4
+            fi
+            scp -q "$rank0:$stage/$trace" "$artifacts/$trace" || exit 4
         done
     done
 fi
-for pid in "${pids[@]}"; do wait "$pid" || rc=1; done
+for pid in "${pids[@]}"; do wait "$pid" || exit 4; done
+pair_active=0
 if [[ $trace == 1 ]]; then
     scp -q "$rank0:$stage/rank0.nsys-rep" "$artifacts/rank0.nsys-rep" || rc=1
     scp -q "$rank1:$stage/rank1.nsys-rep" "$artifacts/rank1.nsys-rep" || rc=1
