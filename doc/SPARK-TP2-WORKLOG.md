@@ -4908,3 +4908,32 @@ with that grouping, including rank-sharded output and the separate
 packed matrices. AOT and PTX compilation passed. The complete paired
 45-layer gate and eight-row Modal caller study are queued.
 [Eight-row target source](https://github.com/rickenator/VybForge/commit/cf54aa5)
+
+The dual-column hyperconnection candidate at 4022a5d matched both
+full captures, rollback, and all 1,280 emitted native greedy IDs.
+Its short medians were 17.8417 code and 17.4271 math, below the
+single-column deferred denominator control. Keep the existing
+single-column projection in the serving baseline.
+[Paired hyperconnection experiment](https://github.com/rickenator/VybForge/tree/1f6633f/doc/benchmarks/2026-12-03-spark-target-layout/hc-dual-deferred)
+
+The eight-row K8 target at cf54aa5 matched both 138-tensor numerical
+captures and retained-prefix rollback. The six rank window timings
+had a median of 199.047 ms. This fixture does not measure proposal
+acceptance or caller throughput. The native eight-row serving test
+is queued. The mixed four/eight K8 graph option is at ffac04d.
+
+Source a408745 uses the full CUDA block for state-panel decay and
+update while retaining the ordered FP64 KDA reductions. GPU and
+host compilation passed. The paired numerical comparison is queued.
+The sixteen-row EXL3 panel candidate at 7e78d30 uses 10,304 shared
+bytes per CTA rather than 34,880. Groups larger than four rows
+repeat their tile with the existing ordered reduction. The warp
+pipeline entry assembled without local spills in the SM86 build.
+Its paired changing-width gate and lookup replay are queued.
+
+NVIDIA's GB10 documentation says device allocations lack the
+coherency needed for GPUDirect RDMA. The new Vyb probe at 8e674f1
+queries CUDA's GPUDirect and DMA-BUF attributes on both ranks,
+compares the default NCCL protocol with LL and Simple, and tests
+CUDA-mapped host buffers. It verifies every exchanged word.
+[NVIDIA DGX Spark support note](https://nvidia.custhelp.com/app/answers/detail/a_id/5780/)
