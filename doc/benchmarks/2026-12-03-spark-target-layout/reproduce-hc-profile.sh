@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ $# != 2 || ! $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
-    printf 'Usage: %s RUN_TAG prefetch|deferred\n' "$0" >&2
+    printf 'Usage: %s RUN_TAG prefetch|deferred|target-k8\n' "$0" >&2
     exit 2
 fi
+target_k8=0
 case "$2" in
     prefetch) commit=d544f44; variant=VYBFORGE_DEVICE_HC_PREFETCH=1 ;;
     deferred) commit=a9182ee; variant=VYBFORGE_DEVICE_HC_DEFER_NORM=1 ;;
+    target-k8) commit=a49e7ee; variant=VYBFORGE_DEVICE_HC_DEFER_NORM=1; target_k8=1 ;;
     *) exit 2 ;;
 esac
 repo=$(git rev-parse --show-toplevel)
@@ -55,4 +57,4 @@ env \
     VYBFORGE_DFLASH2_CHECKPOINT=/tmp/vybforge-dflash-context-dflash-context-v1/model.safetensors \
     "VYBFORGE_DEVICE_NSYS=${VYBFORGE_DEVICE_NSYS:-1}" \
     VYBFORGE_DEVICE_SPEC_MODE=dflash \
-    "$variant" "VYBFORGE_DEVICE_ARTIFACTS=$base/$tag" bash scripts/device_pair.sh code 40 "$tag"
+    "$variant" "VYBFORGE_DEVICE_TARGET_K8=$target_k8" "VYBFORGE_DEVICE_ARTIFACTS=$base/$tag" bash scripts/device_pair.sh code 40 "$tag"

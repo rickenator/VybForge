@@ -27,3 +27,15 @@ VYBFORGE_BF16_PAIRS_ROWS=4 \
 VYBFORGE_BF16_PAIRS_ROWS=16 \
   bash "$script" k8-sixteen /tmp/vybforge-bf16-wide-fixture.bin /tmp/k8-sixteen-results
 ```
+
+The fourth real code verification round emitted three tokens on
+both ranks, and all 40 emitted IDs matched the K4 trace. Summed K8
+projection GPU time was 29.017 ms on Lefty and 28.603 ms on Righty.
+The K4 projection took 34.711 ms and 37.944 ms in the matched
+deferred-denominator profile. The full K8 target round took 132.16 ms,
+compared with 140.96 ms on the earlier trace. The reported projection
+times include intervals in which other kernels run concurrently.
+
+From a clean a49e7ee checkout, run the archived
+`reproduce-hc-profile.sh RUN_TAG target-k8`, then export with
+`report-wide-trace.sh TRACE_ARTIFACT_DIRECTORY draft`.
