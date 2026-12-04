@@ -4951,3 +4951,25 @@ ordering uses token ID for ties and retains the original fallback
 for BF16 logits. AOT and PTX compilation passed. The current
 Modal comparison will establish which width to test with the
 selector enabled.
+
+The corrected six-layer Modal draft at a03f234 completed the frozen
+suite. Short medians were 18.0882 code and 17.1103 math. Extended
+code and math reached 18.7769 and 16.7053. Both full captures and
+all 1,280 caller tokens matched. The short suite still favors the
+Inco packed-projection build. The wider Modal run is in progress.
+[Modal source, staging, and paired receipts](https://github.com/rickenator/VybForge/tree/e1baffa/doc/benchmarks/2026-12-03-spark-target-layout/modal-dflash)
+
+The phased KDA implementation at a408745 passed both numerical
+files, retained-prefix rollback, and the tree gate. Its four-row
+fixture median was 129.990 ms versus 131.845 ms on the recent
+packed-projection control. The trial ranges overlap. The full
+caller suite is queued to check whether the change helps.
+
+Source 57b0a5e reuses the wide rank-local packed vocabulary shard
+in the narrow graph, avoiding a second copy and using the same
+projection arithmetic across widths. The host build passed. Source
+9ea33d8 builds a six-row target with five packed proposal rows.
+Its frozen verification run with the learned Inco selector is queued.
+The independent packed shortlist test at 93e6c55 checks positive
+and negative zero, negative scores, ties, nonfinite values and
+the tail tile against the native reference.
