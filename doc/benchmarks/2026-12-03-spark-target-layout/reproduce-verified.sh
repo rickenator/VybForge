@@ -74,6 +74,7 @@ cd "$root"
 export VYB_STDLIB="$stdlib"
 kernels=(glm53-ptx)
 if [[ $draft_q4 != 0 ]]; then kernels+=(glm53-draft-q4-ptx); fi
+if [[ $draft_revision == dae6d319510889a7f1ac5242d5b7fb2d5d95eb05 ]]; then kernels+=(glm53-dflash-long-ptx); fi
 make -j3 -f native/Makefile VYB="$compiler" "${kernels[@]}"
 
 native=(
