@@ -498,36 +498,42 @@ glm_bf16_transpose_k4_columns(p<Int>) -> {
     st_i64(dst, ld_i64(src))
 }
 
-glm_bf16_batch_two_k4(p<Int>) -> { glm_bf16_batch_k4(p, 2, false, false) }
-glm_bf16_batch_four_k4(p<Int>) -> { glm_bf16_batch_k4(p, 4, false, false) }
-glm_bf16_batch_six_k4(p<Int>) -> { glm_bf16_batch_k4(p, 6, false, false) }
-glm_bf16_batch_eight_k4(p<Int>) -> { glm_bf16_batch_k4(p, 8, false, false) }
+glm_bf16_batch_two_k4(p<Int>) -> { glm_bf16_batch_k4(p, 2, false, false, 1) }
+glm_bf16_batch_four_k4(p<Int>) -> { glm_bf16_batch_k4(p, 4, false, false, 1) }
+glm_bf16_batch_six_k4(p<Int>) -> { glm_bf16_batch_k4(p, 6, false, false, 1) }
+glm_bf16_batch_eight_k4(p<Int>) -> { glm_bf16_batch_k4(p, 8, false, false, 1) }
 
-glm_bf16_batch_four_k4_vector(p<Int>) -> { glm_bf16_batch_k4(p, 4, true, false) }
+glm_bf16_batch_four_k4_vector(p<Int>) -> { glm_bf16_batch_k4(p, 4, true, false, 1) }
 
-glm_bf16_batch_two_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 2, false, true) }
-glm_bf16_batch_four_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 4, false, true) }
-glm_bf16_batch_six_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 6, false, true) }
-glm_bf16_batch_eight_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 8, false, true) }
+glm_bf16_batch_two_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 2, false, true, 1) }
+glm_bf16_batch_four_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 4, false, true, 1) }
+glm_bf16_batch_six_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 6, false, true, 1) }
+glm_bf16_batch_eight_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 8, false, true, 1) }
 
-glm_bf16_batch_sixteen_k4(p<Int>) -> { glm_bf16_batch_k4(p, 16, false, false) }
-glm_bf16_batch_sixteen_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 16, false, true) }
+glm_bf16_batch_sixteen_k4(p<Int>) -> { glm_bf16_batch_k4(p, 16, false, false, 1) }
+glm_bf16_batch_sixteen_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 16, false, true, 1) }
 
-glm_bf16_batch_k4(p<Int>, rows<Int>, vector_load<Bool>, column_tiles<Bool>) -> {
+// Four row groups share one 64-column tile of packed weights.
+// Each partition computes four independent rows with the original K order.
+glm_bf16_batch_sixteen_k4_row_groups(p<Int>) -> { glm_bf16_batch_k4(p, 4, false, false, 4) }
+
+glm_bf16_batch_k4(p<Int>, rows<Int>, vector_load<Bool>, column_tiles<Bool>, row_groups<Int>) -> {
     activations<Int> = ld_i64(p)
     weights<Int> = ld_i64(p + 8)
     partials<Int> = ld_i64(p + 16)
     columns<Int> = ld_i64(p + 32)
     width<Int> = ld_i64(p + 40)
     splits<Int> = ld_i64(p + 56)
-    blocks<Int> = (columns + dim_x() - 1) / dim_x()
+    column_threads<Int> = dim_x() / row_groups
+    blocks<Int> = (columns + column_threads - 1) / column_threads
     split<Int> = blk_x() / blocks
-    column<Int> = (blk_x() % blocks) * dim_x() + tid_x()
+    column<Int> = (blk_x() % blocks) * column_threads + tid_x() % column_threads
+    first_row<Int> = tid_x() / column_threads * rows
     if (column >= columns) { return }
     span<Int> = width / splits
     tile<Int> = split * span / 4
     limit<Int> = tile + span / 4
-    x0<Int> = activations + tile * 16
+    x0<Int> = activations + first_row * width * 4 + tile * 16
     x1<Int> = x0 + width * 4
     x2<Int> = x1 + width * 4
     x3<Int> = x2 + width * 4
@@ -619,7 +625,7 @@ glm_bf16_batch_k4(p<Int>, rows<Int>, vector_load<Bool>, column_tiles<Bool>) -> {
         weight = weight + stride
         tile = tile + 1
     }
-    dst<Int> = partials + (split * rows * columns + column) * 4
+    dst<Int> = partials + ((split * rows * row_groups + first_row) * columns + column) * 4
     st_f32(dst, acc0)
     st_f32(dst + columns * 4, acc1)
     if (rows >= 4) {

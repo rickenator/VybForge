@@ -28,6 +28,7 @@ main()<Int> -> {
     lossless<Bool> = (env_get("VYBFORGE_BF16_PROBE_LOSSLESS") else "0") == "1"
     bitpair<Bool> = (env_get("VYBFORGE_BF16_PROBE_BITPAIR") else "0") == "1"
     k4<Bool> = (env_get("VYBFORGE_BF16_PROBE_K4") else "0") == "1"
+    row_groups<Bool> = (env_get("VYBFORGE_BF16_PROBE_ROW_GROUPS") else "0") == "1"
     vector_load<Bool> = (env_get("VYBFORGE_BF16_PROBE_K4_VECTOR") else "0") == "1"
     async_copy<Bool> = (env_get("VYBFORGE_BF16_PROBE_K4_ASYNC") else "0") == "1"
     column_tiles<Bool> = async_copy || (env_get("VYBFORGE_BF16_PROBE_K4_COLUMNS") else "0") == "1"
@@ -37,9 +38,10 @@ main()<Int> -> {
     columns<Int> = (env_get("VYBFORGE_BF16_PAIRS_COLUMNS") else "4096").to_int()
     splits<Int> = (env_get("VYBFORGE_BF16_PAIRS_SPLITS") else "8").to_int()
     tile<Int> = (env_get("VYBFORGE_BF16_PROBE_THREADS") else "256").to_int()
-    if ((bitpair && (!lossless || rows != 4 || tile != 256)) || ((vector_load || column_tiles) && (!k4 || tile != 256)) || (vector_load && column_tiles) || fixture == "" || (rows != 1 && rows != 2 && ((!lossless && !k4) || rows != 4)) || rank < 0 || rank > 1 ||
+    if ((row_groups && (!k4 || rows != 16 || tile != 256 || vector_load || column_tiles || unroll)) ||
+        (bitpair && (!lossless || rows != 4 || tile != 256)) || ((vector_load || column_tiles) && (!k4 || tile != 256)) || (vector_load && column_tiles) || fixture == "" || (!row_groups && rows != 1 && rows != 2 && ((!lossless && !k4) || rows != 4)) || rank < 0 || rank > 1 ||
         ((unroll || lossless || k4) && (tile != 32 && tile != 64 && tile != 128 && tile != 256)) ||
-        (unroll && rows != 2) || (k4 && (rows != 4 || lossless)) || (lossless && rows < 2) || columns < 32 || columns > 4096 || columns % 32 != 0 ||
+        (unroll && rows != 2) || (k4 && ((!row_groups && rows != 4) || lossless)) || (lossless && rows < 2) || columns < 32 || columns > 4096 || columns % 32 != 0 ||
         (splits != 4 && splits != 8) || tensor_init() != 0) { return 1 }
     stream<Int> = cuda_stream_nonblocking()
     module_handle<Int> = module_load_path("native/build/glm_bf16_row.ptx")
@@ -96,7 +98,7 @@ main()<Int> -> {
     got<Int> = wanted + partial_bytes
     args<Int> = got + partial_bytes
     params<Int> = x32 + input_bytes
-    if (vector_load || bitpair) { weights = packed_weights }
+    if (vector_load || bitpair || row_groups) { weights = packed_weights }
     control_base<Int> = 0
     if (bitpair) { control_base = exponent_base }
     device_parameter_block(params, [data, weights, wanted, rows, columns, width, control_base, splits, 1])
@@ -107,6 +109,7 @@ main()<Int> -> {
     if (rows > 1) { control_name = "glm_bf16_batch_p" }
     if (vector_load || column_tiles) { control_name = "glm_bf16_batch_four_k4" }
     if (bitpair) { control_name = "glm_bf16_batch_four_lossless_p" }
+    if (row_groups) { control_name = "glm_bf16_batch_sixteen_k4" }
     reference<Int> = module_func(module_handle, control_name)
     candidate_name<String> = "pairs"
     entry<String> = "glm_bf16_batch_pairs_p"
@@ -142,6 +145,11 @@ main()<Int> -> {
         }
         threads = tile
         tile_columns = tile
+    }
+    if (row_groups) {
+        candidate_name = "k4_row_groups"
+        entry = "glm_bf16_batch_sixteen_k4_row_groups"
+        tile_columns = 64
     }
     candidate_module<Int> = module_handle
     if (async_copy) {
@@ -180,7 +188,7 @@ main()<Int> -> {
     for (trial in 0..3) {
         graph<Int> = control
         name<String> = "original"
-        if (vector_load || column_tiles) { name = "k4" }
+        if (vector_load || column_tiles || row_groups) { name = "k4" }
         if (async_copy) { name = "k4_columns" }
         if (bitpair) { name = "lossless" }
         if (trial == 1 || trial == 2) { graph = candidate; name = candidate_name }
