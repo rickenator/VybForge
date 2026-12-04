@@ -481,3 +481,113 @@ route_group_batch(p<Int>, wide<Bool>, active_prefix<Bool>) -> {
     st_u32(offsets + group * 4, assigned as UInt32)
     for (i in 0..rows - 1) { st_f64(status + i * 8, 0.0) }
 }
+
+// One thread per selected route. Rank assignments retain expert ID as
+// their primary order and input row as their secondary order.
+glm_route_group_panels(p<Int>) -> {
+    pairs<Int> = ld_i64(p)
+    table<Int> = ld_i64(p + 8)
+    experts<Int> = ld_i64(p + 16)
+    offsets<Int> = ld_i64(p + 24)
+    assignment_ids<Int> = ld_i64(p + 32)
+    input_rows<Int> = ld_i64(p + 40)
+    row_map<Int> = ld_i64(p + 48)
+    weights<Int> = ld_i64(p + 56)
+    status<Int> = ld_i64(p + 64)
+    rows<Int> = ld_i64(p + 72)
+    if (rows < 1 || rows > 16) { return }
+    live<Int> = rows
+    active<Int> = ld_i64(p + 80)
+    if (active != 0) {
+        count<Int> = ld_i64(active)
+        if (count > 0 && count < rows) { live = count }
+    }
+    slot<Int> = tid_x()
+    row<Int> = slot / 8
+    if (slot < rows * 8) {
+        st_u32(experts + slot * 4, 4294967295 as UInt32)
+        st_u32(assignment_ids + slot * 4, 4294967295 as UInt32)
+        st_u32(input_rows + slot * 4, 4294967295 as UInt32)
+        st_u32(row_map + slot * 4, 4294967295 as UInt32)
+        st_f64(weights + slot * 8, 0.0)
+    }
+    if (slot < rows) { st_i64(status + slot * 8, 9221120237041090560) }
+
+    // Owned IDs are below 288, remote IDs start at 512, and padding
+    // and invalid IDs have distinct sentinels. Check remote routes too.
+    encoded<Int> = 1024
+    weight<Float> = 0.0
+    if (slot < live * 8) {
+        raw<Float> = ld_f64(pairs + slot * 16)
+        weight = ld_f64(pairs + slot * 16 + 8)
+        encoded = 1025
+        if (raw >= 0.0 && raw < 288.0 && weight - weight == 0.0 && weight >= 0.0) {
+            expert<Int> = raw as Int
+            if ((expert as Float) == raw) {
+                encoded = expert
+                if (ld_i64(table + expert * 8) == 0) { encoded = encoded + 512 }
+            }
+        }
+    }
+    st_shared_u32(slot * 4, encoded as UInt32)
+    kernel_barrier()
+
+    duplicate<Bool> = false
+    if (encoded < 1024) {
+        for (i in 0..7) {
+            other<Int> = row * 8 + i
+            if (other != slot && (ld_shared_u32(other * 4) as Int) == encoded) { duplicate = true }
+        }
+    }
+    if (duplicate) { st_shared_u32(512 + slot * 4, 1 as UInt32) }
+    else { st_shared_u32(512 + slot * 4, 0 as UInt32) }
+    kernel_barrier()
+
+    position<Int> = 0
+    local<Int> = 0
+    total<Int> = 0
+    expert_rows_before<Int> = 0
+    valid<Bool> = true
+    for (i in 0..live * 8 - 1) {
+        id<Int> = ld_shared_u32(i * 4) as Int
+        if (id == 1025 || ld_shared_u32(512 + i * 4) != (0 as UInt32)) { valid = false }
+        if (id < 288) {
+            total = total + 1
+            if (id < encoded || (id == encoded && i / 8 < row)) { position = position + 1 }
+            if (i / 8 == row && id < encoded) { local = local + 1 }
+            if (id == encoded && i / 8 < row) { expert_rows_before = expert_rows_before + 1 }
+        }
+    }
+    if (!valid) { return }
+    // A large expert receives multiple independent four-row panels.
+    // Rank output positions retain the original expert and row order.
+    leader<Bool> = encoded < 288 && expert_rows_before % 4 == 0
+    group_key<Int> = 1024
+    if (leader) { group_key = position }
+    st_shared_u32(1024 + slot * 4, group_key as UInt32)
+    kernel_barrier()
+
+    if (slot < rows) { st_f64(status + slot * 8, 0.0) }
+    if (slot == 0 && total == 0) { st_u32(offsets, 0 as UInt32) }
+    if (encoded >= 288) { return }
+    dst<Int> = row * 8 + local
+    st_u32(assignment_ids + position * 4, encoded as UInt32)
+    st_u32(input_rows + position * 4, row as UInt32)
+    st_u32(row_map + dst * 4, position as UInt32)
+    st_f64(weights + dst * 8, weight)
+    if (leader || position == total - 1) {
+        group<Int> = 0
+        for (i in 0..live * 8 - 1) {
+            id<Int> = ld_shared_u32(1024 + i * 4) as Int
+            if (id < position) { group = group + 1 }
+        }
+        if (leader) {
+            st_u32(experts + group * 4, encoded as UInt32)
+            st_u32(offsets + group * 4, position as UInt32)
+        }
+        if (position == total - 1) {
+            if (leader) { group = group + 1 }
+            st_u32(offsets + group * 4, total as UInt32)
+        }
+    }
+}
