@@ -4846,3 +4846,25 @@ Changing active widths 1, 3, 5, 7, 4 and 2 passed on both ranks.
 The adaptive tile at 3ee8810 uses all lanes for narrow prefixes while
 writing zero partials for padded rows. Its live gate is running.
 [Wide K8 gate and real lookup run](https://github.com/rickenator/VybForge/tree/5d22b29/doc/benchmarks/2026-12-03-spark-target-layout/wide-bf16-k8)
+
+The K8 target trace verifies the same fourth code window in 132.16 ms.
+The preceding K4 trace took 140.96 ms. The run emitted the same 40
+native caller IDs. The one-row wide K8 window measured 205.508 ms with
+the adaptive CTA. Live hyperconnection prefetch reduced it to 196.840
+ms, and live DSA BF16 projection independently reduced it to 200.509
+ms. Both preserve all captures and changing-prefix rollback. Source
+65d48d8 combines their device-side schedules.
+[K8 critical path and reproducer](benchmarks/2026-12-03-spark-target-layout/bf16-k8/)
+
+The ordered expert relocation probe matched both original FP64 owner
+reductions at four and sixteen rows. Added sampled exchange work was
+44.76 and 114.94 microseconds respectively. The probe measures the
+pack, collective, restore and original combine on the paired link.
+[Exact logical-owner relocation fixture](https://github.com/rickenator/VybForge/tree/69a6d32/doc/benchmarks/2026-12-03-spark-target-layout/expert-relocation)
+
+Modal DFlash2 support at 6e0a982 uses the published six layers and
+tap order, causal attention, checkpoint-specific RoPE and the long
+shared-memory allocation. Its public draft SHA is verified locally.
+Staging and the frozen release comparison are in progress. The
+four-row causal proposal graph at b2e321d also builds.
+[Pinned draft configuration](https://huggingface.co/modal-labs/GLM-5.3-Flash-DFlash/blob/dae6d319510889a7f1ac5242d5b7fb2d5d95eb05/config.json)
