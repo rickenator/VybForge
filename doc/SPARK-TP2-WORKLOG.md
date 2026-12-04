@@ -4317,3 +4317,9 @@ BF16 words. The new path is opt-in with
 configuration. The host serving build passes. The full paired
 gate and serving benchmark at the same EXL3 configuration as
 the vector activation load control are queued.
+
+The portable 32-bit EXL3 serving test at 3b7b4ad matched all
+1,280 caller token IDs and completed eight requests on each rank.
+Its short medians were 16.8559 code and 16.1381 math, close to
+the matching 64-bit-window control at 16.8697 and 16.1489.
+The routed strip pipeline remains the faster measured change.
