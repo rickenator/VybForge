@@ -701,11 +701,16 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
         host_bytes = 320
     }
     if (stack.tree.active) { bytes = bytes + 272; host_bytes = 320 }
+    narrow_start<Int> = bytes
     if (adaptive) { bytes = bytes + 160; host_bytes = 320 }
     if (cache) { bytes = bytes + 168; host_bytes = 320 }
     if (joint_head) { bytes = bytes + 80; host_bytes = 400 }
     margin_start<Int> = bytes
-    if (margin_rows > 0) { bytes = bytes + 160 + margin_rows * 104 }
+    margin_host_start<Int> = host_bytes
+    if (margin_rows > 0) {
+        bytes = bytes + 160 + margin_rows * 104
+        host_bytes = host_bytes + 160
+    }
     params<Int> = dev_alloc(bytes)
     host<Int> = pinned_alloc(host_bytes)
     if (params == 0 || host == 0) {
@@ -749,7 +754,7 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
         target_input = 0, layers = Vec() }, args = 0 }
     if (rc == 0 && adaptive) {
         narrow.taps = glm_device_stack_open_taps(stack, lm, borrow(model.taps.layers))
-        narrow.args = params + bytes - 160
+        narrow.args = params + narrow_start
         if (narrow.taps.data == 0) { rc = -1 }
         if (rc == 0) {
             tokens<Int> = model.tokens
@@ -809,10 +814,11 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
         margins.output = margins.gathered + margin_rows * 64
         if (margins.runner == 0 || margins.merge == 0 || model.head.logits == 0) { rc = -1 }
         if (rc == 0) {
-            device_parameter_block(host, [model.head.logits, model.head.candidates, margins.pairs,
+            margin_host<Int> = host + margin_host_start
+            device_parameter_block(margin_host, [model.head.logits, model.head.candidates, margins.pairs,
                 target.first_vocab, 77440, 1, 0, 0, 0])
-            device_parameter_block(host + 80, [margins.gathered, margins.output, margin_rows, 0, 0, 0, 0, 0, 0])
-            rc = tensor_upload_on(stack.stream, margins.params, host, 160)
+            device_parameter_block(margin_host + 80, [margins.gathered, margins.output, margin_rows, 0, 0, 0, 0, 0, 0])
+            rc = tensor_upload_on(stack.stream, margins.params, margin_host, 160)
         }
     }
     ready<Int> = cuda_stream_sync(stack.stream)
