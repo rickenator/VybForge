@@ -42,8 +42,8 @@ if [[ ${VYBFORGE_DFLY2_PROJECT_PROBE:-0} == 1 ]]; then
     driver=native/host/test_glm_dfly2_project.vyb
     sources[0]=$driver
     sources+=(native/host/dfly2_attention_probe.vyb native/host/dfly2_moe_probe.vyb
-        native/host/dfly2_quant_probe.vyb native/host/dfly2_trunk_probe.vyb
-        native/glm53/glm_device_dfly2_layer.vyb native/glm53/glm_device_dfly2_moe.vyb
+        native/host/dfly2_quant_probe.vyb native/host/dfly2_trunk_probe.vyb native/host/dfly2_edges_probe.vyb
+        native/glm53/glm_device_dfly2_layer.vyb native/glm53/glm_device_dfly2_moe.vyb native/glm53/glm_device_dfly2_edges.vyb
         native/glm53/glm_device_collective.vyb native/glm53/glm_device_rank.vyb)
     mkdir -p native/build
     source=native/kernels/rq4k.vyb
@@ -112,6 +112,7 @@ for rank in 0 1; do
         grep -qx "GLM_DFLY2_EXPERT_OK rank=$rank values=24" "$out/rank$rank.log" || failed=1
         grep -qx "GLM_DFLY2_EXPERT_REDUCE_OK rank=$rank values=24" "$out/rank$rank.log" || failed=1
         grep -q "^GLM_DFLY2_TRUNK_OK rank=$rank layers=3 rows=6 digest=" "$out/rank$rank.log" || failed=1
+        grep -qx "GLM_DFLY2_EDGES_OK rank=$rank rows=6" "$out/rank$rank.log" || failed=1
     fi
 done
 if [[ $proof == GLM_DFLY2_PROJECTION_OK && $batch == 1 && $failed == 0 ]]; then

@@ -1,9 +1,11 @@
 // Six row-major FP32 projections share each packed Q4_K weight load.
 // Weight and lane mapping follow gemv_q4k_v in rq4k.vyb.
-dfly2_q4k_batch6(p<Int>) -> { dfly2_q4k_project(p, false) }
-dfly2_q4k_routed(p<Int>) -> { dfly2_q4k_project(p, true) }
+dfly2_q4k_batch6(p<Int>) -> { dfly2_q4k_project(p, 0) }
+dfly2_q4k_routed(p<Int>) -> { dfly2_q4k_project(p, 2) }
 
-dfly2_q4k_project(p<Int>, routed<Bool>) -> {
+dfly2_q4k_one(p<Int>) -> { dfly2_q4k_project(p, 1) }
+
+dfly2_q4k_project(p<Int>, mode<Int>) -> {
     weights<Int> = ld_i64(p)
     input<Int> = ld_i64(p + 8)
     output<Int> = ld_i64(p + 16)
@@ -12,7 +14,7 @@ dfly2_q4k_project(p<Int>, routed<Bool>) -> {
     thread<Int> = tid_x()
     lane<Int> = thread % 32
     tile<Int> = blk_x()
-    if (routed) {
+    if (mode == 2) {
         tiles<Int> = columns / 16
         route<Int> = tile / tiles
         row<Int> = route / 4
@@ -85,7 +87,7 @@ dfly2_q4k_project(p<Int>, routed<Bool>) -> {
         sum0 = sum0 + ld_v4_f32(address + 128, 1) * w5
         sum0 = sum0 + ld_v4_f32(address + 128, 2) * w6
         sum0 = sum0 + ld_v4_f32(address + 128, 3) * w7
-        if (!routed) {
+        if (mode == 0) {
             address = address + stride
 
             sum1 = sum1 + ld_v4_f32(address + 0, 0) * w0
@@ -143,7 +145,7 @@ dfly2_q4k_project(p<Int>, routed<Bool>) -> {
     offset<Int> = 16
     while (offset > 0) {
         sum0 = sum0 + shfl_down_f32(sum0, offset)
-        if (!routed) {
+        if (mode == 0) {
             sum1 = sum1 + shfl_down_f32(sum1, offset)
             sum2 = sum2 + shfl_down_f32(sum2, offset)
             sum3 = sum3 + shfl_down_f32(sum3, offset)
@@ -154,7 +156,7 @@ dfly2_q4k_project(p<Int>, routed<Bool>) -> {
     }
     if (lane == 0) {
         st_f32(output + (column) * 4, sum0)
-        if (!routed) {
+        if (mode == 0) {
             st_f32(output + (1 * columns + column) * 4, sum1)
             st_f32(output + (2 * columns + column) * 4, sum2)
             st_f32(output + (3 * columns + column) * 4, sum3)
@@ -195,7 +197,10 @@ dfly2_query_rms6(p<Int>) -> {
 
 // Q8_0 projections within one MLA head. Six rows reuse each scale and
 // signed byte. Input and output are each [row, head, component].
-dfly2_q8_0_heads6(p<Int>) -> {
+dfly2_q8_0_heads6(p<Int>) -> { dfly2_q8_0_project(p, true) }
+dfly2_q8_0_one(p<Int>) -> { dfly2_q8_0_project(p, false) }
+
+dfly2_q8_0_project(p<Int>, batched<Bool>) -> {
     weights<Int> = ld_i64(p)
     input<Int> = ld_i64(p + 8)
     output<Int> = ld_i64(p + 16)
@@ -225,30 +230,36 @@ dfly2_q8_0_heads6(p<Int>) -> {
         value<Float32> = (ld_i8(packed + 2 + lane) as Float32) * scale
         src<Int> = input_row + block * 128
         sum0 = sum0 + ld_f32(src) * value
-        sum1 = sum1 + ld_f32(src + stride) * value
-        sum2 = sum2 + ld_f32(src + 2 * stride) * value
-        sum3 = sum3 + ld_f32(src + 3 * stride) * value
-        sum4 = sum4 + ld_f32(src + 4 * stride) * value
-        sum5 = sum5 + ld_f32(src + 5 * stride) * value
+        if (batched) {
+            sum1 = sum1 + ld_f32(src + stride) * value
+            sum2 = sum2 + ld_f32(src + 2 * stride) * value
+            sum3 = sum3 + ld_f32(src + 3 * stride) * value
+            sum4 = sum4 + ld_f32(src + 4 * stride) * value
+            sum5 = sum5 + ld_f32(src + 5 * stride) * value
+        }
         block = block + 1
     }
     offset<Int> = 16
     while (offset > 0) {
         sum0 = sum0 + shfl_down_f32(sum0, offset)
-        sum1 = sum1 + shfl_down_f32(sum1, offset)
-        sum2 = sum2 + shfl_down_f32(sum2, offset)
-        sum3 = sum3 + shfl_down_f32(sum3, offset)
-        sum4 = sum4 + shfl_down_f32(sum4, offset)
-        sum5 = sum5 + shfl_down_f32(sum5, offset)
+        if (batched) {
+            sum1 = sum1 + shfl_down_f32(sum1, offset)
+            sum2 = sum2 + shfl_down_f32(sum2, offset)
+            sum3 = sum3 + shfl_down_f32(sum3, offset)
+            sum4 = sum4 + shfl_down_f32(sum4, offset)
+            sum5 = sum5 + shfl_down_f32(sum5, offset)
+        }
         offset = offset / 2
     }
     if (lane == 0) {
         st_f32(output + column * 4, sum0)
-        st_f32(output + (output_stride + column) * 4, sum1)
-        st_f32(output + (2 * output_stride + column) * 4, sum2)
-        st_f32(output + (3 * output_stride + column) * 4, sum3)
-        st_f32(output + (4 * output_stride + column) * 4, sum4)
-        st_f32(output + (5 * output_stride + column) * 4, sum5)
+        if (batched) {
+            st_f32(output + (output_stride + column) * 4, sum1)
+            st_f32(output + (2 * output_stride + column) * 4, sum2)
+            st_f32(output + (3 * output_stride + column) * 4, sum3)
+            st_f32(output + (4 * output_stride + column) * 4, sum4)
+            st_f32(output + (5 * output_stride + column) * 4, sum5)
+        }
     }
 }
 

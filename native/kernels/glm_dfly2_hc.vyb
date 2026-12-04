@@ -119,3 +119,50 @@ dfly2_hc_apply(p<Int>) -> {
     }
     st_f32(output + offset * 4, result)
 }
+
+// These kernels connect the draft trunk to the target embedding and head.
+dfly2_draft_embed(p<Int>) -> {
+    embeddings<Int> = ld_i64(p)
+    anchor<Int> = ld_i64(ld_i64(p + 8))
+    mask<Int> = ld_i64(p + 16)
+    hidden<Int> = ld_i64(p + 24)
+    rows<Int> = ld_i64(p + 32)
+    fusion<Int> = ld_i64(p + 40)
+    i<Int> = blk_x() * 256 + tid_x()
+    row<Int> = i / 4096
+    feature<Int> = i % 4096
+    token<Int> = mask
+    if (row == 0) { token = anchor }
+    if (token < 0 || token >= 154880) { return }
+    value<Float32> = ld_bf16(embeddings + (token * 4096 + feature) * 2) as Float32
+    st_f32(rows + i * 4, value)
+    if (row == 0) {
+        st_f32(fusion + feature * 4, value)
+        st_f32(fusion + (4096 + feature) * 4, ld_f64(hidden + feature * 8) as Float32)
+    }
+}
+
+dfly2_draft_replicate(p<Int>) -> {
+    embedding<Int> = ld_i64(p)
+    fused<Int> = ld_i64(p + 8)
+    hidden<Int> = ld_i64(p + 16)
+    i<Int> = blk_x() * 256 + tid_x()
+    row<Int> = i / 16384
+    feature<Int> = i % 4096
+    x<Float32> = ld_f32(embedding + (row * 4096 + feature) * 4)
+    if (row == 0) { x = x + ld_f32(fused + feature * 4) }
+    st_f32(hidden + i * 4, x)
+}
+
+dfly2_draft_collapse(p<Int>) -> {
+    streams<Int> = ld_i64(p)
+    output<Int> = ld_i64(p + 8)
+    i<Int> = blk_x() * 256 + tid_x()
+    row<Int> = i / 4096
+    feature<Int> = i % 4096
+    first<Int> = streams + (row * 16384 + feature) * 4
+    sum<Float32> = ld_f32(first) + ld_f32(first + 16384)
+    sum = sum + ld_f32(first + 32768)
+    sum = sum + ld_f32(first + 49152)
+    st_f32(output + i * 4, sum * (0.25 as Float32))
+}

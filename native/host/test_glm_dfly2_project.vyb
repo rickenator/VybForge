@@ -5,8 +5,9 @@ import glm_device_collective::{GlmDeviceCollective, glm_device_collective_local,
 import glm_device_rank::{glm_device_comm_create, glm_device_comm_destroy}
 import dfly2_attention_probe::{dfly2_test_attention}
 import dfly2_trunk_probe::{dfly2_test_trunk}
+import dfly2_edges_probe::{dfly2_test_edges}
 import dfly2_moe_probe::{dfly2_test_router, dfly2_test_experts}
-import dfly2_quant_probe::{dfly2_byte, dfly2_half, dfly2_q4_reference}
+import dfly2_quant_probe::{dfly2_q4_reference, dfly2_q8_reference}
 import cuda_binding::{cuEventCreate, cuEventRecord, cuEventDestroy_v2, cuEventElapsedTime}
 import io::{open_read, close}
 import tensor::{tensor_init, module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free,
@@ -267,13 +268,6 @@ dfly2_test_query(plan<their<GlmDfly2Plan> const>, down<their<GlmDfly2Weight> con
     return okay
 }
 
-dfly2_q8_reference(weights<Int>, width<Int>, column<Int>, feature<Int>)<Float32> -> {
-    packed<Int> = weights + (column * (width / 32) + feature / 32) * 34
-    code<Int> = dfly2_byte(packed + 2 + feature % 32)
-    if (code >= 128) { code = code - 256 }
-    return (dfly2_half(packed) * (code as Float)) as Float32
-}
-
 dfly2_test_q8(plan<their<GlmDfly2Plan> const>, name<String>, stream<Int>, kernel<Int>, arena<Int>,
               width<Int>, columns<Int>)<Bool> -> {
     index<Int> = 0
@@ -510,6 +504,10 @@ main()<Int> -> {
         if (okay) {
             hc_module<Int> = module_load_path("native/build/glm_dfly2_hc.ptx")
             okay = hc_module != 0 && dfly2_test_trunk(borrow(plan), borrow(collective), arena, hc_module, module_handle, moe_module)
+            if (okay) {
+                okay = dfly2_test_edges(borrow(plan), arena, stream, module_handle, hc_module)
+                if (okay) { println("GLM_DFLY2_EDGES_OK rank=" + rank.to_string() + " rows=6") }
+            }
         }
     }
     if (host != 0) { pinned_free(host) }

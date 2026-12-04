@@ -1,0 +1,109 @@
+// Capture the embedding, MTP injection and final draft normalization.
+import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
+import device_bf16::{device_parameter_block}
+import glm_device_dfly2_load::{GlmDfly2Plan, glm_dfly2_weight_address}
+
+share(all)
+struct GlmDfly2Edges {
+    prepare<Int>, finish<Int>, params<Int>, scratch<Int>, stream<Int>
+}
+
+share(all)
+struct GlmDfly2EdgeInput {
+    embeddings<Int>, anchor<Int>, target_hidden<Int>, mask<Int>
+}
+
+share(all)
+glm_dfly2_edges_destroy(edges<their<GlmDfly2Edges>>) -> {
+    if (edges.stream == 0) { return }
+    cuda_stream_sync(edges.stream)
+    if (edges.prepare != 0) { cuda_graph_release(edges.prepare, 0) }
+    if (edges.finish != 0) { cuda_graph_release(edges.finish, 0) }
+    if (edges.params != 0) { dev_free(edges.params) }
+    if (edges.scratch != 0) { dev_free(edges.scratch) }
+    edges.stream = 0
+}
+
+share(all)
+glm_dfly2_edges_create(plan<their<GlmDfly2Plan> const>, arena<Int>, stream<Int>,
+                        attn_module<Int>, hc_module<Int>, sources<GlmDfly2EdgeInput>, trunk_input<Int>,
+                        trunk_output<Int>, normalized<Int>)<GlmDfly2Edges> -> {
+    edges<GlmDfly2Edges> = GlmDfly2Edges { prepare = 0, finish = 0, params = 0, scratch = 0, stream = 0 }
+    if (stream == 0 || arena == 0 || attn_module == 0 || hc_module == 0 || sources.embeddings == 0 ||
+        sources.anchor == 0 || sources.target_hidden == 0 || sources.mask < 0 || sources.mask >= 154880 ||
+        trunk_input == 0 || trunk_output == 0 || normalized == 0) { return edges }
+    embed<Int> = module_func(hc_module, "dfly2_draft_embed")
+    replicate<Int> = module_func(hc_module, "dfly2_draft_replicate")
+    collapse<Int> = module_func(hc_module, "dfly2_draft_collapse")
+    norm<Int> = module_func(attn_module, "dfly2_query_rms6")
+    project<Int> = module_func(attn_module, "dfly2_q8_0_one")
+    enorm<Int> = glm_dfly2_weight_address(plan, arena, "mtp_fusion.enorm.weight", 0, [4096, 0, 0])
+    hnorm<Int> = glm_dfly2_weight_address(plan, arena, "mtp_fusion.hnorm.weight", 0, [4096, 0, 0])
+    fused<Int> = glm_dfly2_weight_address(plan, arena, "mtp_fusion.eh_proj.weight", 8, [8192, 4096, 0])
+    final_norm<Int> = glm_dfly2_weight_address(plan, arena, "output_norm.weight", 0, [4096, 0, 0])
+    if (embed == 0 || replicate == 0 || collapse == 0 || norm == 0 || project == 0 ||
+        enorm == 0 || hnorm == 0 || fused == 0 || final_norm == 0) { return edges }
+    edges.stream = stream
+    edges.scratch = dev_alloc(9 * 4096 * 4)
+    bytes<Int> = 7 * 72
+    edges.params = dev_alloc(bytes)
+    host<Int> = pinned_alloc(bytes)
+    if (edges.scratch == 0 || edges.params == 0 || host == 0) {
+        if (host != 0) { pinned_free(host) }
+        glm_dfly2_edges_destroy(borrow(edges))
+        return edges
+    }
+    embs<Int> = edges.scratch
+    fusion<Int> = embs + 6 * 4096 * 4
+    injection<Int> = fusion + 8192 * 4
+    device_parameter_block(host, [sources.embeddings, sources.anchor, sources.mask, sources.target_hidden,
+        embs, fusion, 0, 0, 0])
+    device_parameter_block(host + 72, [fusion, enorm, 4096, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 2 * 72, [fusion + 4096 * 4, hnorm, 4096, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 3 * 72, [fused, fusion, injection, 1, 4096, 8192, 0, 0, 0])
+    device_parameter_block(host + 4 * 72, [embs, injection, trunk_input, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 5 * 72, [trunk_output, normalized, 0, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 6 * 72, [normalized, final_norm, 4096, 0, 0, 0, 0, 0, 0])
+    freedom {
+        at(from<loc<Float32>>(host + 72 + 24)) = 0.00001
+        at(from<loc<Float32>>(host + 2 * 72 + 24)) = 0.00001
+        at(from<loc<Float32>>(host + 6 * 72 + 24)) = 0.00001
+    }
+    rc<Int> = tensor_upload_on(stream, edges.params, host, bytes)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) {
+        glm_dfly2_edges_destroy(borrow(edges))
+        return edges
+    }
+    funcs<[Int;5]> = [embed, norm, norm, project, replicate]
+    blocks<[Int;5]> = [256, 32, 32, 512, 256]
+    grids<[Int;5]> = [96, 1, 1, 256, 384]
+    for (stage in 0..4) {
+        rc = launch1_on(stream, funcs[stage], grids[stage], blocks[stage], edges.params + stage * 72) as Int
+        if (rc != 0) { break }
+    }
+    edges.prepare = cuda_graph_end(stream, rc)
+    if (edges.prepare == 0 || cuda_graph_begin_on(stream) != 0) {
+        glm_dfly2_edges_destroy(borrow(edges))
+        return edges
+    }
+    rc = launch1_on(stream, collapse, 96, 256, edges.params + 5 * 72) as Int
+    if (rc == 0) { rc = launch1_on(stream, norm, 6, 32, edges.params + 6 * 72) as Int }
+    edges.finish = cuda_graph_end(stream, rc)
+    if (edges.finish == 0) { glm_dfly2_edges_destroy(borrow(edges)) }
+    return edges
+}
+
+share(all)
+glm_dfly2_edges_prepare(edges<their<GlmDfly2Edges> const>)<Int> -> {
+    if (edges.stream == 0) { return -1 }
+    return cuda_graph_enqueue(edges.prepare, edges.stream)
+}
+
+share(all)
+glm_dfly2_edges_finish(edges<their<GlmDfly2Edges> const>)<Int> -> {
+    if (edges.stream == 0) { return -1 }
+    return cuda_graph_enqueue(edges.finish, edges.stream)
+}

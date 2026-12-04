@@ -1,0 +1,98 @@
+import tensor::{dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_sync}
+import glm_device_dfly2_load::{GlmDfly2Plan, glm_dfly2_weight_address}
+import glm_device_dfly2_edges::{GlmDfly2Edges, GlmDfly2EdgeInput, glm_dfly2_edges_create, glm_dfly2_edges_prepare,
+    glm_dfly2_edges_finish, glm_dfly2_edges_destroy}
+import dfly2_quant_probe::{dfly2_q8_reference}
+
+dfly2_compare_edges(raw<Int>, normalized<Int>, weights<Int>, norm<Int>)<Bool> -> {
+    enorm<Float> = 0.0
+    hnorm<Float> = 0.0
+    freedom {
+        enorm = at(from<loc<Float32>>(norm + 17 * 4)) as Float
+        hnorm = at(from<loc<Float32>>(norm + (4096 + 97) * 4)) as Float
+    }
+    embed_value<Float> = enorm / sqrt(1.0 / 4096.0 + 0.00001)
+    hidden_value<Float> = hnorm * 2.0 / sqrt(4.0 / 4096.0 + 0.00001)
+    fused<Vec<Float>> = Vec()
+    square<Float> = 0.0
+    for (feature in 0..4095) {
+        e<Float> = dfly2_q8_reference(weights, 8192, feature, 17) as Float
+        h<Float> = dfly2_q8_reference(weights, 8192, feature, 4096 + 97) as Float
+        out<Float> = e * embed_value + h * hidden_value
+        if (feature == 17) { out = out + 1.0 }
+        fused.push(out)
+        square = square + out * out
+    }
+    anchor_scale<Float> = 1.0 / sqrt(square / 4096.0 + 0.00001)
+    mask_scale<Float> = 1.0 / sqrt(0.25 / 4096.0 + 0.00001)
+    for (row in 0..5) {
+        for (feature in 0..4095) {
+            expected<Float> = 0.0
+            scale<Float> = mask_scale
+            if (row == 0) { expected = fused.get(feature); scale = anchor_scale }
+            else if (feature == 23) { expected = 0.5 }
+            freedom {
+                actual<Float> = at(from<loc<Float32>>(raw + (row * 16384 + feature) * 4)) as Float
+                for (stream in 1..3) {
+                    other<Float> = at(from<loc<Float32>>(raw + (row * 16384 + stream * 4096 + feature) * 4)) as Float
+                    if (other != actual) { return false }
+                }
+                w<Float> = at(from<loc<Float32>>(norm + (8192 + feature) * 4)) as Float
+                result<Float> = at(from<loc<Float32>>(normalized + (row * 4096 + feature) * 4)) as Float
+                if (!(abs(actual - expected) <= 0.00002 && abs(result - expected * scale * w) <= 0.00002)) {
+                    println("GLM_DFLY2_EDGES_MISMATCH row=" + row.to_string() + " feature=" + feature.to_string())
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+share(all)
+dfly2_test_edges(plan<their<GlmDfly2Plan> const>, arena<Int>, stream<Int>, attn_module<Int>, hc_module<Int>)<Bool> -> {
+    embed_bytes<Int> = 3 * 4096 * 2
+    hidden_bytes<Int> = 4096 * 8
+    upload_bytes<Int> = ((embed_bytes + hidden_bytes + 8 + 15) / 16) * 16
+    raw_bytes<Int> = 6 * 4 * 4096 * 4
+    norm_bytes<Int> = 6 * 4096 * 4
+    model_bytes<Int> = 35651584
+    device<Int> = dev_alloc(upload_bytes + raw_bytes + norm_bytes)
+    host<Int> = pinned_alloc(upload_bytes + raw_bytes + norm_bytes + model_bytes + 3 * 4096 * 4)
+    okay<Bool> = device != 0 && host != 0
+    if (okay) {
+        src<GlmDfly2EdgeInput> = GlmDfly2EdgeInput { embeddings = device, anchor = device + embed_bytes + hidden_bytes,
+            target_hidden = device + embed_bytes, mask = 2 }
+        raw<Int> = device + upload_bytes
+        normalized<Int> = raw + raw_bytes
+        edges<GlmDfly2Edges> = glm_dfly2_edges_create(plan, arena, stream, attn_module, hc_module, src, raw, raw, normalized)
+        weights<Int> = glm_dfly2_weight_address(plan, arena, "mtp_fusion.eh_proj.weight", 8, [8192, 4096, 0])
+        enorm<Int> = glm_dfly2_weight_address(plan, arena, "mtp_fusion.enorm.weight", 0, [4096, 0, 0])
+        hnorm<Int> = glm_dfly2_weight_address(plan, arena, "mtp_fusion.hnorm.weight", 0, [4096, 0, 0])
+        output_norm<Int> = glm_dfly2_weight_address(plan, arena, "output_norm.weight", 0, [4096, 0, 0])
+        freedom {
+            for (i in 0..upload_bytes / 4 - 1) { at(from<loc<UInt32>>(host + i * 4)) = 0 }
+            at(from<loc<UInt16>>(host + (4096 + 17) * 2)) = 16256
+            at(from<loc<UInt16>>(host + (8192 + 23) * 2)) = 16128
+            at(from<loc<Float>>(host + embed_bytes + 97 * 8)) = 2.0
+            at(from<loc<Int>>(host + embed_bytes + hidden_bytes)) = 1
+        }
+        packed<Int> = host + upload_bytes + raw_bytes + norm_bytes
+        constants<Int> = packed + model_bytes
+        okay = edges.stream != 0 && weights != 0 && enorm != 0 && hnorm != 0 && output_norm != 0 &&
+            tensor_upload_on(stream, device, host, upload_bytes) == 0 &&
+            glm_dfly2_edges_prepare(borrow(edges)) == 0 && glm_dfly2_edges_finish(borrow(edges)) == 0 &&
+            tensor_download_on(stream, host + upload_bytes, raw, raw_bytes + norm_bytes) == 0 &&
+            tensor_download_on(stream, packed, weights, model_bytes) == 0 &&
+            tensor_download_on(stream, constants, enorm, 4096 * 4) == 0 &&
+            tensor_download_on(stream, constants + 4096 * 4, hnorm, 4096 * 4) == 0 &&
+            tensor_download_on(stream, constants + 8192 * 4, output_norm, 4096 * 4) == 0 &&
+            cuda_stream_sync(stream) == 0 &&
+            dfly2_compare_edges(host + upload_bytes, host + upload_bytes + raw_bytes, packed, constants)
+        glm_dfly2_edges_destroy(borrow(edges))
+    }
+    if (device != 0) { dev_free(device) }
+    if (host != 0) { pinned_free(host) }
+    return okay
+}
