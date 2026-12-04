@@ -107,14 +107,24 @@ glm_route_project_staged_two(p<Int>) -> {
 
 // The full CTA computes exact FP64 products. Eight consumers replay
 // the same left-to-right sums, one per row and expert, after staging.
-glm_route_project_products(p<Int>) -> { route_project_products(p, false) }
-glm_route_project_products_interleaved(p<Int>) -> { route_project_products(p, true) }
+glm_route_project_products(p<Int>) -> { route_project_products(p, false, false) }
+glm_route_project_products_interleaved(p<Int>) -> { route_project_products(p, true, false) }
 
-route_project_products(p<Int>, interleaved<Bool>) -> {
+glm_route_project_products_live(p<Int>) -> { route_project_products(p, false, true) }
+
+route_project_products(p<Int>, interleaved<Bool>, prefix<Bool>) -> {
     hidden<Int> = ld_i64(p)
     weights<Int> = ld_i64(p + 8)
     logits<Int> = ld_i64(p + 16)
     batch<Int> = (blk_x() / 72) * 2
+    second_row<Bool> = true
+    if (prefix) {
+        count<Int> = ld_i64(ld_i64(p + 144))
+        if (count > 0) {
+            if (batch >= count) { return }
+            second_row = batch + 1 < count
+        }
+    }
     expert<Int> = (blk_x() % 72) * 4
     hidden = hidden + batch * 4096 * 8
     logits = logits + batch * 288 * 8
@@ -135,10 +145,12 @@ route_project_products(p<Int>, interleaved<Bool>) -> {
                 second = first + 4
             }
             st_shared_f64(first, ld_f64(hidden + k * 8) * weight)
-            st_shared_f64(second, ld_f64(hidden + (4096 + k) * 8) * weight)
+            if (second_row) {
+                st_shared_f64(second, ld_f64(hidden + (4096 + k) * 8) * weight)
+            }
         }
         kernel_barrier()
-        if (t < 8) {
+        if (t < 4 || (t < 8 && second_row)) {
             if (interleaved) {
                 // The eight consumers access consecutive shared words.
                 // Hoist loads in groups while adding in original K order.
@@ -161,7 +173,9 @@ route_project_products(p<Int>, interleaved<Bool>) -> {
         }
         kernel_barrier()
     }
-    if (t < 8) { st_f64(logits + (row * 288 + expert + lane) * 8, sum) }
+    if (t < 4 || (t < 8 && second_row)) {
+        st_f64(logits + (row * 288 + expert + lane) * 8, sum)
+    }
 }
 
 route_score(x<Float>)<Float> -> { return 1.0 / (1.0 + vexp(0.0 - x)) }
@@ -240,7 +254,14 @@ glm_route_select(p<Int>) -> {
 
 // Keep the original score and tie break. Each warp selects a winner
 // in registers, then the first warp combines the eight winners.
-glm_route_select_warps(p<Int>) -> {
+glm_route_select_warps(p<Int>) -> { route_select_warps(p) }
+
+glm_route_select_warps_live(p<Int>) -> {
+    count<Int> = ld_i64(ld_i64(p + 112))
+    if (count <= 0 || blk_x() < count) { route_select_warps(p) }
+}
+
+route_select_warps(p<Int>) -> {
     logits<Int> = ld_i64(p)
     bias<Int> = ld_i64(p + 8)
     out<Int> = ld_i64(p + 16) + blk_x() * 128
