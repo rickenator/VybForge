@@ -230,14 +230,17 @@ head_half_warp_sum(even_acc<Float32>, odd_acc<Float32>)<Float> -> {
     return even + odd
 }
 
-glm_head_project_packed_one(p<Int>) -> { glm_head_project_packed(p, 1, false) }
-glm_head_project_packed_two(p<Int>) -> { glm_head_project_packed(p, 2, false) }
+glm_head_project_packed_one(p<Int>) -> { glm_head_project_packed(p, 1, false, false) }
+glm_head_project_packed_two(p<Int>) -> { glm_head_project_packed(p, 2, false, false) }
 
-glm_head_project_packed_four(p<Int>) -> { glm_head_project_packed(p, 4, false) }
+glm_head_project_packed_four(p<Int>) -> { glm_head_project_packed(p, 4, false, false) }
 
-glm_head_project_precast_three(p<Int>) -> { glm_head_project_packed(p, 3, true) }
+glm_head_project_precast_three(p<Int>) -> { glm_head_project_packed(p, 3, true, false) }
 
-glm_head_project_precast_four(p<Int>) -> { glm_head_project_packed(p, 4, true) }
+glm_head_project_precast_four(p<Int>) -> { glm_head_project_packed(p, 4, true, false) }
+
+glm_head_project_precast_one(p<Int>) -> { glm_head_project_packed(p, 1, true, false) }
+glm_head_project_pipeline_one(p<Int>) -> { glm_head_project_packed(p, 1, true, true) }
 
 glm_head_precast(p<Int>) -> {
     source<Int> = ld_i64(p)
@@ -252,7 +255,7 @@ head_activation(x<Int>, index<Int>, precast<Bool>)<Float32> -> {
     return ld_f64(x + index * 8) as Float32
 }
 
-glm_head_project_packed(p<Int>, rows<Int>, precast<Bool>) -> {
+glm_head_project_packed(p<Int>, rows<Int>, precast<Bool>, pipeline<Bool>) -> {
     x<Int> = ld_i64(p)
     w<Int> = ld_i64(p + 8)
     pairs<Int> = ld_i64(p + 16)
@@ -276,6 +279,24 @@ glm_head_project_packed(p<Int>, rows<Int>, precast<Bool>) -> {
     if (row < count) {
         start<Int> = w + row * width * 2
         k<Int> = lane * 2
+        if (pipeline) {
+            // Load four independent pairs before the original ordered lane sums.
+            while (k + 96 < width) {
+                pair0<UInt32> = ld_u32(start + k * 2)
+                pair1<UInt32> = ld_u32(start + (k + 32) * 2)
+                pair2<UInt32> = ld_u32(start + (k + 64) * 2)
+                pair3<UInt32> = ld_u32(start + (k + 96) * 2)
+                even0 = even0 + head_activation(x, k, true) * f32_from_bits(pair0 << 16)
+                odd0 = odd0 + head_activation(x, k + 1, true) * f32_from_bits(pair0 & (4294901760 as UInt32))
+                even0 = even0 + head_activation(x, k + 32, true) * f32_from_bits(pair1 << 16)
+                odd0 = odd0 + head_activation(x, k + 33, true) * f32_from_bits(pair1 & (4294901760 as UInt32))
+                even0 = even0 + head_activation(x, k + 64, true) * f32_from_bits(pair2 << 16)
+                odd0 = odd0 + head_activation(x, k + 65, true) * f32_from_bits(pair2 & (4294901760 as UInt32))
+                even0 = even0 + head_activation(x, k + 96, true) * f32_from_bits(pair3 << 16)
+                odd0 = odd0 + head_activation(x, k + 97, true) * f32_from_bits(pair3 & (4294901760 as UInt32))
+                k = k + 128
+            }
+        }
         while (k < width) {
             pair<UInt32> = ld_u32(start + k * 2)
             left<Float32> = f32_from_bits(pair << 16)
