@@ -4683,3 +4683,13 @@ reproducer remain in the verification path. The native harness is
 running the numerical gate and eight paired requests with
 `VYBFORGE_BENCH_DFLASH_VOCAB_Q4=1 bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh TAG vocab-panel-exl-pipeline-hc-dot4a`.
 [Three-row draft implementation](https://github.com/rickenator/VybForge/commit/6d2b1d4)
+
+Commit 6c5bbb8 verifies live widths 1, 3, 5, 7, 4, and 2 with
+the complete 45-layer paired capture and actual partial rollback.
+Both rank files matched the frozen reference. Event timing on a
+separate teacher-forced window after the same warm prompt measured
+195.18 ms at one row, 242.59 ms at four, 317.88 ms at eight, and
+436.28 ms at sixteen. At perfect acceptance and zero draft time,
+the full-width scheduled pass would yield 36.67 tokens/s. This
+measurement applies to this execution path and context.
+[Active width measurements](benchmarks/2026-12-03-spark-target-layout/wide-active-prefix/live-fidelity/gate/)
