@@ -4181,3 +4181,19 @@ device use was 129,783,021,568 bytes on Lefty and 129,651,363,840
 bytes on Righty. The reproducible verifier has a vocab-panel
 variant pinned to this source.
 [Combined serving and numerical receipts](benchmarks/2026-12-03-spark-target-layout/)
+
+The BF16 DSpark eight-row trial completed all eight requests
+on each Spark and matched all 1,280 native greedy tokens. The
+medians were 10.3441 code and 9.35673 math, with 11.4906 and
+8.73204 on the extended contexts. Short code accepted 104
+proposals across 55 windows, compared with 98 across 61 in the
+four-row BF16 trial. The extra accepted proposals did not
+compensate for the wider target pass. The fast path still uses
+the four-row DFlash2 verifier.
+
+Commit 04770d0 pipelines the direct warp load in the routed
+EXL3 kernel. A warp issues the two packed loads for the next
+strip before decoding the current strip. The checksum gate and
+paired serving suite use the same layer shapes and reduction
+order. Offline PTX assembly used 40 registers and 18,496 bytes
+of shared memory per block for both warp kernels, with no spills.
