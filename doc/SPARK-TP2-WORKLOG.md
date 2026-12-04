@@ -4519,3 +4519,16 @@ and changes the grouped read counts from 12,195/12,096 to
 the same two pinned buffers and keeps the exact expert pointer
 table. The paired numeric and load-time comparison is queued.
 [Checkpoint range inventory](benchmarks/2026-12-03-spark-target-layout/expert-load-order/).
+
+The shared-denominator warp pair at 44fbd60 maintained all
+1,280 caller IDs and yielded 16.9711 code and 16.2951 math
+medians. The vector-load control without the shared CTA
+normalizer measured 16.9771 and 16.3080. Leave it opt-in.
+
+Both Sparks verified the exact Lablup draft payload after
+staging. The initial serving attempt was rejected before
+launch because it still used the Inco checksum. The paired
+launcher now registers the specific Lablup revision. Retry
+source 1a569d837de338694de39f6ca58da2dc9f099b54 changes only that launcher
+relative to the validated target and reruns serving with
+the already verified target captures.
