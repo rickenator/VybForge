@@ -127,7 +127,11 @@ test_conv(module_handle<Int>, stream<Int>)<Bool> -> {
     return true
 }
 
-test_topk(module_handle<Int>, stream<Int>)<Bool> -> {
+topk_score(row<Int>, i<Int>)<Int> -> {
+    return (i + row * 5) % 23 - 22 - row
+}
+
+test_topk(module_handle<Int>, stream<Int>, packed<Bool>)<Bool> -> {
     rows<Int> = 2
     count<Int> = 272
     offset<Int> = 7
@@ -137,12 +141,28 @@ test_topk(module_handle<Int>, stream<Int>)<Bool> -> {
     device<Int> = dev_alloc(params + 160)
     host<Int> = pinned_alloc(params + 160)
     if (device == 0 || host == 0) { return false }
-    raw<Int> = module_func(module_handle, "glm_dflash_topk_logits")
-    merge<Int> = module_func(module_handle, "glm_dflash_topk_merge")
+    raw_name<String> = "glm_dflash_topk_logits"
+    merge_name<String> = "glm_dflash_topk_merge"
+    if (packed) {
+        raw_name = "glm_dflash_topk_packed_logits"
+        merge_name = "glm_dflash_topk_packed_merge"
+    }
+    raw<Int> = module_func(module_handle, raw_name)
+    merge<Int> = module_func(module_handle, merge_name)
     freedom {
         for (row in 0..rows - 1) {
             for (i in 0..count - 1) {
-                at(from<loc<Float>>(host + (row * count + i) * 8)) = ((i + row * 5) % 23) as Float
+                address<Int> = host + (row * count + i) * 8
+                score<Int> = topk_score(row, i)
+                at(from<loc<Float>>(address)) = score as Float
+                if (score == 0 && i % 2 == 0) {
+                    at(from<loc<Int>>(address)) = -9223372036854775807 - 1
+                }
+                if (i % 31 == 0) {
+                    at(from<loc<Int>>(address)) = 9221120237041090560
+                } else if (i % 29 == 0) {
+                    at(from<loc<Int>>(address)) = 9218868437227405312
+                }
             }
         }
     }
@@ -157,13 +177,14 @@ test_topk(module_handle<Int>, stream<Int>)<Bool> -> {
     freedom {
         for (row in 0..rows - 1) {
             previous_id<Int> = -1
-            previous_score<Int> = 23
+            previous_score<Int> = 1
             for (slot in 0..15) {
                 best<Int> = -1
-                best_score<Int> = -1
+                best_score<Int> = -24
                 for (i in 0..count - 1) {
                     id<Int> = offset + i
-                    score<Int> = (i + row * 5) % 23
+                    if (i % 31 == 0 || i % 29 == 0) { continue }
+                    score<Int> = topk_score(row, i)
                     available<Bool> = score < previous_score || (score == previous_score && id > previous_id)
                     if (available && score > best_score) { best = id; best_score = score }
                 }
@@ -187,9 +208,9 @@ main()<Int> -> {
     if (module_handle == 0 || stream == 0) { return 2 }
     if (!test_conv(module_handle, stream)) { return 3 }
     if (!test_attention(module_handle, stream)) { return 4 }
-    if (!test_topk(module_handle, stream)) { return 5 }
+    if (!test_topk(module_handle, stream, false) || !test_topk(module_handle, stream, true)) { return 5 }
     cuda_stream_destroy(stream)
     rank<String> = env_get("RANK") else "0"
-    println("GLM_DFLASH_BLOCK_OK rank=" + rank + " conv_values=131072 attention_values=32768 sorted_candidates=32")
+    println("GLM_DFLASH_BLOCK_OK rank=" + rank + " conv_values=131072 attention_values=32768 sorted_candidates=64")
     return 0
 }
