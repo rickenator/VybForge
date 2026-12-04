@@ -221,3 +221,104 @@ dfly2_q8_0_heads6(p<Int>) -> {
         st_f32(output + (5 * output_stride + column) * 4, sum5)
     }
 }
+
+// Mix the selected committed target latents with all six provisional
+// draft latents. Each CTA owns one absorbed query and one MLA head.
+dfly2_mla_mix6(p<Int>) -> {
+    queries<Int> = ld_i64(p)
+    donor<Int> = ld_i64(p + 8)
+    selections<Int> = ld_i64(p + 16)
+    draft<Int> = ld_i64(p + 24)
+    output<Int> = ld_i64(p + 32)
+    committed<Int> = ld_i64(ld_i64(p + 40))
+    capacity<Int> = ld_i64(p + 48)
+    if (committed < 0 || committed > capacity || capacity > 512) { return }
+    rows<Int> = committed + 6
+    groups<Int> = (capacity + 3) / 4
+    mask<Int> = selections + (committed - 1) * groups * 4
+    query<Int> = queries + blk_x() * 512 * 4
+    tid<Int> = tid_x()
+    lane<Int> = tid % 32
+    position<Int> = tid / 32
+    while (position < rows) {
+        selected<Bool> = true
+        past<Bool> = position < committed
+        if (past) { selected = ld_u32(mask + (position / 4) * 4) != (0 as UInt32) }
+        score<Float32> = -1e30 as Float32
+        if (selected) {
+            dot<Float32> = 0.0
+            component<Int> = lane
+            while (component < 512) {
+                key<Float32> = 0.0
+                if (past) { key = ld_f64(donor + (position * 512 + component) * 8) as Float32 }
+                else { key = ld_f32(draft + ((position - committed) * 512 + component) * 4) }
+                dot = dot + ld_f32(query + component * 4) * key
+                component = component + 32
+            }
+            dot = dot + shfl_down_f32(dot, 16)
+            dot = dot + shfl_down_f32(dot, 8)
+            dot = dot + shfl_down_f32(dot, 4)
+            dot = dot + shfl_down_f32(dot, 2)
+            dot = dot + shfl_down_f32(dot, 1)
+            score = dot * (0.0625 as Float32)
+        }
+        if (lane == 0) { st_shared_f32(position * 4, score) }
+        position = position + 8
+    }
+    kernel_barrier()
+    reduction<Int> = 520 * 4
+    peak<Float32> = -1e30 as Float32
+    position = tid
+    while (position < rows) {
+        peak = max_f32(peak, ld_shared_f32(position * 4))
+        position = position + 256
+    }
+    st_shared_f32(reduction + tid * 4, peak)
+    kernel_barrier()
+    offset<Int> = 128
+    while (offset > 0) {
+        if (tid < offset) {
+            peak = max_f32(peak, ld_shared_f32(reduction + (tid + offset) * 4))
+            st_shared_f32(reduction + tid * 4, peak)
+        }
+        kernel_barrier()
+        offset = offset / 2
+    }
+    peak = ld_shared_f32(reduction)
+    total<Float32> = 0.0
+    position = tid
+    while (position < rows) {
+        weight<Float32> = ex2_f32((ld_shared_f32(position * 4) - peak) * (1.4426950408889634 as Float32))
+        st_shared_f32(position * 4, weight)
+        total = total + weight
+        position = position + 256
+    }
+    kernel_barrier()
+    st_shared_f32(reduction + tid * 4, total)
+    kernel_barrier()
+    offset = 128
+    while (offset > 0) {
+        if (tid < offset) {
+            total = total + ld_shared_f32(reduction + (tid + offset) * 4)
+            st_shared_f32(reduction + tid * 4, total)
+        }
+        kernel_barrier()
+        offset = offset / 2
+    }
+    total = ld_shared_f32(reduction)
+    component<Int> = tid
+    while (component < 512) {
+        weighted<Float32> = 0.0
+        for (index in 0..rows - 1) {
+            prob<Float32> = ld_shared_f32(index * 4)
+            if (prob != 0.0) {
+                val<Float32> = 0.0
+                if (index < committed) { val = ld_f64(donor + (index * 512 + component) * 8) as Float32 }
+                else { val = ld_f32(draft + ((index - committed) * 512 + component) * 4) }
+                weighted = weighted + prob * val
+            }
+        }
+        st_f32(output + (blk_x() * 512 + component) * 4, weighted / total)
+        component = component + 256
+    }
+}

@@ -381,6 +381,91 @@ dfly2_test_q8(plan<their<GlmDfly2Plan> const>, name<String>, stream<Int>, kernel
     return okay
 }
 
+dfly2_test_mix(stream<Int>, kernel<Int>)<Bool> -> {
+    capacity<Int> = 12
+    heads<Int> = 2
+    latent_bytes<Int> = 512 * 4
+    query_bytes<Int> = 6 * heads * latent_bytes
+    donor_bytes<Int> = capacity * 512 * 8
+    draft_bytes<Int> = 6 * latent_bytes
+    selection_bytes<Int> = capacity * 3 * 4
+    upload_bytes<Int> = query_bytes + donor_bytes + draft_bytes + selection_bytes + 8
+    total_bytes<Int> = upload_bytes + query_bytes + 72
+    device<Int> = dev_alloc(total_bytes)
+    host<Int> = pinned_alloc(total_bytes)
+    okay<Bool> = device != 0 && host != 0
+    if (okay) {
+        donor<Int> = query_bytes
+        draft<Int> = donor + donor_bytes
+        selection<Int> = draft + draft_bytes
+        cursor<Int> = selection + selection_bytes
+        observed<Int> = host + upload_bytes
+        args<Int> = upload_bytes + query_bytes
+        device_parameter_block(host + args, [device, device + donor, device + selection, device + draft,
+            device + upload_bytes, device + cursor, capacity, 0, 0])
+        counts<[Int;3]> = [0, 1, 9]
+        freedom {
+            for (offset in 0..upload_bytes / 4 - 1) { at(from<loc<UInt32>>(host + offset * 4)) = 0 }
+            for (item in 0..6 * heads - 1) {
+                at(from<loc<Float32>>(host + item * latent_bytes)) = (item + 1) as Float32
+            }
+            for (row in 0..capacity - 1) {
+                value<Float> = (row + 1) as Float
+                if (row >= 4 && row < 8) { value = 1000.0 }
+                at(from<loc<Float>>(host + donor + row * 512 * 8)) = value
+                at(from<loc<Float>>(host + donor + (row * 512 + 511) * 8)) = -value
+            }
+            for (row in 0..5) {
+                at(from<loc<Float32>>(host + draft + row * latent_bytes)) = -((row + 1) as Float32)
+                at(from<loc<Float32>>(host + draft + (row * 512 + 511) * 4)) = (row + 1) as Float32
+            }
+            at(from<loc<UInt32>>(host + selection)) = 1
+            at(from<loc<UInt32>>(host + selection + (8 * 3) * 4)) = 1
+            at(from<loc<UInt32>>(host + selection + (8 * 3 + 2) * 4)) = 1
+        }
+        // The second pool is masked in the nine-row replay. Its large values
+        // would dominate softmax if the committed row or pool were misindexed.
+        for (trial in 0..2) {
+            committed<Int> = counts[trial]
+            freedom { at(from<loc<Int>>(host + cursor)) = committed }
+            okay = tensor_upload_on(stream, device, host, upload_bytes) == 0 &&
+                tensor_upload_on(stream, device + args, host + args, 72) == 0 &&
+                launch1_on(stream, kernel, 6 * heads, 256, device + args) == 0 &&
+                tensor_download_on(stream, observed, device + upload_bytes, query_bytes) == 0 &&
+                cuda_stream_sync(stream) == 0
+            if (!okay) { break }
+            for (item in 0..6 * heads - 1) {
+                denom<Float> = 0.0
+                accum<Float> = 0.0
+                for (row in 0..committed + 5) {
+                    if (row >= committed || row < 4 || row == 8) {
+                        value<Float> = -((row - committed + 1) as Float)
+                        if (row < committed) { value = (row + 1) as Float }
+                        mass<Float> = exp(value * ((item + 1) as Float) / 16.0)
+                        denom = denom + mass
+                        accum = accum + mass * value
+                    }
+                }
+                expected<Float> = accum / denom
+                freedom {
+                    first<Float> = at(from<loc<Float32>>(observed + item * latent_bytes)) as Float
+                    last<Float> = at(from<loc<Float32>>(observed + (item * 512 + 511) * 4)) as Float
+                    middle<Float32> = at(from<loc<Float32>>(observed + (item * 512 + 127) * 4))
+                    if (!(abs(first - expected) <= 0.00001 && abs(last + expected) <= 0.00001 && middle == 0.0)) {
+                        println("GLM_DFLY2_MIX_MISMATCH committed=" + committed.to_string() + " item=" + item.to_string())
+                        okay = false
+                    }
+                }
+                if (!okay) { break }
+            }
+            if (!okay) { break }
+        }
+    }
+    if (device != 0) { dev_free(device) }
+    if (host != 0) { pinned_free(host) }
+    return okay
+}
+
 main()<Int> -> {
     path<String> = env_get("VYBFORGE_DFLY2_GGUF") else ""
     rank<Int> = (env_get("RANK") else "-1").to_int()
@@ -402,7 +487,7 @@ main()<Int> -> {
     entry_name<String> = "gemv_q4k_v"
     if ((env_get("VYBFORGE_DFLY2_PROJECT_BATCH") else "") == "1") {
         rows = 6
-        module_path = "native/build/glm_dfly2_q4k_batch.ptx"
+        module_path = "native/build/glm_dfly2_attention.ptx"
         entry_name = "dfly2_q4k_batch6"
     }
     module_handle<Int> = module_load_path(module_path)
@@ -423,6 +508,11 @@ main()<Int> -> {
             dfly2_test_q8(borrow(plan), "blk.0.attn_k_b.weight", stream, heads_kernel, arena, 256, 512) &&
             dfly2_test_q8(borrow(plan), "blk.0.attn_v_b.weight", stream, heads_kernel, arena, 512, 256)
         if (okay) { println("GLM_DFLY2_Q8_OK rank=" + rank.to_string() + " checked_values=3072") }
+    }
+    if (okay && rows == 6) {
+        mix_kernel<Int> = module_func(module_handle, "dfly2_mla_mix6")
+        okay = mix_kernel != 0 && dfly2_test_mix(stream, mix_kernel)
+        if (okay) { println("GLM_DFLY2_MIX_OK rank=" + rank.to_string() + " checked_values=108") }
     }
     if (host != 0) { pinned_free(host) }
     if (device != 0) { dev_free(device) }
