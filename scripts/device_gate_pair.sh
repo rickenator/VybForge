@@ -102,6 +102,8 @@ stack_replay=${VYBFORGE_DEVICE_STACK_REPLAY:-0}
 case "$stack_replay" in 0|1) ;; *) exit 2 ;; esac
 case "$fast_plan" in 0|1) ;; *) exit 2 ;; esac
 load_pipeline=${VYBFORGE_DEVICE_LOAD_PIPELINE:-0}
+load_order=${VYBFORGE_DEVICE_LOAD_ORDER:-expert}
+case "$load_order:$load_pipeline" in expert:*|physical:1) ;; *) exit 2 ;; esac
 case "$load_pipeline" in 0|1) ;; *) exit 2 ;; esac
 dsa_layout=${VYBFORGE_DEVICE_DSA_LAYOUT:-replicated}
 dsa_overlap=${VYBFORGE_DEVICE_DSA_OVERLAP:-0}
@@ -121,6 +123,7 @@ printf "%s\n" "$dsa_overlap" >"$artifacts/dsa-overlap"
 printf "%s\n" "$dsa_batch" >"$artifacts/dsa-batch"
 printf "%s\n" "$dsa_panel" >"$artifacts/dsa-panel"
 printf "%s\n" "$load_pipeline" >"$artifacts/load-pipeline"
+printf "%s\n" "$load_order" >"$artifacts/load-order"
 printf "%s\n" "$fast_plan" >"$artifacts/fast-plan"
 printf "%s\n" "$stack_replay" >"$artifacts/stack-replay"
 printf "%s\n" "$shared_overlap" >"$artifacts/shared-overlap"
@@ -234,6 +237,7 @@ gate_env=(
     "VYBFORGE_DEVICE_DSA_BATCH=$dsa_batch"
     "VYBFORGE_DEVICE_DSA_PANEL=$dsa_panel"
     "VYBFORGE_DEVICE_LOAD_PIPELINE=$load_pipeline"
+    "VYBFORGE_DEVICE_LOAD_ORDER=$load_order"
     "VYBFORGE_DEVICE_FAST_PLAN=$fast_plan"
     "VYBFORGE_DEVICE_STACK_REPLAY=$stack_replay"
     "VYBFORGE_DEVICE_SHARED_OVERLAP=$shared_overlap"

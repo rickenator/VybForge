@@ -1,5 +1,6 @@
 // Resolve and stage a complete rank's expert table before decode. Every
 // nonzero slot belongs to this rank and has passed the checkpoint dtype gate.
+import env::{env_get}
 import io::{File, open_read, close}
 import cuda_binding::{cuEventCreate, cuEventRecord, cuEventSynchronize, cuEventDestroy_v2}
 import gx::{GxLoc, gx_expert_window, gx_resolve_win, gx_shard_path}
@@ -95,7 +96,7 @@ expert_upload(tensors<their<GxLoc> const>, ranks<Int>, rank<Int>, stream<Int>, p
 // shard header once and discard its Strings before reading the next shard.
 share(all)
 struct GlmExpertPlan {
-    depth<Int>, rank<Int>, shards<Int>, shard<Vec<Int>>, offsets<Vec<Int>>, small<GlmDeviceCatalog>
+    depth<Int>, rank<Int>, shards<Int>, shard<Vec<Int>>, offsets<Vec<Int>>, physical_order<Vec<Int>>, small<GlmDeviceCatalog>
 }
 
 expert_suffix_slot(name<String>)<Int> -> {
@@ -137,10 +138,18 @@ share(all)
 glm_device_expert_plan_scratch(dir<String>, shards<Int>, depth<Int>, rank<Int>, scratch<Int>)<GlmExpertPlan> -> {
     catalog<GlmDeviceCatalog> = glm_device_catalog_empty()
     plan<GlmExpertPlan> = GlmExpertPlan { depth = 0, rank = rank, shards = shards,
-        shard = Vec(), offsets = Vec(), small = catalog }
+        shard = Vec(), offsets = Vec(), physical_order = Vec(), small = catalog }
     if (depth < 4 || depth > 45 || rank < 0 || rank > 1 || shards <= 0) { return plan }
     slots<Int> = (depth - 3) * 144 * 9
     for (i in 0..slots - 1) { plan.shard.push(0); plan.offsets.push(0) }
+    physical<Bool> = (env_get("VYBFORGE_DEVICE_LOAD_ORDER") else "expert") == "physical"
+    ordered<Bool> = physical
+    layer_counts<Vec<Int>> = Vec()
+    per_layer<Int> = 144 * 9
+    if (physical) {
+        for (i in 0..depth - 4) { layer_counts.push(0) }
+        for (i in 0..slots - 1) { plan.physical_order.push(0) }
+    }
     bytes<[Int;9]> = [4194304, 8192, 4096, 4194304, 8192, 4096, 4194304, 4096, 8192]
     found<Int> = 0
     fast_shards<Int> = 0
@@ -168,6 +177,19 @@ glm_device_expert_plan_scratch(dir<String>, shards<Int>, depth<Int>, rank<Int>, 
                 }
                 plan.shard.set(slot, sh)
                 plan.offsets.set(slot, header.data_base + header.doff.get(i))
+                if (physical) {
+                    layer<Int> = slot / per_layer
+                    position<Int> = layer_counts.get(layer)
+                    order_slot<Int> = layer * per_layer + position
+                    if (position > 0) {
+                        previous<Int> = plan.physical_order.get(order_slot - 1)
+                        if (plan.shard.get(previous) == sh && plan.offsets.get(previous) > plan.offsets.get(slot)) {
+                            ordered = false
+                        }
+                    }
+                    plan.physical_order.set(order_slot, slot)
+                    layer_counts.set(layer, position + 1)
+                }
                 found = found + 1
             }
         }
@@ -176,6 +198,10 @@ glm_device_expert_plan_scratch(dir<String>, shards<Int>, depth<Int>, rank<Int>, 
     if (scratch != 0) {
         println("GLM_DEVICE_OFFSET_SCAN rank=" + rank.to_string() + " fast_shards=" + fast_shards.to_string() +
             " total_shards=" + shards.to_string())
+    }
+    if (physical && !ordered) {
+        println("GLM_DEVICE_LOAD_ORDER_FALLBACK rank=" + rank.to_string() + " reason=nonmonotonic_header")
+        plan.physical_order = Vec<Int>()
     }
     plan.depth = depth
     return plan
@@ -293,54 +319,64 @@ glm_device_expert_load_pipelined(plan<their<GlmExpertPlan> const>, transfer<thei
             at(from<loc<Int>>(table + entry * 8)) = 0
         }
     }
+    physical<Bool> = plan.physical_order.len() != 0
+    order<Vec<Int>> = Vec()
+    if (physical) {
+        for (i in 0..count - 1) { order.push(plan.physical_order.get(begin + i)) }
+    } else {
+        for (expert in 0..143) {
+            shards<[Int;9]> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+            offsets<[Int;9]> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+            first<Int> = begin + expert * 9
+            for (field in 0..8) {
+                shards[field] = plan.shard.get(first + field)
+                offsets[field] = plan.offsets.get(first + field)
+            }
+            fields<[Int;9]> = expert_span_order(shards, offsets)
+            for (i in 0..8) { order.push(first + fields[i]) }
+        }
+    }
     ticket<Int> = 0
-    for (expert in 0..143) {
-        shards<[Int; 9]> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
-        offsets<[Int; 9]> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
-        for (field in 0..8) {
-            item<Int> = begin + expert * 9 + field
-            shards[field] = plan.shard.get(item)
-            offsets[field] = plan.offsets.get(item)
+    first<Int> = 0
+    while (first < count) {
+        item<Int> = order.get(first)
+        sh<Int> = plan.shard.get(item)
+        if (sh < 1 || sh > transfer.files.len()) { ok = false; break }
+        offset<Int> = plan.offsets.get(item)
+        size<Int> = bytes[item % 9]
+        next<Int> = first + 1
+        while (next < count) {
+            following<Int> = order.get(next)
+            if ((!physical && following / 9 != item / 9) ||
+                plan.shard.get(following) != sh || plan.offsets.get(following) != offset + size) { break }
+            part<Int> = bytes[following % 9]
+            if (size + part > expert_bytes) { break }
+            size = size + part
+            next = next + 1
         }
-        order<[Int; 9]> = expert_span_order(shards, offsets)
-        first<Int> = 0
-        while (first < 9) {
-            field<Int> = order[first]
-            sh<Int> = shards[field]
-            if (sh < 1 || sh > transfer.files.len()) { ok = false; break }
-            offset<Int> = offsets[field]
-            size<Int> = bytes[field]
-            next<Int> = first + 1
-            while (next < 9) {
-                next_field<Int> = order[next]
-                if (shards[next_field] != sh || offsets[next_field] != offset + size) { break }
-                size = size + bytes[next_field]
-                next = next + 1
-            }
-            slot<Int> = ticket % 2
-            event<Int> = transfer.first
-            if (slot == 1) { event = transfer.second }
-            if (ticket >= 2) {
-                freedom { ok = cuEventSynchronize(event) == 0 }
-                if (!ok) { break }
-            }
-            file<File> = transfer.files.get(sh - 1)
-            src<Int> = pinned + slot * expert_bytes
-            ok = glm_device_read_fd(file.fd, offset, src, size)
-            if (!ok || tensor_upload_on(transfer.stream, destination, src, size) != 0) { ok = false; break }
-            freedom { ok = cuEventRecord(event, from<loc<CVoid>>(transfer.stream)) == 0 }
+        slot<Int> = ticket % 2
+        event<Int> = transfer.first
+        if (slot == 1) { event = transfer.second }
+        if (ticket >= 2) {
+            freedom { ok = cuEventSynchronize(event) == 0 }
             if (!ok) { break }
-            for (i in first..next - 1) {
-                which<Int> = order[i]
-                entry<Int> = which * 288 + expert * 2 + plan.rank
-                address<Int> = destination + offsets[which] - offset
-                freedom { at(from<loc<Int>>(table + entry * 8)) = address }
-            }
-            destination = destination + size
-            first = next
-            ticket = ticket + 1
         }
+        file<File> = transfer.files.get(sh - 1)
+        src<Int> = pinned + slot * expert_bytes
+        ok = glm_device_read_fd(file.fd, offset, src, size)
+        if (!ok || tensor_upload_on(transfer.stream, destination, src, size) != 0) { ok = false; break }
+        freedom { ok = cuEventRecord(event, from<loc<CVoid>>(transfer.stream)) == 0 }
         if (!ok) { break }
+        for (i in first..next - 1) {
+            which<Int> = order.get(i)
+            expert<Int> = (which - begin) / 9
+            entry<Int> = (which % 9) * 288 + expert * 2 + plan.rank
+            address<Int> = destination + plan.offsets.get(which) - offset
+            freedom { at(from<loc<Int>>(table + entry * 8)) = address }
+        }
+        destination = destination + size
+        first = next
+        ticket = ticket + 1
     }
     if (ok && destination - arena != table_bytes + data_bytes) { ok = false }
     if (ok) { ok = tensor_upload_on(transfer.stream, arena, table, table_bytes) == 0 }
