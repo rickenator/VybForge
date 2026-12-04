@@ -1,0 +1,106 @@
+// Native device-to-device draft chain. The target verifier consumes the
+// resulting IDs and remains the authority for emitted tokens.
+import tensor::{dev_alloc, dev_free}
+import cuda_graph::{cuda_copy_on, cuda_stream_sync}
+import glm_device_collective::{GlmDeviceCollective}
+import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_head_empty,
+    glm_device_head_from_normalized, glm_device_head_batch_enqueue, glm_device_head_batch_destroy}
+import glm_device_stack::{GlmDeviceStack, GlmDsaDonation, glm_device_stack_dsa_donation}
+import glm_device_dfly2_load::{GlmDfly2Plan}
+import glm_device_dfly2_body::{GlmDfly2Body, glm_dfly2_body_create, glm_dfly2_body_enqueue, glm_dfly2_body_destroy}
+import glm_device_dfly2_layer::{GlmDfly2Trunk}
+import glm_device_dfly2_edges::{GlmDfly2Edges, GlmDfly2EdgeInput}
+import glm_device_dfly2_projection::{GlmDfly2AttentionContext}
+import glm_device_dfly2_correction::{GlmDfly2Correction, GlmDfly2CorrectionInput,
+    glm_dfly2_correction_create, glm_dfly2_correction_enqueue, glm_dfly2_correction_destroy}
+
+share(all)
+struct GlmDfly2Decode {
+    stream<Int>, control<Int>, ids<Int>, last_hidden<Int>,
+    body<GlmDfly2Body>, correction<GlmDfly2Correction>, head<GlmDeviceHeadBatch>
+}
+
+share(all)
+struct GlmDfly2Modules {
+    hc<Int>, attention<Int>, moe<Int>, correction<Int>, vocabulary<Int>
+}
+
+share(all)
+glm_dfly2_decode_destroy(draft<their<GlmDfly2Decode>>) -> {
+    if (draft.stream == 0) { return }
+    cuda_stream_sync(draft.stream)
+    glm_device_head_batch_destroy(borrow(draft.head))
+    glm_dfly2_correction_destroy(borrow(draft.correction))
+    glm_dfly2_body_destroy(borrow(draft.body))
+    if (draft.control != 0) { dev_free(draft.control) }
+    draft.stream = 0
+    draft.control = 0
+    draft.ids = 0
+    draft.last_hidden = 0
+}
+
+share(all)
+glm_dfly2_decode_create(plan<their<GlmDfly2Plan> const>, arena<Int>, stack<their<GlmDeviceStack> const>,
+                         token<their<GlmDeviceToken> const>, modules<GlmDfly2Modules>)<GlmDfly2Decode> -> {
+    draft<GlmDfly2Decode> = GlmDfly2Decode { stream = 0, control = 0, ids = 0, last_hidden = 0,
+        body = GlmDfly2Body {
+            trunk = GlmDfly2Trunk { layers = Vec(), intermediates = 0, stream = 0 },
+            edges = GlmDfly2Edges { prepare = 0, finish = 0, params = 0, scratch = 0, stream = 0 },
+            stream = 0, workspace = 0, hidden = 0
+        },
+        correction = GlmDfly2Correction { stream = 0, params = 0, scratch = 0, hidden = 0, graphs = Vec() },
+        head = glm_device_head_empty()
+    }
+    if (arena == 0 || stack.stream == 0 || token.stream != stack.stream || token.arena == 0) { return draft }
+    draft.stream = token.stream
+    draft.control = dev_alloc(64 + 4096 * 8)
+    if (draft.control == 0) { glm_dfly2_decode_destroy(borrow(draft)); return draft }
+    draft.ids = draft.control + 8
+    draft.last_hidden = draft.control + 64
+    contexts<[GlmDfly2AttentionContext;3]> = [
+        GlmDfly2AttentionContext { latent = 0, selection = 0, committed = draft.control, capacity = 0 },
+        GlmDfly2AttentionContext { latent = 0, selection = 0, committed = draft.control, capacity = 0 },
+        GlmDfly2AttentionContext { latent = 0, selection = 0, committed = draft.control, capacity = 0 }
+    ]
+    for (index in 0..2) {
+        donor<GlmDsaDonation> = glm_device_stack_dsa_donation(stack, 35 + index * 4)
+        contexts[index] = GlmDfly2AttentionContext { latent = donor.latent, selection = donor.selection,
+            committed = draft.control, capacity = donor.capacity }
+    }
+    sources<GlmDfly2EdgeInput> = GlmDfly2EdgeInput {
+        embeddings = token.arena, anchor = draft.ids, target_hidden = draft.last_hidden, mask = 154821
+    }
+    draft.body = glm_dfly2_body_create(plan, arena, draft.stream, modules.hc, modules.attention, modules.moe,
+        sources, contexts)
+    if (draft.body.stream != 0) {
+        corrected<GlmDfly2CorrectionInput> = GlmDfly2CorrectionInput {
+            hidden = draft.body.hidden, embeddings = token.arena, chain = draft.ids
+        }
+        draft.correction = glm_dfly2_correction_create(plan, arena, draft.stream, modules.attention,
+            modules.correction, corrected, contexts[2])
+    }
+    if (draft.correction.stream != 0) {
+        draft.head = glm_device_head_from_normalized(token, modules.vocabulary, draft.correction.hidden, false)
+    }
+    if (draft.head.arena == 0) { glm_dfly2_decode_destroy(borrow(draft)) }
+    return draft
+}
+
+share(all)
+glm_dfly2_decode_enqueue(draft<their<GlmDfly2Decode> const>, collective<their<GlmDeviceCollective> const>,
+                          anchor<Int>, committed<Int>, last_hidden<Int>, wanted<Int>)<Int> -> {
+    if (draft.stream == 0 || collective.compute != draft.stream || anchor == 0 || committed == 0 ||
+        last_hidden == 0 || wanted < 1 || wanted > 5) { return -1 }
+    rc<Int> = cuda_copy_on(draft.stream, draft.ids, anchor, 8)
+    if (rc == 0) { rc = cuda_copy_on(draft.stream, draft.control, committed, 8) }
+    if (rc == 0) { rc = cuda_copy_on(draft.stream, draft.last_hidden, last_hidden, 4096 * 8) }
+    if (rc == 0) { rc = glm_dfly2_body_enqueue(borrow(draft.body), collective) }
+    if (rc == 0) { rc = glm_dfly2_correction_enqueue(borrow(draft.correction), 0) }
+    for (slot in 1..wanted) {
+        if (rc != 0) { break }
+        rc = glm_dfly2_correction_enqueue(borrow(draft.correction), slot)
+        if (rc == 0) { rc = glm_device_head_batch_enqueue(borrow(draft.head), collective.comm) }
+        if (rc == 0) { rc = cuda_copy_on(draft.stream, draft.ids + slot * 8, draft.head.tokens, 8) }
+    }
+    return rc
+}

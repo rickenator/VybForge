@@ -23,7 +23,7 @@ cd "$repo"
 export VYB_STDLIB="$stdlib"
 make -j3 -f native/Makefile VYB="$compiler" glm53-ptx
 if [[ -n ${VYBFORGE_DFLY2_GGUF:-} ]]; then
-    for module in glm_dfly2_attention glm_dfly2_moe glm_dfly2_hc; do
+    for module in glm_dfly2_attention glm_dfly2_moe glm_dfly2_hc glm_dfly2_correction; do
         "$compiler" --kernel "native/kernels/$module.vyb" --ptx "native/build/$module.ptx"
     done
 fi

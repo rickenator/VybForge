@@ -211,7 +211,7 @@ peer=${TP_LEFTY_PEER_IP:-192.168.192.1}
 port=${TP_DEVICE_PORT:-18446}
 ptx=(native/build/{kda_decode,glm_kda_batch,dsa_mla,bfgemm,glm_bf16_row,layer,glm_shared_ffn,glm_route_select,exl3,exl3mv,glm_exl3_stage,glm_exl3_stage_pair,glm_exl3_stage_trellis,glm_exl3_stage_fused,glm_exl3_stage_fused_wide,glm_exl3_stage_fused_reduce,glm_exl3_stage_fused_reduce2,glm_exl3_stage_fused_reduce16,lm_head}.ptx)
 if [[ $attn_prefetch == 1 ]]; then ptx+=(native/build/glm_attention_prefetch.ptx); fi
-if [[ -n $dfly_path ]]; then ptx+=(native/build/{glm_dfly2_attention,glm_dfly2_moe,glm_dfly2_hc}.ptx); fi
+if [[ -n $dfly_path ]]; then ptx+=(native/build/{glm_dfly2_attention,glm_dfly2_moe,glm_dfly2_hc,glm_dfly2_correction}.ptx); fi
 sm121=${VYBFORGE_DEVICE_SM121:-0}
 case "$sm121" in 0|1) ;; *) exit 2 ;; esac
 printf '%s\n' "$sm121" >"$artifacts/sm121"
@@ -339,7 +339,10 @@ if [[ -n $dfly_path && $rc == 0 ]]; then
     for rank in 0 1; do
         sed -n 's/^GLM_DFLY2_LIVE_BODY_OK .* digest=//p' "$artifacts/rank$rank.log" >"$artifacts/rank$rank.dfly2-digest"
         [[ -s $artifacts/rank$rank.dfly2-digest ]] || rc=1
+        sed -n 's/^GLM_DFLY2_LIVE_DECODE_OK .* ids=//p' "$artifacts/rank$rank.log" >"$artifacts/rank$rank.dfly2-ids"
+        [[ -s $artifacts/rank$rank.dfly2-ids ]] || rc=1
     done
     cmp "$artifacts/rank0.dfly2-digest" "$artifacts/rank1.dfly2-digest" || rc=1
+    cmp "$artifacts/rank0.dfly2-ids" "$artifacts/rank1.dfly2-ids" || rc=1
 fi
 exit "$rc"

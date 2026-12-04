@@ -1,0 +1,93 @@
+// Slot zero uses the anchor. Later slots read the preceding draft token.
+dfly2_correction_input(p<Int>) -> {
+    hidden<Int> = ld_i64(p)
+    embeddings<Int> = ld_i64(p + 8)
+    prior<Int> = ld_i64(ld_i64(p + 16))
+    concat<Int> = ld_i64(p + 24)
+    i<Int> = blk_x() * 256 + tid_x()
+    if (prior < 0 || prior >= 154880) { return }
+    st_f32(concat + i * 4, ld_f32(hidden + i * 4))
+    st_f32(concat + (4096 + i) * 4, ld_bf16(embeddings + (prior * 4096 + i) * 2) as Float32)
+}
+
+dfly2_correction_exp(value<Float32>)<Float32> -> {
+    return ex2_f32(value * (1.4426950408889634 as Float32))
+}
+
+dfly2_correction_swiglu(p<Int>) -> {
+    gate<Int> = ld_i64(p)
+    up<Int> = ld_i64(p + 8)
+    middle<Int> = ld_i64(p + 16)
+    i<Int> = (blk_x() * 256 + tid_x()) * 4
+    g<Float32> = ld_f32(gate + i)
+    u<Float32> = ld_f32(up + i)
+    st_f32(middle + i, g / ((1.0 as Float32) + dfly2_correction_exp(-g)) * u)
+}
+
+// Add gated causal-prefix attention to the independently normalized
+// attention over the target's committed context. The sink has zero value.
+dfly2_correction_block_add(p<Int>) -> {
+    context<Int> = ld_i64(p)
+    absorbed<Int> = ld_i64(p + 8)
+    provisional<Int> = ld_i64(p + 16)
+    logits<Int> = ld_i64(p + 24)
+    gate_bias<Int> = ld_i64(p + 32)
+    relative_bias<Int> = ld_i64(p + 40)
+    sink<Int> = ld_i64(p + 48)
+    slot<Int> = ld_i64(p + 56)
+    head<Int> = blk_x()
+    lane<Int> = tid_x()
+    first<Int> = head * 512 * 4
+    bias_base<Int> = head * 16 * 4
+    peak<Float32> = ld_f32(sink + head * 4)
+    for (position in 0..slot) {
+        dot<Float32> = 0.0
+        i<Int> = lane
+        while (i < 512) {
+            dot = dot + ld_f32(absorbed + first + i * 4) * ld_f32(provisional + (position * 512 + i) * 4)
+            i = i + 32
+        }
+        dot = dot + shfl_xor_f32(dot, 16)
+        dot = dot + shfl_xor_f32(dot, 8)
+        dot = dot + shfl_xor_f32(dot, 4)
+        dot = dot + shfl_xor_f32(dot, 2)
+        dot = dot + shfl_xor_f32(dot, 1)
+        score<Float32> = dot * (0.0625 as Float32) + ld_f32(relative_bias + bias_base + (slot - position) * 4)
+        peak = max_f32(peak, score)
+        if (lane == 0) { st_shared_f32(position * 4, score) }
+    }
+    kernel_barrier()
+    if (lane == 0) {
+        total<Float32> = dfly2_correction_exp((ld_f32(sink + head * 4) as Float32) - peak)
+        for (position in 0..slot) {
+            prob<Float32> = dfly2_correction_exp(ld_shared_f32(position * 4) - peak)
+            total = total + prob
+            st_shared_f32(position * 4, prob)
+        }
+        gate<Float32> = ld_f32(logits + head * 4) + ld_f32(gate_bias + bias_base + slot * 4)
+        multiplier<Float32> = (2.0 as Float32) / ((1.0 as Float32) +
+            dfly2_correction_exp(-(2.0 as Float32) * gate)) - (1.0 as Float32)
+        st_shared_f32(24, multiplier / total)
+    }
+    kernel_barrier()
+    i<Int> = lane
+    while (i < 512) {
+        value<Float32> = 0.0
+        for (position in 0..slot) {
+            value = value + ld_shared_f32(position * 4) * ld_f32(provisional + (position * 512 + i) * 4)
+        }
+        old<Float32> = ld_f32(context + first + i * 4)
+        st_f32(context + first + i * 4, old + ld_shared_f32(24) * value)
+        i = i + 32
+    }
+}
+
+dfly2_correction_finish(p<Int>) -> {
+    hidden<Int> = ld_i64(p)
+    mlp<Int> = ld_i64(p + 8)
+    attention<Int> = ld_i64(p + 16)
+    output<Int> = ld_i64(p + 24)
+    i<Int> = blk_x() * 256 + tid_x()
+    result<Float32> = ld_f32(hidden + i * 4) + ld_f32(mlp + i * 4) + ld_f32(attention + i * 4)
+    st_f64(output + i * 8, result as Float)
+}

@@ -265,7 +265,10 @@ dfly2_q8_0_project(p<Int>, batched<Bool>) -> {
 
 // Mix selected committed target latents with this slot's causal draft
 // prefix. Each CTA owns one absorbed query and one MLA head.
-dfly2_mla_mix6(p<Int>) -> {
+dfly2_mla_mix6(p<Int>) -> { dfly2_mla_mix(p, true) }
+dfly2_correction_context(p<Int>) -> { dfly2_mla_mix(p, false) }
+
+dfly2_mla_mix(p<Int>, draft_prefix<Bool>) -> {
     queries<Int> = ld_i64(p)
     donor<Int> = ld_i64(p + 8)
     selections<Int> = ld_i64(p + 16)
@@ -275,7 +278,8 @@ dfly2_mla_mix6(p<Int>) -> {
     capacity<Int> = ld_i64(p + 48)
     heads<Int> = ld_i64(p + 56)
     if (committed < 0 || committed > capacity || capacity > 512 || heads < 1) { return }
-    rows<Int> = committed + blk_x() / heads + 1
+    rows<Int> = committed
+    if (draft_prefix) { rows = rows + blk_x() / heads + 1 }
     groups<Int> = (capacity + 3) / 4
     mask<Int> = selections + (committed - 1) * groups * 4
     query<Int> = queries + blk_x() * 512 * 4
@@ -360,7 +364,8 @@ dfly2_mla_mix6(p<Int>) -> {
                 weighted = weighted + prob * val
             }
         }
-        st_f32(output + (blk_x() * 512 + component) * 4, weighted / total)
+        if (total > 0.0) { weighted = weighted / total }
+        st_f32(output + (blk_x() * 512 + component) * 4, weighted)
         component = component + 256
     }
 }

@@ -1,0 +1,178 @@
+// DFly2 correction consumes the previous token and one normalized draft
+// row, and leaves the corrected activation for the shared vocabulary head.
+import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
+import device_bf16::{device_parameter_block}
+import glm_device_dfly2_load::{GlmDfly2Plan, glm_dfly2_weight_address}
+import glm_device_dfly2_projection::{GlmDfly2AttentionContext}
+
+share(all)
+struct GlmDfly2Correction {
+    stream<Int>, params<Int>, scratch<Int>, hidden<Int>, graphs<Vec<Int>>
+}
+
+share(all)
+struct GlmDfly2CorrectionInput {
+    hidden<Int>, embeddings<Int>, chain<Int>
+}
+
+struct GlmDfly2CorrectionWeights {
+    hnorm<Int>, enorm<Int>, gate<Int>, up<Int>, down<Int>,
+    q_input<Int>, q_norm<Int>, q_out<Int>, kv_input<Int>, kv_norm<Int>,
+    key<Int>, value<Int>, output<Int>, block_gate<Int>, gate_bias<Int>, relative_bias<Int>, sink<Int>
+}
+
+correction_weights(plan<their<GlmDfly2Plan> const>, arena<Int>)<GlmDfly2CorrectionWeights> -> {
+    prefix<String> = "hidden_correction."
+    return GlmDfly2CorrectionWeights {
+        hnorm = glm_dfly2_weight_address(plan, arena, prefix + "hidden_norm.weight", 0, [4096, 0, 0]),
+        enorm = glm_dfly2_weight_address(plan, arena, prefix + "embed_norm.weight", 0, [4096, 0, 0]),
+        gate = glm_dfly2_weight_address(plan, arena, prefix + "gate.weight", 12, [8192, 4096, 0]),
+        up = glm_dfly2_weight_address(plan, arena, prefix + "up.weight", 12, [8192, 4096, 0]),
+        down = glm_dfly2_weight_address(plan, arena, prefix + "down.weight", 12, [4096, 4096, 0]),
+        q_input = glm_dfly2_weight_address(plan, arena, prefix + "attn_q_in.weight", 12, [8192, 1536, 0]),
+        q_norm = glm_dfly2_weight_address(plan, arena, prefix + "attn_q_a_norm.weight", 0, [1536, 0, 0]),
+        q_out = glm_dfly2_weight_address(plan, arena, prefix + "attn_q_b.weight", 12, [1536, 16384, 0]),
+        kv_input = glm_dfly2_weight_address(plan, arena, prefix + "attn_kv_in.weight", 12, [8192, 512, 0]),
+        kv_norm = glm_dfly2_weight_address(plan, arena, prefix + "attn_kv_a_norm.weight", 0, [512, 0, 0]),
+        key = glm_dfly2_weight_address(plan, arena, prefix + "attn_k_b.weight", 8, [256, 512, 64]),
+        value = glm_dfly2_weight_address(plan, arena, prefix + "attn_v_b.weight", 8, [512, 256, 64]),
+        output = glm_dfly2_weight_address(plan, arena, prefix + "attn_output.weight", 12, [16384, 4096, 0]),
+        block_gate = glm_dfly2_weight_address(plan, arena, prefix + "block_gate.weight", 12, [8192, 64, 0]),
+        gate_bias = glm_dfly2_weight_address(plan, arena, prefix + "block_gate_bias.weight", 0, [16, 64, 0]),
+        relative_bias = glm_dfly2_weight_address(plan, arena, prefix + "block_rel_bias.weight", 0, [16, 64, 0]),
+        sink = glm_dfly2_weight_address(plan, arena, prefix + "block_sink.weight", 0, [64, 0, 0])
+    }
+}
+
+share(all)
+glm_dfly2_correction_destroy(correction<their<GlmDfly2Correction>>) -> {
+    if (correction.stream == 0) { return }
+    cuda_stream_sync(correction.stream)
+    for (slot in 0..correction.graphs.len() - 1) {
+        cuda_graph_release(correction.graphs.get(slot), 0)
+    }
+    if (correction.params != 0) { dev_free(correction.params) }
+    if (correction.scratch != 0) { dev_free(correction.scratch) }
+    correction.stream = 0
+    correction.params = 0
+    correction.scratch = 0
+    correction.hidden = 0
+}
+
+correction_params(host<Int>, workspace<Int>, output<Int>, slot<Int>, input<GlmDfly2CorrectionInput>,
+                  context<GlmDfly2AttentionContext>, w<GlmDfly2CorrectionWeights>) -> {
+    concat<Int> = workspace
+    provisional<Int> = concat + 8192 * 4
+    gate<Int> = provisional + 6 * 512 * 4
+    up<Int> = gate + 4096 * 4
+    middle<Int> = up + 4096 * 4
+    mlp<Int> = middle + 4096 * 4
+    q_rank<Int> = mlp + 4096 * 4
+    query<Int> = q_rank + 1536 * 4
+    absorbed<Int> = query + 16384 * 4
+    mixed<Int> = absorbed + 32768 * 4
+    logits<Int> = mixed + 32768 * 4
+    attention<Int> = logits + 64 * 4
+    prior<Int> = input.chain
+    if (slot > 0) { prior = prior + (slot - 1) * 8 }
+    hidden<Int> = input.hidden + slot * 4096 * 4
+    kv<Int> = provisional + slot * 512 * 4
+    device_parameter_block(host, [hidden, input.embeddings, prior, concat, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 72, [concat, w.hnorm, 4096, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 2 * 72, [concat + 4096 * 4, w.enorm, 4096, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 3 * 72, [w.kv_input, concat, kv, 0, 512, 8192, 0, 0, 0])
+    device_parameter_block(host + 4 * 72, [kv, w.kv_norm, 512, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 5 * 72, [w.gate, concat, gate, 0, 4096, 8192, 0, 0, 0])
+    device_parameter_block(host + 6 * 72, [w.up, concat, up, 0, 4096, 8192, 0, 0, 0])
+    device_parameter_block(host + 7 * 72, [gate, up, middle, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 8 * 72, [w.down, middle, mlp, 0, 4096, 4096, 0, 0, 0])
+    device_parameter_block(host + 9 * 72, [w.q_input, concat, q_rank, 0, 1536, 8192, 0, 0, 0])
+    device_parameter_block(host + 10 * 72, [q_rank, w.q_norm, 1536, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 11 * 72, [w.q_out, q_rank, query, 0, 16384, 1536, 0, 0, 0])
+    device_parameter_block(host + 12 * 72, [w.key, query, absorbed, 64, 512, 256, 0, 0, 0])
+    device_parameter_block(host + 13 * 72, [absorbed, context.latent, context.selection,
+        provisional, mixed, context.committed, context.capacity, 64, 0])
+    device_parameter_block(host + 14 * 72, [w.block_gate, concat, logits, 0, 64, 8192, 0, 0, 0])
+    device_parameter_block(host + 15 * 72, [mixed, absorbed, provisional, logits,
+        w.gate_bias, w.relative_bias, w.sink, slot, 0])
+    device_parameter_block(host + 16 * 72, [w.value, mixed, query, 64, 256, 512, 0, 0, 0])
+    device_parameter_block(host + 17 * 72, [w.output, query, attention, 0, 4096, 16384, 0, 0, 0])
+    device_parameter_block(host + 18 * 72, [hidden, mlp, attention, output, 0, 0, 0, 0, 0])
+    freedom {
+        at(from<loc<Float32>>(host + 72 + 24)) = 0.00001
+        at(from<loc<Float32>>(host + 2 * 72 + 24)) = 0.00001
+        at(from<loc<Float32>>(host + 4 * 72 + 24)) = 0.00001
+        at(from<loc<Float32>>(host + 10 * 72 + 24)) = 0.00001
+    }
+}
+
+share(all)
+glm_dfly2_correction_create(plan<their<GlmDfly2Plan> const>, arena<Int>, stream<Int>, attn_module<Int>,
+                             correction_module<Int>, input<GlmDfly2CorrectionInput>,
+                             context<GlmDfly2AttentionContext>)<GlmDfly2Correction> -> {
+    result<GlmDfly2Correction> = GlmDfly2Correction { stream = 0, params = 0, scratch = 0, hidden = 0, graphs = Vec() }
+    if (arena == 0 || stream == 0 || attn_module == 0 || correction_module == 0 || input.hidden == 0 ||
+        input.embeddings == 0 || input.chain == 0 || context.latent == 0 || context.selection == 0 ||
+        context.committed == 0 || context.capacity < 1 || context.capacity > 512) { return result }
+    w<GlmDfly2CorrectionWeights> = correction_weights(plan, arena)
+    if (w.hnorm == 0 || w.enorm == 0 || w.gate == 0 || w.up == 0 || w.down == 0 || w.q_input == 0 ||
+        w.q_norm == 0 || w.q_out == 0 || w.kv_input == 0 || w.kv_norm == 0 || w.key == 0 || w.value == 0 ||
+        w.output == 0 || w.block_gate == 0 || w.gate_bias == 0 || w.relative_bias == 0 || w.sink == 0) { return result }
+    embed<Int> = module_func(correction_module, "dfly2_correction_input")
+    swiglu<Int> = module_func(correction_module, "dfly2_correction_swiglu")
+    block_add<Int> = module_func(correction_module, "dfly2_correction_block_add")
+    finish<Int> = module_func(correction_module, "dfly2_correction_finish")
+    q4<Int> = module_func(attn_module, "dfly2_q4k_one")
+    q8<Int> = module_func(attn_module, "dfly2_q8_0_one")
+    norm<Int> = module_func(attn_module, "dfly2_query_rms6")
+    mix<Int> = module_func(attn_module, "dfly2_correction_context")
+    if (embed == 0 || swiglu == 0 || block_add == 0 || finish == 0 || q4 == 0 || q8 == 0 || norm == 0 ||
+        mix == 0) { return result }
+
+    scratch_bytes<Int> = (8192 + 6 * 512 + 4 * 4096 + 1536 + 16384 + 2 * 32768 + 64 + 4096) * 4
+    bytes<Int> = 6 * 19 * 72
+    result.stream = stream
+    result.scratch = dev_alloc(scratch_bytes + 4096 * 8)
+    result.params = dev_alloc(bytes)
+    host<Int> = pinned_alloc(bytes)
+    if (result.scratch == 0 || result.params == 0 || host == 0) {
+        if (host != 0) { pinned_free(host) }
+        glm_dfly2_correction_destroy(borrow(result))
+        return result
+    }
+    result.hidden = result.scratch + scratch_bytes
+    for (slot in 0..5) {
+        correction_params(host + slot * 19 * 72, result.scratch, result.hidden, slot, input, context, w)
+    }
+    rc<Int> = tensor_upload_on(stream, result.params, host, bytes)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0) {
+        glm_dfly2_correction_destroy(borrow(result))
+        return result
+    }
+    funcs<[Int;19]> = [embed, norm, norm, q4, norm, q4, q4, swiglu, q4, q4, norm, q4, q8, mix, q4, block_add, q8, q4, finish]
+    blocks<[Int;19]> = [256, 32, 32, 512, 32, 512, 512, 256, 512, 512, 32, 512, 512, 256, 512, 32, 512, 512, 256]
+    grids<[Int;19]> = [16, 1, 1, 32, 1, 256, 256, 16, 256, 96, 1, 1024, 2048, 64, 4, 64, 1024, 256, 16]
+    for (slot in 0..5) {
+        if (cuda_graph_begin_on(stream) != 0) { break }
+        stages<Int> = 19
+        if (slot == 0) { stages = 5 }
+        for (stage in 0..stages - 1) {
+            rc = launch1_on(stream, funcs[stage], grids[stage], blocks[stage], result.params + (slot * 19 + stage) * 72) as Int
+            if (rc != 0) { break }
+        }
+        graph<Int> = cuda_graph_end(stream, rc)
+        if (graph == 0) { break }
+        result.graphs.push(graph)
+    }
+    if (result.graphs.len() != 6) { glm_dfly2_correction_destroy(borrow(result)) }
+    return result
+}
+
+share(all)
+glm_dfly2_correction_enqueue(correction<their<GlmDfly2Correction> const>, slot<Int>)<Int> -> {
+    if (correction.stream == 0 || slot < 0 || slot >= correction.graphs.len()) { return -1 }
+    return cuda_graph_enqueue(correction.graphs.get(slot), correction.stream)
+}

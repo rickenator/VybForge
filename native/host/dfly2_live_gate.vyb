@@ -3,6 +3,9 @@ import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime, cuEventD
 import tensor::{module_load_path, dev_alloc, dev_free, tensor_upload_on, tensor_download_on}
 import cuda_graph::{cuda_stream_sync}
 import glm_device_collective::{GlmDeviceCollective}
+import glm_device_token::{GlmDeviceToken}
+import glm_device_dfly2_decode::{GlmDfly2Decode, GlmDfly2Modules, glm_dfly2_decode_create,
+    glm_dfly2_decode_enqueue, glm_dfly2_decode_destroy}
 import glm_device_stack::{GlmDeviceStack, GlmDsaDonation, glm_device_stack_dsa_donation}
 import glm_device_dfly2_load::{GlmDfly2Plan}
 import glm_device_dfly2_projection::{GlmDfly2AttentionContext}
@@ -76,5 +79,59 @@ dfly2_live_body_gate(stack<their<GlmDeviceStack> const>, collective<their<GlmDev
         if (first != 0) { cuEventDestroy_v2(first) }
     }
     dev_free(control)
+    return okay
+}
+
+share(all)
+dfly2_live_decode_gate(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
+                      plan<their<GlmDfly2Plan> const>, arena<Int>, token<their<GlmDeviceToken> const>,
+                      lm<Int>, anchor<Int>, host<Int>, committed<Int>)<Bool> -> {
+    modules<GlmDfly2Modules> = GlmDfly2Modules {
+        hc = module_load_path("native/build/glm_dfly2_hc.ptx"),
+        attention = module_load_path("native/build/glm_dfly2_attention.ptx"),
+        moe = module_load_path("native/build/glm_dfly2_moe.ptx"),
+        correction = module_load_path("native/build/glm_dfly2_correction.ptx"),
+        vocabulary = lm
+    }
+    draft<GlmDfly2Decode> = glm_dfly2_decode_create(plan, arena, stack, token, modules)
+    okay<Bool> = draft.stream != 0 && anchor != 0
+    if (okay) {
+        first<Int> = 0
+        last<Int> = 0
+        freedom { if (cuEventCreate(loc(first), 0) == 0) { cuEventCreate(loc(last), 0) } }
+        target_hidden<Int> = stack.output + (stack.batch_rows - 1) * 4096 * 8
+        committed_ptr<Int> = stack.row_count + stack.batch_rows * 8
+        for (trial in 0..1) {
+            if (trial == 1 && okay) { freedom { okay = cuEventRecord(first, from<loc<CVoid>>(stack.stream)) == 0 } }
+            okay = okay && glm_dfly2_decode_enqueue(borrow(draft), collective, anchor, committed_ptr, target_hidden, 5) == 0
+            if (trial == 1 && okay) { freedom { okay = cuEventRecord(last, from<loc<CVoid>>(stack.stream)) == 0 } }
+            if (okay) { okay = tensor_download_on(stack.stream, host + trial * 48, draft.ids, 48) == 0 }
+        }
+        okay = okay && cuda_stream_sync(stack.stream) == 0
+        millis<Float32> = 0.0
+        if (okay) { freedom { okay = cuEventElapsedTime(loc(millis), first, last) == 0 } }
+        if (okay) {
+            ids<String> = ""
+            freedom {
+                for (slot in 0..5) {
+                    id<Int> = at(from<loc<Int>>(host + slot * 8))
+                    again<Int> = at(from<loc<Int>>(host + 48 + slot * 8))
+                    if (id < 0 || id >= 154880 || id != again) { okay = false; break }
+                    if (slot > 0) { ids = ids + "," }
+                    ids = ids + id.to_string()
+                }
+            }
+            if (okay) {
+                println("GLM_DFLY2_LIVE_DECODE_TIME rank=" + plan.rank.to_string() + " gpu_ms=" + (millis as Float).to_string_precise())
+                println("GLM_DFLY2_LIVE_DECODE_OK rank=" + plan.rank.to_string() +
+                    " committed=" + committed.to_string() + " ids=" + ids)
+            }
+        }
+        freedom {
+            if (last != 0) { cuEventDestroy_v2(last) }
+            if (first != 0) { cuEventDestroy_v2(first) }
+        }
+    }
+    glm_dfly2_decode_destroy(borrow(draft))
     return okay
 }
