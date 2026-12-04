@@ -97,6 +97,12 @@ struct GlmDeviceBatchRoute {
 share(all)
 glm_device_batch_route_create(cuda_module<Int>, compute<Int>, hidden<Int>, gate<Int>, bias<Int>,
                               table<Int>, rows<Int>, coalesced<Bool>)<GlmDeviceBatchRoute> -> {
+    return glm_device_batch_route_create_prefix(cuda_module, compute, hidden, gate, bias, table, rows, coalesced, 0)
+}
+
+share(all)
+glm_device_batch_route_create_prefix(cuda_module<Int>, compute<Int>, hidden<Int>, gate<Int>, bias<Int>,
+                                     table<Int>, rows<Int>, coalesced<Bool>, active_rows<Int>)<GlmDeviceBatchRoute> -> {
     empty<GlmDeviceBatchRoute> = GlmDeviceBatchRoute { graph = 0, stream = 0, arena = 0, rows = 0, groups = 0,
         offsets = 0, assignments = 0, input_rows = 0, row_map = 0, weights = 0, status = 0 }
     if (rows < 2 || rows > 16 || cuda_module == 0 || compute == 0 ||
@@ -124,6 +130,10 @@ glm_device_batch_route_create(cuda_module<Int>, compute<Int>, hidden<Int>, gate<
     select_fn<Int> = module_func(cuda_module, select_name)
     group_name<String> = "glm_route_group_batch"
     if (rows > 8) { group_name = "glm_route_group_sixteen" }
+    if (active_rows != 0) {
+        if (rows <= 8) { return empty }
+        group_name = "glm_route_group_sixteen_prefix"
+    }
     group<Int> = module_func(cuda_module, group_name)
     if (project == 0 || select_fn == 0 || group == 0) { return empty }
     param_bytes<Int> = 160
@@ -141,10 +151,10 @@ glm_device_batch_route_create(cuda_module<Int>, compute<Int>, hidden<Int>, gate<
     input_rows<Int> = assignments + slot_bytes
     row_map<Int> = input_rows + slot_bytes
     offsets<Int> = row_map + slot_bytes
-    args<[Int;18]> = [hidden, gate, logits, rows, logits, bias, pairs, 0,
-        pairs, table, groups, offsets, assignments, input_rows, row_map, weights, status, rows]
+    args<[Int;19]> = [hidden, gate, logits, rows, logits, bias, pairs, 0,
+        pairs, table, groups, offsets, assignments, input_rows, row_map, weights, status, rows, active_rows]
     freedom {
-        for (i in 0..17) { at(from<loc<Int>>(host + i * 8)) = args[i] }
+        for (i in 0..18) { at(from<loc<Int>>(host + i * 8)) = args[i] }
         at(from<loc<Float>>(host + 56)) = 2.5
     }
     rc<Int> = tensor_upload_on(compute, arena, host, param_bytes)

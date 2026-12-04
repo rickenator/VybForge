@@ -372,10 +372,11 @@ glm_route_rank_pack(p<Int>) -> {
 
 // Pack rank-owned assignments in expert order. One group owns one packed
 // weight traversal, with a compact contiguous range of input rows.
-glm_route_group_batch(p<Int>) -> { route_group_batch(p, false) }
-glm_route_group_sixteen(p<Int>) -> { route_group_batch(p, true) }
+glm_route_group_batch(p<Int>) -> { route_group_batch(p, false, false) }
+glm_route_group_sixteen(p<Int>) -> { route_group_batch(p, true, false) }
+glm_route_group_sixteen_prefix(p<Int>) -> { route_group_batch(p, true, true) }
 
-route_group_batch(p<Int>, wide<Bool>) -> {
+route_group_batch(p<Int>, wide<Bool>, active_prefix<Bool>) -> {
     if (tid_x() != 0) { return }
     pairs<Int> = ld_i64(p)
     table<Int> = ld_i64(p + 8)
@@ -388,6 +389,13 @@ route_group_batch(p<Int>, wide<Bool>) -> {
     status<Int> = ld_i64(p + 64)
     rows<Int> = ld_i64(p + 72)
     if (rows < 1 || rows > 16 || (!wide && rows > 8)) { return }
+    // The caller only verifies this causal prefix. Clear every slot so
+    // the fixed-size downstream grids can safely skip padded assignments.
+    live<Int> = rows
+    if (active_prefix) {
+        kept<Int> = ld_i64(ld_i64(p + 80))
+        if (kept > 0 && kept < rows) { live = kept }
+    }
     for (i in 0..rows * 8 - 1) {
         st_u32(experts + i * 4, 4294967295 as UInt32)
         st_u32(assignment_ids + i * 4, 4294967295 as UInt32)
@@ -400,7 +408,7 @@ route_group_batch(p<Int>, wide<Bool>) -> {
         st_shared_u32(expert * 4, 0 as UInt32)
         if (wide) { st_shared_u32((288 + expert) * 4, 0 as UInt32) }
     }
-    for (row in 0..rows - 1) {
+    for (row in 0..live - 1) {
         lane_shift<Int> = row * 4
         plane<Int> = 0
         if (wide && row >= 8) { lane_shift = (row - 8) * 4; plane = 288 }
@@ -428,7 +436,7 @@ route_group_batch(p<Int>, wide<Bool>) -> {
         if ((mask != 0 || right_mask != 0) && ld_i64(table + expert * 8) != 0) {
             st_u32(experts + group * 4, expert as UInt32)
             st_u32(offsets + group * 4, assigned as UInt32)
-            for (row in 0..rows - 1) {
+            for (row in 0..live - 1) {
                 shift<Int> = row * 4
                 field<Int> = mask
                 counts<Int> = row_counts

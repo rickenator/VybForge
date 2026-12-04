@@ -20,7 +20,7 @@ import glm_device_dsa_load::{GlmDsaLayerImage, glm_dsa_load_scratch_bytes, glm_d
 import glm_device_split_k_output::{GlmDeviceSplitKOutput, glm_device_split_k_output_empty,
     glm_device_split_k_output_create, glm_device_split_k_output_enqueue}
 import glm_device_ffn_load::{GlmFfnLayerImage, glm_ffn_layer_load_stack}
-import glm_device_route::{GlmDeviceRoute, glm_device_route_create_layout, GlmDeviceBatchRoute, glm_device_batch_route_create}
+import glm_device_route::{GlmDeviceRoute, glm_device_route_create_layout, GlmDeviceBatchRoute, glm_device_batch_route_create_prefix}
 import glm_device_experts::{GlmExpertWorkspace, GlmDeviceExperts, glm_expert_workspace, glm_expert_workspace_bytes,
     glm_device_experts_create, glm_expert_lut_init, glm_expert_basis_init, glm_expert_batch_workspace_bytes, glm_expert_fused_workspace_bytes, glm_device_experts_batch_create_tiles}
 import glm_device_expert_load::{GlmExpertWeightImage, GlmExpertPlan, glm_device_expert_plan_scratch, glm_device_expert_load_planned,
@@ -71,7 +71,7 @@ stack_tree_empty()<GlmStackTree> -> {
 
 share(all)
 struct GlmDeviceStack {
-    stream<Int>, capacity<Int>, batch_rows<Int>, kda_heads<Int>, dsa_heads<Int>, input<Int>, output<Int>, row_count<Int>,
+    stream<Int>, capacity<Int>, batch_rows<Int>, kda_heads<Int>, dsa_heads<Int>, input<Int>, output<Int>, row_count<Int>, route_rows<Int>,
     cursor_fn<Int>, cursor_args<Int>, state_slot<Int>, state_slots<Int>, commit_fn<Int>, commit_args<Int>, state_base<Int>, state_bytes<Int>, kda_meta<Int>, prefixes<Vec<GlmStackKdaPrefix>>, layers<Vec<GlmStackLayer>>,
     scalar_input<Int>, scalar_output<Int>, scalar_layers<Vec<GlmStackLayer>>,
     alternate_rows<Int>, alternate_input<Int>, alternate_output<Int>, alternate_cursor_args<Int>, alternate_layers<Vec<GlmStackLayer>>,
@@ -136,6 +136,7 @@ glm_device_stack_reset(stack<their<GlmDeviceStack> const>)<Int> -> {
     rc<Int> = cuda_memset_zero_on(stack.stream, stack.state_base, stack.state_bytes)
     if (rc != 0) { return rc }
     rc = cuda_memset_zero_on(stack.stream, stack.row_count, 8)
+    if (rc == 0 && stack.route_rows != 0) { rc = cuda_memset_zero_on(stack.stream, stack.route_rows, 8) }
     if (rc == 0 && stack.kda_meta != 0) { rc = cuda_memset_zero_on(stack.stream, stack.kda_meta, 24) }
     if (rc != 0 || stack.state_slot == 0) { return rc }
     return cuda_memset_zero_on(stack.stream, stack.state_slot, 8)
@@ -366,8 +367,8 @@ stack_capture_layer(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> 
         reduce<Int> = 0
         shared<Int> = ffn_rows
         if (layer >= 3) {
-            batch_route = glm_device_batch_route_create(modules.router, stream, ffn_input,
-                weights.router, weights.router_bias, table, rows, weights.router_coalesced)
+            batch_route = glm_device_batch_route_create_prefix(modules.router, stream, ffn_input,
+                weights.router, weights.router_bias, table, rows, weights.router_coalesced, stack.route_rows)
             if (!stack_graph(stack, batch_route.graph, batch_route.arena)) { return false }
             experts = glm_device_experts_batch_create_tiles(borrow(work.experts), borrow(batch_route),
                 modules.exl, modules.grouped, ffn_input, table, modules.lut, routed_out, modules.grouped_tiles)
@@ -521,6 +522,11 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     }
     stack.row_count = stack_alloc(stack, (batch_rows + 1) * 8)
     if (stack.row_count == 0) { return false }
+    if ((env_get("VYBFORGE_DEVICE_ROUTE_PREFIX") else "0") == "1") {
+        if (batch_rows <= 8 || !retain_prefix || tree_view || scalar_view || alternate_rows != 0) { return false }
+        stack.route_rows = stack_alloc(stack, 8)
+        if (stack.route_rows == 0 || cuda_memset_zero_on(load, stack.route_rows, 8) != 0) { return false }
+    }
     if (rotating) {
         stack.state_slot = stack_alloc(stack, 8)
         commit_name<String> = "kda_commit_state_slot"
@@ -798,7 +804,7 @@ share(all)
 glm_device_stack_alternate_view(owner<their<GlmDeviceStack> const>)<GlmDeviceStack> -> {
     return GlmDeviceStack { stream = owner.stream, capacity = owner.capacity, batch_rows = owner.alternate_rows,
         kda_heads = owner.kda_heads, dsa_heads = owner.dsa_heads, input = owner.alternate_input, output = owner.alternate_output,
-        row_count = owner.row_count, cursor_fn = owner.cursor_fn, cursor_args = owner.alternate_cursor_args,
+        row_count = owner.row_count, route_rows = owner.route_rows, cursor_fn = owner.cursor_fn, cursor_args = owner.alternate_cursor_args,
         state_slot = owner.state_slot, state_slots = owner.state_slots, commit_fn = owner.commit_fn,
         commit_args = owner.commit_args, state_base = owner.state_base, state_bytes = owner.state_bytes, kda_meta = owner.kda_meta,
         prefixes = Vec(), layers = owner.alternate_layers, scalar_input = 0, scalar_output = 0, scalar_layers = Vec(),
@@ -822,7 +828,7 @@ glm_device_stack_tree_view(owner<their<GlmDeviceStack> const>)<GlmDeviceStack> -
 
 stack_load(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
            compute<Int>, transfer<Int>, batch_rows<Int>, retain_prefix<Bool>, scalar_view<Bool>, alternate_rows<Int>, tree_view<Bool>)<GlmDeviceStack> -> {
-    stack<GlmDeviceStack> = GlmDeviceStack { stream = compute, capacity = capacity, batch_rows = batch_rows, kda_heads = 64, dsa_heads = 64, input = 0, output = 0, row_count = 0,
+    stack<GlmDeviceStack> = GlmDeviceStack { stream = compute, capacity = capacity, batch_rows = batch_rows, kda_heads = 64, dsa_heads = 64, input = 0, output = 0, row_count = 0, route_rows = 0,
         cursor_fn = 0, cursor_args = 0, state_slot = 0, state_slots = 0, commit_fn = 0, commit_args = 0, state_base = 0, state_bytes = 0, kda_meta = 0, prefixes = Vec(), layers = Vec(), scalar_input = 0, scalar_output = 0, scalar_layers = Vec(), alternate_rows = 0, alternate_input = 0, alternate_output = 0, alternate_cursor_args = 0, alternate_layers = Vec(),
         kda_fork = cuda_capture_fork_empty(), dsa_fork = cuda_capture_fork_empty(), tree = stack_tree_empty(), memory = Vec(), graphs = Vec() }
     if (compute == 0 || transfer == 0 || depth < 1 || depth > 45 || rank < 0 || rank > 1 ||

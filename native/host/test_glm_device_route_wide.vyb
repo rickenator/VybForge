@@ -11,16 +11,21 @@ main()<Int> -> {
     rank<Int> = (env_get("RANK") else "0").to_int()
     if (rank < 0 || rank > 1 || tensor_init() != 0) { return 1 }
     module_handle<Int> = module_load_path("native/build/glm_route_select.ptx")
-    pack<Int> = module_func(module_handle, "glm_route_group_sixteen")
+    rows<Int> = 16
+    live<Int> = (env_get("VYBFORGE_TEST_ROUTE_ROWS") else "16").to_int()
+    if (live < 1 || live > rows) { return 1 }
+    kernel<String> = "glm_route_group_sixteen"
+    if (live < rows) { kernel = "glm_route_group_sixteen_prefix" }
+    pack<Int> = module_func(module_handle, kernel)
     stream<Int> = cuda_stream_nonblocking()
     if (pack == 0 || stream == 0) { return 2 }
-    rows<Int> = 16
     slots<Int> = 8 * rows
     pairs_bytes<Int> = slots * 16
     input_bytes<Int> = pairs_bytes + 288 * 8
     plan_bytes<Int> = slots * 28 + 8 + rows * 8
-    arena<Int> = dev_alloc(input_bytes + plan_bytes + 80)
-    host<Int> = pinned_alloc(input_bytes + plan_bytes + 80)
+    args_bytes<Int> = 96
+    arena<Int> = dev_alloc(input_bytes + plan_bytes + args_bytes)
+    host<Int> = pinned_alloc(input_bytes + plan_bytes + args_bytes)
     if (arena == 0 || host == 0) { return 2 }
     groups<Int> = arena + input_bytes
     offsets<Int> = groups + slots * 4
@@ -47,9 +52,13 @@ main()<Int> -> {
     host_params<Int> = host + input_bytes + plan_bytes
     device_parameter_block(host_params, [arena, arena + pairs_bytes, groups, offsets, assignments,
         input_rows, row_map, weights, status])
-    freedom { at(from<loc<Int>>(host_params + 72)) = rows }
+    freedom {
+        at(from<loc<Int>>(host_params + 72)) = rows
+        at(from<loc<Int>>(host_params + 80)) = params + 88
+        at(from<loc<Int>>(host_params + 88)) = live
+    }
     if (tensor_upload_on(stream, arena, host, input_bytes) != 0 ||
-        tensor_upload_on(stream, params, host_params, 80) != 0 ||
+        tensor_upload_on(stream, params, host_params, args_bytes) != 0 ||
         launch1_on(stream, pack, 1, 256, params) != 0 ||
         tensor_download_on(stream, host, groups, plan_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 3 }
     delta<Int> = groups - host
@@ -66,7 +75,7 @@ main()<Int> -> {
         for (id in 0..287) {
             before<Int> = count
             if (id % 2 == rank) {
-                for (row in 0..rows - 1) {
+                for (row in 0..live - 1) {
                     for (slot in 0..7) {
                         if (expert_for(row, slot) == id) {
                             destination<Int> = row * 8 + local[row]
@@ -89,10 +98,16 @@ main()<Int> -> {
         if (at(from<loc<UInt32>>(offsets + grouped * 4)) as Int != count) { return 6 }
         for (row in 0..rows - 1) {
             if (at(from<loc<Float>>(status + row * 8)) != 0.0) { return 6 }
+            if (row >= live) {
+                for (slot in 0..7) {
+                    if (at(from<loc<UInt32>>(row_map + (row * 8 + slot) * 4)) as Int != 4294967295 ||
+                        at(from<loc<Float>>(weights + (row * 8 + slot) * 8)) != 0.0) { return 6 }
+                }
+            }
         }
     }
     println("GLM_DEVICE_WIDE_ROUTE_EXACT rank=" + rank.to_string() + " rows=" + rows.to_string() +
-        " groups=" + grouped.to_string() + " assignments=" + count.to_string())
+        " live_rows=" + live.to_string() + " groups=" + grouped.to_string() + " assignments=" + count.to_string())
     dev_free(arena)
     pinned_free(host)
     cuda_stream_destroy(stream)
