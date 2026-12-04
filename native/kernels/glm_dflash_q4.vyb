@@ -39,7 +39,10 @@ glm_dflash_q4_pack(params<Int>) -> {
 
 // This projection only proposes tokens. The separate GLM target stack
 // always verifies them with its original weights and arithmetic.
-glm_dflash_q4_mlp(params<Int>) -> {
+glm_dflash_q4_mlp(params<Int>) -> { glm_dflash_q4_mlp_core(params, 8) }
+glm_dflash_q4_mlp_four(params<Int>) -> { glm_dflash_q4_mlp_core(params, 4) }
+
+glm_dflash_q4_mlp_core(params<Int>, rows<Int>) -> {
     input<Int> = ld_i64(params)
     packed<Int> = ld_i64(params + 8)
     partial<Int> = ld_i64(params + 16)
@@ -74,10 +77,12 @@ glm_dflash_q4_mlp(params<Int>) -> {
                 sum1 = sum1 + ld_f32n(activation + stride * 1) * value
                 sum2 = sum2 + ld_f32n(activation + stride * 2) * value
                 sum3 = sum3 + ld_f32n(activation + stride * 3) * value
-                sum4 = sum4 + ld_f32n(activation + stride * 4) * value
-                sum5 = sum5 + ld_f32n(activation + stride * 5) * value
-                sum6 = sum6 + ld_f32n(activation + stride * 6) * value
-                sum7 = sum7 + ld_f32n(activation + stride * 7) * value
+                if (rows == 8) {
+                    sum4 = sum4 + ld_f32n(activation + stride * 4) * value
+                    sum5 = sum5 + ld_f32n(activation + stride * 5) * value
+                    sum6 = sum6 + ld_f32n(activation + stride * 6) * value
+                    sum7 = sum7 + ld_f32n(activation + stride * 7) * value
+                }
                 activation = activation + 4
                 q = q >> 4
             }
@@ -85,15 +90,17 @@ glm_dflash_q4_mlp(params<Int>) -> {
         weight = weight + 9 * 1024
         group = group + 1
     }
-    result<Int> = partial + (split * 8 * columns + panel * 256 + tid_x()) * 4
+    result<Int> = partial + (split * rows * columns + panel * 256 + tid_x()) * 4
     st_f32(result + columns * 0, sum0)
     st_f32(result + columns * 4, sum1)
     st_f32(result + columns * 8, sum2)
     st_f32(result + columns * 12, sum3)
-    st_f32(result + columns * 16, sum4)
-    st_f32(result + columns * 20, sum5)
-    st_f32(result + columns * 24, sum6)
-    st_f32(result + columns * 28, sum7)
+    if (rows == 8) {
+        st_f32(result + columns * 16, sum4)
+        st_f32(result + columns * 20, sum5)
+        st_f32(result + columns * 24, sum6)
+        st_f32(result + columns * 28, sum7)
+    }
 }
 
 // One warp quantizes a group of 64 draft features for every projection
@@ -147,7 +154,10 @@ q4_signed_bytes(packed<UInt32>)<UInt32> -> {
     return (((digits | high_bits) - (134744072 as UInt32)) ^ high_bits)
 }
 
-glm_dflash_q4_dot4a(p<Int>) -> {
+glm_dflash_q4_dot4a(p<Int>) -> { glm_dflash_q4_dot4a_core(p, 8) }
+glm_dflash_q4_dot4a_four(p<Int>) -> { glm_dflash_q4_dot4a_core(p, 4) }
+
+glm_dflash_q4_dot4a_core(p<Int>, rows<Int>) -> {
     input<Int> = ld_i64(p)
     packed<Int> = ld_i64(p + 8)
     partial<Int> = ld_i64(p + 16)
@@ -192,34 +202,40 @@ glm_dflash_q4_dot4a(p<Int>) -> {
             dot2 = dp4a_s32(high, ld_u32(x + stride * 2 + 4), dot2)
             dot3 = dp4a_s32(low, ld_u32(x + stride * 3), dot3)
             dot3 = dp4a_s32(high, ld_u32(x + stride * 3 + 4), dot3)
-            dot4 = dp4a_s32(low, ld_u32(x + stride * 4), dot4)
-            dot4 = dp4a_s32(high, ld_u32(x + stride * 4 + 4), dot4)
-            dot5 = dp4a_s32(low, ld_u32(x + stride * 5), dot5)
-            dot5 = dp4a_s32(high, ld_u32(x + stride * 5 + 4), dot5)
-            dot6 = dp4a_s32(low, ld_u32(x + stride * 6), dot6)
-            dot6 = dp4a_s32(high, ld_u32(x + stride * 6 + 4), dot6)
-            dot7 = dp4a_s32(low, ld_u32(x + stride * 7), dot7)
-            dot7 = dp4a_s32(high, ld_u32(x + stride * 7 + 4), dot7)
+            if (rows == 8) {
+                dot4 = dp4a_s32(low, ld_u32(x + stride * 4), dot4)
+                dot4 = dp4a_s32(high, ld_u32(x + stride * 4 + 4), dot4)
+                dot5 = dp4a_s32(low, ld_u32(x + stride * 5), dot5)
+                dot5 = dp4a_s32(high, ld_u32(x + stride * 5 + 4), dot5)
+                dot6 = dp4a_s32(low, ld_u32(x + stride * 6), dot6)
+                dot6 = dp4a_s32(high, ld_u32(x + stride * 6 + 4), dot6)
+                dot7 = dp4a_s32(low, ld_u32(x + stride * 7), dot7)
+                dot7 = dp4a_s32(high, ld_u32(x + stride * 7 + 4), dot7)
+            }
         }
         scale<Float32> = ld_f32n(weight)
         sum0 = sum0 + (dot0 as Float32) * scale * ld_f32n(activation + stride * 0)
         sum1 = sum1 + (dot1 as Float32) * scale * ld_f32n(activation + stride * 1)
         sum2 = sum2 + (dot2 as Float32) * scale * ld_f32n(activation + stride * 2)
         sum3 = sum3 + (dot3 as Float32) * scale * ld_f32n(activation + stride * 3)
-        sum4 = sum4 + (dot4 as Float32) * scale * ld_f32n(activation + stride * 4)
-        sum5 = sum5 + (dot5 as Float32) * scale * ld_f32n(activation + stride * 5)
-        sum6 = sum6 + (dot6 as Float32) * scale * ld_f32n(activation + stride * 6)
-        sum7 = sum7 + (dot7 as Float32) * scale * ld_f32n(activation + stride * 7)
+        if (rows == 8) {
+            sum4 = sum4 + (dot4 as Float32) * scale * ld_f32n(activation + stride * 4)
+            sum5 = sum5 + (dot5 as Float32) * scale * ld_f32n(activation + stride * 5)
+            sum6 = sum6 + (dot6 as Float32) * scale * ld_f32n(activation + stride * 6)
+            sum7 = sum7 + (dot7 as Float32) * scale * ld_f32n(activation + stride * 7)
+        }
         weight = weight + 9 * 1024
         group = group + 1
     }
-    result<Int> = partial + (split * 8 * columns + panel * 256 + tid_x()) * 4
+    result<Int> = partial + (split * rows * columns + panel * 256 + tid_x()) * 4
     st_f32(result + columns * 0, sum0)
     st_f32(result + columns * 4, sum1)
     st_f32(result + columns * 8, sum2)
     st_f32(result + columns * 12, sum3)
-    st_f32(result + columns * 16, sum4)
-    st_f32(result + columns * 20, sum5)
-    st_f32(result + columns * 24, sum6)
-    st_f32(result + columns * 28, sum7)
+    if (rows == 8) {
+        st_f32(result + columns * 16, sum4)
+        st_f32(result + columns * 20, sum5)
+        st_f32(result + columns * 24, sum6)
+        st_f32(result + columns * 28, sum7)
+    }
 }

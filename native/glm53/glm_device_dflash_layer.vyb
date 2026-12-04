@@ -12,7 +12,7 @@ share(all)
 struct GlmDflashLayerImage {
     arena<Int>, attention_conv<Int>, query<Int>, key<Int>, value<Int>, attention_out<Int>,
     mlp_conv<Int>, gate<Int>, up<Int>, down<Int>, input_norm<Int>, post_attention_norm<Int>,
-    qnorm<Int>, knorm<Int>, attention_base<Int>, mlp_base<Int>, k4<Bool>, sharded<Bool>, q4_project<Int>, quantize<Int>, dspark<Bool>
+    qnorm<Int>, knorm<Int>, attention_base<Int>, mlp_base<Int>, k4<Bool>, sharded<Bool>, q4_project<Int>, q4_four<Int>, quantize<Int>, dspark<Bool>
 }
 
 share(all)
@@ -26,7 +26,7 @@ glm_block_draft_load_layer(index<their<StIndex> const>, layer<Int>, stream<Int>,
                            host<Int>, layout<GlmBf16Layout>, mlp_rank<Int>, dspark<Bool>)<GlmDflashLayerImage> -> {
     empty<GlmDflashLayerImage> = GlmDflashLayerImage { arena = 0, attention_conv = 0, query = 0, key = 0, value = 0,
         attention_out = 0, mlp_conv = 0, gate = 0, up = 0, down = 0, input_norm = 0, post_attention_norm = 0,
-        qnorm = 0, knorm = 0, attention_base = 0, mlp_base = 0, k4 = false, sharded = false, q4_project = 0, quantize = 0, dspark = dspark }
+        qnorm = 0, knorm = 0, attention_base = 0, mlp_base = 0, k4 = false, sharded = false, q4_project = 0, q4_four = 0, quantize = 0, dspark = dspark }
     names<[String;15]> = ["attention_conv.kernel_projection.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
         "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp_conv.kernel_projection.weight", "mlp.gate_proj.weight",
         "mlp.up_proj.weight", "mlp.down_proj.weight", "input_layernorm.weight", "post_attention_layernorm.weight",
@@ -37,6 +37,7 @@ glm_block_draft_load_layer(index<their<StIndex> const>, layer<Int>, stream<Int>,
     if (host == 0 || stream == 0 || layout.scratch == 0 || layer < 0 || layer >= 6 || mlp_rank < -1 || mlp_rank > 1) { return empty }
     q4_pack<Int> = 0
     q4_project<Int> = 0
+    q4_four<Int> = 0
     quantize<Int> = 0
     q4_mode<String> = env_get("VYBFORGE_DFLASH2_Q4_MLP") else "0"
     if (q4_mode == "1" || q4_mode == "dot") {
@@ -44,8 +45,10 @@ glm_block_draft_load_layer(index<their<StIndex> const>, layer<Int>, stream<Int>,
         if (q4_module == 0) { return empty }
         q4_pack = module_func(q4_module, "glm_dflash_q4_pack")
         q4_project = module_func(q4_module, "glm_dflash_q4_mlp")
+        q4_four = module_func(q4_module, "glm_dflash_q4_mlp_four")
         if (q4_mode == "dot") {
             q4_project = module_func(q4_module, "glm_dflash_q4_dot4a")
+            q4_four = module_func(q4_module, "glm_dflash_q4_dot4a_four")
             quantize = module_func(q4_module, "glm_dflash_q8_activation")
             if (quantize == 0) { return empty }
         }
@@ -105,7 +108,7 @@ glm_block_draft_load_layer(index<their<StIndex> const>, layer<Int>, stream<Int>,
         mlp_conv = arena + device_offsets.get(5), gate = arena + device_offsets.get(6), up = arena + device_offsets.get(7),
         down = arena + device_offsets.get(8), input_norm = arena + device_offsets.get(9),
         post_attention_norm = arena + device_offsets.get(10), qnorm = arena + device_offsets.get(11),
-        knorm = arena + device_offsets.get(12), attention_base = arena + device_offsets.get(13), mlp_base = arena + device_offsets.get(14), k4 = layout.k4, sharded = mlp_rank >= 0, q4_project = q4_project, quantize = quantize, dspark = dspark }
+        knorm = arena + device_offsets.get(12), attention_base = arena + device_offsets.get(13), mlp_base = arena + device_offsets.get(14), k4 = layout.k4, sharded = mlp_rank >= 0, q4_project = q4_project, q4_four = q4_four, quantize = quantize, dspark = dspark }
 }
 
 dflash_q4_stage(layout<GlmBf16Layout>, stream<Int>, pack<Int>, target<Int>, source<Int>,
@@ -252,7 +255,8 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
     if (weights.arena == 0 || input.stream == 0 || input.hidden == 0 || input.context == 0 ||
         input.cursor == 0 || input.kept == 0 || input.rope == 0 || input.workspace == 0 || input.output == 0 ||
         input.capacity < 8 || input.context_rows < 2 || input.context_rows > 8 ||
-        (input.proposal_rows != 8 && (!weights.dspark || input.proposal_rows != 4 || weights.q4_project != 0)) ||
+        (input.proposal_rows != 8 && ((!weights.dspark && !input.causal) || input.proposal_rows != 4 ||
+            (weights.q4_project != 0 && weights.q4_four == 0))) ||
         ((weights.sharded || weights.q4_project != 0) && input.mma_module != 0)) { return empty }
 
     width<Int> = 4096
@@ -365,11 +369,13 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
         dflash_command(borrow(draft), mix, rows * 16, 256, [normalized, weights.mlp_base, coefficients, mixed, rows, 0, 0, 0, 0])
     }
     dflash_cast(borrow(draft), mixed, rows * width)
+    q4_projection<Int> = weights.q4_project
+    if (rows == 4) { q4_projection = weights.q4_four }
     local_expanded<Int> = expanded
     local_output<Int> = width
     if (weights.sharded) { local_expanded = expanded / 2; local_output = width / 2 }
-    dflash_project(borrow(draft), weights.gate, gate, width, local_expanded, rows, weights.q4_project)
-    dflash_project(borrow(draft), weights.up, up, width, local_expanded, rows, weights.q4_project)
+    dflash_project(borrow(draft), weights.gate, gate, width, local_expanded, rows, q4_projection)
+    dflash_project(borrow(draft), weights.up, up, width, local_expanded, rows, q4_projection)
     dflash_command(borrow(draft), swiglu, rows * local_expanded / 256, 256,
         [gate, up, activated, rows * local_expanded, 0, 0, 0, 0, 0])
 
@@ -382,7 +388,7 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
         dflash_command(borrow(draft), join, rows * expanded / 256, 256, [gate, activated, rows, expanded, 0, 0, 0, 0, 0])
     }
     dflash_cast(borrow(draft), activated, rows * expanded)
-    dflash_project(borrow(draft), weights.down, normalized, expanded, local_output, rows, weights.q4_project)
+    dflash_project(borrow(draft), weights.down, normalized, expanded, local_output, rows, q4_projection)
     if (weights.sharded) {
         down_graph = dflash_capture(borrow(draft), input.stream)
         draft = dflash_commands(staging, params + 2 * params_bytes, cast, project, reduce, input.workspace, weights.quantize, quantized)

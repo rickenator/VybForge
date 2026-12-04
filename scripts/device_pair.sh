@@ -358,6 +358,9 @@ fi
 ptx=()
 for kernel in "${kernels[@]}"; do ptx+=("native/build/$kernel.ptx"); done
 if [[ $attn_prefetch == 1 ]]; then ptx+=(native/build/glm_attention_prefetch.ptx); fi
+if [[ ${dflash_revision:-} == dae6d319510889a7f1ac5242d5b7fb2d5d95eb05 ]]; then
+    ptx+=(native/build/glm_dflash_block_long.ptx)
+fi
 sm121=${VYBFORGE_DEVICE_SM121:-0}
 case "$sm121" in 0|1) ;; *) exit 2 ;; esac
 printf '%s\n' "$sm121" >"$artifacts/sm121"
@@ -443,6 +446,7 @@ rank_env=(
     "VYBFORGE_DEVICE_MTP_VERIFY_GPU=$mtp_gpu_verify"
     "VYBFORGE_DFLASH2_CHECKPOINT=$dflash_checkpoint"
     "VYBFORGE_DFLASH2_REVISION=${dflash_revision:-}"
+    "VYBFORGE_DFLASH2_MODAL_SHORT=${VYBFORGE_DFLASH2_MODAL_SHORT:-0}"
     "VYBFORGE_DSPARK_CHECKPOINT=$dflash_checkpoint"
     "VYBFORGE_DFLASH2_SELECTOR=$dflash_selector"
     "VYBFORGE_DFLASH2_MMA=$dflash_mma"

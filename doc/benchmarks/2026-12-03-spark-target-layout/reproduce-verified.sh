@@ -74,6 +74,7 @@ cd "$root"
 export VYB_STDLIB="$stdlib"
 kernels=(glm53-ptx)
 if [[ $draft_q4 != 0 ]]; then kernels+=(glm53-draft-q4-ptx); fi
+if [[ $draft_revision == dae6d319510889a7f1ac5242d5b7fb2d5d95eb05 ]]; then kernels+=(glm53-dflash-long-ptx); fi
 make -j3 -f native/Makefile VYB="$compiler" "${kernels[@]}"
 
 native=(
@@ -108,6 +109,7 @@ native=(
     "VYBFORGE_DEVICE_HEAD_PRECAST=$head_precast"
     "VYBFORGE_DFLASH2_Q4_MLP=$draft_q4"
     "VYBFORGE_DFLASH2_VOCAB_Q4=$draft_vocab_q4"
+    "VYBFORGE_DFLASH2_MODAL_SHORT=${VYBFORGE_BENCH_MODAL_SHORT:-0}"
     "VYBFORGE_DEVICE_DSA_BATCH=$dsa_batch"
     "VYBFORGE_DEVICE_DSA_PANEL=$dsa_panel"
     VYBFORGE_DEVICE_DSA_OVERLAP=1
