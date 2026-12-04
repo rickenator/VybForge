@@ -175,6 +175,7 @@ bench_cli_trace(source<String>, output<String>, label<String>, mode<String>, exp
     }
     started<Int> = -1
     done<Int> = -1
+    oracle_log<Bool> = false
     tokens<Vec<Int>> = Vec()
     arrivals<Vec<Int>> = Vec()
     while (raw.len() > 0) {
@@ -182,6 +183,7 @@ bench_cli_trace(source<String>, output<String>, label<String>, mode<String>, exp
         if (end < 0) { return 4 }
         line<String> = raw.substring(0, end)
         raw = raw.substring(end + 1, raw.len())
+        if (line.index_of("GLM_DEVICE_ORACLE_DIAGNOSTIC rank=0 ") == 0) { oracle_log = true }
         if (line.index_of("GLM_DEVICE_CALL ") == 0) {
             if (started >= 0 || bench_cli_field(line, " prompt_tokens=") != context) { return 4 }
             started = bench_cli_field(line, " started_ms=")
@@ -199,7 +201,8 @@ bench_cli_trace(source<String>, output<String>, label<String>, mode<String>, exp
             if (done != tokens.len()) { return 4 }
         }
     }
-    if (started < 0 || done <= 0 || (expected > 0 && done != expected)) { return 4 }
+    if (started < 0 || done <= 0 || (expected > 0 && done != expected) ||
+        oracle_log != (mode == "oracle")) { return 4 }
     trace<String> = "{\"complete\":true,\"workload\":\"" + label + "\",\"mode\":\"" + mode +
         "\",\"timing_source\":\"native_cli\",\"context_tokens\":" + context.to_string() +
         ",\"started_ms\":" + started.to_string() + ",\"token_ids\":" + bench_numbers(borrow(tokens)) +
@@ -209,7 +212,8 @@ bench_cli_trace(source<String>, output<String>, label<String>, mode<String>, exp
     if (expected > 0) { minimum = expected }
     m<GlmBenchMetrics> = glm_bench_metrics_minimum(borrow(arrivals), started, minimum)
     if (m.measured == 0) { return 5 }
-    bench_print(label + "-native-cli", borrow(m))
+    if (oracle_log) { bench_print(label + "-oracle-diagnostic", borrow(m)) }
+    else { bench_print(label + "-native-cli", borrow(m)) }
     return 0
 }
 
@@ -386,9 +390,21 @@ bench_parity(label<String>, greedy_path<String>, candidate_path<String>, candida
 
 main()<Int> -> {
     mode<String> = env_get("VYBFORGE_BENCH_MODE") else "greedy"
-    if (mode != "greedy" && mode != "speculative") { println("Benchmark mode must be greedy or speculative"); return 2 }
     label<String> = env_get("VYBFORGE_BENCH_WORKLOAD") else ""
     cli<String> = env_get("VYBFORGE_BENCH_FROM_NATIVE_LOG") else ""
+    oracle_source<String> = env_get("VYBFORGE_BENCH_ORACLE_FROM_TRACE") else ""
+    if (oracle_source != "") {
+        known<Vec<Int>> = bench_trace_ids(oracle_source, label, "greedy")
+        if (known.len() != 160) { return 2 }
+        line<String> = "ORACLE_IDS=" + known.get(0).to_string()
+        for (i in 1..known.len() - 1) { line = line + " " + known.get(i).to_string() }
+        println(line)
+        return 0
+    }
+    if (mode != "greedy" && mode != "speculative" && (mode != "oracle" || cli == "")) {
+        println("Use greedy or speculative for serving reports and oracle only for a diagnostic log")
+        return 2
+    }
     if (cli != "") {
         out<String> = env_get("VYBFORGE_BENCH_TRACE") else ""
         exact<String> = env_get("VYBFORGE_BENCH_CLI_TOKENS") else ""
@@ -404,7 +420,7 @@ main()<Int> -> {
     if (greedy_path != "" || spec_path != "") {
         if (glm53_benchmark_ids(label).len() == 0 || greedy_path == "" || spec_path == "") { return 2 }
         candidate_mode<String> = env_get("VYBFORGE_BENCH_PARITY_CANDIDATE_MODE") else "speculative"
-        if (candidate_mode != "speculative" && candidate_mode != "greedy") { return 2 }
+        if (candidate_mode != "speculative" && candidate_mode != "greedy" && candidate_mode != "oracle") { return 2 }
         requested_prefix<String> = env_get("VYBFORGE_BENCH_PARITY_PREFIX") else ""
         prefix<Int> = 0
         if (requested_prefix != "") {

@@ -1117,6 +1117,13 @@ generate_lookup(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> 
     width<Int> = stack.batch_rows
     if (verifier.memory == 0 || ids.len() == 0 || limit < 1 || ids.len() + limit + width - 1 > stack.capacity ||
         glm_device_stack_reset(stack) != 0) { return -1 }
+    oracle_text<String> = env_get("VYBFORGE_DEVICE_ORACLE_IDS") else ""
+    oracle<Vec<Int>> = prompt_ids(oracle_text)
+    oracle_mode<Bool> = oracle_text != ""
+    if (oracle_mode) {
+        if (client >= 0 || width != 16 || oracle.len() != limit) { return -1 }
+        println("GLM_DEVICE_ORACLE_DIAGNOSTIC rank=" + rank.to_string() + " rows=" + width.to_string())
+    }
     history<Vec<Int>> = Vec()
     windows<Int> = (ids.len() + width - 1) / width
     for (i in 0..windows * width - 1) {
@@ -1147,6 +1154,7 @@ generate_lookup(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> 
         device_memory(rank, "request_done")
         return 0
     }
+    if (oracle_mode && seed != oracle.get(0)) { return -1 }
     socket<Int> = emit_token(rank, client, client, seed)
     history.push(seed)
     emitted<Int> = 1
@@ -1169,7 +1177,14 @@ generate_lookup(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> 
         remaining<Int> = limit - emitted
         wanted<Int> = width - 1
         if (remaining <= wanted) { wanted = remaining - 1 }
-        drafts<Vec<Int>> = glm_lookup_drafts(borrow(history), wanted)
+        drafts<Vec<Int>> = Vec()
+        if (oracle_mode) {
+            if (wanted > 0) {
+                for (i in 0..wanted - 1) { drafts.push(oracle.get(emitted + i)) }
+            }
+        } else {
+            drafts = glm_lookup_drafts(borrow(history), wanted)
+        }
         scalar<Bool> = stack.scalar_input != 0 && drafts.len() < width - 1
         freedom { at(from<loc<Int>>(inputs)) = seed }
         if (scalar) {
@@ -1221,6 +1236,7 @@ generate_lookup(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> 
         if (result.emitted.len() > 0) {
             for (i in 0..result.emitted.len() - 1) {
                 seed = result.emitted.get(i)
+                if (oracle_mode && seed != oracle.get(emitted)) { return -1 }
                 socket = emit_token(rank, socket, client, seed)
                 history.push(seed)
                 emitted = emitted + 1
