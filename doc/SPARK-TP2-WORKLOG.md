@@ -4532,3 +4532,17 @@ launcher now registers the specific Lablup revision. Retry
 source 1a569d837de338694de39f6ca58da2dc9f099b54 changes only that launcher
 relative to the validated target and reruns serving with
 the already verified target captures.
+
+A fresh 04770d0 worktree reproduced the combined integer-dot
+draft. The native medians were 17.5717 code and 17.4736 math,
+with 17.7231 and 16.0625 on the longer contexts. Both pinned
+45-layer hashes passed and all 1,280 caller IDs matched.
+The release verifier exited 2 for the unmet 100 tokens/s gates.
+[Independent integer-dot serving receipts](benchmarks/2026-12-03-spark-target-layout/vocab-panel-exl-pipeline-hc-dot4a-repeat-http/).
+
+Physical checkpoint ordering at 9188006 matched both numerical
+captures, all retained prefixes and the tree gate. It spent
+76.699 and 57.699 seconds loading routed weights on the two
+ranks. Recent warm expert-order controls measured 77.119/57.102
+and 77.633/56.416 seconds. These runs show similar warm startup
+time. The paired serving run is queued.
