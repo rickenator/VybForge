@@ -50,9 +50,10 @@ hc_defer_norm=${VYBFORGE_BENCH_HC_DEFER_NORM:-0}
 target_k8=${VYBFORGE_BENCH_TARGET_K8:-0}
 rows=${VYBFORGE_BENCH_DFLASH_ROWS:-4}
 adaptive=${VYBFORGE_BENCH_DFLASH_ADAPTIVE:-0}
+gate_mixed=0
 case "$rows:$target_k8:$adaptive" in
     4:0:0|4:1:0) spec_mode=dflash; gate_tree=1 ;;
-    4:1:1) spec_mode=dflash-adaptive; gate_tree=0 ;;
+    4:1:1) spec_mode=dflash-adaptive; gate_tree=0; gate_mixed=1 ;;
     8:0:0|8:1:0) spec_mode=dflash-wide; gate_tree=0 ;;
     8:0:1|8:1:1) spec_mode=dflash-adaptive-wide; gate_tree=0 ;;
     *) exit 2 ;;
@@ -130,7 +131,7 @@ native=(
 if [[ -n ${SSH_AUTH_SOCK:-} ]]; then native+=("SSH_AUTH_SOCK=$SSH_AUTH_SOCK"); fi
 
 gate="$artifacts/$tag-gate"
-"${native[@]}" "VYBFORGE_DEVICE_GATE_ROWS=$rows" "VYBFORGE_DEVICE_GATE_TREE=$gate_tree" VYBFORGE_DEVICE_GATE_ROLLBACK=1 \
+"${native[@]}" "VYBFORGE_DEVICE_GATE_ROWS=$rows" "VYBFORGE_DEVICE_GATE_TREE=$gate_tree" "VYBFORGE_DEVICE_GATE_MIXED=$gate_mixed" VYBFORGE_DEVICE_GATE_ROLLBACK=1 \
     bash scripts/device_gate_pair.sh "$tag-gate" "$gate"
 (cd "$gate" && sha256sum -c "$receipt/target-gate/numeric.sha256") | tee "$gate/numeric-check.log"
 
