@@ -162,3 +162,62 @@ dfly2_query_rms6(p<Int>) -> {
         i = i + 32
     }
 }
+
+// Q8_0 projections within one MLA head. Six rows reuse each scale and
+// signed byte. Input and output are each [row, head, component].
+dfly2_q8_0_heads6(p<Int>) -> {
+    weights<Int> = ld_i64(p)
+    input<Int> = ld_i64(p + 8)
+    output<Int> = ld_i64(p + 16)
+    heads<Int> = ld_i64(p + 24)
+    columns<Int> = ld_i64(p + 32)
+    width<Int> = ld_i64(p + 40)
+    thread<Int> = tid_x()
+    lane<Int> = thread % 32
+    column<Int> = blk_x() * 16 + thread / 32
+    if (column >= heads * columns) { return }
+    head<Int> = column / columns
+    blocks<Int> = width / 32
+    matrix_row<Int> = weights + column * blocks * 34
+    input_row<Int> = input + (head * width + lane) * 4
+    stride<Int> = heads * width * 4
+    output_stride<Int> = heads * columns
+    sum0<Float32> = 0.0
+    sum1<Float32> = 0.0
+    sum2<Float32> = 0.0
+    sum3<Float32> = 0.0
+    sum4<Float32> = 0.0
+    sum5<Float32> = 0.0
+    block<Int> = 0
+    while (block < blocks) {
+        packed<Int> = matrix_row + block * 34
+        scale<Float32> = ld_f16(packed)
+        value<Float32> = (ld_i8(packed + 2 + lane) as Float32) * scale
+        src<Int> = input_row + block * 128
+        sum0 = sum0 + ld_f32(src) * value
+        sum1 = sum1 + ld_f32(src + stride) * value
+        sum2 = sum2 + ld_f32(src + 2 * stride) * value
+        sum3 = sum3 + ld_f32(src + 3 * stride) * value
+        sum4 = sum4 + ld_f32(src + 4 * stride) * value
+        sum5 = sum5 + ld_f32(src + 5 * stride) * value
+        block = block + 1
+    }
+    offset<Int> = 16
+    while (offset > 0) {
+        sum0 = sum0 + shfl_down_f32(sum0, offset)
+        sum1 = sum1 + shfl_down_f32(sum1, offset)
+        sum2 = sum2 + shfl_down_f32(sum2, offset)
+        sum3 = sum3 + shfl_down_f32(sum3, offset)
+        sum4 = sum4 + shfl_down_f32(sum4, offset)
+        sum5 = sum5 + shfl_down_f32(sum5, offset)
+        offset = offset / 2
+    }
+    if (lane == 0) {
+        st_f32(output + column * 4, sum0)
+        st_f32(output + (output_stride + column) * 4, sum1)
+        st_f32(output + (2 * output_stride + column) * 4, sum2)
+        st_f32(output + (3 * output_stride + column) * 4, sum3)
+        st_f32(output + (4 * output_stride + column) * 4, sum4)
+        st_f32(output + (5 * output_stride + column) * 4, sum5)
+    }
+}

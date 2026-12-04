@@ -97,6 +97,7 @@ for rank in 0 1; do
     grep -q "^$proof rank=$rank $details" "$out/rank$rank.log" || failed=1
     if [[ $proof == GLM_DFLY2_PROJECTION_OK && $batch == 1 ]]; then
         grep -qx "GLM_DFLY2_QUERY_OK rank=$rank checked_values=36" "$out/rank$rank.log" || failed=1
+        grep -qx "GLM_DFLY2_Q8_OK rank=$rank checked_values=3072" "$out/rank$rank.log" || failed=1
     fi
 done
 cat "$out"/rank{0,1}.log

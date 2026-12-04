@@ -3,9 +3,10 @@ import env::{env_get}
 import cuda_binding::{cuEventCreate, cuEventRecord, cuEventDestroy_v2, cuEventElapsedTime}
 import io::{open_read, close}
 import tensor::{tensor_init, module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free,
-    tensor_upload_on, tensor_download_on}
+    tensor_upload_on, tensor_download_on, launch1_on}
 import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_stream_destroy}
 import st_offsets::{st_read_fd}
+import device_bf16::{device_parameter_block}
 import glm_device_dfly2_load::{GlmDfly2Plan, GlmDfly2Weight, glm_dfly2_weight_plan, glm_dfly2_stage_weights}
 import glm_device_dfly2_projection::{GlmDfly2Projection, glm_dfly2_q4_projection_create,
     glm_dfly2_q4_projection_enqueue, glm_dfly2_q4_projection_destroy, GlmDfly2QueryWeights, glm_dfly2_query_create}
@@ -298,6 +299,88 @@ dfly2_test_query(plan<their<GlmDfly2Plan> const>, down<their<GlmDfly2Weight> con
     return okay
 }
 
+dfly2_q8_reference(weights<Int>, width<Int>, column<Int>, feature<Int>)<Float32> -> {
+    packed<Int> = weights + (column * (width / 32) + feature / 32) * 34
+    code<Int> = dfly2_byte(packed + 2 + feature % 32)
+    if (code >= 128) { code = code - 256 }
+    return (dfly2_half(packed) * (code as Float)) as Float32
+}
+
+dfly2_test_q8(plan<their<GlmDfly2Plan> const>, name<String>, stream<Int>, kernel<Int>, arena<Int>,
+              width<Int>, columns<Int>)<Bool> -> {
+    index<Int> = 0
+    while (index < plan.tensors.len()) {
+        item<GlmDfly2Weight> = plan.tensors.get(index)
+        if (item.name == name) { break }
+        index = index + 1
+    }
+    if (index == plan.tensors.len()) { return false }
+    weight<GlmDfly2Weight> = plan.tensors.get(index)
+    heads<Int> = 64
+    if (weight.dtype != 8 || weight.dims.len() != 3 || weight.dims.get(0) != width ||
+        weight.dims.get(1) != columns || weight.dims.get(2) != heads) { return false }
+    input_bytes<Int> = 6 * heads * width * 4
+    output_bytes<Int> = 6 * heads * columns * 4
+    device<Int> = dev_alloc(input_bytes + output_bytes + 72)
+    host<Int> = pinned_alloc(input_bytes + output_bytes + 72 + weight.bytes)
+    okay<Bool> = device != 0 && host != 0
+    if (okay) {
+        packed<Int> = host + input_bytes + output_bytes + 72
+        match (open_read(plan.path)) {
+            file -> {
+                okay = st_read_fd(file.fd, weight.source, packed, weight.bytes)
+                close(file)
+            }
+            ? -> { okay = false }
+        }
+        observed<Int> = host + input_bytes
+        output<Int> = device + input_bytes
+        params<Int> = output + output_bytes
+        args<Int> = host + input_bytes + output_bytes
+        if (okay) {
+            device_parameter_block(args, [arena + weight.target, device, output, heads, columns, width, 0, 0, 0])
+            freedom {
+                for (i in 0..6 * heads * width - 1) { at(from<loc<UInt32>>(host + i * 4)) = 0 }
+                for (row in 0..5) {
+                    for (head in 0..heads - 1) {
+                        feature<Int> = (row * 117 + head * 67) % width
+                        at(from<loc<Float32>>(host + ((row * heads + head) * width + feature) * 4)) = 1.0
+                    }
+                }
+            }
+            okay = tensor_upload_on(stream, device, host, input_bytes) == 0 &&
+                tensor_upload_on(stream, params, args, 72) == 0 &&
+                launch1_on(stream, kernel, heads * columns / 16, 512, params) == 0 &&
+                tensor_download_on(stream, observed, output, output_bytes) == 0 &&
+                cuda_stream_sync(stream) == 0
+        }
+        if (okay) {
+            for (row in 0..5) {
+                for (head in 0..heads - 1) {
+                    feature<Int> = (row * 117 + head * 67) % width
+                    for (sample in 0..3) {
+                        column<Int> = head * columns + sample * (columns / 4)
+                        expected<Float32> = dfly2_q8_reference(packed, width, column, feature)
+                        actual<Float32> = 0.0
+                        freedom { actual = at(from<loc<Float32>>(observed + (row * heads * columns + column) * 4)) }
+                        if (actual != expected) {
+                            println("GLM_DFLY2_Q8_MISMATCH tensor=" + name + " row=" + row.to_string() +
+                                " head=" + head.to_string() + " column=" + column.to_string())
+                            okay = false
+                            break
+                        }
+                    }
+                    if (!okay) { break }
+                }
+                if (!okay) { break }
+            }
+        }
+    }
+    if (device != 0) { dev_free(device) }
+    if (host != 0) { pinned_free(host) }
+    return okay
+}
+
 main()<Int> -> {
     path<String> = env_get("VYBFORGE_DFLY2_GGUF") else ""
     rank<Int> = (env_get("RANK") else "-1").to_int()
@@ -333,6 +416,13 @@ main()<Int> -> {
     if (okay && rows == 6) {
         okay = dfly2_test_query(borrow(plan), borrow(weight), stream, module_handle, arena)
         if (okay) { println("GLM_DFLY2_QUERY_OK rank=" + rank.to_string() + " checked_values=36") }
+    }
+    if (okay && rows == 6) {
+        heads_kernel<Int> = module_func(module_handle, "dfly2_q8_0_heads6")
+        okay = heads_kernel != 0 &&
+            dfly2_test_q8(borrow(plan), "blk.0.attn_k_b.weight", stream, heads_kernel, arena, 256, 512) &&
+            dfly2_test_q8(borrow(plan), "blk.0.attn_v_b.weight", stream, heads_kernel, arena, 512, 256)
+        if (okay) { println("GLM_DFLY2_Q8_OK rank=" + rank.to_string() + " checked_values=3072") }
     }
     if (host != 0) { pinned_free(host) }
     if (device != 0) { dev_free(device) }
