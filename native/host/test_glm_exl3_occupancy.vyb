@@ -1,6 +1,6 @@
 import env::{env_get}
 import cuda_binding::{cuDeviceGet}
-import tensor::{tensor_init, module_load_path, module_func}
+import tensor::{tensor_init, module_load_path_register_limit, module_func}
 
 share(all)
 cuDeviceGetAttribute(value<loc<CInt>>, attribute<CInt>, device<CInt>)<CInt>
@@ -11,7 +11,11 @@ cuOccupancyMaxActiveBlocksPerMultiprocessor(result<loc<CInt>>, function<loc<CVoi
                                              threads<CInt>, dynamic_shared<Int>)<CInt>
 
 report(rank<Int>, path<String>, name<String>)<Bool> -> {
-    module_handle<Int> = module_load_path("native/build/" + path + ".ptx")
+    limit<Int> = 0
+    if (path == "glm_exl3_stage_fused_reduce_panel") {
+        limit = (env_get("VYBFORGE_DEVICE_EXL3_REGISTER_LIMIT") else "0").to_int()
+    }
+    module_handle<Int> = module_load_path_register_limit("native/build/" + path + ".ptx", limit)
     if (module_handle == 0) { return false }
     function<Int> = module_func(module_handle, name)
     if (function == 0) { return false }
@@ -24,7 +28,8 @@ report(rank<Int>, path<String>, name<String>)<Bool> -> {
             cuFuncGetAttribute(loc(registers), 4, handle) != 0 ||
             cuOccupancyMaxActiveBlocksPerMultiprocessor(loc(blocks), handle, 256, 0) != 0) { return false }
         println("EXL3_OCCUPANCY rank=" + rank.to_string() + " module=" + path + " kernel=" + name +
-            " shared_bytes=" + (shared as Int).to_string() + " registers=" + (registers as Int).to_string() +
+            " register_limit=" + limit.to_string() + " shared_bytes=" + (shared as Int).to_string() +
+            " registers=" + (registers as Int).to_string() +
             " blocks_per_sm=" + (blocks as Int).to_string())
     }
     return true

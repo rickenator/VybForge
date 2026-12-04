@@ -26,12 +26,15 @@ import cuda_binding::{cuInit, cuDeviceGetCount, cuDeviceGet, cuMemHostRegister_v
                       cuModuleGetFunction, cuLaunchKernel, cuMemAlloc_v2,
                       cuMemcpyHtoD_v2, cuMemcpyDtoH_v2, cuMemFree_v2, cuCtxSynchronize}
 import cuda_binding::{cuMemHostAlloc, cuMemFreeHost, cuMemcpyDtoHAsync_v2}
-import io::{open_read, read_all}
+import io::{open_read, read_all, close}
 import time::{time_mono_millis}
 import env::{env_get}
 
 share(all)
 cuModuleLoad(handle<loc<loc<CVoid>>>, path<CString>)<CInt>
+share(all)
+cuModuleLoadDataEx(handle<loc<loc<CVoid>>>, image<CString>, count<CUInt>,
+                   options<loc<CInt>>, values<loc<loc<CVoid>>>)<CInt>
 
 
 // Initialize the CUDA driver and retain+set the primary context of device 0.
@@ -51,6 +54,17 @@ share(all) tensor_init()<Int> -> {
     }
 }
 
+read_module_ptx(path<String>)<String> -> {
+    match (open_read(path)) {
+        file -> {
+            ptx<String> = read_all(file) else ""
+            close(file)
+            return ptx
+        }
+        ? -> { return "" }
+    }
+}
+
 // Load a CUmodule from a PTX file (with the NO_BINARY_FOR_GPU-once reload
 // retry). Returns an opaque module handle as Int (0 = failure).
 share(all) module_load_path(path<String>)<Int> -> {
@@ -64,8 +78,8 @@ share(all) module_load_path(path<String>)<Int> -> {
             return 0
         }
     }
-    ptx<String> = ""
-    match (open_read(path)) { f -> { match (read_all(f)) { g -> { ptx = g } ? -> { return 0 } } } ? -> { return 0 } }
+    ptx<String> = read_module_ptx(path)
+    if (ptx == "") { return 0 }
     hmod<Int> = 0
     freedom {
         hm<loc<CVoid>> = from<loc<CVoid>>(0)
@@ -73,12 +87,31 @@ share(all) module_load_path(path<String>)<Int> -> {
     }
     if (hmod != 0) { return hmod }
     # retry once with a freshly read String (NO_BINARY_FOR_GPU-once gotcha)
-    ptx2<String> = ""
-    match (open_read(path)) { f -> { match (read_all(f)) { g -> { ptx2 = g } ? -> { return 0 } } } ? -> { return 0 } }
+    ptx2<String> = read_module_ptx(path)
+    if (ptx2 == "") { return 0 }
     freedom {
         hm2<loc<CVoid>> = from<loc<CVoid>>(0)
         if (cuModuleLoadData(loc(hm2), ptx2) != 0) { return 0 }
         return addr(hm2)
+    }
+}
+
+// Load PTX with a per-thread register ceiling. CUDA takes the value
+// directly in the option slot rather than a pointer to the integer.
+share(all) module_load_path_register_limit(path<String>, registers<Int>)<Int> -> {
+    if (registers == 0) { return module_load_path(path) }
+    if (registers < 1 || registers > 255 || !path.ends_with(".ptx") ||
+        (env_get("VYBFORGE_DEVICE_SM121") else "0") == "1") { return 0 }
+    ptx<String> = read_module_ptx(path)
+    if (ptx == "") { return 0 }
+    freedom {
+        handle<loc<CVoid>> = from<loc<CVoid>>(0)
+        option<CInt> = 0 // CU_JIT_MAX_REGISTERS
+        value<loc<CVoid>> = from<loc<CVoid>>(registers)
+        rc<Int> = cuModuleLoadDataEx(loc(handle), ptx, 1, loc(option), loc(value)) as Int
+        if (rc == 0) { return addr(handle) }
+        println("CUDA_PTX_LIMIT_LOAD_FAIL path=" + path + " rc=" + rc.to_string())
+        return 0
     }
 }
 
