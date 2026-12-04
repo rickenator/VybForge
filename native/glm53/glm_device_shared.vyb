@@ -34,7 +34,7 @@ glm_device_shared_create(stream<Int>, bf16_module<Int>, layer_module<Int>, share
                          hidden<Int>, gate_weight<Int>, up_weight<Int>, down_weight<Int>, shared_out<Int>,
                          reduced<Int>, streams<Int>, coefficients<Int>, output<Int>)<GlmDeviceShared> -> {
     return device_ffn_create(stream, bf16_module, layer_module, shared_module, scratch, hidden, gate_weight,
-        up_weight, down_weight, shared_out, reduced, streams, coefficients, output, 2048, 10.0, 1, false, false, 0, false, 0)
+        up_weight, down_weight, shared_out, reduced, streams, coefficients, output, 2048, 10.0, 1, false, false, 0, false, 0, 0)
 }
 
 share(all)
@@ -42,7 +42,7 @@ glm_device_dense_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared
                         hidden<Int>, gate_weight<Int>, up_weight<Int>, down_weight<Int>, dense_out<Int>,
                         streams<Int>, coefficients<Int>, output<Int>)<GlmDeviceShared> -> {
     return device_ffn_create(stream, bf16_module, layer_module, shared_module, scratch, hidden, gate_weight,
-        up_weight, down_weight, dense_out, 0, streams, coefficients, output, 12288, 0.0, 1, false, false, 0, false, 0)
+        up_weight, down_weight, dense_out, 0, streams, coefficients, output, 12288, 0.0, 1, false, false, 0, false, 0, 0)
 }
 
 // The batch consumes row-major activations and residuals. Post coefficients
@@ -71,7 +71,7 @@ glm_device_ffn_batch_create_layout(stream<Int>, bf16_module<Int>, layer_module<I
     bound<Float> = 10.0
     if (reduced == 0) { intermediate = 12288; bound = 0.0 }
     return device_ffn_create(stream, bf16_module, layer_module, shared_module, scratch, hidden, gate_weight,
-        up_weight, down_weight, ffn_out, reduced, streams, coefficients, output, intermediate, bound, rows, false, false, 0, k4, 0)
+        up_weight, down_weight, ffn_out, reduced, streams, coefficients, output, intermediate, bound, rows, false, false, 0, k4, 0, 0)
 }
 
 // The layer-45 draft keeps a single residual instead of applying hyperconnections.
@@ -80,7 +80,7 @@ glm_device_mtp_shared_create(stream<Int>, bf16_module<Int>, layer_module<Int>, s
                              hidden<Int>, gate_weight<Int>, up_weight<Int>, down_weight<Int>, shared_out<Int>,
                              reduced<Int>, residual<Int>, output<Int>)<GlmDeviceShared> -> {
     return device_ffn_create(stream, bf16_module, layer_module, shared_module, scratch, hidden, gate_weight,
-        up_weight, down_weight, shared_out, reduced, residual, 0, output, 2048, 10.0, 1, true, false, 0, false, 0)
+        up_weight, down_weight, shared_out, reduced, residual, 0, output, 2048, 10.0, 1, true, false, 0, false, 0, 0)
 }
 
 // Compute one rank's gate and up range, then write its four original
@@ -90,13 +90,13 @@ glm_device_shared_shard_create(stream<Int>, bf16_module<Int>, layer_module<Int>,
                               scratch<Int>, hidden<Int>, gate<Int>, up<Int>, down<Int>, partials<Int>,
                               rows<Int>)<GlmDeviceShared> -> {
     return device_ffn_create(stream, bf16_module, layer_module, shared_module, scratch, hidden, gate, up,
-        down, partials, 0, 0, 0, 0, 1024, 10.0, rows, false, true, 0, false, 0)
+        down, partials, 0, 0, 0, 0, 1024, 10.0, rows, false, true, 0, false, 0, 0)
 }
 
 
 device_ffn_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared_module<Int>, scratch<Int>,
                   hidden<Int>, gate_weight<Int>, up_weight<Int>, down_weight<Int>, ffn_out<Int>,
-                  reduced<Int>, streams<Int>, coefficients<Int>, output<Int>, intermediate<Int>, bound<Float>, rows<Int>, plain<Bool>, split_output<Bool>, exchange<Int>, k4<Bool>, packed_base<Int>)<GlmDeviceShared> -> {
+                  reduced<Int>, streams<Int>, coefficients<Int>, output<Int>, intermediate<Int>, bound<Float>, rows<Int>, plain<Bool>, split_output<Bool>, exchange<Int>, k4<Bool>, packed_base<Int>, live<Int>)<GlmDeviceShared> -> {
     empty<GlmDeviceShared> = GlmDeviceShared { graph = 0, stream = 0, params = 0, residual = 0, reduced = 0, rows = 0, exchange = 0, unpack = 0, prefetch = 0 }
     if (stream == 0 || bf16_module == 0 || layer_module == 0 || shared_module == 0 || scratch == 0 ||
         hidden == 0 || gate_weight == 0 || up_weight == 0 || down_weight == 0 || ffn_out == 0 ||
@@ -109,6 +109,7 @@ device_ffn_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared_modul
     if (k4) {
         project_name = device_bf16_k4_name(rows)
         if (project_name == "") { return empty }
+        if (rows == 16 && live != 0 && packed_base == 0) { project_name = project_name + "_live" }
     }
     project<Int> = module_func(bf16_module, project_name)
     gate_project<Int> = project
@@ -165,6 +166,13 @@ device_ffn_create(stream<Int>, bf16_module<Int>, layer_module<Int>, shared_modul
         if (exchange != 0 && !dense_shard) { split_dst = split_dst + rows * 4096 * 8 }
         device_parameter_block(host + 560, [cast_input, down_weight, split_dst, rows, 4096, intermediate, 0, 4, 1])
     }
+    if (rows == 16 && k4 && live != 0 && packed_base == 0) {
+        freedom {
+            at(from<loc<Int>>(host + 80 + 72)) = live
+            at(from<loc<Int>>(host + 240 + 72)) = live
+            at(from<loc<Int>>(host + 560 + 72)) = live
+        }
+    }
     if (dense_shard) {
         device_parameter_block(host + 800, [exchange + rows * 4096 * 16, ffn_out, rows, 4096, 0, 0, 8, 0, 0])
     } else if (exchange != 0) {
@@ -207,16 +215,16 @@ glm_device_shared_exchange_create(stream<Int>, bf16<Int>, layer<Int>, shared<Int
                                  reduced<Int>, streams<Int>, coefficients<Int>, output<Int>,
                                  rows<Int>, exchange<Int>)<GlmDeviceShared> -> {
     return glm_device_shared_exchange_create_layout(stream, bf16, layer, shared, scratch,
-        hidden, gate, up, down, ffn_out, reduced, streams, coefficients, output, rows, exchange, false, 0)
+        hidden, gate, up, down, ffn_out, reduced, streams, coefficients, output, rows, exchange, false, 0, 0)
 }
 
 share(all)
 glm_device_shared_exchange_create_layout(stream<Int>, bf16<Int>, layer<Int>, shared<Int>, scratch<Int>,
                                         hidden<Int>, gate<Int>, up<Int>, down<Int>, ffn_out<Int>,
                                         reduced<Int>, streams<Int>, coefficients<Int>, output<Int>,
-                                        rows<Int>, exchange<Int>, k4<Bool>, packed_base<Int>)<GlmDeviceShared> -> {
+                                        rows<Int>, exchange<Int>, k4<Bool>, packed_base<Int>, live<Int>)<GlmDeviceShared> -> {
     return device_ffn_create(stream, bf16, layer, shared, scratch, hidden, gate, up, down,
-        ffn_out, reduced, streams, coefficients, output, 1024, 10.0, rows, false, true, exchange, k4, packed_base)
+        ffn_out, reduced, streams, coefficients, output, 1024, 10.0, rows, false, true, exchange, k4, packed_base, live)
 }
 
 // The rank payload contains the original contiguous four down splits.
@@ -224,9 +232,9 @@ share(all)
 glm_device_dense_exchange_create(stream<Int>, bf16<Int>, layer<Int>, shared<Int>, scratch<Int>,
                                  hidden<Int>, gate<Int>, up<Int>, down<Int>, ffn_out<Int>,
                                  streams<Int>, coefficients<Int>, output<Int>, rows<Int>,
-                                 exchange<Int>, k4<Bool>)<GlmDeviceShared> -> {
+                                 exchange<Int>, k4<Bool>, live<Int>)<GlmDeviceShared> -> {
     return device_ffn_create(stream, bf16, layer, shared, scratch, hidden, gate, up, down,
-        ffn_out, 0, streams, coefficients, output, 6144, 0.0, rows, false, true, exchange, k4, 0)
+        ffn_out, 0, streams, coefficients, output, 6144, 0.0, rows, false, true, exchange, k4, 0, live)
 }
 
 share(all)

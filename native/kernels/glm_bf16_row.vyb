@@ -498,26 +498,29 @@ glm_bf16_transpose_k4_columns(p<Int>) -> {
     st_i64(dst, ld_i64(src))
 }
 
-glm_bf16_batch_two_k4(p<Int>) -> { glm_bf16_batch_k4(p, 2, false, false, 1) }
-glm_bf16_batch_four_k4(p<Int>) -> { glm_bf16_batch_k4(p, 4, false, false, 1) }
-glm_bf16_batch_six_k4(p<Int>) -> { glm_bf16_batch_k4(p, 6, false, false, 1) }
-glm_bf16_batch_eight_k4(p<Int>) -> { glm_bf16_batch_k4(p, 8, false, false, 1) }
+glm_bf16_batch_two_k4(p<Int>) -> { glm_bf16_batch_k4(p, 2, false, false, 1, false) }
+glm_bf16_batch_four_k4(p<Int>) -> { glm_bf16_batch_k4(p, 4, false, false, 1, false) }
+glm_bf16_batch_six_k4(p<Int>) -> { glm_bf16_batch_k4(p, 6, false, false, 1, false) }
+glm_bf16_batch_eight_k4(p<Int>) -> { glm_bf16_batch_k4(p, 8, false, false, 1, false) }
 
-glm_bf16_batch_four_k4_vector(p<Int>) -> { glm_bf16_batch_k4(p, 4, true, false, 1) }
+glm_bf16_batch_four_k4_vector(p<Int>) -> { glm_bf16_batch_k4(p, 4, true, false, 1, false) }
 
-glm_bf16_batch_two_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 2, false, true, 1) }
-glm_bf16_batch_four_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 4, false, true, 1) }
-glm_bf16_batch_six_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 6, false, true, 1) }
-glm_bf16_batch_eight_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 8, false, true, 1) }
+glm_bf16_batch_two_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 2, false, true, 1, false) }
+glm_bf16_batch_four_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 4, false, true, 1, false) }
+glm_bf16_batch_six_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 6, false, true, 1, false) }
+glm_bf16_batch_eight_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 8, false, true, 1, false) }
 
-glm_bf16_batch_sixteen_k4(p<Int>) -> { glm_bf16_batch_k4(p, 16, false, false, 1) }
-glm_bf16_batch_sixteen_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 16, false, true, 1) }
+glm_bf16_batch_sixteen_k4(p<Int>) -> { glm_bf16_batch_k4(p, 16, false, false, 1, false) }
+glm_bf16_batch_sixteen_k4_columns(p<Int>) -> { glm_bf16_batch_k4(p, 16, false, true, 1, false) }
 
 // Four row groups share one 64-column tile of packed weights.
 // Each partition computes four independent rows with the original K order.
-glm_bf16_batch_sixteen_k4_row_groups(p<Int>) -> { glm_bf16_batch_k4(p, 4, false, false, 4) }
+glm_bf16_batch_sixteen_k4_row_groups(p<Int>) -> { glm_bf16_batch_k4(p, 4, false, false, 4, false) }
 
-glm_bf16_batch_k4(p<Int>, rows<Int>, vector_load<Bool>, column_tiles<Bool>, row_groups<Int>) -> {
+glm_bf16_batch_sixteen_k4_live(p<Int>) -> { glm_bf16_batch_k4(p, 16, false, false, 1, true) }
+glm_bf16_batch_sixteen_k4_columns_live(p<Int>) -> { glm_bf16_batch_k4(p, 16, false, true, 1, true) }
+
+glm_bf16_batch_k4(p<Int>, rows<Int>, vector_load<Bool>, column_tiles<Bool>, row_groups<Int>, prefix<Bool>) -> {
     activations<Int> = ld_i64(p)
     weights<Int> = ld_i64(p + 8)
     partials<Int> = ld_i64(p + 16)
@@ -530,6 +533,14 @@ glm_bf16_batch_k4(p<Int>, rows<Int>, vector_load<Bool>, column_tiles<Bool>, row_
     column<Int> = (blk_x() % blocks) * column_threads + tid_x() % column_threads
     first_row<Int> = tid_x() / column_threads * rows
     if (column >= columns) { return }
+    active<Int> = rows
+    if (prefix) {
+        live<Int> = ld_i64(p + 72)
+        if (live != 0) {
+            wanted<Int> = ld_i64(live)
+            if (wanted > 0 && wanted < rows) { active = wanted }
+        }
+    }
     span<Int> = width / splits
     tile<Int> = split * span / 4
     limit<Int> = tile + span / 4
@@ -583,45 +594,67 @@ glm_bf16_batch_k4(p<Int>, rows<Int>, vector_load<Bool>, column_tiles<Bool>, row_
         c2<Float32> = f32_from_bits(high << 16)
         c3<Float32> = f32_from_bits(high & (4294901760 as UInt32))
         acc0 = bf16_accumulate_k4(acc0, x0, c0, c1, c2, c3, vector_load)
-        acc1 = bf16_accumulate_k4(acc1, x1, c0, c1, c2, c3, vector_load)
-        if (rows >= 4) {
+        if (active > 1) {
+            acc1 = bf16_accumulate_k4(acc1, x1, c0, c1, c2, c3, vector_load)
+            x1 = x1 + 16
+        }
+        if (active > 2) {
             acc2 = bf16_accumulate_k4(acc2, x2, c0, c1, c2, c3, vector_load)
-            acc3 = bf16_accumulate_k4(acc3, x3, c0, c1, c2, c3, vector_load)
             x2 = x2 + 16
+        }
+        if (active > 3) {
+            acc3 = bf16_accumulate_k4(acc3, x3, c0, c1, c2, c3, vector_load)
             x3 = x3 + 16
         }
-        if (rows >= 6) {
+        if (active > 4) {
             acc4 = bf16_accumulate_k4(acc4, x4, c0, c1, c2, c3, vector_load)
-            acc5 = bf16_accumulate_k4(acc5, x5, c0, c1, c2, c3, vector_load)
             x4 = x4 + 16
+        }
+        if (active > 5) {
+            acc5 = bf16_accumulate_k4(acc5, x5, c0, c1, c2, c3, vector_load)
             x5 = x5 + 16
         }
-        if (rows >= 8) {
+        if (active > 6) {
             acc6 = bf16_accumulate_k4(acc6, x6, c0, c1, c2, c3, vector_load)
-            acc7 = bf16_accumulate_k4(acc7, x7, c0, c1, c2, c3, vector_load)
             x6 = x6 + 16
+        }
+        if (active > 7) {
+            acc7 = bf16_accumulate_k4(acc7, x7, c0, c1, c2, c3, vector_load)
             x7 = x7 + 16
         }
-        if (rows == 16) {
+        if (active > 8) {
             acc8 = bf16_accumulate_k4(acc8, x8, c0, c1, c2, c3, vector_load)
             x8 = x8 + 16
+        }
+        if (active > 9) {
             acc9 = bf16_accumulate_k4(acc9, x9, c0, c1, c2, c3, vector_load)
             x9 = x9 + 16
+        }
+        if (active > 10) {
             acc10 = bf16_accumulate_k4(acc10, x10, c0, c1, c2, c3, vector_load)
             x10 = x10 + 16
+        }
+        if (active > 11) {
             acc11 = bf16_accumulate_k4(acc11, x11, c0, c1, c2, c3, vector_load)
             x11 = x11 + 16
+        }
+        if (active > 12) {
             acc12 = bf16_accumulate_k4(acc12, x12, c0, c1, c2, c3, vector_load)
             x12 = x12 + 16
+        }
+        if (active > 13) {
             acc13 = bf16_accumulate_k4(acc13, x13, c0, c1, c2, c3, vector_load)
             x13 = x13 + 16
+        }
+        if (active > 14) {
             acc14 = bf16_accumulate_k4(acc14, x14, c0, c1, c2, c3, vector_load)
             x14 = x14 + 16
+        }
+        if (active > 15) {
             acc15 = bf16_accumulate_k4(acc15, x15, c0, c1, c2, c3, vector_load)
             x15 = x15 + 16
         }
         x0 = x0 + 16
-        x1 = x1 + 16
         weight = weight + stride
         tile = tile + 1
     }
