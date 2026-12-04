@@ -39,6 +39,14 @@ share(all)
 glm_device_hc_create_variant(stream<Int>, hc_module<Int>, streams<Int>, weights<Int>, constants<Int>, projection<Int>,
                              prepared<Int>, attn_output<Int>, residual_out<Int>, rows<Int>, parallel<Bool>,
                              shared_norm<Bool>)<GlmDeviceHc> -> {
+    return glm_device_hc_create_active(stream, hc_module, streams, weights, constants,
+        projection, prepared, attn_output, residual_out, rows, parallel, shared_norm, 0)
+}
+
+share(all)
+glm_device_hc_create_active(stream<Int>, hc_module<Int>, streams<Int>, weights<Int>, constants<Int>, projection<Int>,
+                            prepared<Int>, attn_output<Int>, residual_out<Int>, rows<Int>, parallel<Bool>,
+                            shared_norm<Bool>, active<Int>)<GlmDeviceHc> -> {
     empty<GlmDeviceHc> = GlmDeviceHc {
         graph = 0, stream = 0, params = 0, prepared = 0, residual = 0, residual_out = 0, rows = 0
     }
@@ -60,12 +68,18 @@ glm_device_hc_create_variant(stream<Int>, hc_module<Int>, streams<Int>, weights<
         denominator = module_func(hc_module, "glm_hc_row_denominator")
         if (denominator == 0) { return empty }
     }
+    prefix<Int> = 0
+    if (active != 0 && project_name == "glm_hc_packed_project") {
+        prefix = active
+        project_name = "glm_hc_packed_project_live"
+    }
     project<Int> = module_func(hc_module, project_name)
     prepare_name<String> = "glm_hc_prepare"
     if (parallel) { prepare_name = "glm_hc_prepare_parallel" }
     if ((env_get("VYBFORGE_DEVICE_HC_BALANCE") else "serial") == "warp") {
         prepare_name = "glm_hc_prepare_warp"
     }
+    if (prefix != 0) { prepare_name = prepare_name + "_live" }
     prepare<Int> = module_func(hc_module, prepare_name)
     residual<Int> = module_func(hc_module, "glm_shared_hc_apply")
     if (project == 0 || prepare == 0 || residual == 0) { return empty }
@@ -74,8 +88,8 @@ glm_device_hc_create_variant(stream<Int>, hc_module<Int>, streams<Int>, weights<
     if (params == 0) { return empty }
     host<Int> = pinned_alloc(bytes)
     if (host == 0) { dev_free(params); return empty }
-    device_parameter_block(host, [streams, weights, projection, 0, params + bytes, 0, 0, 0, 0])
-    device_parameter_block(host + 80, [streams, projection, constants, prepared, rows, 0, 0, 0, 0])
+    device_parameter_block(host, [streams, weights, projection, 0, params + bytes, prefix, 0, 0, 0])
+    device_parameter_block(host + 80, [streams, projection, constants, prepared, rows, 0, 0, prefix, 0])
     device_parameter_block(host + 160, [attn_output, 0, streams, prepared + rows * 4096 * 8, residual_out, rows, 0, 0, 0])
     freedom {
         at(from<loc<Float>>(host + 24)) = 1e-5

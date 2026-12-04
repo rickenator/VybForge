@@ -66,10 +66,17 @@ glm_shared_hc_apply(p<Int>) -> {
 
 // One warp computes one coefficient of the GLM-5.3 FFN hyperconnection
 // from the 4 x 4096 residuals and checkpoint-order BF16 weights.
-glm_hc_packed_project(p<Int>) -> { glm_hc_packed_project_core(p, false) }
+glm_hc_packed_project(p<Int>) -> { glm_hc_packed_project_core(p, false, false) }
+
+glm_hc_packed_project_live(p<Int>) -> {
+    count<Int> = ld_i64(ld_i64(p + 40))
+    if (count <= 0 || blk_x() / 24 < count) {
+        glm_hc_packed_project_core(p, false, true)
+    }
+}
 
 // Project the 24 coefficients against one row-wide denominator.
-glm_hc_packed_project_with_norm(p<Int>) -> { glm_hc_packed_project_core(p, true) }
+glm_hc_packed_project_with_norm(p<Int>) -> { glm_hc_packed_project_core(p, true, false) }
 
 glm_hc_row_denominator(p<Int>) -> {
     hidden<Int> = ld_i64(p) + blk_x() * 16384 * 8
@@ -93,7 +100,8 @@ glm_hc_row_denominator(p<Int>) -> {
     }
 }
 
-glm_hc_packed_project_core(p<Int>, shared_norm<Bool>) -> {
+
+glm_hc_packed_project_core(p<Int>, shared_norm<Bool>, prefetch<Bool>) -> {
     hidden<Int> = ld_i64(p)
     packed<Int> = ld_i64(p + 8)
     output<Int> = ld_i64(p + 16)
@@ -105,11 +113,33 @@ glm_hc_packed_project_core(p<Int>, shared_norm<Bool>) -> {
     acc<Float> = 0.0
     squares<Float> = 0.0
     k<Int> = lane
-    while (k < 16384) {
-        v<Float> = ld_f64(x + k * 8)
-        acc = acc + v * ld_bf16(w + k * 2)
-        if (!shared_norm) { squares = squares + v * v }
-        k = k + 32
+    if (prefetch) {
+        while (k < 16384) {
+            x0<Float> = ld_f64(x + k * 8)
+            x1<Float> = ld_f64(x + (k + 32) * 8)
+            x2<Float> = ld_f64(x + (k + 64) * 8)
+            x3<Float> = ld_f64(x + (k + 96) * 8)
+            w0<Float> = ld_bf16(w + k * 2)
+            w1<Float> = ld_bf16(w + (k + 32) * 2)
+            w2<Float> = ld_bf16(w + (k + 64) * 2)
+            w3<Float> = ld_bf16(w + (k + 96) * 2)
+            acc = acc + x0 * w0
+            acc = acc + x1 * w1
+            acc = acc + x2 * w2
+            acc = acc + x3 * w3
+            squares = squares + x0 * x0
+            squares = squares + x1 * x1
+            squares = squares + x2 * x2
+            squares = squares + x3 * x3
+            k = k + 128
+        }
+    } else {
+        while (k < 16384) {
+            v<Float> = ld_f64(x + k * 8)
+            acc = acc + v * ld_bf16(w + k * 2)
+            if (!shared_norm) { squares = squares + v * v }
+            k = k + 32
+        }
     }
     shift<Int> = 16
     while (shift > 0) {
@@ -128,6 +158,7 @@ glm_hc_packed_project_core(p<Int>, shared_norm<Bool>) -> {
         st_f64(output + item * 8, acc / norm)
     }
 }
+
 
 // Two coefficient columns share each FP64 activation load and norm.
 // Both dot products retain the original accumulation and shuffle order.
@@ -264,6 +295,30 @@ glm_hc_coefficients(coefficients<Int>, constants<Int>, post<Int>, a<Int>, hc_eps
 glm_hc_prepare_parallel(p<Int>) -> { glm_hc_prepare_core(p, true, false) }
 glm_hc_prepare_warp(p<Int>) -> { glm_hc_prepare_core(p, true, true) }
 glm_hc_prepare(p<Int>) -> { glm_hc_prepare_core(p, false, false) }
+
+glm_hc_prepare_parallel_live(p<Int>) -> { glm_hc_prepare_live_core(p, true, false) }
+glm_hc_prepare_warp_live(p<Int>) -> { glm_hc_prepare_live_core(p, true, true) }
+glm_hc_prepare_live(p<Int>) -> { glm_hc_prepare_live_core(p, false, false) }
+
+glm_hc_prepare_live_core(p<Int>, parallel<Bool>, warp_balance<Bool>) -> {
+    count<Int> = ld_i64(ld_i64(p + 56))
+    row<Int> = blk_x()
+    if (count <= 0 || row < count) {
+        glm_hc_prepare_core(p, parallel, warp_balance)
+        return
+    }
+    // Fixed downstream grids may still touch these rows.
+    output<Int> = ld_i64(p + 24)
+    rows<Int> = ld_i64(p + 32)
+    thread<Int> = tid_x()
+    col<Int> = thread
+    while (col < 4096) {
+        st_f64(output + (row * 4096 + col) * 8, 0.0)
+        col = col + dim_x()
+    }
+    if (thread < 4) { st_f64(output + (rows * 4096 + row * 4 + thread) * 8, 0.0) }
+    if (thread < 16) { st_f64(output + (rows * 4100 + row * 16 + thread) * 8, 0.0) }
+}
 
 // Each of the first 16 lanes keeps one matrix cell in a register.
 // The remaining lanes also execute the shuffles with the full warp mask.

@@ -7,7 +7,7 @@ import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
 import tensor::{module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on, launch1_on}
 import cuda_graph::{cuda_graph_release, cuda_graph_enqueue, cuda_stream_sync, cuda_memset_zero_on, cuda_copy_on,
     cuda_graph_begin_on, cuda_graph_end, CudaCaptureFork, cuda_capture_fork_create, cuda_capture_fork_destroy, cuda_capture_fork_empty}
-import glm_device_hc::{GlmDeviceHc, glm_device_hc_create_rows, glm_device_hc_enqueue, glm_device_hc_attention_enqueue}
+import glm_device_hc::{GlmDeviceHc, glm_device_hc_create_active, glm_device_hc_enqueue, glm_device_hc_attention_enqueue}
 import glm_device_kda::{GlmDeviceKda, GlmKdaState, GlmKdaWeights, glm_device_kda_workspace_bytes, glm_device_kda_create,
     glm_device_kda_batch_workspace_bytes, glm_device_kda_head_graph_with_slots, glm_device_kda_enqueue,
     glm_device_kda_state_at_heads, glm_device_kda_state_bytes_for, glm_device_kda_head_workspace_bytes}
@@ -343,11 +343,16 @@ stack_capture_layer(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> 
     span<Int> = rows * 4096 * 8
     routed_out<Int> = ffn_rows
     if (work.exchange != 0) { routed_out = work.exchange }
-    before_attn<GlmDeviceHc> = glm_device_hc_create_rows(stream, modules.hc, source, weights.attn_hc,
-        weights.attn_constants, work.preps, attn_input, workspace_attention_output(work), middle, rows)
+    hc_rows<Int> = 0
+    if (rows == 16 && (env_get("VYBFORGE_DEVICE_HC_LIVE") else "0") == "1") { hc_rows = stack.route_rows }
+    hc_parallel<Bool> = (env_get("VYBFORGE_DEVICE_HC_BALANCE") else "serial") == "parallel"
+    hc_norm<Bool> = (env_get("VYBFORGE_DEVICE_HC_SHARED_NORM") else "0") == "1"
+    before_attn<GlmDeviceHc> = glm_device_hc_create_active(stream, modules.hc, source, weights.attn_hc,
+        weights.attn_constants, work.preps, attn_input, workspace_attention_output(work), middle, rows,
+        hc_parallel, hc_norm, hc_rows)
     if (!stack_graph(stack, before_attn.graph, before_attn.params)) { return false }
-    before_ffn<GlmDeviceHc> = glm_device_hc_create_rows(stream, modules.hc, middle, weights.ffn_hc,
-        weights.ffn_constants, work.preps, ffn_input, 0, 0, rows)
+    before_ffn<GlmDeviceHc> = glm_device_hc_create_active(stream, modules.hc, middle, weights.ffn_hc,
+        weights.ffn_constants, work.preps, ffn_input, 0, 0, rows, hc_parallel, hc_norm, hc_rows)
     if (!stack_graph(stack, before_ffn.graph, before_ffn.params)) { return false }
     route<GlmDeviceRoute> = GlmDeviceRoute { graph = 0, stream = 0, arena = 0, pairs = 0, ids = 0, weights = 0, status = 0 }
     batch_route<GlmDeviceBatchRoute> = GlmDeviceBatchRoute { graph = 0, stream = 0, arena = 0, rows = 0,
