@@ -4059,3 +4059,16 @@ staging script compares both full draft vocabulary tensors with
 the target before sharing their GPU storage. No acceptance rate or
 speed is established yet.
 [Checkpoint and format](https://huggingface.co/RedHatAI/GLM-5.3-Flash-speculator.dspark-preview/tree/738c283a7e860d7dafce5785161466bc556e5cae)
+
+
+The DSA panels at a043f09dc8ce1cb2efb89a020e0109083af54c1b matched
+the two full 45-layer reference captures and all 1,280 emitted
+IDs. Code medians were 16.4590 accepted tokens/s and math medians
+were 15.8224, from three 144-token measured runs per workload.
+Extended contexts reached 15.7653 and 14.5381. Code TTFT ranged
+from 2.165 to 2.168 s, and math TTFT ranged from 3.029 to 3.039 s.
+Short p95 decode latencies were 184–187 ms for code and 182–187 ms
+for math. Peak sampled device memory was 129,549,729,792 bytes on
+Lefty and 129,783,205,888 bytes on Righty. The new best matched the
+frozen greedy sequences for each repeated run.
+[Per-run, gate and reproduction receipts](benchmarks/2026-12-03-spark-target-layout/)

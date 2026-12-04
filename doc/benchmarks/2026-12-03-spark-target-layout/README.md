@@ -1,9 +1,9 @@
 # Paired target layout and weight traffic
 
-The fastest verified single-stream run is the batched DSA path at
-`1bb1b805956cd47847eb1c46549c2e6915134304`. On Lefty and Righty, the
-three-run medians were **16.0018 code** and **15.3289 math** accepted
-tokens/s. The longer prompts measured 15.1451 code and 13.9847 math.
+The fastest verified single-stream run uses the DSA panel projections at
+`a043f09dc8ce1cb2efb89a020e0109083af54c1b`. On Lefty and Righty, the
+three-run medians were **16.4590 code** and **15.8224 math** accepted
+tokens/s. The longer prompts measured 15.7653 code and 14.5381 math.
 The full 45-layer gate matched both frozen rank captures and all eight
 HTTP responses matched the same-target native greedy streams. Each
 request emitted 160 tokens, with 144 included in throughput.
@@ -11,14 +11,20 @@ request emitted 160 tokens, with 144 included in throughput.
 Run this on Godzilla with a fresh tag.
 
 ```bash
-bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh my-dsa-repeat dsa-batch
+bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh my-panel-repeat dsa-panel
 ```
 
-The runner checks the pinned compiler digest and both numerical captures before serving. The [per-run timings and rank memory](dsa-batch-http/release-report.log),
-[token receipts](dsa-batch-http/) and [rank gate evidence](dsa-batch-gate/)
-document this run.
+The runner checks the pinned compiler digest and both numerical captures
+before serving. See the [per-run timings and rank memory](dsa-panel-http/release-report.log),
+[token receipts](dsa-panel-http/) and [rank gate evidence](dsa-panel-gate/).
 
 ## Earlier measurements
+
+The original batched DSA projections at `1bb1b80` reached 16.0018 code
+and 15.3289 math accepted tokens/s with the same numerical and token gate.
+Run the same verifier with the `dsa-batch` variant to reproduce it.
+[Batched DSA receipts](dsa-batch-http/)
+
 
 The formatted launcher reproduced the draft block controls on both Sparks.
 Rotating KDA recomputation matched the 45-layer branch and rollback fixture

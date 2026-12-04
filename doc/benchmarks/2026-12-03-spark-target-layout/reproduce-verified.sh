@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ $# -lt 1 || $# -gt 2 || ! $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
-    printf 'Usage: %s RUN_TAG [dsa-batch|kda-dense-warp]\n' "$0" >&2
+    printf 'Usage: %s RUN_TAG [dsa-panel|dsa-batch|kda-dense-warp]\n' "$0" >&2
     exit 2
 fi
 tag=$1
@@ -10,9 +10,11 @@ repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 receipt="$repo/doc/benchmarks/2026-12-03-spark-target-layout"
 greedy="$repo/doc/benchmarks/2026-12-02-spark-paired-fixed-http"
 variant=${2:-kda-dense-warp}
+dsa_panel=0
 case "$variant" in
     kda-dense-warp) dsa_batch=0 ;;
     dsa-batch) dsa_batch=1 ;;
+    dsa-panel) dsa_batch=1; dsa_panel=1 ;;
     *) printf 'Unknown verification variant %s\n' "$variant" >&2; exit 2 ;;
 esac
 commit=$(cat "$receipt/$variant-http/commit")
@@ -60,6 +62,7 @@ native=(
     VYBFORGE_DEVICE_SHARED_SHARDS=1
     VYBFORGE_DEVICE_HEAD_PACKED=1
     "VYBFORGE_DEVICE_DSA_BATCH=$dsa_batch"
+    "VYBFORGE_DEVICE_DSA_PANEL=$dsa_panel"
     VYBFORGE_DEVICE_DSA_OVERLAP=1
     VYBFORGE_DEVICE_KDA_OVERLAP=1
     VYBFORGE_DEVICE_STACK_REPLAY=0
