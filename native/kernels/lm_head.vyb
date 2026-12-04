@@ -935,3 +935,129 @@ glm_mtp_residual_norm(p<Int>) -> {
         i = i + dim_x()
     }
 }
+
+// A draft-only vocabulary cache. Each token has 128 groups, stored as a
+// scale plane and four nibble planes for coalesced warp loads.
+glm_draft_vocab_pack(p<Int>) -> {
+    input<Int> = ld_i64(p)
+    packed<Int> = ld_i64(p + 8)
+    warp<Int> = blk_x() * 8 + tid_x() / 32
+    lane<Int> = tid_x() % 32
+    token<Int> = warp / 128
+    group<Int> = warp % 128
+    source<Int> = input + warp * 64
+    weight<Float32> = ld_bf16(source + lane * 2) as Float32
+    peak<Float32> = max_f32(weight, -weight)
+    offset<Int> = 16
+    while (offset > 0) {
+        peak = max_f32(peak, shfl_down_f32(peak, offset))
+        offset = offset / 2
+    }
+    scale<Float32> = shfl_idx_f32(peak, 0) / (7.0 as Float32)
+    base<Int> = packed + (token * 640 + group) * 4
+    if (lane == 0) { st_f32(base, scale) }
+    if (lane < 4) {
+        inverse<Float32> = 0.0
+        if (scale > 0.0) { inverse = (1.0 as Float32) / scale }
+        codes<UInt32> = 0
+        for (i in 0..7) {
+            value<Float32> = (ld_bf16(source + (lane * 8 + i) * 2) as Float32) * inverse
+            value = min_f32(max_f32(value, -7.0 as Float32), 7.0 as Float32)
+            if (value < 0.0) { value = value - 0.5 }
+            else { value = value + 0.5 }
+            codes = codes | (((value as Int + 8) as UInt32) << ((i * 4) as UInt32))
+        }
+        st_u32(base + (lane + 1) * 512, codes)
+    }
+}
+
+draft_vocab_q8_byte(value<Float32>, inverse<Float32>)<UInt32> -> {
+    code<Float32> = min_f32(max_f32(value * inverse, -127.0 as Float32), 127.0 as Float32)
+    if (code < 0.0) { code = code - 0.5 }
+    else { code = code + 0.5 }
+    return ((code as Int) as UInt32) & 255
+}
+
+glm_draft_vocab_activation(p<Int>) -> {
+    group<Int> = blk_x() * 8 + tid_x() / 32
+    lane<Int> = tid_x() % 32
+    source<Int> = ld_i64(p) + group * 256
+    output<Int> = ld_i64(p + 8) + group * 36
+    value<Float32> = ld_f64(source + lane * 8) as Float32
+    peak<Float32> = max_f32(value, -value)
+    offset<Int> = 16
+    while (offset > 0) {
+        peak = max_f32(peak, shfl_down_f32(peak, offset))
+        offset = offset / 2
+    }
+    scale<Float32> = shfl_idx_f32(peak, 0) / (127.0 as Float32)
+    if (lane == 0) { st_f32(output, scale) }
+    if (lane < 4) {
+        inverse<Float32> = 0.0
+        if (scale > 0.0) { inverse = (1.0 as Float32) / scale }
+        even<UInt32> = 0
+        odd<UInt32> = 0
+        for (i in 0..3) {
+            k<Int> = lane * 8 + i * 2
+            shift<UInt32> = (i * 8) as UInt32
+            even = even | (draft_vocab_q8_byte(ld_f64(source + k * 8) as Float32, inverse) << shift)
+            odd = odd | (draft_vocab_q8_byte(ld_f64(source + (k + 1) * 8) as Float32, inverse) << shift)
+        }
+        st_u32(output + 4 + lane * 8, even)
+        st_u32(output + 8 + lane * 8, odd)
+    }
+}
+
+draft_vocab_q4_bytes(packed<UInt32>)<UInt32> -> {
+    high<UInt32> = 2155905152 as UInt32
+    digits<UInt32> = packed & (252645135 as UInt32)
+    return ((digits | high) - (134744072 as UInt32)) ^ high
+}
+
+glm_draft_vocab_project(p<Int>) -> {
+    activation<Int> = ld_i64(p)
+    packed<Int> = ld_i64(p + 8)
+    pairs<Int> = ld_i64(p + 16)
+    first<Int> = ld_i64(p + 40)
+    logits<Int> = ld_i64(p + 48)
+    thread<Int> = tid_x()
+    warp<Int> = thread / 32
+    lane<Int> = thread % 32
+    token<Int> = blk_x() * 8 + warp
+    weight<Int> = packed + token * 2560
+    sum<Float32> = 0.0
+    group<Int> = lane
+    while (group < 128) {
+        x<Int> = activation + group * 36
+        w<Int> = weight + group * 4
+        dot<CInt> = 0
+        for (i in 0..3) {
+            code<UInt32> = ld_u32(w + (i + 1) * 512)
+            dot = dp4a_s32(draft_vocab_q4_bytes(code), ld_u32(x + 4 + i * 8), dot)
+            dot = dp4a_s32(draft_vocab_q4_bytes(code >> 4), ld_u32(x + 8 + i * 8), dot)
+        }
+        sum = sum + (dot as Float32) * ld_f32(w) * ld_f32(x)
+        group = group + 32
+    }
+    sum = sum + shfl_down_f32(sum, 16)
+    sum = sum + shfl_down_f32(sum, 8)
+    sum = sum + shfl_down_f32(sum, 4)
+    sum = sum + shfl_down_f32(sum, 2)
+    sum = sum + shfl_down_f32(sum, 1)
+    if (lane == 0) { head_packed_record(0, warp, (first + token) as Float, sum as Float, logits, token, 77440) }
+    kernel_barrier()
+    if (thread == 0) {
+        best<Float> = -2.0
+        score<Float> = 0.0
+        for (i in 0..7) {
+            candidate<Float> = ld_shared_f64(i * 2)
+            value<Float> = ld_shared_f64(i * 2 + 1)
+            if (pick_head_pair(candidate, value, best, score)) {
+                best = candidate
+                score = value
+            }
+        }
+        st_f64(pairs + blk_x() * 16, best)
+        st_f64(pairs + blk_x() * 16 + 8, score)
+    }
+}

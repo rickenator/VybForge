@@ -154,7 +154,7 @@ fi
 
 dfly2_proposal_head=${VYBFORGE_DFLY2_PROPOSAL_HEAD:-corrected}
 case "$spec_mode:$dfly2_proposal_head" in
-    *:corrected|dfly2*:body) ;;
+    *:corrected|dfly2*:body|dfly2*:q4) ;;
     *) exit 2 ;;
 esac
 

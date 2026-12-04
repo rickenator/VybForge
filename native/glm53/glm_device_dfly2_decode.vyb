@@ -6,7 +6,7 @@ import device_bf16::{device_parameter_block}
 import cuda_graph::{cuda_copy_on, cuda_stream_sync}
 import glm_device_collective::{GlmDeviceCollective}
 import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_head_empty,
-    glm_device_head_from_normalized, glm_device_head_normalized_rows_create, glm_device_head_batch_enqueue, glm_device_head_batch_destroy}
+    glm_device_head_from_normalized, glm_device_head_draft_q4_create, glm_device_head_normalized_rows_create, glm_device_head_batch_enqueue, glm_device_head_batch_destroy}
 import glm_device_stack::{GlmDeviceStack, GlmDsaDonation, glm_device_stack_dsa_donation}
 import glm_device_dfly2_load::{GlmDfly2Plan}
 import glm_device_dfly2_body::{GlmDfly2Body, glm_dfly2_body_create, glm_dfly2_body_enqueue, glm_dfly2_body_destroy}
@@ -55,7 +55,9 @@ glm_dfly2_decode_create(plan<their<GlmDfly2Plan> const>, arena<Int>, stack<their
     }
     if (arena == 0 || stack.stream == 0 || token.stream != stack.stream || token.arena == 0) { return draft }
     draft.stream = token.stream
-    body_head<Bool> = (env_get("VYBFORGE_DFLY2_PROPOSAL_HEAD") else "corrected") == "body"
+    projection<String> = env_get("VYBFORGE_DFLY2_PROPOSAL_HEAD") else "corrected"
+    body_head<Bool> = projection == "body"
+
     fixed<Int> = 64 + 4096 * 8
     extra<Int> = 0
     head_rows<Int> = stack.batch_rows - 1
@@ -103,7 +105,11 @@ glm_dfly2_decode_create(plan<their<GlmDfly2Plan> const>, arena<Int>, stack<their
             modules.correction, corrected, contexts[2])
     }
     if (draft.correction.stream != 0) {
-        draft.head = glm_device_head_from_normalized(token, modules.vocabulary, draft.correction.hidden, false)
+        if (projection == "q4") {
+            draft.head = glm_device_head_draft_q4_create(token, modules.vocabulary, draft.correction.hidden, false)
+        } else {
+            draft.head = glm_device_head_from_normalized(token, modules.vocabulary, draft.correction.hidden, false)
+        }
     }
     if (draft.head.arena == 0) { glm_dfly2_decode_destroy(borrow(draft)) }
     return draft
