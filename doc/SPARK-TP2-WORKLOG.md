@@ -3793,3 +3793,27 @@ packed KDA loader. The corrected full gate uses a fresh artifact tag.
 The 15.25/14.47 build has a self-contained replay command that uses the
 archived greedy traces and SHA-256 of the numerical captures.
 [Raw profile and reproduction](benchmarks/2026-12-03-spark-target-layout/).
+
+### Sixteen-row target verification and packed BF16 end-to-end trial
+
+The sixteen-row target at b06d4cb completed the full 45-layer gate,
+retained a four-row prefix, and matched the next target output. Each
+rank's 138-tensor file matched the pinned reference byte for byte.
+The three target windows took 503.79, 505.50, and 507.94 ms. Even
+emitting all sixteen possible output tokens per window would yield
+31.76 tokens/s at the fastest measured time, before drafting. This
+bound applies to the current verifier and fixture. Instrumentation at
+9326569 captures a live lookup window with CUDA events attributable to
+both ranks. The next comparison is the distribution of time among
+routed, dense, state, and collective GPU operations at four and
+sixteen rows.
+
+The lossless BF16 packed-pair option at 8930d17 matched both numerical
+files, both ranks finished all eight requests, and every caller token
+matched the pinned greedy sequences. It measured 15.1659 code and
+14.3827 math accepted tokens/s, below the existing 15.2526 and 14.4724
+medians. Keep the option off in the fastest configuration. The longer
+code and math requests measured 13.9157 and 12.8068 tokens/s. Sampled
+peak device use was 129,907,843,072 bytes on Lefty and 129,799,794,688
+on Righty. See the target-layout benchmark directory for the per-run
+JSON traces, release report, exact numerical SHA256s and shell commands.
