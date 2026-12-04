@@ -1,7 +1,8 @@
 // Compare graph replays with an independent scalar Q4_K decode.
 import env::{env_get}
 import dfly2_attention_probe::{dfly2_test_attention}
-import dfly2_moe_probe::{dfly2_test_router}
+import dfly2_moe_probe::{dfly2_test_router, dfly2_test_experts}
+import dfly2_quant_probe::{dfly2_byte, dfly2_half, dfly2_q4_reference}
 import cuda_binding::{cuEventCreate, cuEventRecord, cuEventDestroy_v2, cuEventElapsedTime}
 import io::{open_read, close}
 import tensor::{tensor_init, module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free,
@@ -12,45 +13,6 @@ import device_bf16::{device_parameter_block}
 import glm_device_dfly2_load::{GlmDfly2Plan, GlmDfly2Weight, glm_dfly2_weight_plan, glm_dfly2_stage_weights}
 import glm_device_dfly2_projection::{GlmDfly2Projection, glm_dfly2_q4_projection_create,
     glm_dfly2_q4_projection_enqueue, glm_dfly2_q4_projection_destroy, GlmDfly2QueryWeights, glm_dfly2_query_create}
-
-dfly2_byte(address<Int>)<Int> -> {
-    freedom { return at(from<loc<UInt8>>(address)) as Int }
-    return 0
-}
-
-dfly2_half(address<Int>)<Float> -> {
-    word<Int> = dfly2_byte(address) | (dfly2_byte(address + 1) << 8)
-    exponent<Int> = (word >> 10) & 31
-    fraction<Int> = word & 1023
-    power<Int> = -24
-    if (exponent != 0) { fraction = fraction + 1024; power = exponent - 25 }
-    value<Float> = fraction as Float
-    if (power <= 0) { value = value / ((1 << -power) as Float) }
-    else { value = value * ((1 << power) as Float) }
-    if ((word & 32768) != 0) { return -value }
-    return value
-}
-
-dfly2_q4_reference(row<Int>, feature<Int>)<Float32> -> {
-    block<Int> = row + (feature / 256) * 144
-    item<Int> = feature % 256
-    group<Int> = item / 32
-    scale<Int> = 0
-    minimum<Int> = 0
-    if (group < 4) {
-        scale = dfly2_byte(block + 4 + group) & 63
-        minimum = dfly2_byte(block + 8 + group) & 63
-    } else {
-        mixed<Int> = dfly2_byte(block + 8 + group)
-        scale = (mixed & 15) | ((dfly2_byte(block + group) >> 6) << 4)
-        minimum = (mixed >> 4) | ((dfly2_byte(block + 4 + group) >> 6) << 4)
-    }
-    packed<Int> = dfly2_byte(block + 16 + (item / 64) * 32 + item % 32)
-    code<Int> = (packed >> ((group % 2) * 4)) & 15
-    value<Float> = dfly2_half(block) * (scale * code) as Float -
-        dfly2_half(block + 2) * (minimum as Float)
-    return value as Float32
-}
 
 // The third replay exercises accumulation across all 16 quant blocks. Dyadic
 // inputs keep the scalar reference independent of the GPU reduction order.
@@ -524,6 +486,10 @@ main()<Int> -> {
         moe_module<Int> = module_load_path("native/build/glm_dfly2_moe.ptx")
         okay = moe_module != 0 && dfly2_test_router(borrow(plan), stream, moe_module, arena)
         if (okay) { println("GLM_DFLY2_ROUTER_OK rank=" + rank.to_string() + " selections=36") }
+        if (okay) {
+            okay = dfly2_test_experts(borrow(plan), stream, module_handle, moe_module, arena)
+            if (okay) { println("GLM_DFLY2_EXPERT_OK rank=" + rank.to_string() + " values=24") }
+        }
     }
     if (host != 0) { pinned_free(host) }
     if (device != 0) { dev_free(device) }

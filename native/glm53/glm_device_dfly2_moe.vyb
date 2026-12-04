@@ -43,3 +43,58 @@ glm_dfly2_router_create(plan<their<GlmDfly2Plan> const>, arena<Int>, layer<Int>,
     if (graph == 0) { dev_free(params); return empty }
     return GlmDfly2Projection { graph = graph, params = params, stream = stream }
 }
+
+share(all)
+glm_dfly2_expert_workspace_bytes()<Int> -> { return 24 * (3 * 2048 + 4096) * 4 }
+
+// The three routed slots and shared expert reduce to a rank-local
+// contribution. The caller combines the two ranks after this graph.
+share(all)
+glm_dfly2_expert_create(plan<their<GlmDfly2Plan> const>, arena<Int>, layer<Int>, stream<Int>,
+                        q4_module<Int>, moe_module<Int>, input<Int>, scratch<Int>, output<Int>,
+                        routes<GlmDfly2Routes>)<GlmDfly2Projection> -> {
+    empty<GlmDfly2Projection> = GlmDfly2Projection { graph = 0, params = 0, stream = 0 }
+    if (arena == 0 || plan.rank < 0 || plan.rank > 1 || stream == 0 || input == 0 ||
+        scratch == 0 || output == 0 || input % 16 != 0 || scratch % 16 != 0 ||
+        routes.ids == 0 || routes.weights == 0 || q4_module == 0 || moe_module == 0) { return empty }
+    prefix<String> = "blk." + layer.to_string() + ".ffn_"
+    gate<Int> = glm_dfly2_weight_address(plan, arena, prefix + "gate_exps.weight", 12, [4096, 2048, 64])
+    up<Int> = glm_dfly2_weight_address(plan, arena, prefix + "up_exps.weight", 12, [4096, 2048, 64])
+    down<Int> = glm_dfly2_weight_address(plan, arena, prefix + "down_exps.weight", 12, [2048, 4096, 64])
+    shared_gate<Int> = glm_dfly2_weight_address(plan, arena, prefix + "gate_shexp.weight", 12, [4096, 2048, 0])
+    shared_up<Int> = glm_dfly2_weight_address(plan, arena, prefix + "up_shexp.weight", 12, [4096, 2048, 0])
+    shared_down<Int> = glm_dfly2_weight_address(plan, arena, prefix + "down_shexp.weight", 12, [2048, 4096, 0])
+    project<Int> = module_func(q4_module, "dfly2_q4k_routed")
+    swiglu<Int> = module_func(moe_module, "dfly2_moe_swiglu")
+    sum_fn<Int> = module_func(moe_module, "dfly2_moe_sum")
+    if (gate == 0 || up == 0 || down == 0 || shared_gate == 0 || shared_up == 0 || shared_down == 0 ||
+        project == 0 || swiglu == 0 || sum_fn == 0) { return empty }
+    gate_rows<Int> = scratch
+    up_rows<Int> = gate_rows + 24 * 2048 * 4
+    middle<Int> = up_rows + 24 * 2048 * 4
+    partial<Int> = middle + 24 * 2048 * 4
+    bytes<Int> = 5 * 72
+    params<Int> = dev_alloc(bytes)
+    if (params == 0) { return empty }
+    host<Int> = pinned_alloc(bytes)
+    if (host == 0) { dev_free(params); return empty }
+    device_parameter_block(host, [gate, input, gate_rows, shared_gate, 2048, 4096, routes.ids, plan.rank, 0])
+    device_parameter_block(host + 72, [up, input, up_rows, shared_up, 2048, 4096, routes.ids, plan.rank, 0])
+    device_parameter_block(host + 2 * 72, [gate_rows, up_rows, middle, routes.ids, plan.rank, 0, 0, 0, 0])
+    device_parameter_block(host + 3 * 72, [down, middle, partial, shared_down, 4096, 2048, routes.ids, plan.rank, 1])
+    device_parameter_block(host + 4 * 72, [partial, routes.ids, routes.weights, output, plan.rank, 0, 0, 0, 0])
+    rc<Int> = tensor_upload_on(stream, params, host, bytes)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
+    funcs<[Int;5]> = [project, project, swiglu, project, sum_fn]
+    grids<[Int;5]> = [3072, 3072, 192, 6144, 96]
+    blocks<[Int;5]> = [512, 512, 256, 512, 256]
+    for (stage in 0..4) {
+        rc = launch1_on(stream, funcs[stage], grids[stage], blocks[stage], params + stage * 72) as Int
+        if (rc != 0) { break }
+    }
+    graph<Int> = cuda_graph_end(stream, rc)
+    if (graph == 0) { dev_free(params); return empty }
+    return GlmDfly2Projection { graph = graph, params = params, stream = stream }
+}

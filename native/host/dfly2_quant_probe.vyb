@@ -1,0 +1,41 @@
+share(all)
+dfly2_byte(address<Int>)<Int> -> {
+    freedom { return at(from<loc<UInt8>>(address)) as Int }
+    return 0
+}
+
+share(all)
+dfly2_half(address<Int>)<Float> -> {
+    word<Int> = dfly2_byte(address) | (dfly2_byte(address + 1) << 8)
+    exponent<Int> = (word >> 10) & 31
+    fraction<Int> = word & 1023
+    power<Int> = -24
+    if (exponent != 0) { fraction = fraction + 1024; power = exponent - 25 }
+    value<Float> = fraction as Float
+    if (power <= 0) { value = value / ((1 << -power) as Float) }
+    else { value = value * ((1 << power) as Float) }
+    if ((word & 32768) != 0) { return -value }
+    return value
+}
+
+share(all)
+dfly2_q4_reference(row<Int>, feature<Int>)<Float32> -> {
+    block<Int> = row + (feature / 256) * 144
+    item<Int> = feature % 256
+    group<Int> = item / 32
+    scale<Int> = 0
+    minimum<Int> = 0
+    if (group < 4) {
+        scale = dfly2_byte(block + 4 + group) & 63
+        minimum = dfly2_byte(block + 8 + group) & 63
+    } else {
+        mixed<Int> = dfly2_byte(block + 8 + group)
+        scale = (mixed & 15) | ((dfly2_byte(block + group) >> 6) << 4)
+        minimum = (mixed >> 4) | ((dfly2_byte(block + 4 + group) >> 6) << 4)
+    }
+    packed<Int> = dfly2_byte(block + 16 + (item / 64) * 32 + item % 32)
+    code<Int> = (packed >> ((group % 2) * 4)) & 15
+    value<Float> = dfly2_half(block) * (scale * code) as Float -
+        dfly2_half(block + 2) * (minimum as Float)
+    return value as Float32
+}

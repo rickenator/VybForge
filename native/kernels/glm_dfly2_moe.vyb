@@ -88,3 +88,46 @@ dfly2_router_select6(p<Int>) -> {
         }
     }
 }
+
+dfly2_owned_slot(ids<Int>, route<Int>, rank<Int>)<Bool> -> {
+    slot<Int> = route % 4
+    if (slot == 3) { return rank == 0 }
+    expert<Int> = ld_i64(ids + (route / 4 * 3 + slot) * 8)
+    return expert >= rank * 64 && expert < (rank + 1) * 64
+}
+
+dfly2_moe_swiglu(p<Int>) -> {
+    gate<Int> = ld_i64(p)
+    up<Int> = ld_i64(p + 8)
+    middle<Int> = ld_i64(p + 16)
+    ids<Int> = ld_i64(p + 24)
+    rank<Int> = ld_i64(p + 32)
+    route<Int> = blk_x() / 8
+    if (!dfly2_owned_slot(ids, route, rank)) { return }
+    offset<Int> = (blk_x() * 256 + tid_x()) * 4
+    g<Float32> = min_f32(ld_f32(gate + offset), 10.0 as Float32)
+    u<Float32> = min_f32(max_f32(ld_f32(up + offset), -10.0 as Float32), 10.0 as Float32)
+    sigmoid<Float32> = (1.0 as Float32) / ((1.0 as Float32) +
+        ex2_f32(g * (-1.4426950408889634 as Float32)))
+    st_f32(middle + offset, g * sigmoid * u)
+}
+
+dfly2_moe_sum(p<Int>) -> {
+    partial<Int> = ld_i64(p)
+    ids<Int> = ld_i64(p + 8)
+    weights<Int> = ld_i64(p + 16)
+    output<Int> = ld_i64(p + 24)
+    rank<Int> = ld_i64(p + 32)
+    row<Int> = blk_x() / 16
+    column<Int> = (blk_x() % 16) * 256 + tid_x()
+    sum<Float32> = 0.0
+    for (slot in 0..3) {
+        route<Int> = row * 4 + slot
+        if (dfly2_owned_slot(ids, route, rank)) {
+            w<Float32> = 1.0
+            if (slot < 3) { w = ld_f32(weights + (row * 3 + slot) * 4) }
+            sum = sum + ld_f32(partial + (route * 4096 + column) * 4) * w
+        }
+    }
+    st_f32(output + (row * 4096 + column) * 4, sum)
+}
