@@ -1,32 +1,32 @@
 # Paired target layout and weight traffic
 
-The fastest verified single-stream run uses the DSA panel projections at
-`a043f09dc8ce1cb2efb89a020e0109083af54c1b`. On Lefty and Righty, the
-three-run medians were **16.4590 code** and **15.8224 math** accepted
-tokens/s. The longer prompts measured 15.7653 code and 14.5381 math.
-The full 45-layer gate matched both frozen rank captures and all eight
-HTTP responses matched the same-target native greedy streams. Each
-request emitted 160 tokens, with 144 included in throughput.
+The fastest verified single-stream build combines batched DSA panels
+with FP32 vocabulary activation staging at
+`ac42593dcb84cbb5900b501266d2b410f8c0f0a3`. On Lefty and Righty,
+three-run medians were **16.8697 code** and **16.1489 math** accepted
+tokens/s. The longer prompts reached 16.1020 and 14.9115 tokens/s.
+Both 45-layer numerical files and all 1,280 emitted token IDs matched
+the native greedy baseline. Each request emitted 160 tokens, with
+144 included in throughput.
 
 Run this on Godzilla with a fresh tag.
 
 ```bash
-bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh my-panel-repeat dsa-panel
+bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh my-vocab-panel-repeat vocab-panel
 ```
 
-The runner checks the pinned compiler digest and both numerical captures
-before serving. See the [per-run timings and rank memory](dsa-panel-http/release-report.log),
-[token receipts](dsa-panel-http/) and [rank gate evidence](dsa-panel-gate/).
-
-The three- and four-row vocabulary projection with activations
-pre-cast to FP32 reached **16.5708 code** and **15.8416 math** at
-`291a2c7665d04b925010ad5b6b4d21ce05396985`. These are the
-highest short-workload medians measured in this suite. The DSA
-panels alone were slightly faster on the two extended prompts.
-Both configurations matched the target gate and all 1,280 tokens.
-[Vocabulary projection receipts](vocab-precast-http/)
+The runner checks the pinned compiler digest and captures before
+serving. The detailed receipts contain each run, first-token time,
+decode percentiles, and peak device use.
+[Serving receipts](vocab-panel-http/) and [rank captures](vocab-panel-gate/).
 
 ## Earlier measurements
+
+The DSA panel projection at `a043f09` reached 16.4590 code and 15.8224
+math. The separate precast vocabulary head at `291a2c7` measured
+16.5708 code and 15.8416 math. Both passed all fidelity checks.
+[DSA panel receipts](dsa-panel-http/) and [vocabulary receipts](vocab-precast-http/).
+
 
 The original batched DSA projections at `1bb1b80` reached 16.0018 code
 and 15.3289 math accepted tokens/s with the same numerical and token gate.

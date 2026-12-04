@@ -4170,3 +4170,14 @@ fixture measured 138.076–144.312 ms versus 142.458–147.855 ms
 with the DSA-panel baseline. The isolated column-pair variant
 measured 147.916–156.614 ms. The warp variant is running the
 HTTP suite with DSA panels and vocabulary pre-casting.
+
+
+The combined DSA panel and vocabulary activation path at
+ac42593dcb84cbb5900b501266d2b410f8c0f0a3 reached 16.8697 code and
+16.1489 math accepted tokens/s. Extended prompts reached 16.1020
+and 14.9115. Both numerical files passed bytewise comparison and
+all eight 160-token streams matched native greedy. Peak sampled
+device use was 129,783,021,568 bytes on Lefty and 129,651,363,840
+bytes on Righty. The reproducible verifier has a vocab-panel
+variant pinned to this source.
+[Combined serving and numerical receipts](benchmarks/2026-12-03-spark-target-layout/)
