@@ -2,6 +2,7 @@
 import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
 import device_bf16::{device_parameter_block}
+import glm_device_dfly2_load::{GlmDfly2Plan, GlmDfly2Weight}
 
 share(all)
 struct GlmDfly2Projection {
@@ -82,4 +83,110 @@ glm_dfly2_query_create(stream<Int>, module_handle<Int>, weights<GlmDfly2QueryWei
     graph<Int> = cuda_graph_end(stream, rc)
     if (graph == 0) { dev_free(params); return empty }
     return GlmDfly2Projection { graph = graph, params = params, stream = stream }
+}
+
+share(all)
+struct GlmDfly2AttentionWeights {
+    query<GlmDfly2QueryWeights>, kv_down<Int>, kv_norm<Int>, key<Int>, value<Int>, output<Int>
+}
+
+share(all)
+struct GlmDfly2AttentionContext {
+    latent<Int>, selection<Int>, committed<Int>, capacity<Int>
+}
+
+share(all)
+glm_dfly2_attention_workspace_bytes()<Int> -> {
+    return 6 * (1536 + 64 * 256 + 512 + 2 * 64 * 512) * 4
+}
+
+share(all)
+glm_dfly2_attention_create(stream<Int>, module_handle<Int>, weights<GlmDfly2AttentionWeights>,
+                           context<GlmDfly2AttentionContext>, input<Int>, working<Int>, output<Int>)<GlmDfly2Projection> -> {
+    empty<GlmDfly2Projection> = GlmDfly2Projection { graph = 0, params = 0, stream = 0 }
+    if (stream == 0 || module_handle == 0 || working == 0 || input == 0 || output == 0 ||
+        input % 16 != 0 || working % 16 != 0 ||
+        context.capacity < 1 || context.capacity > 512 || context.latent == 0 ||
+        context.selection == 0 || context.committed == 0 || weights.query.down == 0 ||
+        weights.query.norm == 0 || weights.query.up == 0 || weights.kv_down == 0 ||
+        weights.kv_norm == 0 || weights.key == 0 || weights.value == 0 || weights.output == 0) { return empty }
+    q4<Int> = module_func(module_handle, "dfly2_q4k_batch6")
+    norm<Int> = module_func(module_handle, "dfly2_query_rms6")
+    q8<Int> = module_func(module_handle, "dfly2_q8_0_heads6")
+    mix<Int> = module_func(module_handle, "dfly2_mla_mix6")
+    if (q4 == 0 || norm == 0 || q8 == 0 || mix == 0) { return empty }
+
+    q_short<Int> = working
+    query<Int> = q_short + 6 * 1536 * 4
+    provisional<Int> = query + 6 * 64 * 256 * 4
+    absorbed<Int> = provisional + 6 * 512 * 4
+    mixed<Int> = absorbed + 6 * 64 * 512 * 4
+    bytes<Int> = 9 * 72
+    params<Int> = dev_alloc(bytes)
+    if (params == 0) { return empty }
+    host<Int> = pinned_alloc(bytes)
+    if (host == 0) { dev_free(params); return empty }
+    device_parameter_block(host, [weights.query.down, input, q_short, 0, 1536, 4096, 0, 0, 0])
+    device_parameter_block(host + 72, [q_short, weights.query.norm, 1536, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 2 * 72, [weights.query.up, q_short, query, 0, 16384, 1536, 0, 0, 0])
+    device_parameter_block(host + 3 * 72, [weights.kv_down, input, provisional, 0, 512, 4096, 0, 0, 0])
+    device_parameter_block(host + 4 * 72, [provisional, weights.kv_norm, 512, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 5 * 72, [weights.key, query, absorbed, 64, 512, 256, 0, 0, 0])
+    device_parameter_block(host + 6 * 72, [absorbed, context.latent, context.selection,
+        provisional, mixed, context.committed, context.capacity, 0, 0])
+    device_parameter_block(host + 7 * 72, [weights.value, mixed, query, 64, 256, 512, 0, 0, 0])
+    device_parameter_block(host + 8 * 72, [weights.output, query, output, 0, 4096, 16384, 0, 0, 0])
+    freedom {
+        at(from<loc<Float32>>(host + 72 + 24)) = 0.00001
+        at(from<loc<Float32>>(host + 4 * 72 + 24)) = 0.00001
+    }
+    rc<Int> = tensor_upload_on(stream, params, host, bytes)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
+    funcs<[Int;9]> = [q4, norm, q4, q4, norm, q8, mix, q8, q4]
+    grids<[Int;9]> = [96, 6, 1024, 32, 6, 2048, 384, 1024, 256]
+    blocks<[Int;9]> = [512, 32, 512, 512, 32, 512, 256, 512, 512]
+    for (stage in 0..8) {
+        rc = launch1_on(stream, funcs[stage], grids[stage], blocks[stage], params + stage * 72) as Int
+        if (rc != 0) { break }
+    }
+    graph<Int> = cuda_graph_end(stream, rc)
+    if (graph == 0) { dev_free(params); return empty }
+    return GlmDfly2Projection { graph = graph, params = params, stream = stream }
+}
+
+dfly2_matrix(plan<their<GlmDfly2Plan> const>, arena<Int>, name<String>, dtype<Int>, shape<[Int;3]>)<Int> -> {
+    for (index in 0..plan.tensors.len() - 1) {
+        weight<GlmDfly2Weight> = plan.tensors.get(index)
+        if (weight.name == name) {
+            if (weight.dtype != dtype) { return 0 }
+            dimensions<Int> = 3
+            if (shape[2] == 0) { dimensions = 2 }
+            if (shape[1] == 0) { dimensions = 1 }
+            if (weight.dims.len() != dimensions) { return 0 }
+            for (axis in 0..dimensions - 1) {
+                if (weight.dims.get(axis) != shape[axis]) { return 0 }
+            }
+            return arena + weight.target
+        }
+    }
+    return 0
+}
+
+share(all)
+glm_dfly2_attention_weights(plan<their<GlmDfly2Plan> const>, arena<Int>, layer<Int>)<GlmDfly2AttentionWeights> -> {
+    prefix<String> = "blk." + layer.to_string() + ".attn_"
+    return GlmDfly2AttentionWeights {
+        query = GlmDfly2QueryWeights {
+            down = dfly2_matrix(plan, arena, prefix + "q_a.weight", 12, [4096, 1536, 0]),
+            norm = dfly2_matrix(plan, arena, prefix + "q_a_norm.weight", 0, [1536, 0, 0]),
+            up = dfly2_matrix(plan, arena, prefix + "q_b.weight", 12, [1536, 16384, 0])
+        },
+        kv_down = dfly2_matrix(plan, arena, prefix + "kv_a_mqa.weight", 12, [4096, 512, 0]),
+        kv_norm = dfly2_matrix(plan, arena, prefix + "kv_a_norm.weight", 0, [512, 0, 0]),
+        key = dfly2_matrix(plan, arena, prefix + "k_b.weight", 8, [256, 512, 64]),
+        value = dfly2_matrix(plan, arena, prefix + "v_b.weight", 8, [512, 256, 64]),
+        output = dfly2_matrix(plan, arena, prefix + "output.weight", 12, [16384, 4096, 0])
+    }
 }

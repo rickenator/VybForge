@@ -41,6 +41,7 @@ if [[ ${VYBFORGE_DFLY2_PROJECT_PROBE:-0} == 1 ]]; then
     [[ ${actual%% *} == "$expected_compiler" ]]
     driver=native/host/test_glm_dfly2_project.vyb
     sources[0]=$driver
+    sources+=(native/host/dfly2_attention_probe.vyb)
     mkdir -p native/build
     source=native/kernels/rq4k.vyb
     ptx=native/build/rq4k.ptx
@@ -99,6 +100,7 @@ for rank in 0 1; do
         grep -qx "GLM_DFLY2_QUERY_OK rank=$rank checked_values=36" "$out/rank$rank.log" || failed=1
         grep -qx "GLM_DFLY2_Q8_OK rank=$rank checked_values=3072" "$out/rank$rank.log" || failed=1
         grep -qx "GLM_DFLY2_MIX_OK rank=$rank checked_values=108" "$out/rank$rank.log" || failed=1
+        grep -qx "GLM_DFLY2_ATTENTION_OK rank=$rank values=24576 rows=6" "$out/rank$rank.log" || failed=1
     fi
 done
 cat "$out"/rank{0,1}.log

@@ -1,0 +1,93 @@
+// Reuse the checkpoint's attention weights to test the complete capture.
+import tensor::{dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_sync}
+import glm_device_dfly2_load::{GlmDfly2Plan}
+import glm_device_dfly2_projection::{GlmDfly2Projection, GlmDfly2AttentionWeights, GlmDfly2AttentionContext,
+    glm_dfly2_attention_weights, glm_dfly2_attention_workspace_bytes, glm_dfly2_attention_create,
+    glm_dfly2_q4_projection_enqueue, glm_dfly2_q4_projection_destroy}
+
+dfly2_attention_compare(baseline<Int>, result<Int>, values<Int>, changed<Bool>)<Bool> -> {
+    freedom {
+        different<Bool> = false
+        energy<Float> = 0.0
+        for (index in 0..values - 1) {
+            original<Float> = at(from<loc<Float32>>(baseline + index * 4)) as Float
+            observed<Float> = at(from<loc<Float32>>(result + index * 4)) as Float
+            energy = energy + observed * observed
+            if (observed != original) { different = true }
+        }
+        return energy > 0.0 && energy - energy == 0.0 && different == changed
+    }
+}
+
+share(all)
+dfly2_test_attention(plan<their<GlmDfly2Plan> const>, stream<Int>, module_handle<Int>, arena<Int>)<Bool> -> {
+    capacity<Int> = 12
+    input_bytes<Int> = 6 * 4096 * 4
+    donor_offset<Int> = input_bytes
+    selection_offset<Int> = donor_offset + capacity * 512 * 8
+    cursor_offset<Int> = selection_offset + capacity * 3 * 4
+    upload_bytes<Int> = ((cursor_offset + 8 + 15) / 16) * 16
+    working<Int> = upload_bytes + input_bytes
+    device<Int> = dev_alloc(working + glm_dfly2_attention_workspace_bytes())
+    host<Int> = pinned_alloc(upload_bytes + 2 * input_bytes)
+    okay<Bool> = device != 0 && host != 0
+    if (okay) {
+        weights<GlmDfly2AttentionWeights> = glm_dfly2_attention_weights(plan, arena, 0)
+        context<GlmDfly2AttentionContext> = GlmDfly2AttentionContext {
+            latent = device + donor_offset, selection = device + selection_offset,
+            committed = device + cursor_offset, capacity = capacity
+        }
+        baseline<Int> = host + upload_bytes
+        scratch<Int> = baseline + input_bytes
+        graph<GlmDfly2Projection> = glm_dfly2_attention_create(stream, module_handle, weights, context,
+            device, device + working, device + upload_bytes)
+        okay = graph.graph != 0
+        if (okay) {
+            freedom {
+                for (i in 0..upload_bytes / 4 - 1) { at(from<loc<UInt32>>(host + i * 4)) = 0 }
+                for (row in 0..5) {
+                    at(from<loc<Float32>>(host + (row * 4096 + row * 769) * 4)) = 1.0
+                }
+                for (row in 0..8) {
+                    for (i in 0..511) {
+                        value<Float> = ((row + i % 15 - 8) as Float) / 32.0
+                        at(from<loc<Float>>(host + donor_offset + (row * 512 + i) * 8)) = value
+                    }
+                }
+                at(from<loc<Int>>(host + cursor_offset)) = 9
+                at(from<loc<UInt32>>(host + selection_offset + 24 * 4)) = 1
+                at(from<loc<UInt32>>(host + selection_offset + 26 * 4)) = 1
+            }
+            okay = tensor_upload_on(stream, device, host, upload_bytes) == 0 &&
+                glm_dfly2_q4_projection_enqueue(graph) == 0 &&
+                tensor_download_on(stream, baseline, device + upload_bytes, input_bytes) == 0 &&
+                cuda_stream_sync(stream) == 0
+        }
+        if (okay) {
+            for (trial in 0..1) {
+                row<Int> = 4
+                if (trial == 1) { row = 8 }
+                offset<Int> = donor_offset + row * 512 * 8
+                freedom {
+                    for (i in 0..511) {
+                        at(from<loc<Float>>(host + offset + i * 8)) = (i as Float) / 64.0
+                    }
+                }
+                okay = tensor_upload_on(stream, device + offset, host + offset, 512 * 8) == 0 &&
+                    glm_dfly2_q4_projection_enqueue(graph) == 0 &&
+                    tensor_download_on(stream, scratch, device + upload_bytes, input_bytes) == 0 &&
+                    cuda_stream_sync(stream) == 0 &&
+                    dfly2_attention_compare(baseline, scratch, 6 * 4096, trial == 1)
+                if (!okay) {
+                    println("GLM_DFLY2_ATTENTION_MISMATCH trial=" + trial.to_string())
+                    break
+                }
+            }
+        }
+        glm_dfly2_q4_projection_destroy(graph)
+    }
+    if (device != 0) { dev_free(device) }
+    if (host != 0) { pinned_free(host) }
+    return okay
+}
