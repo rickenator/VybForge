@@ -54,6 +54,7 @@ shared_packed=${VYBFORGE_DEVICE_SHARED_PACKED:-0}
 case "$shared_packed:$ffn_k4" in 0:*|1:1) ;; *) exit 2 ;; esac
 attn_k4=${VYBFORGE_DEVICE_ATTN_K4:-0}
 k4_columns=${VYBFORGE_DEVICE_K4_COLUMNS:-0}
+target_k8=${VYBFORGE_DEVICE_TARGET_K8:-0}
 case "$k4_columns:$ffn_k4:$attn_k4" in 0:*|1:1:*|1:0:1) ;; *) exit 2 ;; esac
 case "$ffn_k4:$attn_k4" in
     0:0|0:1|1:0|1:1) ;;
@@ -147,6 +148,7 @@ printf "%s\n" "$kda_beta_stage" >"$artifacts/kda-beta-stage"
 printf "%s\n" "$ffn_k4" >"$artifacts/ffn-k4"
 printf "%s\n" "$attn_k4" >"$artifacts/attn-k4"
 printf "%s\n" "$k4_columns" >"$artifacts/k4-columns"
+printf "%s\n" "$target_k8" >"$artifacts/target-k8"
 printf "%s\n" "$hc_pair" >"$artifacts/hc-pair"
 printf '%s\n' "$hc_columns" >"$artifacts/hc-columns"
 printf "%s\n" "$dense_shards" >"$artifacts/dense-shards"
@@ -272,6 +274,7 @@ gate_env=(
     "VYBFORGE_DEVICE_SHARED_PACKED=$shared_packed"
     "VYBFORGE_DEVICE_ATTN_K4=$attn_k4"
     "VYBFORGE_DEVICE_K4_COLUMNS=$k4_columns"
+    "VYBFORGE_DEVICE_TARGET_K8=$target_k8"
     "VYBFORGE_DEVICE_KDA_ROTATE=$kda_rotate"
     "VYBFORGE_DEVICE_KDA_BATCH_STATE=$kda_batch_state"
     "VYBFORGE_DEVICE_KDA_COMPACT=$kda_compact"
