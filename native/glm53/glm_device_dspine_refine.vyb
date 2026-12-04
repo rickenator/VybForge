@@ -24,7 +24,7 @@ struct DspineRefineWorkspace {
 }
 
 refine_shortlist(stream<Int>, block<Int>, logits<Int>, first_vocab<Int>, rows<Int>, first<Int>,
-                 second<Int>, params<Int>, host<Int>)<[Int;2]> -> {
+                 second<Int>, params<Int>, host<Int>, live<Int>)<[Int;2]> -> {
     top<Int> = module_func(block, "glm_dflash_topk_logits")
     merge<Int> = module_func(block, "glm_dflash_topk_merge")
     if (top == 0 || merge == 0) { return [0, 0] }
@@ -35,7 +35,7 @@ refine_shortlist(stream<Int>, block<Int>, logits<Int>, first_vocab<Int>, rows<In
         blocks<Int> = (count + 255) / 256
         output<Int> = first
         if (stage_id % 2 != 0) { output = second }
-        device_parameter_block(host + stage_id * 80, [input, output, count, blocks, first_vocab, 0, 0, 0, 0])
+        device_parameter_block(host + stage_id * 80, [input, output, count, blocks, first_vocab, live, 0, 0, 0])
         grids[stage_id] = rows * blocks
         input = output
         count = blocks * 16
@@ -82,7 +82,7 @@ refine_step(stream<Int>, kernels<DspineRefineKernels>, work<DspineRefineWorkspac
 share(all)
 glm_dspine_refine_create(stash<GlmDspineStash>, target<their<GlmDeviceToken> const>,
                          head<their<GlmDeviceHeadBatch> const>, bf16<Int>, reduction<Int>,
-                         block<Int>, bridge_module<Int>, lm<Int>, norm_weight<Int>)<GlmDspineRefine> -> {
+                         block<Int>, bridge_module<Int>, lm<Int>, norm_weight<Int>, live<Int>)<GlmDspineRefine> -> {
     result<GlmDspineRefine> = glm_dspine_refine_empty()
     rows<Int> = head.rows
     if (rows < 2 || rows > 15 || head.logits == 0 || head.stream == 0 ||
@@ -132,7 +132,7 @@ glm_dspine_refine_create(stash<GlmDspineStash>, target<their<GlmDeviceToken> con
         codes = codes, messages = messages, partials = partials, projection = projection,
         raw = raw, normalized = normalized, scores = scores, local = result.local, gathered = result.gathered
     }
-    shortlist<[Int;2]> = refine_shortlist(stream, block, head.logits, target.first_vocab, rows, first, second, params, host)
+    shortlist<[Int;2]> = refine_shortlist(stream, block, head.logits, target.first_vocab, rows, first, second, params, host, live)
     result.shortlist = shortlist[0]
     okay<Bool> = result.shortlist != 0
     for (i in 1..rows - 1) {
@@ -149,10 +149,11 @@ glm_dspine_refine_create(stash<GlmDspineStash>, target<their<GlmDeviceToken> con
 }
 
 share(all)
-glm_dspine_refine_enqueue(refine<their<GlmDspineRefine> const>, comm<Int>)<Int> -> {
-    if (refine.arena == 0 || comm == 0) { return -1 }
+glm_dspine_refine_enqueue(refine<their<GlmDspineRefine> const>, comm<Int>, wanted<Int>)<Int> -> {
+    if (refine.arena == 0 || comm == 0 || wanted < 1 || wanted > refine.steps.len() + 1) { return -1 }
+    if (wanted == 1) { return 0 }
     rc<Int> = cuda_graph_enqueue(refine.shortlist, refine.stream)
-    for (i in 0..refine.steps.len() - 1) {
+    for (i in 0..wanted - 2) {
         if (rc != 0) { return rc }
         rc = cuda_graph_enqueue(refine.steps.get(i), refine.stream)
         if (rc != 0) { return rc }

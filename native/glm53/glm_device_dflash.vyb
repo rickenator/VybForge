@@ -16,7 +16,7 @@ import glm_device_dflash_layer::{GlmDflashLayerImage, GlmDflashLayerInput, GlmDf
     glm_block_draft_rope_create, glm_dflash_layer_create, glm_block_draft_workspace_rows_bytes,
     glm_dflash_layer_append, glm_dflash_layer_propose, glm_dflash_layer_destroy}
 import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_head_empty, glm_device_head_batch_enqueue,
-    glm_device_head_batch_destroy, glm_device_head_normalized_rows_create}
+    glm_device_head_batch_destroy, glm_device_head_normalized_rows_create, glm_device_head_draft_prefix_create}
 
 import glm_device_dspark::{GlmDsparkHead, glm_dspark_head_empty, glm_dspark_head_create,
     glm_dspark_head_enqueue, glm_dspark_head_destroy}
@@ -158,13 +158,20 @@ dflash_open(model<their<GlmDeviceDflash>>, checkpoint<String>, stack<their<GlmDe
     proposal_rows<Int> = stack.batch_rows - 1
     if (lookahead) { proposal_rows = 7 }
     refine_requested<Bool> = model.bridge.arena != 0 && (env_get("VYBFORGE_DSPINE_REFINE") else "0") == "1"
-    model.head = glm_device_head_normalized_rows_create(target, lm, proposals, proposal_rows,
-        use_selector || capture_logits || dspark || refine_requested)
+    prefix<Int> = 0
+    if (proposal_rows == 15 && model.bridge.arena != 0 &&
+        (env_get("VYBFORGE_DSPINE_DRAFT_PREFIX") else "0") == "1") { prefix = stack.route_rows }
+    if (prefix != 0) {
+        model.head = glm_device_head_draft_prefix_create(target, lm, proposals, refine_requested, prefix)
+    } else {
+        model.head = glm_device_head_normalized_rows_create(target, lm, proposals, proposal_rows,
+            use_selector || capture_logits || dspark || refine_requested)
+    }
     if (model.head.arena == 0) { return false }
     model.tokens = model.head.tokens
     if (refine_requested) {
         model.refine = glm_dspine_refine_create(model.bridge.stash, target, borrow(model.head), bf16, layer_module,
-            block_module, model.bridge.cuda_module, lm, norm_weight)
+            block_module, model.bridge.cuda_module, lm, norm_weight, prefix)
         if (model.refine.arena == 0) { return false }
     }
     if (dspark) {
@@ -193,7 +200,7 @@ glm_device_dflash_reset(model<their<GlmDeviceDflash> const>)<Int> -> {
 }
 
 share(all)
-glm_device_dflash_propose(model<their<GlmDeviceDflash> const>, comm<Int>, short<Bool>)<Int> -> {
+glm_device_dflash_propose(model<their<GlmDeviceDflash> const>, comm<Int>, short<Bool>, wanted<Int>)<Int> -> {
     if (model.layers.len() != 5 || comm == 0) { return -1 }
     rc<Int> = launch1_on(model.stream, model.embed, model.proposal_rows * 16, 256, model.params) as Int
     for (i in 0..4) {
@@ -216,7 +223,7 @@ glm_device_dflash_propose(model<their<GlmDeviceDflash> const>, comm<Int>, short<
     }
     rc = glm_device_head_batch_enqueue(borrow(model.head), comm)
     if (rc == 0 && model.refine.arena != 0) {
-        rc = glm_dspine_refine_enqueue(borrow(model.refine), comm)
+        rc = glm_dspine_refine_enqueue(borrow(model.refine), comm, wanted)
     }
     return rc
 }

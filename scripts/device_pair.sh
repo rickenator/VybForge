@@ -73,6 +73,8 @@ dflash_checkpoint=
 dflash_dspine=0
 dspine_refine=${VYBFORGE_DSPINE_REFINE:-0}
 dspine_prefix=${VYBFORGE_DSPINE_ADAPTIVE_PREFIX:-0}
+dspine_draft_prefix=${VYBFORGE_DSPINE_DRAFT_PREFIX:-0}
+[[ $dspine_draft_prefix == 0 || ( $dspine_draft_prefix == 1 && $dspine_prefix == 1 ) ]] || exit 2
 [[ $dspine_prefix == 0 || ( $dspine_prefix == 1 && $spec_mode == dflash-sixteen ) ]] || exit 2
 [[ $dspine_refine == 0 || $dspine_refine == 1 ]] || exit 2
 dflash_sha=
@@ -307,6 +309,7 @@ if [[ -n $dflash_checkpoint ]]; then
     printf '%s\n' "$dflash_selector" >"$artifacts/draft-selector"
     printf '%s\n' "$dflash_mma" >"$artifacts/draft-mma"
     printf '%s\n' "$dspine_prefix" >"$artifacts/draft-adaptive-prefix"
+    printf '%s\n' "$dspine_draft_prefix" >"$artifacts/draft-vocab-prefix"
     printf '%s\n' "$dflash_q4_mlp" >"$artifacts/draft-q4-mlp"
     printf '%s\n' "$dflash_mlp_shards" >"$artifacts/draft-mlp-shards"
     printf '%s\n' "$dflash_k4" >"$artifacts/draft-k4"
@@ -405,6 +408,7 @@ rank_env=(
     "VYBFORGE_DFLASH2_DSPINE=$dflash_dspine"
     "VYBFORGE_DSPINE_REFINE=$dspine_refine"
     "VYBFORGE_DSPINE_ADAPTIVE_PREFIX=$dspine_prefix"
+    "VYBFORGE_DSPINE_DRAFT_PREFIX=$dspine_draft_prefix"
     "VYBFORGE_DFLASH2_CHECKPOINT=$dflash_checkpoint"
     "VYBFORGE_DSPARK_CHECKPOINT=$dflash_checkpoint"
     "VYBFORGE_DFLASH2_SELECTOR=$dflash_selector"
