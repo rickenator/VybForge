@@ -4703,9 +4703,9 @@ change, its earlier rate was 4.08094 with p50/p95 of 243/251 ms.
 [Wide KDA state receipts](benchmarks/2026-12-03-spark-target-layout/wide-active-prefix/kda-state/)
 
 Active hyperconnection preparation at 340246a kept both changing-width
-captures byte-exact. The paired median one-row pass fell to 189.17 ms,
+captures byte-exact. The paired median one-row pass fell to 189.31 ms,
 compared with 195.18 ms in the prior gate. The sixteen-row median was
-442.83 ms, compared with 436.28 ms. The separate resident EXL3 worker
+448.12 ms, compared with 436.28 ms. The separate resident EXL3 worker
 trial at d1e74d7 uses a fixed grid over the device-selected prefix of
 expert groups and preserves the original reduction inside each tile.
 [Hyperconnection receipts](benchmarks/2026-12-03-spark-target-layout/wide-active-prefix/hc-live/gate/)
