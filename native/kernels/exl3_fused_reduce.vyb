@@ -29,7 +29,8 @@ fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>, 
     output_row<Int> = thread / 16
     running<Float32> = 0.0
     prefetch<Bool> = load_mode == 1
-    warp_load<Bool> = load_mode == 2
+    warp_load<Bool> = load_mode == 2 || load_mode == 3
+    warp_pipeline<Bool> = load_mode == 3
     // Singleton groups can queue several chunks in the existing shared
     // arena. Multi-row groups retain one chunk per barrier.
     chunk_mask<Int> = 0
@@ -46,7 +47,23 @@ fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>, 
         word2 = ld_v4_u32(src, 2)
         word3 = ld_v4_u32(src, 3)
     }
+    warp_word0<UInt32> = 0
+    warp_word1<UInt32> = 0
+    warp_k_tile<Int> = thread / 32
+    if (warp_pipeline) {
+        address<Int> = weight + (warp_k_tile * col_tiles + col_tile) * 128 + (thread % 32) * 4
+        warp_word0 = ld_u32(address)
+        warp_word1 = ld_u32(address + 8 * col_tiles * 128)
+    }
     for (block in 0..chunks - 1) {
+        next_warp_word0<UInt32> = 0
+        next_warp_word1<UInt32> = 0
+        if (warp_pipeline && block + 1 < chunks) {
+            next_k_tile<Int> = (block + 1) * 16 + warp_k_tile
+            address<Int> = weight + (next_k_tile * col_tiles + col_tile) * 128 + (thread % 32) * 4
+            next_warp_word0 = ld_u32(address)
+            next_warp_word1 = ld_u32(address + 8 * col_tiles * 128)
+        }
         pending<Int> = block & chunk_mask
         partial_base<Int> = 2112 + pending * 2048
         if (!warp_load && thread < 128) {
@@ -104,9 +121,14 @@ fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>, 
                     // Each warp owns one cycled 16x16 tile. Read one
                     // adjacent word per lane and fetch the five windows
                     // without a block-wide shared-memory copy.
-                    k_tile<Int> = block * 16 + split / 2
-                    address<Int> = weight + (k_tile * col_tiles + col_tile) * 128
-                    loaded<UInt32> = ld_u32(address + (thread % 32) * 4)
+                    loaded<UInt32> = warp_word0
+                    if (warp_pipeline) {
+                        if (half == 1) { loaded = warp_word1 }
+                    } else {
+                        k_tile<Int> = block * 16 + split / 2
+                        address<Int> = weight + (k_tile * col_tiles + col_tile) * 128
+                        loaded = ld_u32(address + (thread % 32) * 4)
+                    }
                     before = shfl_idx_u32(loaded, (word + 31) & 31) as Int
                     a = shfl_idx_u32(loaded, word) as Int
                     b = shfl_idx_u32(loaded, (word + 1) & 31) as Int
@@ -143,6 +165,8 @@ fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>, 
                 st_shared_f32(partial_base + ((row * 32 + split) * 16 + col) * 4, partial)
             }
         }
+        warp_word0 = next_warp_word0
+        warp_word1 = next_warp_word1
         if (pending == chunk_mask || block == chunks - 1) {
             kernel_barrier()
             if (output_row < rows) {

@@ -233,7 +233,7 @@ exl3_prefetch=${VYBFORGE_DEVICE_EXL3_PREFETCH:-0}
 exl3_warp_load=${VYBFORGE_DEVICE_EXL3_WARP_LOAD:-0}
 exl3_singleton=${VYBFORGE_DEVICE_EXL3_SINGLETON:-0}
 case "$exl3_prefetch:$exl3_warp_load:$exl3_stage" in
-    0:0:*|1:0:paired-fused-reduce|0:1:paired-fused-reduce) ;;
+    0:0:*|1:0:paired-fused-reduce|0:1:paired-fused-reduce|0:2:paired-fused-reduce) ;;
     *) exit 2 ;;
 esac
 case "$exl3_stage" in default|dedicated|paired-fixed|paired-trellis|paired-fused|paired-fused-wide|paired-fused-reduce) ;; *) printf 'Invalid routed EXL3 stage: %s\n' "$exl3_stage" >&2; exit 2 ;; esac
