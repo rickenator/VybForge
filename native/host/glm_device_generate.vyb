@@ -876,6 +876,8 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
         at(from<loc<Int>>(counts)) = width
         at(from<loc<Int>>(counts + 8)) = last + 1
     }
+    if (prefill.route_rows != 0 &&
+        tensor_upload_on(prefill.stream, prefill.route_rows, counts, 8) != 0) { return -1 }
     device_memory(rank, "request_start")
     if (rank == 0) {
         println("GLM_DEVICE_CALL started_ms=" + time_mono_millis().to_string() + " prompt_tokens=" + ids.len().to_string())
@@ -914,7 +916,7 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
     lookahead_rounds<Int> = 0
     reuse_lookahead<Bool> = false
     branch_hits<Int> = 0
-    accepted_histogram<[Int;8]> = [0, 0, 0, 0, 0, 0, 0, 0]
+    accepted_histogram<[Int;16]> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     adaptive_wide<Bool> = draft.model.short_head.arena != 0
     full_narrow_windows<Int> = 0
     narrow_next<Bool> = adaptive_wide
@@ -938,9 +940,12 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
         freedom {
             at(from<loc<Int>>(input_ids)) = seed
             at(from<loc<Int>>(counts)) = wanted
+            at(from<loc<Int>>(counts + 8)) = wanted + 1
         }
         if (tensor_upload_on(stack.stream, draft.anchor, input_ids, 8) != 0 ||
-            tensor_upload_on(stack.stream, draft.count, counts, 8) != 0) { return -1 }
+            tensor_upload_on(stack.stream, draft.count, counts, 8) != 0 ||
+            (prefill.route_rows != 0 &&
+             tensor_upload_on(prefill.stream, prefill.route_rows, counts + 8, 8) != 0)) { return -1 }
         if (narrow && cuda_copy_on(stack.stream, verifier.memory, draft.anchor, 8) != 0) { return -1 }
         pack_args<Int> = draft.params
         postcheck<Int> = draft.copy.append
@@ -1461,6 +1466,7 @@ load_generation_stack(checkpoint<String>, rank<Int>, capacity<Int>, compute<Int>
     if (mode == "mtp") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 2) }
     if (mode == "mtp-wide" || mode == "dflash-wide" || mode == "dspark-wide") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 8) }
     if (mode == "dflash-two") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 2) }
+    if (mode == "dflash-sixteen") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 16) }
     if (mode == "dflash-six") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 6) }
     if (mode == "mtp-four" || mode == "dflash" || mode == "dspark") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 4) }
     if (mode == "lookup-sixteen") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 16) }
@@ -1485,7 +1491,7 @@ main()<Int> -> {
     mtp_mode<Bool> = mode == "mtp-mixed" || mode == "mtp-tree" || mode == "mtp" || mode == "mtp-four" || mode == "mtp-wide"
     dspark<Bool> = mode == "dspark" || mode == "dspark-wide"
     dflash_mode<Bool> = dspark || adaptive || mode == "dflash" || mode == "dflash-two" || mode == "dflash-six" ||
-        mode == "dflash-wide" || mode == "dflash-tree"
+        mode == "dflash-wide" || mode == "dflash-sixteen" || mode == "dflash-tree"
     if (mode != "off" && mode != "lookup" && mode != "lookup-hybrid" && mode != "lookup-sixteen" && !mtp_mode && !dflash_mode) { return 1 }
     rank<Int> = 0
     if ((env_get("RANK") else "0") == "1") { rank = 1 }

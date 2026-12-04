@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ $# -lt 1 || $# -gt 2 || ! $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
-    printf 'Usage: %s RUN_TAG [vocab-panel-exl-pipeline|vocab-panel-hc-warp|vocab-panel|vocab-panel-q4|vocab-precast|dsa-panel|dsa-batch|kda-dense-warp]\n' "$0" >&2
+    printf 'Usage: %s RUN_TAG [vocab-panel-exl-pipeline|vocab-panel-hc-warp|vocab-panel|vocab-panel-q4|vocab-precast|dsa-panel|dsa-batch|kda-dense-warp|dspine-two-rank]\n' "$0" >&2
     exit 2
 fi
 tag=$1
@@ -15,6 +15,11 @@ head_precast=0
 draft_q4=0
 hc_balance=parallel
 exl3_warp_load=1
+spec_mode=dflash
+gate_width=4
+gate_tree=1
+gate_active=0
+draft_revision=7d74cdd881ed7e32c31175984a67823127b66cfe
 case "$variant" in
     kda-dense-warp) dsa_batch=0 ;;
     dsa-batch) dsa_batch=1 ;;
@@ -24,9 +29,24 @@ case "$variant" in
     vocab-panel-hc-warp) dsa_batch=1; dsa_panel=1; head_precast=1; hc_balance=warp ;;
     vocab-panel) dsa_batch=1; dsa_panel=1; head_precast=1 ;;
     vocab-panel-q4) dsa_batch=1; dsa_panel=1; head_precast=1; draft_q4=1 ;;
+    dspine-two-rank)
+        dsa_batch=1; dsa_panel=1; head_precast=1; exl3_warp_load=2
+        draft_revision=2c0a63b99802d00a2f2786adb809b5e5abb47567
+        case "${VYBFORGE_BENCH_DSPINE_ROWS:-4}" in
+            4) hc_balance=warp ;;
+            16) spec_mode=dflash-sixteen; gate_width=16; gate_tree=0; gate_active=1 ;;
+            *) exit 2 ;;
+        esac
+        ;;
     *) printf 'Unknown verification variant %s\n' "$variant" >&2; exit 2 ;;
 esac
-commit=$(cat "$receipt/$variant-http/commit")
+if [[ $variant == dspine-two-rank ]]; then
+    [[ -z $(git -C "$repo" status --porcelain) ]]
+    commit=$(git -C "$repo" rev-parse HEAD)
+    : "${VYBFORGE_BENCH_DRAFT_PATH:=/tmp/vybforge-dspine2-2c0a63b/model.safetensors}"
+else
+    commit=$(cat "$receipt/$variant-http/commit")
+fi
 artifacts=$(realpath -m "${VYBFORGE_BENCH_ARTIFACT_ROOT:-$repo/artifacts/tp2}")
 draft=${VYBFORGE_BENCH_DRAFT_PATH:-/tmp/vybforge-dflash-context-dflash-context-v1/model.safetensors}
 compiler=$(realpath "${VYBFORGE_BENCH_BUILD_VYB:-/tmp/vyb-multiline-borrow/build/vyb-short-circuit}")
@@ -44,6 +64,7 @@ cd "$root"
 export VYB_STDLIB="$stdlib"
 kernels=(glm53-ptx)
 if ((draft_q4)); then kernels+=(glm53-draft-q4-ptx); fi
+if [[ $variant == dspine-two-rank ]]; then kernels+=(glm53-dspine-ptx); fi
 make -j3 -f native/Makefile VYB="$compiler" "${kernels[@]}"
 
 native=(
@@ -81,15 +102,30 @@ native=(
     VYBFORGE_DEVICE_STACK_REPLAY=0
 )
 if [[ -n ${SSH_AUTH_SOCK:-} ]]; then native+=("SSH_AUTH_SOCK=$SSH_AUTH_SOCK"); fi
+if [[ $gate_active == 1 ]]; then
+    native+=(
+        VYBFORGE_DEVICE_WIDE_TARGET_K8=1
+        VYBFORGE_DEVICE_EXL3_PANEL=1
+        VYBFORGE_DEVICE_KDA_COMPACT=1
+        VYBFORGE_DEVICE_KDA_LIVE=1
+        VYBFORGE_DEVICE_KDA_STATE_LIVE=1
+        VYBFORGE_DEVICE_FFN_LIVE=1
+        VYBFORGE_DEVICE_DSA_LIVE=1
+        VYBFORGE_DEVICE_ROUTER_LIVE=1
+        VYBFORGE_DEVICE_ROUTE_PREFIX=1
+        VYBFORGE_DEVICE_HC_LIVE=1
+    )
+fi
 
 gate="$artifacts/$tag-gate"
-"${native[@]}" VYBFORGE_DEVICE_GATE_ROWS=4 VYBFORGE_DEVICE_GATE_TREE=1 VYBFORGE_DEVICE_GATE_ROLLBACK=1 \
+"${native[@]}" "VYBFORGE_DEVICE_GATE_ROWS=$gate_width" "VYBFORGE_DEVICE_GATE_TREE=$gate_tree" \
+    "VYBFORGE_DEVICE_GATE_ACTIVE_PREFIX=$gate_active" VYBFORGE_DEVICE_GATE_ROLLBACK=1 \
     bash scripts/device_gate_pair.sh "$tag-gate" "$gate"
 (cd "$gate" && sha256sum -c "$receipt/target-gate/numeric.sha256") | tee "$gate/numeric-check.log"
 
 trial="$artifacts/$tag-http"
-"${native[@]}" VYBFORGE_DEVICE_HTTP=1 VYBFORGE_DEVICE_SPEC_MODE=dflash VYBFORGE_DEVICE_MTP_VERIFY_GPU=1 \
-    "VYBFORGE_DFLASH2_CHECKPOINT=$draft" "VYBFORGE_DEVICE_ARTIFACTS=$trial" \
+"${native[@]}" VYBFORGE_DEVICE_HTTP=1 "VYBFORGE_DEVICE_SPEC_MODE=$spec_mode" VYBFORGE_DEVICE_MTP_VERIFY_GPU=1 \
+    "VYBFORGE_DFLASH2_REVISION=$draft_revision" "VYBFORGE_DFLASH2_CHECKPOINT=$draft" "VYBFORGE_DEVICE_ARTIFACTS=$trial" \
     bash scripts/device_pair.sh code 160 "$tag-http"
 
 verify=("$compiler" --module-path native/json --module-path native/tokenizer

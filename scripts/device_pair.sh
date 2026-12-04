@@ -40,7 +40,7 @@ case "$layout" in checkpoint|coalesced) ;; *) printf 'Invalid BF16 layout: %s\n'
 spec_mode=${VYBFORGE_DEVICE_SPEC_MODE:-off}
 case "$spec_mode" in
     off) ;;
-    lookup|lookup-hybrid|lookup-sixteen|dspark|dspark-wide|mtp|mtp-four|mtp-wide|mtp-mixed|mtp-tree|dflash|dflash-two|dflash-six|dflash-wide|dflash-tree|dflash-adaptive|dflash-adaptive-wide|dflash-confidence)
+    lookup|lookup-hybrid|lookup-sixteen|dspark|dspark-wide|mtp|mtp-four|mtp-wide|mtp-mixed|mtp-tree|dflash|dflash-two|dflash-six|dflash-wide|dflash-sixteen|dflash-tree|dflash-adaptive|dflash-adaptive-wide|dflash-confidence)
         if [[ $layout != coalesced ]]; then
             printf 'Speculative verification requires coalesced BF16\n' >&2
             exit 2
@@ -70,6 +70,7 @@ if [[ $spec_mode == mtp* || $spec_mode == dflash* || $spec_mode == dspark* || $s
     bench_mode=speculative
 fi
 dflash_checkpoint=
+dflash_dspine=0
 dflash_sha=
 dflash_selector=${VYBFORGE_DFLASH2_SELECTOR:-0}
 dflash_mma=${VYBFORGE_DFLASH2_MMA:-0}
@@ -128,6 +129,12 @@ if [[ $spec_mode == dflash* ]]; then
             ;;
         bf582e4eacc1810f76656d1811693ff6c6737d2a)
             dflash_sha=b038e1d9d1e7833fa3880c2c0135ba9b673013f03da1b29fb831931584759dac
+            ;;
+        2c0a63b99802d00a2f2786adb809b5e5abb47567)
+            [[ $spec_mode == dflash || $spec_mode == dflash-sixteen ]] || exit 2
+            [[ $dflash_q4_mlp == 0 && $dflash_mma == 0 && $dflash_selector == 0 ]] || exit 2
+            dflash_dspine=1
+            dflash_sha=2987dd110a43d09dd0caf71f308e3b586bd10504eb13b553091cbfe131edc55e
             ;;
         *) printf 'Unsupported DFlash2 checkpoint revision\n' >&2; exit 2 ;;
     esac
@@ -307,6 +314,7 @@ kernels=(kda_decode glm_kda_batch dsa_mla bfgemm glm_bf16_row layer glm_shared_f
 if [[ ${VYBFORGE_DEVICE_EXL3_PANEL:-0} == 1 ]]; then kernels+=(glm_exl3_stage_fused_reduce_panel); fi
 if [[ -n $dflash_checkpoint ]]; then
     kernels+=(glm_dflash_block)
+    if [[ $dflash_dspine == 1 ]]; then kernels+=(glm_dspine_bridge); fi
     if [[ $dflash_q4_mlp != 0 ]]; then kernels+=(glm_dflash_q4); fi
     if [[ $dflash_mma == 1 ]]; then
         kernels+=(glm_dflash_mma)
@@ -389,6 +397,7 @@ rank_env=(
     "VYBFORGE_DEVICE_SPEC_MODE=$spec_mode"
     "VYBFORGE_DEVICE_MTP_PROBE=$mtp_probe"
     "VYBFORGE_DEVICE_MTP_VERIFY_GPU=$mtp_gpu_verify"
+    "VYBFORGE_DFLASH2_DSPINE=$dflash_dspine"
     "VYBFORGE_DFLASH2_CHECKPOINT=$dflash_checkpoint"
     "VYBFORGE_DSPARK_CHECKPOINT=$dflash_checkpoint"
     "VYBFORGE_DFLASH2_SELECTOR=$dflash_selector"

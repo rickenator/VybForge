@@ -141,9 +141,9 @@ struct DflashCommands {
     functions<Vec<Int>>, blocks<Vec<Int>>, threads<Vec<Int>>
 }
 
-dflash_commands(staging<Int>, params<Int>, cast<Int>, project<Int>, reduce<Int>, workspace<Int>, quantize<Int>, quantized<Int>)<DflashCommands> -> {
+dflash_commands(staging<Int>, params<Int>, cast<Int>, project<Int>, reduce<Int>, workspace<Int>, work_rows<Int>, quantize<Int>, quantized<Int>)<DflashCommands> -> {
     return DflashCommands { staging = staging, params = params, cast = cast, project = project, reduce = reduce,
-        casts = workspace, partials = workspace + 8 * 12288 * 4, quantize = quantize, quantized = quantized, quantized_width = 0, cast_tile = 256, project_tile = 256, used = 0, functions = Vec(), blocks = Vec(), threads = Vec() }
+        casts = workspace, partials = workspace + work_rows * 12288 * 4, quantize = quantize, quantized = quantized, quantized_width = 0, cast_tile = 256, project_tile = 256, used = 0, functions = Vec(), blocks = Vec(), threads = Vec() }
 }
 
 dflash_command(commands<their<DflashCommands>>, function<Int>, blocks<Int>, threads<Int>, words<[Int;9]>) -> {
@@ -204,10 +204,15 @@ glm_dflash_layer_workspace_bytes()<Int> -> {
 
 share(all)
 glm_block_draft_workspace_bytes(dspark<Bool>)<Int> -> {
+    return glm_block_draft_workspace_rows_bytes(dspark, 8)
+}
+
+share(all)
+glm_block_draft_workspace_rows_bytes(dspark<Bool>, rows<Int>)<Int> -> {
     // BF16 cast and split-K work, then the largest live activation set.
     kv_width<Int> = 1024
     if (dspark) { kv_width = 4096 }
-    return 8 * 12288 * 4 + 8 * 8 * 12288 * 4 + 8 * (6 * 4096 + 3 * kv_width + 3 * 12288) * 8 + 8 * (12288 / 64) * 68
+    return rows * 12288 * 4 + rows * 8 * 12288 * 4 + rows * (6 * 4096 + 3 * kv_width + 3 * 12288) * 8 + rows * (12288 / 64) * 68
 }
 
 share(all)
@@ -244,9 +249,14 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
         output_local = 0, output_gathered = 0, output_count = 0 }
     if (weights.arena == 0 || input.stream == 0 || input.hidden == 0 || input.context == 0 ||
         input.cursor == 0 || input.kept == 0 || input.rope == 0 || input.workspace == 0 || input.output == 0 ||
-        input.capacity < 8 || input.context_rows < 2 || input.context_rows > 8 ||
-        (input.proposal_rows != 8 && (!weights.dspark || input.proposal_rows != 4 || weights.q4_project != 0)) ||
+        input.capacity < 8 || input.context_rows < 2 || input.context_rows > 16 ||
         ((weights.sharded || weights.q4_project != 0) && input.mma_module != 0)) { return empty }
+    if (input.proposal_rows == 16) {
+        if (!weights.k4 || weights.dspark || weights.q4_project != 0 || input.mma_module != 0) { return empty }
+    } else if (input.context_rows > 8 ||
+        (input.proposal_rows != 8 && (!weights.dspark || input.proposal_rows != 4 || weights.q4_project != 0))) {
+        return empty
+    }
 
     width<Int> = 4096
     expanded<Int> = 12288
@@ -277,7 +287,9 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
     params<Int> = cache_value + cache_bytes
 
     // Keep the scratch layout shared with the full-width cast and split buffers.
-    normalized<Int> = input.workspace + 8 * expanded * 4 + 8 * 8 * expanded * 4
+    work_rows<Int> = 8
+    if (rows == 16) { work_rows = 16 }
+    normalized<Int> = input.workspace + work_rows * expanded * 4 + work_rows * 8 * expanded * 4
     mixed<Int> = normalized + hidden_bytes
     residual<Int> = mixed + hidden_bytes
     query<Int> = residual + hidden_bytes
@@ -305,6 +317,7 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
     rotate_key<Int> = module_func(input.block_module, "glm_dflash_rotate_key")
     write_values<Int> = module_func(input.block_module, "glm_dflash_write_values")
     attend<Int> = module_func(input.block_module, "glm_dflash_block_attention")
+    if (rows == 16) { attend = module_func(input.block_module, "glm_dspine_block_attention") }
     if (weights.dspark) {
         rotate_query = module_func(input.block_module, "glm_dspark_rotate_query")
         rotate_key = module_func(input.block_module, "glm_dspark_rotate_key")
@@ -316,8 +329,8 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
     join<Int> = 0
     if (weights.sharded) { join = module_func(input.block_module, "glm_dflash_join_rank_rows") }
 
-    quantized<Int> = input.workspace + glm_block_draft_workspace_bytes(weights.dspark) - 8 * (12288 / 64) * 68
-    draft<DflashCommands> = dflash_commands(staging, params, cast, project, reduce, input.workspace, weights.quantize, quantized)
+    quantized<Int> = input.workspace + glm_block_draft_workspace_rows_bytes(weights.dspark, work_rows) - work_rows * (12288 / 64) * 68
+    draft<DflashCommands> = dflash_commands(staging, params, cast, project, reduce, input.workspace, work_rows, weights.quantize, quantized)
     if (input.mma_module != 0) {
         draft.cast = module_func(input.block_module, "glm_dflash_cast_bf16")
         draft.project = module_func(input.mma_module, "glm_dflash_mma8")
@@ -369,14 +382,14 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
     finish_graph<Int> = 0
     if (weights.sharded) {
         proposal_graph = dflash_capture(borrow(draft), input.stream)
-        draft = dflash_commands(staging, params + params_bytes, cast, project, reduce, input.workspace, weights.quantize, quantized)
+        draft = dflash_commands(staging, params + params_bytes, cast, project, reduce, input.workspace, work_rows, weights.quantize, quantized)
         dflash_command(borrow(draft), join, rows * expanded / 256, 256, [gate, activated, rows, expanded, 0, 0, 0, 0, 0])
     }
     dflash_cast(borrow(draft), activated, rows * expanded)
     dflash_project(borrow(draft), weights.down, normalized, expanded, local_output, rows, weights.q4_project)
     if (weights.sharded) {
         down_graph = dflash_capture(borrow(draft), input.stream)
-        draft = dflash_commands(staging, params + 2 * params_bytes, cast, project, reduce, input.workspace, weights.quantize, quantized)
+        draft = dflash_commands(staging, params + 2 * params_bytes, cast, project, reduce, input.workspace, work_rows, weights.quantize, quantized)
         dflash_command(borrow(draft), join, rows * width / 256, 256, [attention, normalized, rows, width, 0, 0, 0, 0, 0])
     }
     down<Int> = normalized
@@ -391,7 +404,7 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
 
     context_rows<Int> = input.context_rows
     append<DflashCommands> = dflash_commands(staging, params + (graph_slots - 1) * params_bytes,
-        cast, module_func(input.bf16, append_project), reduce, input.workspace, 0, 0)
+        cast, module_func(input.bf16, append_project), reduce, input.workspace, work_rows, 0, 0)
     dflash_cast(borrow(append), input.context, context_rows * width)
     dflash_project(borrow(append), weights.key, key, width, kv_width, context_rows, 0)
     dflash_project(borrow(append), weights.value, value, width, kv_width, context_rows, 0)

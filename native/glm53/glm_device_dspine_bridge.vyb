@@ -1,0 +1,192 @@
+import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
+import tensor::{dev_alloc, dev_free, pinned_alloc, pinned_free, module_load_path, module_func, tensor_upload_on, launch1_on}
+import safetensors::{StIndex, st_open, st_find}
+import glm_device_dflash_context::{glm_dflash_tensor_offset}
+import glm_device_kda_load::{glm_device_read_slice}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_bf16_k4_name, device_bf16_k4_transpose_name,
+    device_bf16_stage, device_bf16_params_rows, device_bf16_enqueue_rows, device_parameter_block}
+
+share(all)
+struct GlmDspineBridge {
+    arena<Int>, stream<Int>, graphs<Vec<Int>>
+}
+
+share(all)
+glm_dspine_bridge_empty()<GlmDspineBridge> -> {
+    return GlmDspineBridge { arena = 0, stream = 0, graphs = Vec() }
+}
+
+struct DspineBridgeKernels {
+    read_hidden<Int>, normalize_features<Int>, gate_message<Int>, add_write<Int>, project<Int>, reduce<Int>
+}
+
+struct DspineBridgeWorkspace {
+    raw<Int>, rms<Int>, features<Int>, messages<Int>, partials<Int>, projected<Int>, codebook<Int>, bias<Int>, gates<Int>
+}
+
+bridge_copy_codebook(checkpoint<String>, offset<Int>, stream<Int>, device<Int>, host<Int>, staging_bytes<Int>)<Bool> -> {
+    total<Int> = 154880 * 1024 * 2
+    copied<Int> = 0
+    while (copied < total) {
+        bytes<Int> = total - copied
+        if (bytes > staging_bytes) { bytes = staging_bytes }
+        if (!glm_device_read_slice(checkpoint, offset + copied, host, bytes) ||
+            tensor_upload_on(stream, device + copied, host, bytes) != 0 ||
+            cuda_stream_sync(stream) != 0) { return false }
+        copied = copied + bytes
+    }
+    return true
+}
+
+bridge_capture(stream<Int>, kernels<DspineBridgeKernels>, workspace<DspineBridgeWorkspace>,
+               hidden<Int>, anchor<Int>, readout<Int>, write<Int>, params<Int>, host<Int>)<Int> -> {
+    rows<Int> = 16
+    device_parameter_block(host, [hidden, workspace.raw, workspace.rms, 0, 0, 0, 0, 0, 0])
+    device_bf16_params_rows(host + 80, workspace.raw, readout, workspace.partials, workspace.projected, 4096, 1024, rows)
+    device_parameter_block(host + 240, [workspace.projected, workspace.features, workspace.codebook, anchor, 0, 0, 0, 0, 0])
+    device_bf16_params_rows(host + 320, workspace.features, workspace.gates, workspace.partials,
+        workspace.projected, 1024, 1536, rows)
+    device_parameter_block(host + 480, [workspace.projected, workspace.bias, workspace.messages, 0, 0, 0, 0, 0, 0])
+    device_bf16_params_rows(host + 560, workspace.messages, write, workspace.partials, workspace.projected, 512, 4096, rows)
+    device_parameter_block(host + 720, [workspace.raw, workspace.projected, workspace.rms, hidden, 0, 0, 0, 0, 0])
+    if (tensor_upload_on(stream, params, host, 800) != 0 ||
+        cuda_stream_sync(stream) != 0 || cuda_graph_begin_on(stream) != 0) { return 0 }
+    rc<Int> = launch1_on(stream, kernels.read_hidden, rows, 256, params) as Int
+    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, kernels.project, kernels.reduce, params + 80, 1024, rows) }
+    if (rc == 0) { rc = launch1_on(stream, kernels.normalize_features, rows, 256, params + 240) as Int }
+    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, kernels.project, kernels.reduce, params + 320, 1536, rows) }
+    if (rc == 0) { rc = launch1_on(stream, kernels.gate_message, rows * 2, 256, params + 480) as Int }
+    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, kernels.project, kernels.reduce, params + 560, 4096, rows) }
+    if (rc == 0) { rc = launch1_on(stream, kernels.add_write, rows * 16, 256, params + 720) as Int }
+    return cuda_graph_end(stream, rc)
+}
+
+share(all)
+glm_dspine_bridge_create(checkpoint<String>, stream<Int>, bf16<Int>, reduction<Int>, anchor<Int>,
+                          first<Int>, second<Int>)<GlmDspineBridge> -> {
+    bridge<GlmDspineBridge> = glm_dspine_bridge_empty()
+    if (stream == 0 || bf16 == 0 || reduction == 0 || anchor == 0 || first == 0 || second == 0) { return bridge }
+    cuda_module<Int> = module_load_path("native/build/glm_dspine_bridge.ptx")
+    if (cuda_module == 0) { return bridge }
+    kernels<DspineBridgeKernels> = DspineBridgeKernels {
+        read_hidden = module_func(cuda_module, "glm_dspine_read_hidden"),
+        normalize_features = module_func(cuda_module, "glm_dspine_normalize_features"),
+        gate_message = module_func(cuda_module, "glm_dspine_gate_message"),
+        add_write = module_func(cuda_module, "glm_dspine_add_write"),
+        project = module_func(bf16, device_bf16_k4_name(16)),
+        reduce = module_func(reduction, "gemm32_r")
+    }
+    if (kernels.read_hidden == 0 || kernels.normalize_features == 0 || kernels.gate_message == 0 ||
+        kernels.add_write == 0 || kernels.project == 0 || kernels.reduce == 0) { return bridge }
+
+    index<StIndex> = st_open(checkpoint)
+    code_offset<Int> = glm_dflash_tensor_offset(borrow(index), "transfer_codes", 154880, 1024, 0)
+    bias_offset<Int> = glm_dflash_tensor_offset(borrow(index), "injection.bias", 512, 0, 0)
+    ready_slot<Int> = st_find(borrow(index), "transfer_ready")
+    if (code_offset < 0 || bias_offset < 0 || ready_slot < 0 || index.dtypes.get(ready_slot) != "BOOL" ||
+        index.dlen.get(ready_slot) != 1 || index.shp_len.get(ready_slot) != 0) { return bridge }
+    ready_offset<Int> = index.data_base + index.doff.get(ready_slot)
+
+    gate_part_bytes<Int> = 512 * 1024 * 2
+    readout_bytes<Int> = 1024 * 4096 * 2
+    write_bytes<Int> = 4096 * 512 * 2
+    layer_bytes<Int> = readout_bytes + write_bytes + 800
+    code_bytes<Int> = 154880 * 1024 * 2
+    gate_bytes<Int> = 3 * gate_part_bytes
+    raw_bytes<Int> = 16 * 4096 * 4
+    rms_bytes<Int> = 16 * 4
+    feature_bytes<Int> = 16 * 1024 * 4
+    message_bytes<Int> = 16 * 512 * 4
+    partial_bytes<Int> = 8 * raw_bytes
+    projected_bytes<Int> = 16 * 4096 * 8
+    resident_bytes<Int> = code_bytes + 1024 + gate_bytes + raw_bytes + rms_bytes + feature_bytes +
+        message_bytes + partial_bytes + projected_bytes + 5 * layer_bytes
+    host<Int> = pinned_alloc(readout_bytes + 800)
+    if (host == 0) { return bridge }
+    initialized<Bool> = glm_device_read_slice(checkpoint, ready_offset, host, 1)
+    if (initialized) {
+        freedom { initialized = at(from<loc<UInt8>>(host)) == (1 as UInt8) }
+    }
+    if (!initialized) { pinned_free(host); return bridge }
+    layout<GlmBf16Layout> = device_bf16_layout_create(bf16, readout_bytes, host + readout_bytes)
+    if (layout.scratch == 0) { pinned_free(host); return bridge }
+    layout.transpose = module_func(bf16, device_bf16_k4_transpose_name())
+    layout.k4 = true
+    bridge.arena = dev_alloc(resident_bytes)
+    if (layout.transpose == 0 || bridge.arena == 0) {
+        dev_free(layout.scratch)
+        pinned_free(host)
+        if (bridge.arena != 0) { dev_free(bridge.arena) }
+        return glm_dspine_bridge_empty()
+    }
+    bridge.stream = stream
+    bias<Int> = bridge.arena + code_bytes
+    gates<Int> = bias + 1024
+    raw<Int> = gates + gate_bytes
+    rms<Int> = raw + raw_bytes
+    features<Int> = rms + rms_bytes
+    messages<Int> = features + feature_bytes
+    partials<Int> = messages + message_bytes
+    projected<Int> = partials + partial_bytes
+    layer_weights<Int> = projected + projected_bytes
+    workspace<DspineBridgeWorkspace> = DspineBridgeWorkspace {
+        raw = raw, rms = rms, features = features, messages = messages, partials = partials,
+        projected = projected, codebook = bridge.arena, bias = bias, gates = gates
+    }
+    okay<Bool> = bridge_copy_codebook(checkpoint, code_offset, stream, bridge.arena, host, readout_bytes) &&
+        glm_device_read_slice(checkpoint, bias_offset, host, 1024) &&
+        tensor_upload_on(stream, bias, host, 1024) == 0 &&
+        cuda_stream_sync(stream) == 0
+    gate_names<[String;3]> = ["injection.receiver_gate.weight", "injection.predecessor_gate.weight", "injection.message.weight"]
+    for (part in 0..2) {
+        if (!okay) { break }
+        offset<Int> = glm_dflash_tensor_offset(borrow(index), gate_names[part], 512, 1024, 0)
+        okay = offset >= 0 && glm_device_read_slice(checkpoint, offset, host + part * gate_part_bytes, gate_part_bytes)
+    }
+    if (okay) { okay = device_bf16_stage(layout, stream, gates, host, 1024, 1536) == 0 }
+    for (layer in 0..4) {
+        if (!okay) { break }
+        label<String> = layer.to_string()
+        readout_offset<Int> = glm_dflash_tensor_offset(borrow(index), "injection.readouts." + label + ".weight", 1024, 4096, 0)
+        write_offset<Int> = glm_dflash_tensor_offset(borrow(index), "injection.writes." + label + ".weight", 4096, 512, 0)
+        readout<Int> = layer_weights + layer * layer_bytes
+        write<Int> = readout + readout_bytes
+        okay = readout_offset >= 0 && write_offset >= 0 &&
+            glm_device_read_slice(checkpoint, readout_offset, host, readout_bytes) &&
+            device_bf16_stage(layout, stream, readout, host, 4096, 1024) == 0 &&
+            glm_device_read_slice(checkpoint, write_offset, host, write_bytes) &&
+            device_bf16_stage(layout, stream, write, host, 512, 4096) == 0
+        if (okay) {
+            hidden<Int> = second
+            if (layer % 2 == 1) { hidden = first }
+            graph<Int> = bridge_capture(stream, kernels, workspace, hidden, anchor, readout, write, write + write_bytes, host)
+            if (graph == 0) { okay = false }
+            else { bridge.graphs.push(graph) }
+        }
+    }
+    cuda_stream_sync(stream)
+    pinned_free(host)
+    dev_free(layout.scratch)
+    if (!okay) { glm_dspine_bridge_destroy(borrow(bridge)) }
+    return bridge
+}
+
+share(all)
+glm_dspine_bridge_enqueue(bridge<their<GlmDspineBridge> const>, layer<Int>)<Int> -> {
+    if (layer < 0 || layer >= bridge.graphs.len()) { return -1 }
+    return cuda_graph_enqueue(bridge.graphs.get(layer), bridge.stream)
+}
+
+share(all)
+glm_dspine_bridge_destroy(bridge<their<GlmDspineBridge>>) -> {
+    if (bridge.arena == 0) { return }
+    cuda_stream_sync(bridge.stream)
+    i<Int> = 0
+    while (i < bridge.graphs.len()) {
+        cuda_graph_release(bridge.graphs.get(i), 0)
+        i = i + 1
+    }
+    dev_free(bridge.arena)
+    bridge.arena = 0
+    bridge.graphs = Vec()
+}

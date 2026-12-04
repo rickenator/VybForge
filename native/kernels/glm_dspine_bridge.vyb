@@ -1,0 +1,122 @@
+import vmath::{vexp}
+
+// The DSpine readout and write gates use BF16 values at the same
+// boundaries as the released draft. The exact target never uses them.
+dspine_bf16(x<Float32>)<Float32> -> {
+    bits<UInt32> = f32_bits(x)
+    rounded<UInt32> = bits + 32767 + ((bits >> 16) & 1)
+    return f32_from_bits(rounded & (4294901760 as UInt32))
+}
+
+dspine_block_sum(value<Float32>)<Float32> -> {
+    lane<Int> = tid_x()
+    st_shared_f32(lane * 4, value)
+    kernel_barrier()
+    stride<Int> = 128
+    while (stride > 0) {
+        if (lane < stride) {
+            st_shared_f32(lane * 4, ld_shared_f32(lane * 4) + ld_shared_f32((lane + stride) * 4))
+        }
+        kernel_barrier()
+        stride = stride / 2
+    }
+    return ld_shared_f32(0)
+}
+
+// Read the raw hidden row once for the linear readout and its RMS.
+glm_dspine_read_hidden(p<Int>) -> {
+    row<Int> = blk_x()
+    source<Int> = ld_i64(p) + row * 4096 * 8
+    activation<Int> = ld_i64(p + 8) + row * 4096 * 4
+    rms<Int> = ld_i64(p + 16)
+    sum<Float32> = 0.0
+    column<Int> = tid_x()
+    while (column < 4096) {
+        x<Float32> = dspine_bf16(ld_f64(source + column * 8) as Float32)
+        st_f32(activation + column * 4, x)
+        sum = sum + x * x
+        column = column + 256
+    }
+    total<Float32> = dspine_block_sum(sum)
+    if (tid_x() == 0) {
+        st_f32(rms + row * 4, dspine_bf16(sqrt_f32(total * (0.000244140625 as Float32))))
+    }
+}
+
+// The first predecessor comes from the accepted anchor's transfer code.
+// All other predecessor features come from the previous draft row.
+glm_dspine_normalize_features(p<Int>) -> {
+    row<Int> = blk_x()
+    source<Int> = ld_i64(p) + row * 1024 * 8
+    output<Int> = ld_i64(p + 8) + row * 1024 * 4
+    lane<Int> = tid_x()
+    if (row == 0) {
+        codebook<Int> = ld_i64(p + 16)
+        anchor<Int> = ld_i64(ld_i64(p + 24))
+        column<Int> = lane
+        while (column < 1024) {
+            value<Float32> = 0.0
+            if (anchor >= 0 && anchor < 154880) {
+                value = ld_bf16(codebook + (anchor * 1024 + column) * 2) as Float32
+            }
+            st_f32(output + column * 4, value * (32.0 as Float32))
+            column = column + 256
+        }
+        return
+    }
+    sum<Float32> = 0.0
+    column<Int> = lane
+    while (column < 1024) {
+        value<Float32> = dspine_bf16(ld_f64(source + column * 8) as Float32)
+        sum = sum + value * value
+        column = column + 256
+    }
+    norm<Float32> = sqrt_f32(dspine_block_sum(sum))
+    if (norm < (1e-12 as Float32)) { norm = 1e-12 }
+    column = lane
+    while (column < 1024) {
+        value<Float32> = dspine_bf16(ld_f64(source + column * 8) as Float32)
+        st_f32(output + column * 4, dspine_bf16(value / norm * (32.0 as Float32)))
+        column = column + 256
+    }
+}
+
+// Each packed row holds the receiver projection followed by the
+// predecessor gate projection and the predecessor message.
+glm_dspine_gate_message(p<Int>) -> {
+    packed<Int> = ld_i64(p)
+    bias<Int> = ld_i64(p + 8)
+    output<Int> = ld_i64(p + 16)
+    index<Int> = blk_x() * 256 + tid_x()
+    row<Int> = index / 512
+    channel<Int> = index % 512
+    result<Float32> = 0.0
+    if (row > 0) {
+        receiver<Float32> = dspine_bf16(ld_f64(packed + (row * 1536 + channel) * 8) as Float32)
+        earlier<Int> = packed + ((row - 1) * 1536 + channel) * 8
+        predecessor<Float32> = dspine_bf16(ld_f64(earlier + 512 * 8) as Float32)
+        message<Float32> = dspine_bf16(ld_f64(earlier + 1024 * 8) as Float32)
+        offset<Float32> = ld_bf16(bias + channel * 2) as Float32
+        gate_input<Float32> = dspine_bf16(dspine_bf16(receiver + predecessor) + offset)
+        gate<Float32> = dspine_bf16((1.0 / (1.0 + vexp(-(gate_input as Float)))) as Float32)
+        result = dspine_bf16(gate * message)
+    }
+    st_f32(output + index * 4, result)
+}
+
+glm_dspine_add_write(p<Int>) -> {
+    hidden<Int> = ld_i64(p)
+    delta<Int> = ld_i64(p + 8)
+    rms<Int> = ld_i64(p + 16)
+    output<Int> = ld_i64(p + 24)
+    index<Int> = blk_x() * 256 + tid_x()
+    row<Int> = index / 4096
+    value<Float32> = ld_f32(hidden + index * 4)
+    if (row > 0) {
+        update<Float32> = dspine_bf16(ld_f64(delta + index * 8) as Float32)
+        scale<Float32> = ld_f32(rms + row * 4)
+        scaled<Float32> = dspine_bf16((update * scale) as Float32)
+        value = dspine_bf16(value + scaled)
+    }
+    st_f64(output + index * 8, value as Float)
+}

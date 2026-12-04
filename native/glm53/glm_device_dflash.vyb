@@ -6,10 +6,12 @@ import cuda_graph::{cuda_stream_sync, cuda_memset_zero_on}
 import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_bf16_k4_transpose_name, device_parameter_block}
 import glm_device_kda_load::{glm_device_read_slice}
 import glm_device_stack::{GlmDeviceStack, GlmDraftTaps, glm_device_stack_open_taps}
+import glm_device_dspine_bridge::{GlmDspineBridge, glm_dspine_bridge_empty, glm_dspine_bridge_create,
+    glm_dspine_bridge_enqueue, glm_dspine_bridge_destroy}
 import glm_device_dflash_context::{GlmDflashContext, glm_dflash_context_create, glm_dflash_context_enqueue,
     glm_dflash_context_destroy, glm_dflash_tensor_offset}
 import glm_device_dflash_layer::{GlmDflashLayerImage, GlmDflashLayerInput, GlmDflashLayer, glm_block_draft_load_layer,
-    glm_block_draft_rope_create, glm_dflash_layer_create, glm_block_draft_workspace_bytes,
+    glm_block_draft_rope_create, glm_dflash_layer_create, glm_block_draft_workspace_rows_bytes,
     glm_dflash_layer_append, glm_dflash_layer_propose, glm_dflash_layer_destroy}
 import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_head_empty, glm_device_head_batch_enqueue,
     glm_device_head_batch_destroy, glm_device_head_normalized_rows_create}
@@ -23,7 +25,7 @@ import glm_device_dflash_selector::{GlmDflashSelector, glm_dflash_selector_empty
 share(all)
 struct GlmDeviceDflash {
     stream<Int>, arena<Int>, rope<Int>, cursor<Int>, kept<Int>, params<Int>, embed<Int>, norm<Int>, advance<Int>, proposal_rows<Int>,
-    taps<GlmDraftTaps>, context<GlmDflashContext>, head<GlmDeviceHeadBatch>, short_head<GlmDeviceHeadBatch>,
+    taps<GlmDraftTaps>, context<GlmDflashContext>, bridge<GlmDspineBridge>, head<GlmDeviceHeadBatch>, short_head<GlmDeviceHeadBatch>,
     selector<GlmDflashSelector>, markov<GlmDsparkHead>, tokens<Int>, normalized<Int>, weights<Vec<Int>>, layers<Vec<GlmDflashLayer>>
 }
 
@@ -34,8 +36,12 @@ glm_device_dflash_create(checkpoint<String>, stack<their<GlmDeviceStack> const>,
         kept = 0, params = 0, embed = 0, norm = 0, advance = 0, proposal_rows = 8,
         taps = GlmDraftTaps { data = 0, params = 0, contract = 0, width = 0, target_input = 0, layers = Vec() },
         context = GlmDflashContext { arena = 0, graph = 0, stream = 0, output = 0 },
+        bridge = glm_dspine_bridge_empty(),
         head = glm_device_head_empty(), short_head = glm_device_head_empty(), selector = glm_dflash_selector_empty(), markov = glm_dspark_head_empty(), tokens = 0, normalized = 0, weights = Vec(), layers = Vec() }
-    if (stack.batch_rows < 2 || stack.batch_rows > 8 || anchor == 0 || checkpoint == "") { return model }
+    use_bridge<Bool> = (env_get("VYBFORGE_DFLASH2_DSPINE") else "0") == "1"
+    if (stack.batch_rows < 2 || stack.batch_rows > 16 || anchor == 0 || checkpoint == "" ||
+        (stack.batch_rows > 8 && !use_bridge) || (use_bridge && (dspark || capture_logits || lookahead))) { return model }
+    if (use_bridge) { model.proposal_rows = 16 }
     if (!dflash_open(borrow(model), checkpoint, stack, target, lm, anchor, capture_logits, lookahead, dspark)) {
         glm_device_dflash_destroy(borrow(model))
     }
@@ -72,12 +78,13 @@ dflash_open(model<their<GlmDeviceDflash>>, checkpoint<String>, stack<their<GlmDe
     if (model.taps.data == 0) { return false }
     model.context = glm_dflash_context_create(checkpoint, model.stream, lm, bf16, layer_module, borrow(model.taps))
     if (model.context.arena == 0) { return false }
-    capacity<Int> = stack.capacity + 8
+    capacity<Int> = stack.capacity + model.proposal_rows
     model.rope = glm_block_draft_rope_create(block_module, model.stream, capacity, dspark)
     if (model.rope == 0) { return false }
     width<Int> = 4096
-    block_bytes<Int> = 8 * width * 8
-    work_bytes<Int> = glm_block_draft_workspace_bytes(dspark)
+    block_rows<Int> = model.proposal_rows
+    block_bytes<Int> = block_rows * width * 8
+    work_bytes<Int> = glm_block_draft_workspace_rows_bytes(dspark, block_rows)
     model.arena = dev_alloc(work_bytes + block_bytes * 3 + width * 2 + 16 + 240)
     if (model.arena == 0) { return false }
     first<Int> = model.arena + work_bytes
@@ -88,6 +95,10 @@ dflash_open(model<their<GlmDeviceDflash>>, checkpoint<String>, stack<their<GlmDe
     model.cursor = norm_weight + width * 2
     model.kept = model.cursor + 8
     model.params = model.kept + 8
+    if (block_rows == 16) {
+        model.bridge = glm_dspine_bridge_create(checkpoint, model.stream, bf16, layer_module, anchor, first, second)
+        if (model.bridge.arena == 0) { return false }
+    }
 
     index<StIndex> = st_open(checkpoint)
     source<Int> = glm_dflash_tensor_offset(borrow(index), "norm.weight", width, 0, 0)
@@ -101,7 +112,7 @@ dflash_open(model<their<GlmDeviceDflash>>, checkpoint<String>, stack<their<GlmDe
 
     layout<GlmBf16Layout> = device_bf16_layout_create(bf16, weights_bytes, host + weights_bytes)
     if (layout.transpose == 0) { pinned_free(host); return false }
-    if (mma_module == 0 && (env_get("VYBFORGE_DFLASH2_K4") else "0") == "1") {
+    if (mma_module == 0 && (block_rows == 16 || (env_get("VYBFORGE_DFLASH2_K4") else "0") == "1")) {
         layout.transpose = module_func(bf16, device_bf16_k4_transpose_name())
         if (layout.transpose == 0) { dev_free(layout.scratch); pinned_free(host); return false }
         layout.k4 = true
@@ -180,6 +191,9 @@ glm_device_dflash_propose(model<their<GlmDeviceDflash> const>, comm<Int>, short<
         if (rc != 0) { return rc }
         layer<GlmDflashLayer> = model.layers.get(i)
         rc = glm_dflash_layer_propose(borrow(layer), comm)
+        if (rc == 0 && model.bridge.arena != 0) {
+            rc = glm_dspine_bridge_enqueue(borrow(model.bridge), i)
+        }
     }
     if (rc != 0) { return rc }
     rc = launch1_on(model.stream, model.norm, model.proposal_rows, 256, model.params + 80) as Int
@@ -214,6 +228,7 @@ glm_device_dflash_destroy(model<their<GlmDeviceDflash>>) -> {
     glm_dflash_selector_destroy(borrow(model.selector))
     glm_device_head_batch_destroy(borrow(model.short_head))
     glm_device_head_batch_destroy(borrow(model.head))
+    glm_dspine_bridge_destroy(borrow(model.bridge))
     glm_dflash_context_destroy(borrow(model.context))
     if (model.layers.len() > 0) {
         for (i in 0..model.layers.len() - 1) {

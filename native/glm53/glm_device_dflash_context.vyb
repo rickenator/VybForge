@@ -3,7 +3,7 @@ import safetensors::{StIndex, st_open, st_find}
 import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_stream_sync, cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release}
 import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_bf16_stage, device_parameter_block,
-    device_bf16_params_rows, device_bf16_enqueue_rows}
+    device_bf16_params_rows, device_bf16_enqueue_rows, device_bf16_k4_name, device_bf16_k4_transpose_name}
 import glm_device_kda_load::{glm_device_read_slice}
 import glm_device_stack::{GlmDraftTaps}
 
@@ -31,7 +31,7 @@ share(all)
 glm_dflash_context_create(checkpoint<String>, stream<Int>, lm<Int>, bf16<Int>, layer<Int>,
                            taps<their<GlmDraftTaps> const>)<GlmDflashContext> -> {
     empty<GlmDflashContext> = GlmDflashContext { arena = 0, graph = 0, stream = 0, output = 0 }
-    if (stream == 0 || taps.data == 0 || (taps.layers.len() != 5 && taps.layers.len() != 6) || taps.width < 1 || taps.width > 8) { return empty }
+    if (stream == 0 || taps.data == 0 || (taps.layers.len() != 5 && taps.layers.len() != 6) || taps.width < 1 || taps.width > 16) { return empty }
     index<StIndex> = st_open(checkpoint)
     input_width<Int> = taps.layers.len() * 4096
     width<Int> = 4096
@@ -42,6 +42,8 @@ glm_dflash_context_create(checkpoint<String>, stream<Int>, lm<Int>, bf16<Int>, l
     project_name<String> = "glm_bf16_batch_p"
     if (rows == 1) { project_name = "bfgemm_p" }
     if (rows > 4) { project_name = "glm_bf16_batch_wide_p" }
+    if (rows == 16) { project_name = device_bf16_k4_name(rows) }
+    if (rows > 8 && rows != 16) { return empty }
     project<Int> = module_func(bf16, project_name)
     reduce<Int> = module_func(layer, "gemm32_r")
     normalize<Int> = module_func(lm, "glm_draft_context_norm")
@@ -53,6 +55,11 @@ glm_dflash_context_create(checkpoint<String>, stream<Int>, lm<Int>, bf16<Int>, l
     if (host == 0) { return empty }
     layout<GlmBf16Layout> = device_bf16_layout_create(bf16, weights_bytes, host + weights_bytes)
     if (layout.transpose == 0) { pinned_free(host); return empty }
+    if (rows == 16) {
+        layout.transpose = module_func(bf16, device_bf16_k4_transpose_name())
+        layout.k4 = true
+        if (layout.transpose == 0) { dev_free(layout.scratch); pinned_free(host); return empty }
+    }
     partial_bytes<Int> = rows * 8 * width * 4
     activation_bytes<Int> = rows * width * 8
     arena<Int> = dev_alloc(weights_bytes + norm_bytes + partial_bytes + activation_bytes * 2 + 240)
