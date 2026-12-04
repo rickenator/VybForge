@@ -4387,3 +4387,12 @@ The corresponding unhinted pipeline measured 17.3473 and
 for the tested suite. Sampled peak device use reached
 129,009,143,808 bytes on Lefty and 129,734,385,664 on Righty.
 [Evict-first paired serving receipts](benchmarks/2026-12-03-spark-target-layout/vocab-panel-exl-stream-http/).
+
+The clean Godzilla reproducer rebuilt 04770d0 in a detached
+worktree and confirmed both pinned numerical SHA-256 digests
+before serving. Its eight requests matched all 1,280 greedy
+tokens and yielded 17.3913 code and 16.5498 math medians
+against the prior 17.3473 and 16.6186. Extended throughput was
+16.5441 and 15.3191. Both ranks completed all requests and the
+release verifier returned 2 for the two unmet throughput gates.
+[Independent serving receipts](benchmarks/2026-12-03-spark-target-layout/vocab-panel-exl-pipeline-repeat-http/).
