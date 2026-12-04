@@ -4937,3 +4937,17 @@ queries CUDA's GPUDirect and DMA-BUF attributes on both ranks,
 compares the default NCCL protocol with LL and Simple, and tests
 CUDA-mapped host buffers. It verifies every exchanged word.
 [NVIDIA DGX Spark support note](https://nvidia.custhelp.com/app/answers/detail/a_id/5780/)
+
+The independent clean 3f9f77d repeat reached 19.0199 accepted
+tokens/s on short code and 18.5519 on short math. Extended code
+and math measured 18.4781 and 16.7073. The repeat passed both
+45-layer numerical captures and all 1,280 native greedy IDs.
+Extended math remained slower than the earlier K8 run.
+[Both packed draft projection trials](https://github.com/rickenator/VybForge/tree/4db42e9/doc/benchmarks/2026-12-03-spark-target-layout/dflash-q4-query-output)
+
+At e1bd2bf the native DFlash selector consumes the packed proposal
+head's FP32 logits through a stable integer-key shortlist. The
+ordering uses token ID for ties and retains the original fallback
+for BF16 logits. AOT and PTX compilation passed. The current
+Modal comparison will establish which width to test with the
+selector enabled.
