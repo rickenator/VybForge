@@ -7,8 +7,13 @@ fi
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 cd "$repo"
 [[ -z $(git status --porcelain) ]]
+source_commit=$(git rev-parse HEAD)
+base=$(realpath -m "${VYBFORGE_BENCH_ARTIFACT_ROOT:-$HOME/Projects/VybForge/artifacts/tp2/native-diagnostics-20261201}")
+root=$(mktemp -d /tmp/vybforge-wide-release.XXXXXXXX)
+git worktree add --detach "$root" "$source_commit"
+repo=$root
+cd "$repo"
 tag=$1
-base=${VYBFORGE_BENCH_ARTIFACT_ROOT:-$HOME/Projects/VybForge/artifacts/tp2/native-diagnostics-20261201}
 compiler=/tmp/vyb-multiline-borrow/build/vyb-short-circuit
 export VYB_STDLIB=/tmp/vyb-multiline-borrow/stdlib
 make -j3 -f native/Makefile VYB="$compiler" glm53-ptx
