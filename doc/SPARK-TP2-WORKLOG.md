@@ -5060,3 +5060,43 @@ verification rows in one head-local block while retaining the
 exact per-head computation. Host and PTX builds passed. The paired
 gate and caller run are queued, along with the four-row Modal
 proposal graph and the adaptive four/eight-row Inco comparison.
+
+The clean phased KDA repeat reached 19.1184 code and 18.7037 math
+tokens/s, with extended rates of 18.6215 and 16.9233. Both captures,
+rollback and all 1,280 caller IDs matched again. Peak sampled device
+use was 129,502,654,464 bytes on Lefty and 129,874,583,552 on Righty.
+The exact 40-token live trace put recurrent state at 4.350 and
+4.317 ms on the two ranks, with the entire target and verification
+window at 131.460 and 131.465 ms.
+[Clean repeat and paired trace](https://github.com/rickenator/VybForge/tree/a81f38d/doc/benchmarks/2026-12-03-spark-target-layout/kda-phased)
+
+Independent expert panels at 103e2cc matched all 40 output IDs in
+the lookup CLI and reached 5.60224 tokens/s over 24 measured arrivals,
+with 2,639 ms first-token time and p50/p95 gaps of 174/191 ms. The
+pipelined panel control measured 5.61666. Keep its dispatch.
+[Expert panel dispatch receipts](https://github.com/rickenator/VybForge/tree/0ded448/doc/benchmarks/2026-12-03-spark-target-layout/routed-panel-groups)
+
+The register-prefetched four-row K8 kernel at e6f7914 compiled with
+40 registers and zero spills on the SM86 PTX validation target.
+The paired comparison uses the same packed draft query/output and
+phased KDA flags as a408745. The first queued launch omitted the
+packed draft query/output flag and was withdrawn before reaching
+the pair. The matched run uses artifact tag device-target-k8-prefetch-v2.
+[Register prefetch source](https://github.com/rickenator/VybForge/commit/e6f7914)
+
+Mixed two/four-row K8 at 6862187 shares the resident target layout
+and one packed draft vocabulary shard. The existing rejection policy
+selects a two-row target after first-position rejection. The two-row
+kernel compiles with 39 registers and no spills on the PTX validation
+target. The mixed exact replay gate and paired caller benchmark
+are queued.
+[Adaptive target source](https://github.com/rickenator/VybForge/commit/6862187)
+
+Source c797e5a adds per-window routed weight group traces to the
+diagnostic CLI and a native Vyb reporter. It checks ordered and
+disjoint expert ownership, both ranks counting the same emitted
+tokens, and every layer accounting for all routed assignments.
+The fixture accepts complete balanced routes and rejects duplicate
+ownership. The paired code and math replays will turn the single
+sample of per-layer rank skew into a complete workload inventory.
+[Route inventory source](https://github.com/rickenator/VybForge/commit/c797e5a)
