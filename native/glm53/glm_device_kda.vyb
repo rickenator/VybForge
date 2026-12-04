@@ -241,7 +241,7 @@ glm_device_kda_head_graph_with_slots(stream<Int>, kda_module<Int>, bf16_module<I
                                     state<their<GlmKdaState> const>, rows<Int>, prefixes<Int>, heads<Int>,
                                     slot<Int>, slots<Int>, fork<CudaCaptureFork>, parents<Int>)<GlmDeviceKda> -> {
     return glm_device_kda_head_graph_with_batch_state(stream, kda_module, bf16_module, layer_module,
-        scratch, input, output, weights, state, rows, prefixes, heads, slot, slots, fork, parents, 0, 0, 0)
+        scratch, input, output, weights, state, rows, prefixes, heads, slot, slots, fork, parents, 0, 0, 0, 0)
 }
 
 share(all)
@@ -249,7 +249,7 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
                                           scratch<Int>, input<Int>, output<Int>, weights<their<GlmKdaWeights> const>,
                                           state<their<GlmKdaState> const>, rows<Int>, prefixes<Int>, heads<Int>,
                                           slot<Int>, slots<Int>, fork<CudaCaptureFork>, parents<Int>,
-                                          batch_recur<Int>, records<Int>, compact_meta<Int>)<GlmDeviceKda> -> {
+                                          batch_recur<Int>, records<Int>, compact_meta<Int>, live<Int>)<GlmDeviceKda> -> {
     empty<GlmDeviceKda> = GlmDeviceKda { graph = 0, stream = 0, params = 0, output = 0 }
     if (rows < 1 || rows > 16 || (heads != 32 && heads != 64) || stream == 0 || scratch == 0 || input == 0 || output == 0 ||
         state.state == 0 || state.history_q == 0 || state.history_k == 0 || state.history_v == 0 ||
@@ -261,9 +261,11 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
     project_name<String> = "bfgemm_p"
     if (rows > 1) { project_name = "glm_bf16_batch_p" }
     if (rows > 4) { project_name = "glm_bf16_batch_wide_p" }
+    prefix<Bool> = live != 0 && rows == 16 && weights.k4 && parents == 0
     if (weights.k4) {
         project_name = device_bf16_k4_name(rows)
         if (project_name == "") { return empty }
+        if (prefix) { project_name = project_name + "_live" }
     }
     project<Int> = module_func(bf16_module, project_name)
     packed<Int> = 0
@@ -276,6 +278,7 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
         if (rows == 6) { packed_name = "glm_bf16_batch_six" + suffix }
         if (rows == 8) { packed_name = "glm_bf16_batch_eight" + suffix }
         if (rows == 16) { packed_name = "glm_bf16_batch_sixteen" + suffix }
+        if (prefix) { packed_name = packed_name + "_live" }
         packed = module_func(bf16_module, packed_name)
         if (packed == 0) { return empty }
     }
@@ -393,6 +396,11 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
         if (weights.packed_output) { output_base = weights.packed_base }
         device_parameter_block(host + projection_offset + 7 * 160,
             [scratch, weights.output, output, rows, 4096, channels, output_base, 4, 1])
+    }
+    if (prefix) {
+        freedom {
+            for (i in 0..7) { at(from<loc<Int>>(host + projection_offset + i * 160 + 72)) = live }
+        }
     }
     for (row in 0..rows - 1) {
         prior<GlmKdaState> = GlmKdaState { state = state.state, history_q = state.history_q, history_k = state.history_k, history_v = state.history_v }

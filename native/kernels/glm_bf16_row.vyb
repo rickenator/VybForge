@@ -199,17 +199,17 @@ bf16_lossless_unpack(mantissa<UInt32>, code<UInt32>, base<UInt32>)<Float32> -> {
 // Read four consecutive K entries for each lane from a 4 x 32 tile.
 // A header selects losslessly packed sign, mantissa and exponent fields
 // or a raw tile when any exponent falls outside the code range.
-glm_bf16_batch_two_lossless_p(p<Int>) -> { glm_bf16_batch_lossless(p, 2, false) }
-glm_bf16_batch_four_lossless_p(p<Int>) -> { glm_bf16_batch_lossless(p, 4, false) }
+glm_bf16_batch_two_lossless_p(p<Int>) -> { glm_bf16_batch_lossless(p, 2, false, false) }
+glm_bf16_batch_four_lossless_p(p<Int>) -> { glm_bf16_batch_lossless(p, 4, false, false) }
 
-glm_bf16_batch_six_lossless_p(p<Int>) -> { glm_bf16_batch_lossless(p, 6, false) }
+glm_bf16_batch_six_lossless_p(p<Int>) -> { glm_bf16_batch_lossless(p, 6, false, false) }
 
-glm_bf16_batch_eight_lossless_p(p<Int>) -> { glm_bf16_batch_lossless(p, 8, false) }
+glm_bf16_batch_eight_lossless_p(p<Int>) -> { glm_bf16_batch_lossless(p, 8, false, false) }
 
-glm_bf16_batch_two_lossless_bitpair(p<Int>) -> { glm_bf16_batch_lossless(p, 2, true) }
-glm_bf16_batch_four_lossless_bitpair(p<Int>) -> { glm_bf16_batch_lossless(p, 4, true) }
-glm_bf16_batch_six_lossless_bitpair(p<Int>) -> { glm_bf16_batch_lossless(p, 6, true) }
-glm_bf16_batch_eight_lossless_bitpair(p<Int>) -> { glm_bf16_batch_lossless(p, 8, true) }
+glm_bf16_batch_two_lossless_bitpair(p<Int>) -> { glm_bf16_batch_lossless(p, 2, true, false) }
+glm_bf16_batch_four_lossless_bitpair(p<Int>) -> { glm_bf16_batch_lossless(p, 4, true, false) }
+glm_bf16_batch_six_lossless_bitpair(p<Int>) -> { glm_bf16_batch_lossless(p, 6, true, false) }
+glm_bf16_batch_eight_lossless_bitpair(p<Int>) -> { glm_bf16_batch_lossless(p, 8, true, false) }
 
 // Reconstruct two adjacent BF16 words. The carries and masks stay
 // inside their own 16-bit lanes, including exponent zero.
@@ -222,10 +222,13 @@ bf16_lossless_unpack_pair(mantissas<UInt32>, codes<UInt32>, base<UInt32>)<UInt32
     return (values & 8323199) | ((values & 8388736) << 8) | (biased << 7)
 }
 
-glm_bf16_batch_sixteen_lossless_p(p<Int>) -> { glm_bf16_batch_lossless(p, 16, false) }
-glm_bf16_batch_sixteen_lossless_bitpair(p<Int>) -> { glm_bf16_batch_lossless(p, 16, true) }
+glm_bf16_batch_sixteen_lossless_p(p<Int>) -> { glm_bf16_batch_lossless(p, 16, false, false) }
+glm_bf16_batch_sixteen_lossless_bitpair(p<Int>) -> { glm_bf16_batch_lossless(p, 16, true, false) }
 
-glm_bf16_batch_lossless(p<Int>, rows<Int>, bitpair<Bool>) -> {
+glm_bf16_batch_sixteen_lossless_p_live(p<Int>) -> { glm_bf16_batch_lossless(p, 16, false, true) }
+glm_bf16_batch_sixteen_lossless_bitpair_live(p<Int>) -> { glm_bf16_batch_lossless(p, 16, true, true) }
+
+glm_bf16_batch_lossless(p<Int>, rows<Int>, bitpair<Bool>, prefix<Bool>) -> {
     activations<Int> = ld_i64(p)
     weight<Int> = ld_i64(p + 8)
     partial<Int> = ld_i64(p + 16)
@@ -238,6 +241,14 @@ glm_bf16_batch_lossless(p<Int>, rows<Int>, bitpair<Bool>) -> {
     split<Int> = blk_x() / blocks
     column<Int> = blk_x() % blocks * threads + tid_x()
     if (column >= columns) { return }
+    active<Int> = rows
+    if (prefix) {
+        live<Int> = ld_i64(p + 72)
+        if (live != 0) {
+            wanted<Int> = ld_i64(live)
+            if (wanted > 0 && wanted < rows) { active = wanted }
+        }
+    }
     tiles<Int> = columns / 32
     span<Int> = width / splits
     begin<Int> = split * span
@@ -307,70 +318,68 @@ glm_bf16_batch_lossless(p<Int>, rows<Int>, bitpair<Bool>) -> {
             c2 = f32_from_bits(second << 16)
             c3 = f32_from_bits(second & (4294901760 as UInt32))
         }
-        sum0 = sum0 + ld_f32n(x) * c0
-        sum1 = sum1 + ld_f32n(y) * c0
-        sum0 = sum0 + ld_f32n(x + 4) * c1
-        sum1 = sum1 + ld_f32n(y + 4) * c1
-        sum0 = sum0 + ld_f32n(x + 8) * c2
-        sum1 = sum1 + ld_f32n(y + 8) * c2
-        sum0 = sum0 + ld_f32n(x + 12) * c3
-        sum1 = sum1 + ld_f32n(y + 12) * c3
-        if (rows >= 4) {
-            sum2 = sum2 + ld_f32n(z) * c0
-            sum3 = sum3 + ld_f32n(v) * c0
-            sum2 = sum2 + ld_f32n(z + 4) * c1
-            sum3 = sum3 + ld_f32n(v + 4) * c1
-            sum2 = sum2 + ld_f32n(z + 8) * c2
-            sum3 = sum3 + ld_f32n(v + 8) * c2
-            sum2 = sum2 + ld_f32n(z + 12) * c3
-            sum3 = sum3 + ld_f32n(v + 12) * c3
+        sum0 = bf16_accumulate_k4(sum0, x, c0, c1, c2, c3, false)
+        x = x + 16
+        if (active > 1) {
+            sum1 = bf16_accumulate_k4(sum1, y, c0, c1, c2, c3, false)
+            y = y + 16
+        }
+        if (active > 2) {
+            sum2 = bf16_accumulate_k4(sum2, z, c0, c1, c2, c3, false)
             z = z + 16
+        }
+        if (active > 3) {
+            sum3 = bf16_accumulate_k4(sum3, v, c0, c1, c2, c3, false)
             v = v + 16
         }
-        if (rows >= 6) {
-            sum4 = sum4 + ld_f32n(x4) * c0
-            sum5 = sum5 + ld_f32n(x5) * c0
-            sum4 = sum4 + ld_f32n(x4 + 4) * c1
-            sum5 = sum5 + ld_f32n(x5 + 4) * c1
-            sum4 = sum4 + ld_f32n(x4 + 8) * c2
-            sum5 = sum5 + ld_f32n(x5 + 8) * c2
-            sum4 = sum4 + ld_f32n(x4 + 12) * c3
-            sum5 = sum5 + ld_f32n(x5 + 12) * c3
+        if (active > 4) {
+            sum4 = bf16_accumulate_k4(sum4, x4, c0, c1, c2, c3, false)
             x4 = x4 + 16
+        }
+        if (active > 5) {
+            sum5 = bf16_accumulate_k4(sum5, x5, c0, c1, c2, c3, false)
             x5 = x5 + 16
         }
-        if (rows >= 8) {
-            sum6 = sum6 + ld_f32n(x6) * c0
-            sum7 = sum7 + ld_f32n(x7) * c0
-            sum6 = sum6 + ld_f32n(x6 + 4) * c1
-            sum7 = sum7 + ld_f32n(x7 + 4) * c1
-            sum6 = sum6 + ld_f32n(x6 + 8) * c2
-            sum7 = sum7 + ld_f32n(x7 + 8) * c2
-            sum6 = sum6 + ld_f32n(x6 + 12) * c3
-            sum7 = sum7 + ld_f32n(x7 + 12) * c3
+        if (active > 6) {
+            sum6 = bf16_accumulate_k4(sum6, x6, c0, c1, c2, c3, false)
             x6 = x6 + 16
+        }
+        if (active > 7) {
+            sum7 = bf16_accumulate_k4(sum7, x7, c0, c1, c2, c3, false)
             x7 = x7 + 16
         }
-        if (rows == 16) {
+        if (active > 8) {
             sum8 = bf16_accumulate_k4(sum8, x8, c0, c1, c2, c3, false)
             x8 = x8 + 16
+        }
+        if (active > 9) {
             sum9 = bf16_accumulate_k4(sum9, x9, c0, c1, c2, c3, false)
             x9 = x9 + 16
+        }
+        if (active > 10) {
             sum10 = bf16_accumulate_k4(sum10, x10, c0, c1, c2, c3, false)
             x10 = x10 + 16
+        }
+        if (active > 11) {
             sum11 = bf16_accumulate_k4(sum11, x11, c0, c1, c2, c3, false)
             x11 = x11 + 16
+        }
+        if (active > 12) {
             sum12 = bf16_accumulate_k4(sum12, x12, c0, c1, c2, c3, false)
             x12 = x12 + 16
+        }
+        if (active > 13) {
             sum13 = bf16_accumulate_k4(sum13, x13, c0, c1, c2, c3, false)
             x13 = x13 + 16
+        }
+        if (active > 14) {
             sum14 = bf16_accumulate_k4(sum14, x14, c0, c1, c2, c3, false)
             x14 = x14 + 16
+        }
+        if (active > 15) {
             sum15 = bf16_accumulate_k4(sum15, x15, c0, c1, c2, c3, false)
             x15 = x15 + 16
         }
-        x = x + 16
-        y = y + 16
         begin = begin + 4
         header = header + tiles * 4
     }
