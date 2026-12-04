@@ -4245,3 +4245,11 @@ VybForge 49031b931487a445a24c2ef75e6b59e3c590b94e on
 codex/spark-exl3-funnel uses that instruction in the same routed
 trellis decoder. The experimental branch leaves the portable
 kernel available to the pinned compiler used for other runs.
+
+The causal DSpark draft at 7b55a8f processed four query rows
+for the four-row verifier. Its acceptance histograms matched
+the eight-query-row BF16 control across all eight requests.
+Both 45-layer numerical files and all 1,280 emitted IDs passed.
+Medians were 14.6030 code and 13.3506 math, compared with
+14.6327 and 13.3730 before shortening the draft. This isolates
+query-row work as a small part of that BF16 draft's cost.
