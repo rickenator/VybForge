@@ -4081,3 +4081,14 @@ The earlier draft reached medians of 14.7707 code and 14.3042 math
 accepted tokens/s, with 14.1135 and 11.8675 on extended contexts.
 Keep the original DFlash2 checkpoint for the baseline.
 [Paired response receipts](benchmarks/2026-12-03-spark-target-layout/reference-draft-http/)
+
+The kernel timeline now assigns exclusive time by operation name as
+well as intervals shared with other operations. In the prior W4
+trace, 6.0 ms of each rank's KDA beta product overlapped other
+work, leaving less than 0.7 ms exclusive. Routed EXL3 carried
+34.272 and 34.614 ms of exclusive time, and hyperconnection
+projection carried 11.588 and 11.638 ms. Many of the ordinary
+BF16 projections already overlapped other kernels. These
+measurements favor improving the verifier window and reducing
+weight traffic over another isolated KDA beta rewrite.
+[Per-kernel overlap accounting](benchmarks/2026-12-03-spark-target-layout/best-profile/exclusive.txt)

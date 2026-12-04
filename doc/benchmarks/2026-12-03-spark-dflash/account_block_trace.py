@@ -15,7 +15,31 @@ def active_time(intervals: list[tuple[int, int]]) -> int:
     return covered
 
 
-def report(path: Path, all_operations: bool, target_only: bool, collectives: bool) -> None:
+def operation_intervals(operations: list[tuple[int, int, str]]) -> tuple[Counter, Counter]:
+    boundaries = sorted(
+        (time, change, name)
+        for start, end, name in operations
+        for time, change in ((start, 1), (end, -1))
+    )
+    active = Counter()
+    exclusive = Counter()
+    overlapping = Counter()
+    previous = boundaries[0][0] if boundaries else 0
+    for time, change, name in boundaries:
+        if time > previous:
+            if len(active) == 1:
+                exclusive[next(iter(active))] += time - previous
+            elif len(active) > 1:
+                for label in active:
+                    overlapping[label] += time - previous
+        active[name] += change
+        if active[name] == 0:
+            del active[name]
+        previous = time
+    return exclusive, overlapping
+
+
+def report(path: Path, all_operations: bool, target_only: bool, collectives: bool, exclusive: bool) -> None:
     with sqlite3.connect(path) as conn:
         kernels = conn.execute("""
             SELECT start, end, value FROM CUPTI_ACTIVITY_KIND_KERNEL K
@@ -49,10 +73,12 @@ def report(path: Path, all_operations: bool, target_only: bool, collectives: boo
         totals = Counter()
         nccl = []
         other = []
+        operations = []
         for start, stop, name in kernels + transfers:
             first, last = max(begin, start), min(end, stop)
             if first < last:
                 totals[name] += last - first
+                operations.append((first, last, name))
                 intervals = nccl if name.lower().startswith("nccl") else other
                 intervals.append((first, last))
         active = active_time(nccl + other)
@@ -64,8 +90,15 @@ def report(path: Path, all_operations: bool, target_only: bool, collectives: boo
             nccl_overlap = nccl_active + active_time(other) - active
             print(f"  {(nccl_active - nccl_overlap) / 1e6:.3f} ms NCCL only, "
                   f"{nccl_overlap / 1e6:.3f} ms NCCL overlapped by another GPU operation")
-        for name, elapsed in totals.most_common(None if all_operations else 6):
-            print(f"  {name} {elapsed / 1e6:.3f} ms summed GPU operations")
+        if exclusive:
+            alone, concurrent = operation_intervals(operations)
+            count = None if all_operations else 10
+            for name, _ in (alone + concurrent).most_common(count):
+                print(f"  {name} {alone[name] / 1e6:.3f} ms exclusive, "
+                      f"{concurrent[name] / 1e6:.3f} ms concurrent with other operations")
+        else:
+            for name, elapsed in totals.most_common(None if all_operations else 6):
+                print(f"  {name} {elapsed / 1e6:.3f} ms summed GPU operations")
 
 
 def main() -> None:
@@ -73,10 +106,11 @@ def main() -> None:
     parser.add_argument("--all", action="store_true", help="report every operation")
     parser.add_argument("--target-only", action="store_true", help="trace a native lookup window")
     parser.add_argument("--collectives", action="store_true", help="show NCCL time with and without overlap")
+    parser.add_argument("--exclusive", action="store_true", help="report each operation name's exclusive GPU time")
     parser.add_argument("traces", nargs="+", type=Path)
     args = parser.parse_args()
     for trace in args.traces:
-        report(trace, args.all, args.target_only, args.collectives)
+        report(trace, args.all, args.target_only, args.collectives, args.exclusive)
 
 
 if __name__ == "__main__":
