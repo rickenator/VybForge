@@ -1,8 +1,9 @@
 import env::{env_get}
 import safetensors::{StIndex, st_open}
-import tensor::{tensor_init, module_load_path, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on}
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free,
+    tensor_upload_on, tensor_download_on}
 import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_stream_destroy}
-import device_bf16::{GlmBf16Layout, device_bf16_layout_create}
+import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_bf16_k4_transpose_name}
 import glm_device_kda_load::{glm_device_read_slice}
 import glm_device_dflash_layer::{GlmDflashLayerImage, GlmDflashLayerInput, GlmDflashLayer, glm_dflash_load_layer,
     glm_dflash_rope_create, glm_dflash_layer_create, glm_dflash_layer_workspace_bytes,
@@ -36,7 +37,6 @@ main()<Int> -> {
     if (layout.transpose == 0) { return 3 }
     index<StIndex> = st_open(checkpoint)
     weights<GlmDflashLayerImage> = glm_dflash_load_layer(borrow(index), 0, stream, host, layout)
-    dev_free(layout.scratch)
     if (weights.arena == 0 || !glm_device_read_slice(fixture, 0, host, expected_bytes)) { return 4 }
     context<Int> = arena + hidden_bytes
     output<Int> = context + context_bytes
@@ -48,13 +48,15 @@ main()<Int> -> {
         rope = rope, workspace = workspace, output = output, context_rows = context_rows, capacity = capacity }
     layer<GlmDflashLayer> = glm_dflash_layer_create(borrow(input), borrow(weights))
     if (layer.arena == 0) { return 5 }
-    counts<Int> = host + expected_bytes
+    comparison<Int> = pinned_alloc(hidden_bytes + 24)
+    if (comparison == 0) { return 3 }
+    counts<Int> = comparison
+    observed<Int> = comparison + 24
     freedom {
         at(from<loc<Int>>(counts)) = 0
         at(from<loc<Int>>(counts + 8)) = 3
         at(from<loc<Int>>(counts + 16)) = 3
     }
-    observed<Int> = counts + 24
     if (tensor_upload_on(stream, arena, host, hidden_bytes + context_bytes) != 0 ||
         tensor_upload_on(stream, cursor, counts, 16) != 0 || glm_dflash_layer_append(borrow(layer)) != 0 ||
         tensor_upload_on(stream, cursor, counts + 16, 8) != 0 || glm_dflash_layer_propose(borrow(layer)) != 0 ||
@@ -86,6 +88,27 @@ main()<Int> -> {
     if (reference_peak <= 0.0 || peak / reference_peak > 2e-5 || relative > 1e-9) { return 7 }
     glm_dflash_layer_destroy(borrow(layer))
     dev_free(weights.arena)
+    layout.transpose = module_func(bf16, device_bf16_k4_transpose_name())
+    layout.k4 = true
+    if (layout.transpose == 0) { return 8 }
+    packed<GlmDflashLayerImage> = glm_dflash_load_layer(borrow(index), 0, stream, host, layout)
+    dev_free(layout.scratch)
+    if (packed.arena == 0) { return 8 }
+    layer = glm_dflash_layer_create(borrow(input), borrow(packed))
+    if (layer.arena == 0) { return 8 }
+    // Loading reuses pinned scratch. Save the baseline outside that region.
+    if (tensor_upload_on(stream, cursor, counts, 16) != 0 || glm_dflash_layer_append(borrow(layer)) != 0 ||
+        tensor_upload_on(stream, cursor, counts + 16, 8) != 0 || glm_dflash_layer_propose(borrow(layer)) != 0 ||
+        tensor_download_on(stream, host, output, hidden_bytes) != 0 || cuda_stream_sync(stream) != 0) { return 8 }
+    freedom {
+        for (i in 0..values - 1) {
+            if (at(from<loc<Int>>(host + i * 8)) != at(from<loc<Int>>(observed + i * 8))) { return 9 }
+        }
+    }
+    println("GLM_DFLASH_LAYER_K4_EXACT rank=" + rank + " values=" + values.to_string())
+    glm_dflash_layer_destroy(borrow(layer))
+    dev_free(packed.arena)
+    pinned_free(comparison)
     dev_free(rope)
     dev_free(workspace)
     dev_free(arena)
