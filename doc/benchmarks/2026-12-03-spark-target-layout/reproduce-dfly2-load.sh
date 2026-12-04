@@ -23,7 +23,15 @@ printf '%s  model.gguf\n' "$expected" >"$out/checkpoint.sha256"
 
 bundle=$(mktemp /tmp/vybforge-dfly2-upload.XXXXXXXX.tar)
 driver=native/host/test_glm_dfly2_load.vyb
-tar -cf "$bundle" "$driver" native/gguf/gguf_index.vyb native/glm53/glm_device_dfly2_load.vyb +    native/tensor/*.vyb native/torchload/*.vyb native/json/*.vyb
+sources=(
+    "$driver"
+    native/gguf/gguf_index.vyb
+    native/glm53/glm_device_dfly2_load.vyb
+    native/tensor/*.vyb
+    native/torchload/*.vyb
+    native/json/*.vyb
+)
+tar -cf "$bundle" "${sources[@]}"
 sha256sum "$bundle" "$driver" >"$out/input.sha256"
 
 exec 9>/tmp/vybforge_tppair.lock
