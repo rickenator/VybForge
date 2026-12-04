@@ -68,6 +68,11 @@ glm_shared_hc_apply(p<Int>) -> {
 // from the 4 x 4096 residuals and checkpoint-order BF16 weights.
 glm_hc_packed_project(p<Int>) -> { glm_hc_packed_project_core(p, false) }
 
+glm_hc_packed_project_live(p<Int>) -> {
+    count<Int> = ld_i64(ld_i64(p + 40))
+    if (count <= 0 || blk_x() / 24 < count) { glm_hc_packed_project_core(p, false) }
+}
+
 // Project the 24 coefficients against one row-wide denominator.
 glm_hc_packed_project_with_norm(p<Int>) -> { glm_hc_packed_project_core(p, true) }
 
@@ -264,6 +269,30 @@ glm_hc_coefficients(coefficients<Int>, constants<Int>, post<Int>, a<Int>, hc_eps
 glm_hc_prepare_parallel(p<Int>) -> { glm_hc_prepare_core(p, true, false) }
 glm_hc_prepare_warp(p<Int>) -> { glm_hc_prepare_core(p, true, true) }
 glm_hc_prepare(p<Int>) -> { glm_hc_prepare_core(p, false, false) }
+
+glm_hc_prepare_parallel_live(p<Int>) -> { glm_hc_prepare_live_core(p, true, false) }
+glm_hc_prepare_warp_live(p<Int>) -> { glm_hc_prepare_live_core(p, true, true) }
+glm_hc_prepare_live(p<Int>) -> { glm_hc_prepare_live_core(p, false, false) }
+
+glm_hc_prepare_live_core(p<Int>, parallel<Bool>, warp_balance<Bool>) -> {
+    count<Int> = ld_i64(ld_i64(p + 56))
+    row<Int> = blk_x()
+    if (count <= 0 || row < count) {
+        glm_hc_prepare_core(p, parallel, warp_balance)
+        return
+    }
+    // Fixed downstream grids may still touch these rows.
+    output<Int> = ld_i64(p + 24)
+    rows<Int> = ld_i64(p + 32)
+    thread<Int> = tid_x()
+    col<Int> = thread
+    while (col < 4096) {
+        st_f64(output + (row * 4096 + col) * 8, 0.0)
+        col = col + dim_x()
+    }
+    if (thread < 4) { st_f64(output + (rows * 4096 + row * 4 + thread) * 8, 0.0) }
+    if (thread < 16) { st_f64(output + (rows * 4100 + row * 16 + thread) * 8, 0.0) }
+}
 
 // Each of the first 16 lanes keeps one matrix cell in a register.
 // The remaining lanes also execute the shuffles with the full warp mask.
