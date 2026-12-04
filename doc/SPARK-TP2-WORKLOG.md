@@ -4441,3 +4441,37 @@ medians. The matched unpacked vector-load control reached
 The sampled device peaks were 129,885,315,072 bytes on Lefty
 and 129,659,871,232 bytes on Righty. This serving run showed
 no device-wide peak reduction.
+
+
+The active sixteen-row lookup path at 552ff7c emitted all 40
+greedy token IDs correctly in its paired CLI diagnostic.
+The 24 timed tokens after warmup reached 3.0777 tokens/s,
+compared with the earlier unpruned fixture's 2.1144.
+Both runs used the frozen code prompt. The candidate also
+contains the verified portable EXL3 vector loads, so the
+comparison includes those changes. This diagnostic is below
+the native DFlash serving result and is shorter than the
+acceptance workload.
+[Pruned sixteen-row caller receipts](benchmarks/2026-12-03-spark-target-layout/sixteen-prefix-cli/).
+
+The evict-first EXL3 trace at 32f1751 profiled the fourth
+live code verification round. Drafting took 16.84–16.86 ms.
+Target and verifier took 136.74–136.75 ms, followed by
+2.63–2.66 ms of context commit. Exclusive routed EXL3
+cost 29.74–29.79 ms. Exclusive K4 BF16 projection was
+16.98–17.12 ms, hyperconnection projection 11.52–11.54 ms,
+and NCCL 9.21–10.51 ms. NCCL intervals had no recorded
+kernel overlap in this round. Target elapsed time outside
+recorded GPU work was 2.31–2.58 ms. The profiler receipts
+retain per-rank exclusive, overlapping and collective
+intervals.
+[Paired CUDA trace accounting](benchmarks/2026-12-03-spark-target-layout/exl-stream-profile/).
+
+The split shared-expert exchange at 7be7f11 starts a
+down-projection all-gather on the shared stream as soon as
+its four partials are available. A second gather waits for
+routed output. The unpack kernel keeps rank order and the
+original per-split accumulation in FP32. Both the host and
+PTX builds passed. Its paired gate and performance test
+will check whether the added collective call is offset by
+the inferred overlap.
