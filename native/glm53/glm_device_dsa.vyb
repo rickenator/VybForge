@@ -52,6 +52,32 @@ glm_device_dsa_create_heads(stream<Int>, dsa_module<Int>, scratch<Int>, output<I
         inputs, weights, cache, heads, GlmDsaTreeRow { past = 0, candidates = 0, ancestry = 0 })
 }
 
+dsa_write_params(host<Int>, params<Int>, scratch<Int>, output<Int>, heads<Int>,
+                 inputs<their<GlmDsaInputs> const>, weights<their<GlmDsaWeights> const>,
+                 cache<their<GlmDsaCache> const>, tree<GlmDsaTreeRow>) -> {
+    q_abs<Int> = scratch
+    mixed<Int> = scratch + heads * 512 * 8
+    mask<Int> = mixed + heads * 512 * 8
+    device_parameter_block(host, [inputs.new_cache_row, cache.latent, cache.keys, cache.gates,
+        cache.row_count, cache.capacity, 0, 0, 0])
+    device_parameter_block(host + 80, [cache.keys, cache.gates, weights.pool_ape, inputs.index_query,
+        inputs.index_weights, mask, cache.row_count, 0, cache.capacity])
+    device_parameter_block(host + 160, [inputs.query, weights.key_absorb, q_abs, heads, 256, 512, 0, 0, 0])
+    device_parameter_block(host + 240, [q_abs, cache.latent, mask, mixed, cache.row_count, 512, 0, cache.capacity, 0])
+    device_parameter_block(host + 320, [mixed, weights.value_expand, output, heads, 256, 512, 0, 0, 0])
+    if (tree.candidates != 0) {
+        device_parameter_block(host + 400, [tree.past, tree.candidates, tree.ancestry, 0, 0, 0, 0, 0, 0])
+        freedom {
+            at(from<loc<Int>>(host + 152)) = params + 400
+            at(from<loc<Int>>(host + 304)) = params + 400
+        }
+    }
+    freedom {
+        at(from<loc<Float>>(host + 136)) = weights.index_scale
+        at(from<loc<Float>>(host + 288)) = weights.attention_scale
+    }
+}
+
 share(all)
 glm_device_dsa_create_tree(stream<Int>, dsa_module<Int>, scratch<Int>, output<Int>,
                            inputs<their<GlmDsaInputs> const>, weights<their<GlmDsaWeights> const>,
@@ -84,27 +110,7 @@ glm_device_dsa_create_tree(stream<Int>, dsa_module<Int>, scratch<Int>, output<In
     host<Int> = pinned_alloc(bytes)
     if (host == 0) { dev_free(params); return empty }
 
-    q_abs<Int> = scratch
-    mixed<Int> = scratch + heads * 512 * 8
-    mask<Int> = mixed + heads * 512 * 8
-    device_parameter_block(host, [inputs.new_cache_row, cache.latent, cache.keys, cache.gates,
-        cache.row_count, cache.capacity, 0, 0, 0])
-    device_parameter_block(host + 80, [cache.keys, cache.gates, weights.pool_ape, inputs.index_query,
-        inputs.index_weights, mask, cache.row_count, 0, cache.capacity])
-    device_parameter_block(host + 160, [inputs.query, weights.key_absorb, q_abs, heads, 256, 512, 0, 0, 0])
-    device_parameter_block(host + 240, [q_abs, cache.latent, mask, mixed, cache.row_count, 512, 0, cache.capacity, 0])
-    device_parameter_block(host + 320, [mixed, weights.value_expand, output, heads, 256, 512, 0, 0, 0])
-    if (branched) {
-        device_parameter_block(host + 400, [tree.past, tree.candidates, tree.ancestry, 0, 0, 0, 0, 0, 0])
-        freedom {
-            at(from<loc<Int>>(host + 152)) = params + 400
-            at(from<loc<Int>>(host + 304)) = params + 400
-        }
-    }
-    freedom {
-        at(from<loc<Float>>(host + 136)) = weights.index_scale
-        at(from<loc<Float>>(host + 288)) = weights.attention_scale
-    }
+    dsa_write_params(host, params, scratch, output, heads, inputs, weights, cache, tree)
     rc<Int> = tensor_upload_on(stream, params, host, bytes)
     ready<Int> = cuda_stream_sync(stream)
     pinned_free(host)
@@ -115,6 +121,59 @@ glm_device_dsa_create_tree(stream<Int>, dsa_module<Int>, scratch<Int>, output<In
     if (rc == 0) { rc = launch1_on(stream, absorb, heads * 64, 256, params + 160) as Int }
     if (rc == 0) { rc = launch1_on(stream, mix, heads, 256, params + 240) as Int }
     if (rc == 0) { rc = launch1_on(stream, value, heads, 256, params + 320) as Int }
+    graph<Int> = cuda_graph_end(stream, rc)
+    if (graph == 0) { dev_free(params); return empty }
+    return GlmDeviceDsa { graph = graph, stream = stream, params = params, output = output }
+}
+
+// Append all the candidate rows, then run each causal DSA stage in
+// parallel across the window. Row counts hide uncommitted future rows.
+share(all)
+glm_device_dsa_create_batch(stream<Int>, dsa_module<Int>, scratch<Int>, output<Int>,
+                            inputs<their<GlmDsaInputs> const>, weights<their<GlmDsaWeights> const>,
+                            cache<their<GlmDsaCache> const>, heads<Int>, rows<Int>)<GlmDeviceDsa> -> {
+    empty<GlmDeviceDsa> = GlmDeviceDsa { graph = 0, stream = 0, params = 0, output = 0 }
+    span<Int> = glm_device_dsa_workspace_bytes(cache.capacity)
+    if ((heads != 64 && heads != 32) || rows < 2 || rows > 16 || stream == 0 ||
+        dsa_module == 0 || scratch == 0 || output == 0 || span == 0 || !weights.packed_kv ||
+        cache.latent == 0 || cache.keys == 0 || cache.gates == 0 || cache.row_count == 0 ||
+        inputs.new_cache_row == 0 || inputs.query == 0 || inputs.index_query == 0 || inputs.index_weights == 0 ||
+        weights.key_absorb == 0 || weights.value_expand == 0 || weights.pool_ape == 0) { return empty }
+    append<Int> = module_func(dsa_module, "dsa_mla_append_batch")
+    mask<Int> = module_func(dsa_module, "dsa_mla_mask_batch")
+    absorb<Int> = module_func(dsa_module, "dsa_mla_absorb_batch")
+    mix<Int> = module_func(dsa_module, "dsa_mla_mix_batch")
+    value<Int> = module_func(dsa_module, "dsa_mla_value_batch")
+    if (append == 0 || mask == 0 || absorb == 0 || mix == 0 || value == 0) { return empty }
+    bytes<Int> = 80 + rows * 400
+    params<Int> = dev_alloc(bytes)
+    if (params == 0) { return empty }
+    host<Int> = pinned_alloc(bytes)
+    if (host == 0) { dev_free(params); return empty }
+    device_parameter_block(host, [rows, 0, 0, 0, 0, 0, 0, 0, 0])
+    channels<Int> = heads * 256
+    for (row in 0..rows - 1) {
+        row_inputs<GlmDsaInputs> = GlmDsaInputs {
+            new_cache_row = inputs.new_cache_row + row * 768 * 8,
+            query = inputs.query + row * channels * 8,
+            index_query = inputs.index_query + row * 4096 * 8,
+            index_weights = inputs.index_weights + row * 32 * 8
+        }
+        row_cache<GlmDsaCache> = GlmDsaCache { latent = cache.latent, keys = cache.keys,
+            gates = cache.gates, row_count = cache.row_count + row * 8, capacity = cache.capacity }
+        offset<Int> = 80 + row * 400
+        dsa_write_params(host + offset, params + offset, scratch + row * span, output + row * channels * 8,
+            heads, borrow(row_inputs), weights, borrow(row_cache), GlmDsaTreeRow { past = 0, candidates = 0, ancestry = 0 })
+    }
+    rc<Int> = tensor_upload_on(stream, params, host, bytes)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
+    rc = launch1_on(stream, append, rows * 3, 256, params) as Int
+    if (rc == 0) { rc = launch1_on(stream, mask, rows * ((cache.capacity + 3) / 4), 256, params) as Int }
+    if (rc == 0) { rc = launch1_on(stream, absorb, rows * heads * 64, 256, params) as Int }
+    if (rc == 0) { rc = launch1_on(stream, mix, rows * heads, 256, params) as Int }
+    if (rc == 0) { rc = launch1_on(stream, value, rows * heads, 256, params) as Int }
     graph<Int> = cuda_graph_end(stream, rc)
     if (graph == 0) { dev_free(params); return empty }
     return GlmDeviceDsa { graph = graph, stream = stream, params = params, output = output }

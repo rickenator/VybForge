@@ -4,7 +4,7 @@ import vmath::{vexp, vsqrt}
 
 // q[head, query], UK[latent, head, query], absorbed[head, latent],
 // heads, query width, latent width. One warp owns each output element.
-dsa_mla_absorb_core(p<Int>, packed<Bool>) -> {
+dsa_mla_absorb_core(p<Int>, packed<Bool>, block<Int>) -> {
     q<Int> = ld_i64(p)
     uk<Int> = ld_i64(p + 8)
     out<Int> = ld_i64(p + 16)
@@ -12,7 +12,7 @@ dsa_mla_absorb_core(p<Int>, packed<Bool>) -> {
     qdim<Int> = ld_i64(p + 32)
     latent<Int> = ld_i64(p + 40)
     lane<Int> = tid_x() % 32
-    idx<Int> = blk_x() * 8 + tid_x() / 32
+    idx<Int> = block * 8 + tid_x() / 32
     if (idx < heads * latent) {
         head<Int> = idx / latent
         d<Int> = idx % latent
@@ -53,7 +53,7 @@ dsa_tree_row(live<Int>, width<Int>, position<Int>, tree<Int>, field<Int>)<Int> -
 // absorbed[head, latent], ckv[rows, latent], mask[rows],
 // mix[head, latent], rows, latent width, scale (f64).
 // One CTA per head, using scores in shared memory (up to 512 rows).
-dsa_mla_mix_rows(p<Int>, rows<Int>, tree<Int>) -> {
+dsa_mla_mix_rows(p<Int>, rows<Int>, tree<Int>, head<Int>) -> {
     q<Int> = ld_i64(p)
     ckv<Int> = ld_i64(p + 8)
     mask<Int> = ld_i64(p + 16)
@@ -62,7 +62,6 @@ dsa_mla_mix_rows(p<Int>, rows<Int>, tree<Int>) -> {
     scale<Float> = ld_f64(p + 48)
     tid<Int> = tid_x()
     lane<Int> = tid % 32
-    head<Int> = blk_x()
     pos<Int> = tid / 32
     while (pos < rows) {
         if (ld_f64(mask + pos * 8) != 0.0) {
@@ -136,14 +135,13 @@ dsa_mla_mix_rows(p<Int>, rows<Int>, tree<Int>) -> {
 
 // mix[head, latent], UV[latent, head, value], output[head, value],
 // heads, value width, latent width.
-dsa_mla_value_core(p<Int>, packed<Bool>) -> {
+dsa_mla_value_core(p<Int>, packed<Bool>, head<Int>) -> {
     mix<Int> = ld_i64(p)
     uv<Int> = ld_i64(p + 8)
     out<Int> = ld_i64(p + 16)
     heads<Int> = ld_i64(p + 24)
     vdim<Int> = ld_i64(p + 32)
     latent<Int> = ld_i64(p + 40)
-    head<Int> = blk_x()
     i<Int> = tid_x()
     while (i < vdim) {
         col<Int> = head * vdim + i
@@ -165,7 +163,7 @@ dsa_mla_value_core(p<Int>, packed<Bool>) -> {
 // admits every four-row pool in this range, so only score eligibility
 // matters. Incomplete tail rows are visible independently of pool scores.
 // APE, index keys and gates have 128 channels; queries have 32 heads.
-dsa_mla_mask_rows(p<Int>, rows<Int>, tree<Int>) -> {
+dsa_mla_mask_rows(p<Int>, rows<Int>, tree<Int>, group<Int>) -> {
     keys<Int> = ld_i64(p)
     gates<Int> = ld_i64(p + 8)
     ape<Int> = ld_i64(p + 16)
@@ -173,7 +171,7 @@ dsa_mla_mask_rows(p<Int>, rows<Int>, tree<Int>) -> {
     weights<Int> = ld_i64(p + 32)
     mask<Int> = ld_i64(p + 40)
     scale<Float> = ld_f64(p + 56)
-    start<Int> = blk_x() * 4
+    start<Int> = group * 4
     tid<Int> = tid_x()
     if (start + 4 > rows) {
         if (start + tid < rows) { st_f64(mask + (start + tid) * 8, 1.0) }
@@ -240,13 +238,15 @@ dsa_mla_mask_rows(p<Int>, rows<Int>, tree<Int>) -> {
 }
 
 // The reference path supplies a fixed row count in the parameter image.
-dsa_mla_mix(p<Int>) -> { dsa_mla_mix_rows(p, ld_i64(p + 32), 0) }
-dsa_mla_index_mask(p<Int>) -> { dsa_mla_mask_rows(p, ld_i64(p + 48), 0) }
+dsa_mla_mix(p<Int>) -> { dsa_mla_mix_rows(p, ld_i64(p + 32), 0, blk_x()) }
+dsa_mla_index_mask(p<Int>) -> { dsa_mla_mask_rows(p, ld_i64(p + 48), 0, blk_x()) }
 
 // The resident path loads a request-wide row count. Each replay appends
 // exactly one latent, key and gate row before scoring. The three source
 // rows are contiguous and come from resident projections and normalization.
-dsa_mla_append(p<Int>) -> {
+dsa_mla_append(p<Int>) -> { dsa_mla_append_row(p, blk_x()) }
+
+dsa_mla_append_row(p<Int>, block<Int>) -> {
     source<Int> = ld_i64(p)
     ckv<Int> = ld_i64(p + 8)
     key<Int> = ld_i64(p + 16)
@@ -255,7 +255,7 @@ dsa_mla_append(p<Int>) -> {
     capacity<Int> = ld_i64(p + 40)
     if (count < 1 || count > capacity) { return }
     row<Int> = count - 1
-    i<Int> = blk_x() * dim_x() + tid_x()
+    i<Int> = block * dim_x() + tid_x()
     if (i < 512) {
         st_f64(ckv + (row * 512 + i) * 8, ld_f64(source + i * 8))
     } else if (i < 640) {
@@ -267,21 +267,60 @@ dsa_mla_append(p<Int>) -> {
 
 dsa_mla_mix_live(p<Int>) -> {
     rows<Int> = ld_i64(ld_i64(p + 32))
-    if (rows >= 1 && rows <= ld_i64(p + 56)) { dsa_mla_mix_rows(p, rows, 0) }
+    if (rows >= 1 && rows <= ld_i64(p + 56)) { dsa_mla_mix_rows(p, rows, 0, blk_x()) }
 }
 
 dsa_mla_mask_live(p<Int>) -> {
     rows<Int> = ld_i64(ld_i64(p + 48))
-    if (rows >= 1 && rows <= ld_i64(p + 64)) { dsa_mla_mask_rows(p, rows, 0) }
+    if (rows >= 1 && rows <= ld_i64(p + 64)) { dsa_mla_mask_rows(p, rows, 0, blk_x()) }
 }
 dsa_mla_mix_tree(p<Int>) -> {
     rows<Int> = ld_i64(ld_i64(p + 32))
-    if (rows >= 1 && rows <= ld_i64(p + 56)) { dsa_mla_mix_rows(p, rows, ld_i64(p + 64)) }
+    if (rows >= 1 && rows <= ld_i64(p + 56)) { dsa_mla_mix_rows(p, rows, ld_i64(p + 64), blk_x()) }
 }
 
 dsa_mla_mask_tree(p<Int>) -> {
     rows<Int> = ld_i64(ld_i64(p + 48))
-    if (rows >= 1 && rows <= ld_i64(p + 64)) { dsa_mla_mask_rows(p, rows, ld_i64(p + 72)) }
+    if (rows >= 1 && rows <= ld_i64(p + 64)) { dsa_mla_mask_rows(p, rows, ld_i64(p + 72), blk_x()) }
+}
+
+// Adjacent CTAs cover different query rows at the same head or cache
+// position. Every row retains its own cursor, scratch and arithmetic order.
+dsa_batch_row_params(p<Int>, rows<Int>)<Int> -> {
+    return p + 80 + (blk_x() % rows) * 400
+}
+
+dsa_mla_append_batch(p<Int>) -> {
+    rows<Int> = ld_i64(p)
+    dsa_mla_append_row(dsa_batch_row_params(p, rows), blk_x() / rows)
+}
+
+dsa_mla_mask_batch(p<Int>) -> {
+    rows<Int> = ld_i64(p)
+    args<Int> = dsa_batch_row_params(p, rows) + 80
+    length<Int> = ld_i64(ld_i64(args + 48))
+    if (length >= 1 && length <= ld_i64(args + 64)) {
+        dsa_mla_mask_rows(args, length, 0, blk_x() / rows)
+    }
+}
+
+dsa_mla_absorb_batch(p<Int>) -> {
+    rows<Int> = ld_i64(p)
+    dsa_mla_absorb_core(dsa_batch_row_params(p, rows) + 160, true, blk_x() / rows)
+}
+
+dsa_mla_mix_batch(p<Int>) -> {
+    rows<Int> = ld_i64(p)
+    args<Int> = dsa_batch_row_params(p, rows) + 240
+    length<Int> = ld_i64(ld_i64(args + 32))
+    if (length >= 1 && length <= ld_i64(args + 56)) {
+        dsa_mla_mix_rows(args, length, 0, blk_x() / rows)
+    }
+}
+
+dsa_mla_value_batch(p<Int>) -> {
+    rows<Int> = ld_i64(p)
+    dsa_mla_value_core(dsa_batch_row_params(p, rows) + 320, true, blk_x() / rows)
 }
 
 // Materialize only each node's ancestry indices and causal length.
@@ -408,13 +447,13 @@ dsa_decode_pack_gates(p<Int>) -> {
     st_f64(out, ld_f64(gate))
 }
 
-dsa_mla_absorb(p<Int>) -> { dsa_mla_absorb_core(p, false) }
-dsa_mla_value(p<Int>) -> { dsa_mla_value_core(p, false) }
+dsa_mla_absorb(p<Int>) -> { dsa_mla_absorb_core(p, false, blk_x()) }
+dsa_mla_value(p<Int>) -> { dsa_mla_value_core(p, false, blk_x()) }
 
 // The resident GLM loader retains kv_b in checkpoint BF16 [head, K/V,
 // channel, latent] order. A load converts each element exactly to f64.
-dsa_mla_absorb_packed(p<Int>) -> { dsa_mla_absorb_core(p, true) }
-dsa_mla_value_packed(p<Int>) -> { dsa_mla_value_core(p, true) }
+dsa_mla_absorb_packed(p<Int>) -> { dsa_mla_absorb_core(p, true, blk_x()) }
+dsa_mla_value_packed(p<Int>) -> { dsa_mla_value_core(p, true, blk_x()) }
 
 // Publish the causal prefix length for each row in a target window.
 dsa_batch_advance(p<Int>) -> { dsa_batch_advance_core(p, false) }

@@ -185,6 +185,7 @@ load_pipeline=${VYBFORGE_DEVICE_LOAD_PIPELINE:-0}
 case "$load_pipeline" in 0|1) ;; *) exit 2 ;; esac
 dsa_layout=${VYBFORGE_DEVICE_DSA_LAYOUT:-replicated}
 dsa_overlap=${VYBFORGE_DEVICE_DSA_OVERLAP:-0}
+dsa_batch=${VYBFORGE_DEVICE_DSA_BATCH:-0}
 case "$dsa_overlap" in 0|1) ;; *) exit 2 ;; esac
 case "$dsa_layout" in
     replicated) ;;
@@ -213,6 +214,7 @@ git status --short >"$artifacts/source-status"
 printf "%s\n" "$kda_layout" >"$artifacts/kda-layout"
 printf "%s\n" "$dsa_layout" >"$artifacts/dsa-layout"
 printf "%s\n" "$dsa_overlap" >"$artifacts/dsa-overlap"
+printf "%s\n" "$dsa_batch" >"$artifacts/dsa-batch"
 printf "%s\n" "$load_pipeline" >"$artifacts/load-pipeline"
 printf "%s\n" "$fast_plan" >"$artifacts/fast-plan"
 printf "%s\n" "$stack_replay" >"$artifacts/stack-replay"
@@ -296,6 +298,7 @@ rank_env=(
     "VYBFORGE_DEVICE_KDA_LAYOUT=$kda_layout"
     "VYBFORGE_DEVICE_DSA_LAYOUT=$dsa_layout"
     "VYBFORGE_DEVICE_DSA_OVERLAP=$dsa_overlap"
+    "VYBFORGE_DEVICE_DSA_BATCH=$dsa_batch"
     "VYBFORGE_DEVICE_LOAD_PIPELINE=$load_pipeline"
     "VYBFORGE_DEVICE_FAST_PLAN=$fast_plan"
     "VYBFORGE_DEVICE_STACK_REPLAY=$stack_replay"

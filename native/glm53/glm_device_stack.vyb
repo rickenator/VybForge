@@ -14,7 +14,7 @@ import glm_device_kda::{GlmDeviceKda, GlmKdaState, GlmKdaWeights, glm_device_kda
 import glm_device_kda_load::{GlmKdaWeightImage, glm_kda_load_weights_from, glm_kda_load_head_shard, glm_kda_load_head_packed, glm_kda_packed_load_scratch_bytes}
 import glm_device_kda_shard::{GlmDeviceKdaHeadShard, glm_device_kda_head_shard_empty,
     glm_device_kda_head_shard_batch_state, glm_device_kda_head_shard_enqueue}
-import glm_device_dsa::{GlmDsaInputs, GlmDsaCache, GlmDeviceDsa, GlmDsaWeights, glm_device_dsa_workspace_bytes, glm_device_dsa_create_tree, GlmDsaTreeRow, glm_device_dsa_enqueue}
+import glm_device_dsa::{GlmDsaInputs, GlmDsaCache, GlmDeviceDsa, GlmDsaWeights, glm_device_dsa_workspace_bytes, glm_device_dsa_create_tree, glm_device_dsa_create_batch, GlmDsaTreeRow, glm_device_dsa_enqueue}
 import glm_device_dsa_projection::{GlmDeviceDsaProjection, GlmDsaProjectionWeights, glm_device_dsa_projection_workspace_rows, glm_device_dsa_projection_create_forked}
 import glm_device_dsa_load::{GlmDsaLayerImage, glm_dsa_load_scratch_bytes, glm_dsa_load_weights_from, glm_dsa_load_head_shard}
 import glm_device_split_k_output::{GlmDeviceSplitKOutput, glm_device_split_k_output_empty,
@@ -154,12 +154,14 @@ stack_workspace(stack<their<GlmDeviceStack>>, width<Int>, expert_work<GlmExpertW
     if (shared_shards) { exchange = stack_alloc(stack, 3 * width * 4096 * 24) }
     dsa_projection_bytes<Int> = glm_device_dsa_projection_workspace_rows(width)
     if (width > 1 && stack.dsa_fork.stream != 0) { dsa_projection_bytes = dsa_projection_bytes + width * 8 * 512 * 4 }
+    dsa_bytes<Int> = glm_device_dsa_workspace_bytes(stack.capacity)
+    if (width > 1 && (env_get("VYBFORGE_DEVICE_DSA_BATCH") else "0") == "1") { dsa_bytes = dsa_bytes * width }
     work<GlmStackWorkspace> = GlmStackWorkspace {
         width = width, rows = stack_alloc(stack, width * 3 * 16384 * 8),
         preps = stack_alloc(stack, width * (24 + 2 * 4116) * 8),
         attn = stack_alloc(stack, width * (768 + 2 * 16384 + 2 * 4096 + 32) * 8),
         ffn_rows = stack_alloc(stack, 3 * width * 4096 * 8),
-        kda = stack_alloc(stack, kda_bytes), dsa = stack_alloc(stack, glm_device_dsa_workspace_bytes(stack.capacity)),
+        kda = stack_alloc(stack, kda_bytes), dsa = stack_alloc(stack, dsa_bytes),
         dsa_projection = stack_alloc(stack, dsa_projection_bytes),
         dsa_join = glm_device_split_k_output_empty(),
         ffn = stack_alloc(stack, ffn_bytes), exchange = exchange, experts = expert_work
@@ -243,25 +245,35 @@ stack_capture_dsa(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> co
     }
     if (tree_rows != 0) { inputs.new_cache_row = tree_rows }
     mla_out<Int> = inputs.index_weights + rows * 32 * 8
-    for (row in 0..rows - 1) {
-        cursor<Int> = stack.row_count
-        if (rows > 1) { cursor = cursor + (row + 1) * 8 }
-        ancestry<Int> = 0
-        if (tree_rows != 0) {
-            cursor = stack.tree.cursors + row * 8
-            ancestry = stack.tree.ancestry + row * rows * 8
-        }
+    if (rows > 1 && tree_rows == 0 && weights.packed_kv &&
+        (env_get("VYBFORGE_DEVICE_DSA_BATCH") else "0") == "1") {
         cache<GlmDsaCache> = GlmDsaCache { latent = state, keys = state + cap * 512 * 8,
-            gates = state + cap * 640 * 8, row_count = cursor, capacity = cap }
-        row_inputs<GlmDsaInputs> = GlmDsaInputs {
-            new_cache_row = inputs.new_cache_row + row * 768 * 8, query = inputs.query + row * channels * 8,
-            index_query = inputs.index_query + row * 4096 * 8, index_weights = inputs.index_weights + row * 32 * 8
-        }
-        tree<GlmDsaTreeRow> = GlmDsaTreeRow { past = stack.row_count, candidates = tree_rows, ancestry = ancestry }
-        core<GlmDeviceDsa> = glm_device_dsa_create_tree(stream, modules.dsa, work.dsa, mla_out + row * channels * 8,
-            borrow(row_inputs), weights, borrow(cache), heads, tree)
+            gates = state + cap * 640 * 8, row_count = stack.row_count + 8, capacity = cap }
+        core<GlmDeviceDsa> = glm_device_dsa_create_batch(stream, modules.dsa, work.dsa, mla_out,
+            borrow(inputs), weights, borrow(cache), heads, rows)
         if (!stack_graph(stack, core.graph, core.params)) { return attn }
         attn.dsa.push(core)
+    } else {
+        for (row in 0..rows - 1) {
+            cursor<Int> = stack.row_count
+            if (rows > 1) { cursor = cursor + (row + 1) * 8 }
+            ancestry<Int> = 0
+            if (tree_rows != 0) {
+                cursor = stack.tree.cursors + row * 8
+                ancestry = stack.tree.ancestry + row * rows * 8
+            }
+            cache<GlmDsaCache> = GlmDsaCache { latent = state, keys = state + cap * 512 * 8,
+                gates = state + cap * 640 * 8, row_count = cursor, capacity = cap }
+            row_inputs<GlmDsaInputs> = GlmDsaInputs {
+                new_cache_row = inputs.new_cache_row + row * 768 * 8, query = inputs.query + row * channels * 8,
+                index_query = inputs.index_query + row * 4096 * 8, index_weights = inputs.index_weights + row * 32 * 8
+            }
+            tree<GlmDsaTreeRow> = GlmDsaTreeRow { past = stack.row_count, candidates = tree_rows, ancestry = ancestry }
+            core<GlmDeviceDsa> = glm_device_dsa_create_tree(stream, modules.dsa, work.dsa, mla_out + row * channels * 8,
+                borrow(row_inputs), weights, borrow(cache), heads, tree)
+            if (!stack_graph(stack, core.graph, core.params)) { return attn }
+            attn.dsa.push(core)
+        }
     }
     output<Int> = workspace_attention_output(work)
     if (heads == 32) { output = work.dsa_join.local }
