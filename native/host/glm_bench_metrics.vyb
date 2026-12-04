@@ -1,6 +1,7 @@
 share(all)
 struct GlmBenchMetrics {
-    emitted<Int>, measured<Int>, ttft_ms<Int>, p50_ms<Int>, p95_ms<Int>, tokens_per_second<Float>
+    emitted<Int>, measured<Int>, ttft_ms<Int>, p50_ms<Int>, p95_ms<Int>,
+    positive_gaps<Int>, positive_p50_ms<Int>, positive_p95_ms<Int>, tokens_per_second<Float>
 }
 
 // These are caller-side arrival times. Tokens delivered together can have a
@@ -8,17 +9,20 @@ struct GlmBenchMetrics {
 share(all)
 glm_bench_metrics(arrivals<their<Vec<Int> const>>, started<Int>)<GlmBenchMetrics> -> {
     bad<GlmBenchMetrics> = GlmBenchMetrics { emitted = 0, measured = 0, ttft_ms = 0,
-        p50_ms = 0, p95_ms = 0, tokens_per_second = 0.0 }
+        p50_ms = 0, p95_ms = 0, positive_gaps = 0, positive_p50_ms = 0,
+        positive_p95_ms = 0, tokens_per_second = 0.0 }
     n<Int> = arrivals.len()
     if (n < 144 || n > 160 || started < 0 || arrivals.get(0) < started) { return bad }
     elapsed<Int> = arrivals.get(n - 1) - arrivals.get(15)
     if (elapsed <= 0) { return bad }
     gaps<Vec<Int>> = Vec()
+    zero_gaps<Int> = 0
     i<Int> = 1
     while (i < n) {
         delta<Int> = arrivals.get(i) - arrivals.get(i - 1)
         if (delta < 0) { return bad }
         if (i >= 16) {
+            if (delta == 0) { zero_gaps = zero_gaps + 1 }
             pos<Int> = gaps.len()
             gaps.push(delta)
             while (pos > 0 && gaps.get(pos - 1) > delta) {
@@ -30,7 +34,12 @@ glm_bench_metrics(arrivals<their<Vec<Int> const>>, started<Int>)<GlmBenchMetrics
         i = i + 1
     }
     measured<Int> = n - 16
+    // Sorted arrivals can share a millisecond tick. Also report the
+    // distribution of positive caller gaps without treating them as GPU time.
+    positive<Int> = measured - zero_gaps
     return GlmBenchMetrics { emitted = n, measured = measured, ttft_ms = arrivals.get(0) - started,
         p50_ms = gaps.get((measured + 1) / 2 - 1), p95_ms = gaps.get((95 * measured + 99) / 100 - 1),
+        positive_gaps = positive, positive_p50_ms = gaps.get(zero_gaps + (positive + 1) / 2 - 1),
+        positive_p95_ms = gaps.get(zero_gaps + (95 * positive + 99) / 100 - 1),
         tokens_per_second = 1000.0 * (measured as Float) / (elapsed as Float) }
 }
