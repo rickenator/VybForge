@@ -4206,3 +4206,14 @@ requests used 56 verification rounds versus 54 with the BF16
 draft, and short math used 54 versus 57. The frozen verifier
 offers both settings. The combined Q4 run reuses the numerical
 gate from the same target configuration and same source commit.
+
+
+The aa89add4db2a9c886b01c7817975d03821839635 serving run combined
+warp-register hyperconnection balancing, DSA panels, and FP32
+vocabulary staging. Both ranks completed all eight requests and
+all 1,280 emitted IDs matched. Its three-run medians were 16.9912
+code and 16.2914 math accepted tokens/s. Extended context reached
+16.1308 and 14.9782. Short p95 decode gaps were 174–175 ms on
+code and 175–178 ms on math. The highest sampled device use was
+129,872,855,040 bytes on Lefty and 129,872,814,080 bytes on Righty.
+[Paired warp balance serving receipts](benchmarks/2026-12-03-spark-target-layout/vocab-panel-hc-warp-http/)
