@@ -11,7 +11,7 @@ git -C "$work" worktree add --detach "$root" "$1"
 cd "$root"
 export VYB_STDLIB=/tmp/vyb-multiline-borrow/stdlib
 compiler=/tmp/vyb-multiline-borrow/build/vyb-short-circuit
-make -j3 -f native/Makefile VYB="$compiler" glm53-ptx glm53-draft-q4-ptx
+make -j3 -f native/Makefile VYB="$compiler" glm53-ptx
 base="$HOME/Projects/VybForge/artifacts/tp2/native-diagnostics-20261201"
 export TP_DEVICE_LOCK_WAIT=7200 VYBFORGE_DEVICE_BF16_LAYOUT=coalesced
 export VYBFORGE_DEVICE_EXL3_STAGE=paired-fused-reduce VYBFORGE_DEVICE_HC_BALANCE=parallel
@@ -25,7 +25,7 @@ export VYBFORGE_DFLASH2_MLP_SHARDS=1
 export VYBFORGE_DEVICE_KDA_RECOMPUTE=1
 export VYBFORGE_DEVICE_FFN_K4=1 VYBFORGE_DEVICE_ATTN_K4=1
 export VYBFORGE_DEVICE_DENSE_SHARDS=1 VYBFORGE_DEVICE_EXL3_WARP_LOAD=1
-export VYBFORGE_DEVICE_KDA_BATCH_STATE=1 VYBFORGE_DEVICE_DSA_BATCH=1
+export VYBFORGE_DEVICE_KDA_BATCH_STATE=1 VYBFORGE_DEVICE_DSA_BATCH=1 VYBFORGE_DEVICE_DSA_PANEL=1
 gate="$base/device-$tag-gate"
 VYBFORGE_DEVICE_GATE_TREE=1 VYBFORGE_DEVICE_GATE_ROWS=4 VYBFORGE_DEVICE_GATE_ROLLBACK=1 \
     bash scripts/device_gate_pair.sh "$tag-gate" "$gate"

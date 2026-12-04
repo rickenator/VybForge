@@ -296,7 +296,7 @@ fi
 kernels=(kda_decode glm_kda_batch dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 glm_exl3_stage_fused_reduce16 lm_head)
 if [[ -n $dflash_checkpoint ]]; then
     kernels+=(glm_dflash_block)
-    if [[ $dflash_q4_mlp == 1 || $spec_mode == dspark* ]]; then kernels+=(glm_dflash_q4); fi
+    if [[ $dflash_q4_mlp == 1 ]]; then kernels+=(glm_dflash_q4); fi
     if [[ $dflash_mma == 1 ]]; then
         kernels+=(glm_dflash_mma)
     fi
