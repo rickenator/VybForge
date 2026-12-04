@@ -5016,3 +5016,25 @@ on code and 18.8162 on math. Extended code and math measured
 matched. A clean repeat is queued. The ordered parallel route
 group candidate e75aefa also builds and is queued.
 [Paired KDA serving evidence](https://github.com/rickenator/VybForge/tree/codex/spark-kda-phased/doc/benchmarks/2026-12-03-spark-target-layout/kda-phased)
+
+Both ranks passed the shortlist test in two independent ways. The
+VybForge workaround uses the pinned compiler; the fixed Vyb build
+used the original kernel. Each checked 64 candidate entries.
+The new compiler reproduced all 21 production PTX hashes from
+the 3f9f77d repeat. Source 50bf85d starts the corrected six-row
+serving comparison.
+[Packed shortlist and compiler control receipts](https://github.com/rickenator/VybForge/tree/1665b36/doc/benchmarks/2026-12-03-spark-target-layout/packed-selector-order)
+
+The 7e78d30 expert panels matched all 40 native greedy IDs in the
+lookup CLI test, improving the 24-arrival rate to 5.45455 tokens/s.
+With pipelined loads at 41f556b, active widths 1, 2, 4, 8, 12 and
+16 measured 177.097, 192.398, 212.622, 272.916, 324.122, and
+385.088 ms in the paired fixture. Both frozen files and all six
+changing widths matched. The pipelined live CLI is queued.
+[Wide panel gate and native CLI receipts](https://github.com/rickenator/VybForge/tree/codex/spark-wide-exl3-panel/doc/benchmarks/2026-12-03-spark-target-layout/wide-exl3-panel)
+
+The parallel route group candidate e75aefa matched both complete
+captures, retained-prefix rollback and the tree gate. Its full
+caller comparison is queued. The 103e2cc wide variant splits expert
+groups above four rows into separate dispatch groups while
+preserving rank assignment order. Host and PTX builds passed.
