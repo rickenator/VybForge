@@ -1,0 +1,121 @@
+// FP32 draft-only hyperconnections for the four residual streams.
+dfly2_hc_project(p<Int>) -> {
+    hidden<Int> = ld_i64(p)
+    weight<Int> = ld_i64(p + 8)
+    output<Int> = ld_i64(p + 16)
+    item<Int> = blk_x()
+    row<Int> = item / 24
+    coefficient<Int> = item % 24
+    lane<Int> = tid_x()
+    first<Int> = hidden + row * 16384 * 4
+    column<Int> = weight + coefficient * 16384 * 2
+    product<Float32> = 0.0
+    square<Float32> = 0.0
+    feature<Int> = lane
+    while (feature < 16384) {
+        v<Float32> = ld_f32(first + feature * 4)
+        product = product + v * (ld_bf16(column + feature * 2) as Float32)
+        square = square + v * v
+        feature = feature + 32
+    }
+    offset<Int> = 16
+    while (offset > 0) {
+        product = product + shfl_down_f32(product, offset)
+        square = square + shfl_down_f32(square, offset)
+        offset = offset / 2
+    }
+    if (lane == 0) {
+        norm<Float32> = sqrt_f32(square / (16384.0 as Float32) + (0.00001 as Float32))
+        st_f32(output + item * 4, product / norm)
+    }
+}
+
+dfly2_hc_exp(value<Float32>)<Float32> -> {
+    return ex2_f32(value * (1.4426950408889634 as Float32))
+}
+
+dfly2_hc_balance(base<Int>, stride<Int>, epsilon<Float32>) -> {
+    sum<Float32> = 0.0
+    for (index in 0..3) { sum = sum + ld_shared_f32((base + index * stride) * 4) }
+    for (index in 0..3) {
+        address<Int> = (base + index * stride) * 4
+        st_shared_f32(address, ld_shared_f32(address) / (sum + epsilon))
+    }
+}
+
+dfly2_hc_prepare(p<Int>) -> {
+    hidden<Int> = ld_i64(p)
+    projection<Int> = ld_i64(p + 8)
+    scales<Int> = ld_i64(p + 16)
+    bases<Int> = ld_i64(p + 24)
+    prepared<Int> = ld_i64(p + 32)
+    coeffs<Int> = ld_i64(p + 40)
+    row<Int> = blk_x()
+    tid<Int> = tid_x()
+    epsilon<Float32> = 0.000001
+    if (tid < 4) {
+        start<Int> = projection + row * 24 * 4
+        pre<Float32> = ld_f32(start + tid * 4) * ld_f32(scales) + ld_f32(bases + tid * 4)
+        post<Float32> = ld_f32(start + (4 + tid) * 4) * ld_f32(scales + 4) + ld_f32(bases + (4 + tid) * 4)
+        st_shared_f32(tid * 4, (1.0 as Float32) / ((1.0 as Float32) + dfly2_hc_exp(-pre)) + epsilon)
+        st_f32(coeffs + (row * 20 + tid) * 4, (2.0 as Float32) / ((1.0 as Float32) + dfly2_hc_exp(-post)))
+        first<Int> = 8 + tid * 4
+        peak<Float32> = -1e30 as Float32
+        for (index in 0..3) {
+            slot<Int> = (first + index) * 4
+            logit<Float32> = ld_f32(start + slot) * ld_f32(scales + 8) + ld_f32(bases + slot)
+            st_shared_f32(slot, logit)
+            peak = max_f32(peak, logit)
+        }
+        sum<Float32> = 0.0
+        for (index in 0..3) {
+            slot<Int> = (first + index) * 4
+            value<Float32> = dfly2_hc_exp(ld_shared_f32(slot) - peak)
+            st_shared_f32(slot, value)
+            sum = sum + value
+        }
+        for (index in 0..3) {
+            slot<Int> = (first + index) * 4
+            st_shared_f32(slot, ld_shared_f32(slot) / sum + epsilon)
+        }
+    }
+    kernel_barrier()
+    for (iteration in 0..19) {
+        if (iteration > 0) {
+            if (tid < 4) { dfly2_hc_balance(8 + tid * 4, 1, epsilon) }
+            kernel_barrier()
+        }
+        if (tid < 4) { dfly2_hc_balance(8 + tid, 4, epsilon) }
+        kernel_barrier()
+    }
+    if (tid < 16) {
+        st_f32(coeffs + (row * 20 + 4 + tid) * 4, ld_shared_f32((8 + tid) * 4))
+    }
+    pos<Int> = tid
+    while (pos < 4096) {
+        sum<Float32> = 0.0
+        for (stream in 0..3) {
+            sum = sum + ld_f32(hidden + ((row * 4 + stream) * 4096 + pos) * 4) * ld_shared_f32(stream * 4)
+        }
+        st_f32(prepared + (row * 4096 + pos) * 4, sum)
+        pos = pos + 256
+    }
+}
+
+dfly2_hc_apply(p<Int>) -> {
+    hidden<Int> = ld_i64(p)
+    branch<Int> = ld_i64(p + 8)
+    coeffs<Int> = ld_i64(p + 16)
+    output<Int> = ld_i64(p + 24)
+    offset<Int> = blk_x() * 256 + tid_x()
+    channel<Int> = offset % 4096
+    row<Int> = offset / 16384
+    dst<Int> = offset / 4096 % 4
+    first<Int> = coeffs + row * 20 * 4
+    result<Float32> = ld_f32(first + dst * 4) * ld_f32(branch + (row * 4096 + channel) * 4)
+    for (src in 0..3) {
+        mix<Float32> = ld_f32(first + (4 + src * 4 + dst) * 4)
+        result = result + mix * ld_f32(hidden + ((row * 4 + src) * 4096 + channel) * 4)
+    }
+    st_f32(output + offset * 4, result)
+}

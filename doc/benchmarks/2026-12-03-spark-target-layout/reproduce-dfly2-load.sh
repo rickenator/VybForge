@@ -42,7 +42,8 @@ if [[ ${VYBFORGE_DFLY2_PROJECT_PROBE:-0} == 1 ]]; then
     driver=native/host/test_glm_dfly2_project.vyb
     sources[0]=$driver
     sources+=(native/host/dfly2_attention_probe.vyb native/host/dfly2_moe_probe.vyb
-        native/host/dfly2_quant_probe.vyb native/glm53/glm_device_dfly2_moe.vyb
+        native/host/dfly2_quant_probe.vyb native/host/dfly2_trunk_probe.vyb
+        native/glm53/glm_device_dfly2_layer.vyb native/glm53/glm_device_dfly2_moe.vyb
         native/glm53/glm_device_collective.vyb native/glm53/glm_device_rank.vyb)
     mkdir -p native/build
     source=native/kernels/rq4k.vyb
@@ -54,7 +55,8 @@ if [[ ${VYBFORGE_DFLY2_PROJECT_PROBE:-0} == 1 ]]; then
         details='values=27648$'
         VYB_STDLIB=/tmp/vyb-multiline-borrow/stdlib "$compiler" --kernel native/kernels/rq4k.vyb --ptx native/build/rq4k.ptx
         VYB_STDLIB=/tmp/vyb-multiline-borrow/stdlib "$compiler" --kernel native/kernels/glm_dfly2_moe.vyb --ptx native/build/glm_dfly2_moe.ptx
-        sources+=(native/build/rq4k.ptx native/build/glm_dfly2_moe.ptx)
+        VYB_STDLIB=/tmp/vyb-multiline-borrow/stdlib "$compiler" --kernel native/kernels/glm_dfly2_hc.vyb --ptx native/build/glm_dfly2_hc.ptx
+        sources+=(native/build/rq4k.ptx native/build/glm_dfly2_moe.ptx native/build/glm_dfly2_hc.ptx)
     fi
     VYB_STDLIB=/tmp/vyb-multiline-borrow/stdlib "$compiler" --kernel "$source" --ptx "$ptx"
     sources+=(native/glm53/glm_device_dfly2_projection.vyb "$ptx")
@@ -109,7 +111,14 @@ for rank in 0 1; do
         grep -qx "GLM_DFLY2_ROUTER_OK rank=$rank selections=36" "$out/rank$rank.log" || failed=1
         grep -qx "GLM_DFLY2_EXPERT_OK rank=$rank values=24" "$out/rank$rank.log" || failed=1
         grep -qx "GLM_DFLY2_EXPERT_REDUCE_OK rank=$rank values=24" "$out/rank$rank.log" || failed=1
+        grep -q "^GLM_DFLY2_TRUNK_OK rank=$rank layers=3 rows=6 digest=" "$out/rank$rank.log" || failed=1
     fi
 done
+if [[ $proof == GLM_DFLY2_PROJECTION_OK && $batch == 1 && $failed == 0 ]]; then
+    for rank in 0 1; do
+        sed -n 's/^GLM_DFLY2_TRUNK_OK .* digest=//p' "$out/rank$rank.log" >"$out/rank$rank.trunk-digest"
+    done
+    cmp "$out/rank0.trunk-digest" "$out/rank1.trunk-digest" || failed=1
+fi
 cat "$out"/rank{0,1}.log
 exit "$failed"

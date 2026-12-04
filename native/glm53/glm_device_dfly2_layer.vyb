@@ -1,0 +1,205 @@
+// One packed DFly2 transformer layer and its persistent scratch.
+import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
+import device_bf16::{device_parameter_block}
+import glm_device_collective::{GlmDeviceCollective, glm_device_reduce_enqueue_f32, glm_device_reduce_join}
+import glm_device_dfly2_load::{GlmDfly2Plan, glm_dfly2_weight_address}
+import glm_device_dfly2_projection::{GlmDfly2Projection, GlmDfly2AttentionContext,
+    glm_dfly2_attention_create, glm_dfly2_attention_workspace_bytes, glm_dfly2_attention_weights,
+    glm_dfly2_q4_projection_enqueue, glm_dfly2_q4_projection_destroy}
+import glm_device_dfly2_moe::{GlmDfly2Routes, glm_dfly2_router_create, glm_dfly2_router_workspace_bytes,
+    glm_dfly2_expert_create, glm_dfly2_expert_workspace_bytes}
+
+struct GlmDfly2Hc {
+    prepare<Int>, apply<Int>, params<Int>
+}
+
+share(all)
+struct GlmDfly2Layer {
+    before_attn<GlmDfly2Hc>, before_ffn<GlmDfly2Hc>,
+    attention<GlmDfly2Projection>, router<GlmDfly2Projection>, experts<GlmDfly2Projection>,
+    stream<Int>, scratch<Int>, contribution<Int>
+}
+
+dfly2_hc_empty()<GlmDfly2Hc> -> { return GlmDfly2Hc { prepare = 0, apply = 0, params = 0 } }
+
+dfly2_hc_destroy(hc<GlmDfly2Hc>) -> {
+    if (hc.prepare != 0) { cuda_graph_release(hc.prepare, 0) }
+    if (hc.apply != 0) { cuda_graph_release(hc.apply, 0) }
+    if (hc.params != 0) { dev_free(hc.params) }
+}
+
+dfly2_hc_create(plan<their<GlmDfly2Plan> const>, arena<Int>, layer<Int>, ffn<Bool>, stream<Int>,
+                hc_module<Int>, attn_module<Int>, input<Int>, prepared<Int>, branch<Int>, output<Int>,
+                coefficients<Int>, projection<Int>)<GlmDfly2Hc> -> {
+    empty<GlmDfly2Hc> = dfly2_hc_empty()
+    suffix<String> = "attn"
+    norm_name<String> = "attn_norm.weight"
+    if (ffn) { suffix = "ffn"; norm_name = "ffn_norm.weight" }
+    prefix<String> = "blk." + layer.to_string() + "."
+    hc<String> = prefix + "hc_" + suffix
+    weight<Int> = glm_dfly2_weight_address(plan, arena, hc + "_fn.weight", 30, [16384, 24, 0])
+    scale<Int> = glm_dfly2_weight_address(plan, arena, hc + "_scale.weight", 0, [3, 0, 0])
+    base<Int> = glm_dfly2_weight_address(plan, arena, hc + "_base.weight", 0, [24, 0, 0])
+    norm_weight<Int> = glm_dfly2_weight_address(plan, arena, prefix + norm_name, 0, [4096, 0, 0])
+    project<Int> = module_func(hc_module, "dfly2_hc_project")
+    prepare<Int> = module_func(hc_module, "dfly2_hc_prepare")
+    apply<Int> = module_func(hc_module, "dfly2_hc_apply")
+    norm<Int> = module_func(attn_module, "dfly2_query_rms6")
+    if (weight == 0 || scale == 0 || base == 0 || norm_weight == 0 ||
+        project == 0 || prepare == 0 || apply == 0 || norm == 0) { return empty }
+    bytes<Int> = 4 * 72
+    params<Int> = dev_alloc(bytes)
+    if (params == 0) { return empty }
+    host<Int> = pinned_alloc(bytes)
+    if (host == 0) { dev_free(params); return empty }
+    device_parameter_block(host, [input, weight, projection, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 72, [input, projection, scale, base, prepared, coefficients, 0, 0, 0])
+    device_parameter_block(host + 2 * 72, [prepared, norm_weight, 4096, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 3 * 72, [input, branch, coefficients, output, 0, 0, 0, 0, 0])
+    freedom { at(from<loc<Float32>>(host + 2 * 72 + 24)) = 0.00001 }
+    rc<Int> = tensor_upload_on(stream, params, host, bytes)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
+    rc = launch1_on(stream, project, 144, 32, params) as Int
+    if (rc == 0) { rc = launch1_on(stream, prepare, 6, 256, params + 72) as Int }
+    if (rc == 0) { rc = launch1_on(stream, norm, 6, 32, params + 2 * 72) as Int }
+    pre_graph<Int> = cuda_graph_end(stream, rc)
+    result<GlmDfly2Hc> = GlmDfly2Hc { prepare = pre_graph, apply = 0, params = params }
+    if (pre_graph == 0 || cuda_graph_begin_on(stream) != 0) { dfly2_hc_destroy(result); return empty }
+    rc = launch1_on(stream, apply, 384, 256, params + 3 * 72) as Int
+    result.apply = cuda_graph_end(stream, rc)
+    if (result.apply == 0) { dfly2_hc_destroy(result); return empty }
+    return result
+}
+
+share(all)
+glm_dfly2_layer_destroy(layer<their<GlmDfly2Layer>>) -> {
+    if (layer.stream == 0) { return }
+    cuda_stream_sync(layer.stream)
+    dfly2_hc_destroy(layer.before_attn)
+    dfly2_hc_destroy(layer.before_ffn)
+    glm_dfly2_q4_projection_destroy(layer.attention)
+    glm_dfly2_q4_projection_destroy(layer.router)
+    glm_dfly2_q4_projection_destroy(layer.experts)
+    if (layer.scratch != 0) { dev_free(layer.scratch) }
+    layer.stream = 0
+    layer.scratch = 0
+}
+
+share(all)
+glm_dfly2_layer_create(plan<their<GlmDfly2Plan> const>, arena<Int>, index<Int>, stream<Int>,
+                       hc_module<Int>, attn_module<Int>, moe_module<Int>, context<GlmDfly2AttentionContext>,
+                       input<Int>, output<Int>)<GlmDfly2Layer> -> {
+    empty_graph<GlmDfly2Projection> = GlmDfly2Projection { graph = 0, params = 0, stream = 0 }
+    layer<GlmDfly2Layer> = GlmDfly2Layer { before_attn = dfly2_hc_empty(), before_ffn = dfly2_hc_empty(),
+        attention = empty_graph, router = empty_graph, experts = empty_graph, stream = 0, scratch = 0, contribution = 0 }
+    if (index < 0 || index > 2 || stream == 0 || arena == 0 || input == 0 || output == 0 ||
+        hc_module == 0 || attn_module == 0 || moe_module == 0) { return layer }
+    row_bytes<Int> = 6 * 4096 * 4
+    attn_bytes<Int> = glm_dfly2_attention_workspace_bytes()
+    expert_bytes<Int> = glm_dfly2_expert_workspace_bytes()
+    device<Int> = dev_alloc(6 * row_bytes + 6 * 44 * 4 + 6 * 3 * 16 +
+        glm_dfly2_router_workspace_bytes() + max(attn_bytes, expert_bytes))
+    if (device == 0) { return layer }
+    layer.stream = stream
+    layer.scratch = device
+    intermediate<Int> = device
+    prepared<Int> = intermediate + 4 * row_bytes
+    branch<Int> = prepared + row_bytes
+    layer.contribution = branch
+    coefficients<Int> = branch + row_bytes
+    projection<Int> = coefficients + 6 * 20 * 4
+    ids<Int> = projection + 6 * 24 * 4
+    routes<GlmDfly2Routes> = GlmDfly2Routes { ids = ids, weights = ids + 6 * 3 * 8 }
+    partial<Int> = ids + 6 * 3 * 16
+    heavy<Int> = partial + glm_dfly2_router_workspace_bytes()
+    layer.before_attn = dfly2_hc_create(plan, arena, index, false, stream, hc_module, attn_module,
+        input, prepared, branch, intermediate, coefficients, projection)
+    layer.before_ffn = dfly2_hc_create(plan, arena, index, true, stream, hc_module, attn_module,
+        intermediate, prepared, branch, output, coefficients, projection)
+    layer.attention = glm_dfly2_attention_create(stream, attn_module,
+        glm_dfly2_attention_weights(plan, arena, index), context, prepared, heavy, branch)
+    layer.router = glm_dfly2_router_create(plan, arena, index, stream, moe_module, prepared, partial, routes)
+    layer.experts = glm_dfly2_expert_create(plan, arena, index, stream, attn_module, moe_module,
+        prepared, heavy, branch, routes)
+    if (layer.before_attn.prepare == 0 || layer.before_ffn.prepare == 0 ||
+        layer.attention.graph == 0 || layer.router.graph == 0 || layer.experts.graph == 0) {
+        glm_dfly2_layer_destroy(borrow(layer))
+    }
+    return layer
+}
+
+share(all)
+glm_dfly2_layer_enqueue(layer<their<GlmDfly2Layer> const>, collective<their<GlmDeviceCollective> const>)<Int> -> {
+    if (layer.stream == 0 || layer.stream != collective.compute) { return -1 }
+    rc<Int> = cuda_graph_enqueue(layer.before_attn.prepare, layer.stream)
+    if (rc == 0) { rc = glm_dfly2_q4_projection_enqueue(layer.attention) }
+    if (rc == 0) { rc = cuda_graph_enqueue(layer.before_attn.apply, layer.stream) }
+    if (rc == 0) { rc = cuda_graph_enqueue(layer.before_ffn.prepare, layer.stream) }
+    if (rc == 0) { rc = glm_dfly2_q4_projection_enqueue(layer.router) }
+    if (rc == 0) { rc = glm_dfly2_q4_projection_enqueue(layer.experts) }
+    if (rc == 0) { rc = glm_device_reduce_enqueue_f32(collective, layer.contribution, layer.contribution, 6 * 4096) }
+    if (rc == 0) { rc = glm_device_reduce_join(collective) }
+    if (rc == 0) { rc = cuda_graph_enqueue(layer.before_ffn.apply, layer.stream) }
+    return rc
+}
+
+// The trunk consumes and produces six slots of four 4096-wide
+// residual streams. Draft embedding and hidden correction own the edges.
+share(all)
+struct GlmDfly2Trunk {
+    layers<Vec<GlmDfly2Layer>>, intermediates<Int>, stream<Int>
+}
+
+share(all)
+glm_dfly2_trunk_destroy(trunk<their<GlmDfly2Trunk>>) -> {
+    if (trunk.stream == 0) { return }
+    cuda_stream_sync(trunk.stream)
+    for (index in 0..trunk.layers.len() - 1) {
+        layer<GlmDfly2Layer> = trunk.layers.get(index)
+        glm_dfly2_layer_destroy(borrow(layer))
+    }
+    trunk.layers = Vec<GlmDfly2Layer>()
+    if (trunk.intermediates != 0) { dev_free(trunk.intermediates) }
+    trunk.intermediates = 0
+    trunk.stream = 0
+}
+
+share(all)
+glm_dfly2_trunk_create(plan<their<GlmDfly2Plan> const>, arena<Int>, stream<Int>,
+                       hc_module<Int>, attn_module<Int>, moe_module<Int>,
+                       contexts<[GlmDfly2AttentionContext;3]>, input<Int>, output<Int>)<GlmDfly2Trunk> -> {
+    trunk<GlmDfly2Trunk> = GlmDfly2Trunk { layers = Vec(), intermediates = 0, stream = 0 }
+    if (input == 0 || output == 0 || stream == 0) { return trunk }
+    layer_bytes<Int> = 6 * 4 * 4096 * 4
+    trunk.intermediates = dev_alloc(2 * layer_bytes)
+    if (trunk.intermediates == 0) { return trunk }
+    trunk.stream = stream
+    from_buffer<Int> = input
+    for (index in 0..2) {
+        to_buffer<Int> = trunk.intermediates + index * layer_bytes
+        if (index == 2) { to_buffer = output }
+        layer<GlmDfly2Layer> = glm_dfly2_layer_create(plan, arena, index, stream, hc_module, attn_module, moe_module,
+            contexts[index], from_buffer, to_buffer)
+        if (layer.stream == 0) {
+            glm_dfly2_trunk_destroy(borrow(trunk))
+            return trunk
+        }
+        trunk.layers.push(layer)
+        from_buffer = to_buffer
+    }
+    return trunk
+}
+
+share(all)
+glm_dfly2_trunk_enqueue(trunk<their<GlmDfly2Trunk> const>, collective<their<GlmDeviceCollective> const>)<Int> -> {
+    if (trunk.stream == 0 || collective.compute != trunk.stream || trunk.layers.len() != 3) { return -1 }
+    for (index in 0..2) {
+        layer<GlmDfly2Layer> = trunk.layers.get(index)
+        rc<Int> = glm_dfly2_layer_enqueue(borrow(layer), collective)
+        if (rc != 0) { return rc }
+    }
+    return 0
+}

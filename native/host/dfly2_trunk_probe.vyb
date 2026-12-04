@@ -1,0 +1,147 @@
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime, cuEventDestroy_v2}
+import tensor::{dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_sync}
+import glm_device_collective::{GlmDeviceCollective}
+import glm_device_dfly2_load::{GlmDfly2Plan}
+import glm_device_dfly2_projection::{GlmDfly2AttentionContext}
+import glm_device_dfly2_layer::{GlmDfly2Trunk, glm_dfly2_trunk_create, glm_dfly2_trunk_enqueue, glm_dfly2_trunk_destroy}
+
+dfly2_trunk_replay(trunk<their<GlmDfly2Trunk> const>, collective<their<GlmDeviceCollective> const>,
+                    device<Int>, host<Int>, upload_bytes<Int>, output_bytes<Int>)<Bool> -> {
+    return tensor_upload_on(trunk.stream, device, host, upload_bytes) == 0 &&
+        glm_dfly2_trunk_enqueue(trunk, collective) == 0 &&
+        tensor_download_on(trunk.stream, host + upload_bytes, device + upload_bytes, output_bytes) == 0 &&
+        cuda_stream_sync(trunk.stream) == 0
+}
+
+dfly2_trunk_time(trunk<their<GlmDfly2Trunk> const>, collective<their<GlmDeviceCollective> const>)<Float> -> {
+    first<Int> = 0
+    last<Int> = 0
+    freedom {
+        if (cuEventCreate(loc(first), 0) != 0) { return -1.0 }
+        if (cuEventCreate(loc(last), 0) != 0) { cuEventDestroy_v2(first); return -1.0 }
+    }
+    okay<Bool> = true
+    freedom { okay = cuEventRecord(first, from<loc<CVoid>>(trunk.stream)) == 0 }
+    for (round in 1..8) {
+        if (!okay) { break }
+        okay = glm_dfly2_trunk_enqueue(trunk, collective) == 0
+    }
+    if (okay) { freedom { okay = cuEventRecord(last, from<loc<CVoid>>(trunk.stream)) == 0 } }
+    okay = cuda_stream_sync(trunk.stream) == 0 && okay
+    millis<Float32> = 0.0
+    freedom {
+        if (okay) { okay = cuEventElapsedTime(loc(millis), first, last) == 0 }
+        cuEventDestroy_v2(last)
+        cuEventDestroy_v2(first)
+    }
+    if (!okay) { return -1.0 }
+    return (millis as Float) / 8.0
+}
+
+share(all)
+dfly2_test_trunk(plan<their<GlmDfly2Plan> const>, collective<their<GlmDeviceCollective> const>, arena<Int>,
+                 hc_module<Int>, attn_module<Int>, moe_module<Int>)<Bool> -> {
+    capacity<Int> = 12
+    row_bytes<Int> = 4 * 4096 * 4
+    output_bytes<Int> = 6 * row_bytes
+    latent_bytes<Int> = capacity * 512 * 8
+    selection_bytes<Int> = capacity * 3 * 4
+    stride<Int> = latent_bytes + selection_bytes
+    cursor<Int> = output_bytes + 3 * stride
+    upload_bytes<Int> = ((cursor + 8 + 15) / 16) * 16
+    device<Int> = dev_alloc(upload_bytes + output_bytes)
+    host<Int> = pinned_alloc(upload_bytes + 2 * output_bytes)
+    okay<Bool> = device != 0 && host != 0
+    if (okay) {
+        first<Int> = device + output_bytes
+        contexts<[GlmDfly2AttentionContext;3]> = [
+            GlmDfly2AttentionContext { latent = first, selection = first + latent_bytes,
+                committed = device + cursor, capacity = capacity },
+            GlmDfly2AttentionContext { latent = first + stride, selection = first + stride + latent_bytes,
+                committed = device + cursor, capacity = capacity },
+            GlmDfly2AttentionContext { latent = first + 2 * stride, selection = first + 2 * stride + latent_bytes,
+                committed = device + cursor, capacity = capacity }
+        ]
+        trunk<GlmDfly2Trunk> = glm_dfly2_trunk_create(plan, arena, collective.compute, hc_module,
+            attn_module, moe_module, contexts, device, device + upload_bytes)
+        observed<Int> = host + upload_bytes
+        baseline<Int> = observed + output_bytes
+        freedom {
+            for (i in 0..upload_bytes / 4 - 1) { at(from<loc<UInt32>>(host + i * 4)) = 0 }
+            at(from<loc<Int>>(host + cursor)) = 9
+            for (layer in 0..2) {
+                mask<Int> = host + output_bytes + layer * stride + latent_bytes
+                at(from<loc<UInt32>>(mask + 24 * 4)) = 1
+                at(from<loc<UInt32>>(mask + 26 * 4)) = 1
+            }
+        }
+        okay = trunk.stream != 0 &&
+            dfly2_trunk_replay(borrow(trunk), collective, device, host, upload_bytes, output_bytes)
+        if (okay) {
+            freedom {
+                for (i in 0..output_bytes / 4 - 1) {
+                    if (at(from<loc<Float32>>(observed + i * 4)) != 0.0) { okay = false; break }
+                }
+                for (row in 0..5) {
+                    for (lane in 0..3) {
+                        feature<Int> = (row * 769 + lane * 97) % 4096
+                        at(from<loc<Float32>>(host + ((row * 4 + lane) * 4096 + feature) * 4)) = 1.0
+                    }
+                }
+                for (layer in 0..2) {
+                    latent<Int> = host + output_bytes + layer * stride
+                    for (row in 0..8) {
+                        for (i in 0..511) {
+                            x<Float> = ((row + i % 15 - 8 - layer) as Float) / 32.0
+                            at(from<loc<Float>>(latent + (row * 512 + i) * 8)) = x
+                        }
+                    }
+                }
+            }
+        }
+        if (okay) { okay = dfly2_trunk_replay(borrow(trunk), collective, device, host, upload_bytes, output_bytes) }
+        digest<UInt64> = (2166136261 as UInt64)
+        if (okay) {
+            energy<Float> = 0.0
+            freedom {
+                for (i in 0..output_bytes / 4 - 1) {
+                    value<UInt32> = at(from<loc<UInt32>>(observed + i * 4))
+                    x<Float> = at(from<loc<Float32>>(observed + i * 4)) as Float
+                    at(from<loc<UInt32>>(baseline + i * 4)) = value
+                    energy = energy + x * x
+                    digest = (digest ^ (value as UInt64)) * (1099511628211 as UInt64)
+                }
+                at(from<loc<Float32>>(host + 5 * row_bytes + 17 * 4)) = 2.0
+            }
+            okay = energy > 0.0 && energy - energy == 0.0 &&
+                dfly2_trunk_replay(borrow(trunk), collective, device, host, upload_bytes, output_bytes)
+        }
+        if (okay) {
+            changed<Bool> = false
+            freedom {
+                for (i in 0..output_bytes / 4 - 1) {
+                    before<UInt32> = at(from<loc<UInt32>>(baseline + i * 4))
+                    after<UInt32> = at(from<loc<UInt32>>(observed + i * 4))
+                    if (before != after) {
+                        if (i < 5 * row_bytes / 4) { okay = false; break }
+                        changed = true
+                    }
+                }
+            }
+            okay = okay && changed
+        }
+        if (okay) {
+            ms<Float> = dfly2_trunk_time(borrow(trunk), collective)
+            okay = ms > 0.0
+            if (okay) {
+                println("GLM_DFLY2_TRUNK_TIME rank=" + plan.rank.to_string() + " gpu_ms=" + ms.to_string_precise())
+                println("GLM_DFLY2_TRUNK_OK rank=" + plan.rank.to_string() + " layers=3 rows=6 digest=" + digest.to_string())
+            }
+        }
+        glm_dfly2_trunk_destroy(borrow(trunk))
+    }
+    if (device != 0) { dev_free(device) }
+    if (host != 0) { pinned_free(host) }
+    return okay
+}
