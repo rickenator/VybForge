@@ -109,6 +109,11 @@ dsa_layout=${VYBFORGE_DEVICE_DSA_LAYOUT:-replicated}
 dsa_overlap=${VYBFORGE_DEVICE_DSA_OVERLAP:-0}
 dsa_batch=${VYBFORGE_DEVICE_DSA_BATCH:-0}
 dsa_donate=${VYBFORGE_DEVICE_DSA_DONATE:-0}
+dfly_path=${VYBFORGE_DFLY2_GGUF:-}
+if [[ -n $dfly_path && $dfly_path != /tmp/vybforge-dfly2-07c46b4b/model.gguf ]]; then
+    printf 'Unexpected DFly2 checkpoint path\n' >&2
+    exit 2
+fi
 case "$dsa_donate" in 0|1) ;; *) exit 2 ;; esac
 dsa_panel=${VYBFORGE_DEVICE_DSA_PANEL:-0}
 case "$dsa_panel:$dsa_batch" in 0:[01]|1:1) ;; *) exit 2 ;; esac
@@ -195,6 +200,7 @@ case "$tree" in
     *) exit 2 ;;
 esac
 if [[ $dsa_donate == 1 && ( $tree == 1 || $rows == 1 ) ]]; then exit 2; fi
+if [[ -n $dfly_path && $rows == 1 ]]; then exit 2; fi
 printf '%s\n' "$dsa_donate" >"$artifacts/dsa-donate"
 printf '%s\n' "$tree" >"$artifacts/tree"
 stage="/tmp/vybforge-device-gate-$run"
@@ -209,7 +215,7 @@ sm121=${VYBFORGE_DEVICE_SM121:-0}
 case "$sm121" in 0|1) ;; *) exit 2 ;; esac
 printf '%s\n' "$sm121" >"$artifacts/sm121"
 bundle=$(mktemp "/tmp/vybforge-device-gate-$run.XXXXXXXX.tar")
-tar -cf "$bundle" native/{tensor,glm53,torchload,json}/*.vyb "$test_source" native/exl3/map.bin "${ptx[@]}"
+tar -cf "$bundle" native/{tensor,glm53,torchload,json}/*.vyb native/gguf/gguf_index.vyb "$test_source" native/exl3/map.bin "${ptx[@]}"
 sha256sum "$bundle" "${ptx[@]}" >"$artifacts/input.sha256"
 
 exec 8>/tmp/vybforge_tppair.lock
@@ -223,6 +229,10 @@ for node in "${nodes[@]}"; do
     ssh -o ConnectTimeout=5 "$node" "mkdir $stage"
     scp -q "$bundle" "$node:$stage/input.tar"
     ssh -o ConnectTimeout=5 "$node" "cd $stage && tar -xf input.tar"
+    if [[ -n $dfly_path ]]; then
+        sha=996cd15615e832e1bd2aa647e10c3369851a5b9d45bb6916904d7e8829686673
+        ssh -x "$node" "printf '%s  %s\n' $sha $dfly_path | sha256sum --check" >"$artifacts/$node.dfly2.sha256"
+    fi
     if [[ $sm121 == 1 ]]; then
         ssh -o ConnectTimeout=5 "$node" "cd $stage && bash -s" <scripts/device_assemble_sm121.sh \
             >"$artifacts/$node.sm121.sha256"
@@ -240,6 +250,7 @@ gate_env=(
     "VYBFORGE_DEVICE_DSA_OVERLAP=$dsa_overlap"
     "VYBFORGE_DEVICE_DSA_BATCH=$dsa_batch"
     "VYBFORGE_DEVICE_DSA_DONATE=$dsa_donate"
+    "VYBFORGE_DFLY2_GGUF=$dfly_path"
     "VYBFORGE_DEVICE_DSA_PANEL=$dsa_panel"
     "VYBFORGE_DEVICE_LOAD_PIPELINE=$load_pipeline"
     "VYBFORGE_DEVICE_LOAD_ORDER=$load_order"
@@ -291,6 +302,7 @@ gate_env=(
 gate_program=(
     "$toolchain/build/vyb"
     --module-path native/glm53
+    --module-path native/gguf
     --module-path native/tensor
     --module-path native/torchload
     --module-path native/json

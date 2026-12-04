@@ -1,5 +1,7 @@
 // Capture the same prefill-20/decode-2 fixture in four-row causal windows.
 import env::{env_get}
+import glm_device_dfly2_load::{GlmDfly2Plan, glm_dfly2_weight_plan, glm_dfly2_stage_weights}
+import glm_device_memory::{device_memory}
 import cuda_binding::{cuEventCreate, cuEventDestroy_v2, cuEventRecord, cuEventElapsedTime}
 import tensor::{tensor_init, module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, launch1_on, tensor_upload_on, tensor_download_on}
 import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_graph_begin_on,
@@ -430,6 +432,19 @@ main()<Int> -> {
     if ((env_get("VYBFORGE_DEVICE_GATE_DRAFT_TAPS") else "0") == "1") {
         if (!gate_draft_taps(borrow(stack), borrow(collective), embedding, lm, ids, host)) { return 8 }
         println("GLM_DEVICE_GATE_DRAFT_TAPS_OK rank=" + rank.to_string() + " layers=5,14,24,33,42 rows=" + width.to_string())
+    }
+    dfly_path<String> = env_get("VYBFORGE_DFLY2_GGUF") else ""
+    if (dfly_path != "") {
+        draft<GlmDfly2Plan> = glm_dfly2_weight_plan(dfly_path, rank)
+        device_memory(rank, "dfly2_before_residency")
+        dfly_arena<Int> = glm_dfly2_stage_weights(borrow(draft), transfer)
+        device_memory(rank, "dfly2_after_residency")
+        if (dfly_arena == 0) {
+            println("GLM_DFLY2_RESIDENCY_FAILED rank=" + rank.to_string() + " planned_bytes=" + draft.bytes.to_string())
+            return 9
+        }
+        println("GLM_DFLY2_RESIDENCY_OK rank=" + rank.to_string() + " resident_bytes=" + draft.bytes.to_string())
+        dev_free(dfly_arena)
     }
     if (replay) { println("GLM_DEVICE_GATE_STACK_REPLAY_OK rank=" + rank.to_string()) }
     println("GLM_DEVICE_GATE_CAPTURE_OK rank=" + rank.to_string() + " tensors=138")
