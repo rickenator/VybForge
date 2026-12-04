@@ -50,6 +50,7 @@ target_k8=${VYBFORGE_BENCH_TARGET_K8:-0}
 rows=${VYBFORGE_BENCH_DFLASH_ROWS:-4}
 case "$rows:$target_k8" in
     4:0|4:1) spec_mode=dflash; gate_tree=1 ;;
+    6:0|6:1) spec_mode=dflash-six; gate_tree=0 ;;
     8:0|8:1) spec_mode=dflash-wide; gate_tree=0 ;;
     *) exit 2 ;;
 esac

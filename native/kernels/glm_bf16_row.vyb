@@ -686,13 +686,14 @@ glm_bf16_transpose_k8(p<Int>) -> {
     st_i64(dst, ld_i64(src))
 }
 
-glm_bf16_batch_four_k8(p<Int>) -> { glm_bf16_batch_k8(p, 1) }
-glm_bf16_batch_eight_k8(p<Int>) -> { glm_bf16_batch_k8(p, 2) }
-glm_bf16_batch_sixteen_k8(p<Int>) -> { glm_bf16_batch_k8(p, 4) }
+glm_bf16_batch_four_k8(p<Int>) -> { glm_bf16_batch_k8(p, 1, 4) }
+glm_bf16_batch_six_k8(p<Int>) -> { glm_bf16_batch_k8(p, 2, 6) }
+glm_bf16_batch_eight_k8(p<Int>) -> { glm_bf16_batch_k8(p, 2, 8) }
+glm_bf16_batch_sixteen_k8(p<Int>) -> { glm_bf16_batch_k8(p, 4, 16) }
 
 // Each column group handles four verification rows. The second four
 // coefficients continue the first four's FP32 chain without a reduction.
-glm_bf16_batch_k8(p<Int>, groups<Int>) -> {
+glm_bf16_batch_k8(p<Int>, groups<Int>, rows<Int>) -> {
     activations<Int> = ld_i64(p)
     weights<Int> = ld_i64(p + 8)
     partials<Int> = ld_i64(p + 16)
@@ -733,12 +734,16 @@ glm_bf16_batch_k8(p<Int>, groups<Int>) -> {
         w7<Float32> = f32_from_bits(pair3 & (4294901760 as UInt32))
         acc0 = bf16_accumulate_k4(acc0, x0, w0, w1, w2, w3, false)
         acc1 = bf16_accumulate_k4(acc1, x1, w0, w1, w2, w3, false)
-        acc2 = bf16_accumulate_k4(acc2, x2, w0, w1, w2, w3, false)
-        acc3 = bf16_accumulate_k4(acc3, x3, w0, w1, w2, w3, false)
+        if (rows != 6 || first_row == 0) {
+            acc2 = bf16_accumulate_k4(acc2, x2, w0, w1, w2, w3, false)
+            acc3 = bf16_accumulate_k4(acc3, x3, w0, w1, w2, w3, false)
+        }
         acc0 = bf16_accumulate_k4(acc0, x0 + 16, w4, w5, w6, w7, false)
         acc1 = bf16_accumulate_k4(acc1, x1 + 16, w4, w5, w6, w7, false)
-        acc2 = bf16_accumulate_k4(acc2, x2 + 16, w4, w5, w6, w7, false)
-        acc3 = bf16_accumulate_k4(acc3, x3 + 16, w4, w5, w6, w7, false)
+        if (rows != 6 || first_row == 0) {
+            acc2 = bf16_accumulate_k4(acc2, x2 + 16, w4, w5, w6, w7, false)
+            acc3 = bf16_accumulate_k4(acc3, x3 + 16, w4, w5, w6, w7, false)
+        }
         x0 = x0 + 32
         x1 = x1 + 32
         x2 = x2 + 32
@@ -746,9 +751,11 @@ glm_bf16_batch_k8(p<Int>, groups<Int>) -> {
         w = w + columns * 16
         tile = tile + 1
     }
-    dst<Int> = partials + ((split * groups * 4 + first_row) * columns + column) * 4
+    dst<Int> = partials + ((split * rows + first_row) * columns + column) * 4
     st_f32(dst, acc0)
     st_f32(dst + columns * 4, acc1)
-    st_f32(dst + columns * 8, acc2)
-    st_f32(dst + columns * 12, acc3)
+    if (rows != 6 || first_row == 0) {
+        st_f32(dst + columns * 8, acc2)
+        st_f32(dst + columns * 12, acc3)
+    }
 }
