@@ -1,0 +1,145 @@
+// Measure the decode-sized two-rank exchange with the current NCCL.
+import env::{env_get}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime, cuEventDestroy_v2}
+import tensor::{tensor_init, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_stream_destroy, cuda_memset_zero_on}
+import glm_device_rank::{glm_device_comm_create, glm_device_comm_destroy}
+
+share(all)
+pncclAllGather(source<Int>, dest<Int>, count<Int>, dtype<CInt>, comm<Int>, stream<Int>)<CInt>
+share(all)
+pncclMemAlloc(buffer<loc<Int>>, bytes<Int>)<CInt>
+share(all)
+pncclMemFree(buffer<Int>)<CInt>
+share(all)
+pncclCommWindowRegister(comm<Int>, buffer<Int>, bytes<Int>, window<loc<Int>>, flags<CInt>)<CInt>
+share(all)
+pncclCommWindowDeregister(comm<Int>, window<Int>)<CInt>
+share(all)
+pncclPutSignal(source<Int>, count<Int>, dtype<CInt>, peer<CInt>, remote<Int>, offset<Int>,
+               signal<CInt>, context<CInt>, flags<CUInt>, comm<Int>, stream<Int>)<CInt>
+share(all)
+pncclWaitSignal(count<CInt>, descriptors<loc<CVoid>>, comm<Int>, stream<Int>)<CInt>
+
+exchange(buffer<Int>, window<Int>, bytes<Int>, rank<Int>, wait_desc<Int>,
+         comm<Int>, stream<Int>)<Int> -> {
+    offset<Int> = rank * bytes
+    freedom {
+        if (wait_desc == 0) {
+            return pncclAllGather(buffer + offset, buffer, bytes / 8, 8, comm, stream) as Int
+        }
+        rc<Int> = pncclPutSignal(buffer + offset, bytes / 8, 8, (1 - rank) as CInt,
+            window, offset, 0, 0, 0, comm, stream) as Int
+        if (rc != 0) { return rc }
+        return pncclWaitSignal(1, from<loc<CVoid>>(wait_desc), comm, stream) as Int
+    }
+}
+
+trial(buffer<Int>, window<Int>, bytes<Int>, rank<Int>, wait_desc<Int>, host<Int>, barrier<Int>,
+      comm<Int>, stream<Int>, first<Int>, last<Int>, label<String>)<Int> -> {
+    if (cuda_memset_zero_on(stream, buffer, bytes * 2) != 0) { return 1 }
+    freedom {
+        for (i in 0..bytes / 8 - 1) {
+            at(from<loc<Int>>(host + i * 8)) = rank * 1000000 + i + 1
+        }
+    }
+    if (tensor_upload_on(stream, buffer + rank * bytes, host, bytes) != 0) { return 1 }
+    // Fence size changes before a peer can send to the previous test's slots.
+    freedom {
+        if (pncclAllGather(barrier + rank * 8, barrier, 1, 8, comm, stream) != 0) { return 1 }
+    }
+    if (cuda_stream_sync(stream) != 0) { return 1 }
+    for (i in 1..12) {
+        rc<Int> = exchange(buffer, window, bytes, rank, wait_desc, comm, stream)
+        if (rc != 0) { return rc }
+    }
+    if (cuda_stream_sync(stream) != 0) { return 1 }
+    for (sample in 1..4) {
+        freedom { if (cuEventRecord(first, from<loc<CVoid>>(stream)) != 0) { return 1 } }
+        for (i in 1..48) {
+            rc<Int> = exchange(buffer, window, bytes, rank, wait_desc, comm, stream)
+            if (rc != 0) { return rc }
+        }
+        freedom { if (cuEventRecord(last, from<loc<CVoid>>(stream)) != 0) { return 1 } }
+        if (cuda_stream_sync(stream) != 0) { return 1 }
+        ms<Float32> = 0.0 as Float32
+        freedom { if (cuEventElapsedTime(loc(ms), first, last) != 0) { return 1 } }
+        if (ms <= 0.0) { return 1 }
+        println("NCCL_EXCHANGE_TIME rank=" + rank.to_string() + " mode=" + label +
+            " bytes=" + bytes.to_string() + " trial=" + sample.to_string() +
+            " mean_us=" + ((ms as Float) * 1000.0 / 48.0).to_string_precise())
+    }
+    if (tensor_download_on(stream, host, buffer, 2 * bytes) != 0 || cuda_stream_sync(stream) != 0) { return 1 }
+    freedom {
+        for (peer in 0..1) {
+            for (i in 0..bytes / 8 - 1) {
+                if (at(from<loc<Int>>(host + peer * bytes + i * 8)) != peer * 1000000 + i + 1) { return 1 }
+            }
+        }
+    }
+    println("NCCL_EXCHANGE_EXACT rank=" + rank.to_string() + " mode=" + label +
+        " bytes=" + bytes.to_string())
+    return 0
+}
+
+main()<Int> -> {
+    mode<String> = env_get("VYBFORGE_NCCL_EXCHANGE") else "device"
+    rank<Int> = (env_get("RANK") else "-1").to_int()
+    port<Int> = (env_get("PORT") else "18591").to_int()
+    peer<String> = env_get("PEER_IP") else "192.168.192.1"
+    if ((mode != "device" && mode != "window" && mode != "rma") || rank < 0 || rank > 1 || tensor_init() != 0) { return 1 }
+    comm<Int> = glm_device_comm_create(rank, peer, port)
+    stream<Int> = cuda_stream_nonblocking()
+    if (comm == 0 || stream == 0) { return 2 }
+    slab<Int> = 1048576
+    host<Int> = pinned_alloc(slab + 16)
+    if (host == 0) { return 2 }
+    buffer<Int> = 0
+    window<Int> = 0
+    wait_desc<Int> = 0
+    if (mode == "device") { buffer = dev_alloc(slab) }
+    else {
+        freedom {
+            rc<Int> = pncclMemAlloc(loc(buffer), slab) as Int
+            if (rc != 0) { println("NCCL_EXCHANGE_ALLOC rc=" + rc.to_string()); return 3 }
+            rc = pncclCommWindowRegister(comm, buffer, slab, loc(window), 1) as Int
+            if (rc != 0) { println("NCCL_EXCHANGE_WINDOW rc=" + rc.to_string()); return 3 }
+        }
+        if (mode == "rma") {
+            // Both ranks keep immutable send words during the timing loop.
+            wait_desc = host + slab
+            freedom {
+                at(from<loc<CInt>>(wait_desc)) = 1
+                at(from<loc<CInt>>(wait_desc + 4)) = (1 - rank) as CInt
+                at(from<loc<CInt>>(wait_desc + 8)) = 0
+                at(from<loc<CInt>>(wait_desc + 12)) = 0
+            }
+        }
+    }
+    if (buffer == 0) { return 3 }
+    barrier<Int> = dev_alloc(16)
+    if (barrier == 0 || cuda_memset_zero_on(stream, barrier, 16) != 0) { return 3 }
+    first<Int> = 0
+    last<Int> = 0
+    freedom { if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 3 } }
+    sizes<[Int;4]> = [32, 32768, 131072, 524288]
+    for (i in 0..3) {
+        bytes<Int> = sizes[i]
+        rc<Int> = trial(buffer, window, bytes, rank, wait_desc, host, barrier, comm, stream, first, last, mode)
+        if (rc != 0) {
+            println("NCCL_EXCHANGE_FAIL rank=" + rank.to_string() + " bytes=" + bytes.to_string() + " rc=" + rc.to_string())
+            return 4
+        }
+    }
+    freedom { cuEventDestroy_v2(first); cuEventDestroy_v2(last) }
+    if (window != 0) {
+        freedom {
+            if (pncclCommWindowDeregister(comm, window) != 0 || pncclMemFree(buffer) != 0) { return 5 }
+        }
+    } else { dev_free(buffer) }
+    dev_free(barrier)
+    pinned_free(host)
+    cuda_stream_destroy(stream)
+    if (glm_device_comm_destroy(comm) != 0) { return 5 }
+    return 0
+}
