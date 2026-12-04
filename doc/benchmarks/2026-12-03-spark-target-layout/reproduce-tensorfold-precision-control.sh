@@ -3,7 +3,7 @@ set -euo pipefail
 case "${1:-}" in bf16|fp8) dense=$1 ;; *) exit 2 ;; esac
 image=sha256:8a5a36378ca82224ee1140549fc4a26a361637588d3640438258060769cd16fd
 base="$HOME/Projects/VybForge/artifacts/tp2/native-diagnostics-20261201"
-prior="$base/live-tensorfold-reference-01"
+prior=$(dirname "$(realpath "$0")")/tensorfold-bf16-control
 tag="vybforge-tf-$dense-control-v1"
 out="$base/device-$tag"
 mkdir "$out"
@@ -70,29 +70,5 @@ for workload in code math; do
     done
 done
 
-python3 - "$out" <<'PY' | tee "$out/report.txt"
-import json
-import statistics
-import sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-for workload, context in (("code", 60), ("math", 82)):
-    rates = []
-    for trial in range(1, 4):
-        receipt = json.loads((root / f"{workload}-{trial}.json").read_text())
-        usage = receipt["usage"]
-        timing = receipt["tensorfold"]
-        tokens = usage["completion_tokens"]
-        decode = timing["decode_s"]
-        assert usage["prompt_tokens"] == context and tokens == 160
-        assert usage["prompt_tokens_details"]["cached_tokens"] == 0
-        assert receipt["choices"][0]["finish_reason"] == "length"
-        assert timing["rounds"] > 0 and decode > 0
-        rates.append(tokens / decode)
-        print(f"{workload} run={trial} tokens={tokens} rounds={timing['rounds']} "
-              f"tokens_per_round={timing['tokens_per_round']} "
-              f"round_ms={1000 * decode / timing['rounds']:.3f} "
-              f"server_decode_tokens_per_second={rates[-1]:.4f} token_sha={timing['token_sha']}")
-    print(f"{workload} server_decode_median_tokens_per_second={statistics.median(rates):.4f}")
-PY
+reporter=$(dirname "$(realpath "$0")")/tensorfold_precision_report.py
+python3 "$reporter" "$out" | tee "$out/report.txt"

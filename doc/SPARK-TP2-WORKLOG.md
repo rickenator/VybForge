@@ -3901,3 +3901,48 @@ gap in the saved comparison. The next control runs the installed
 image with BF16 dense weights and KV cache, serial KDA, the same pinned
 target checkpoint, and a single stream at 512 context. It uses the
 reference installation's own cached draft revision and server clock.
+
+Adaptive eight/four serving at e4f4f34 matched all 1,280 greedy token
+IDs. It chose nine wide windows for each short request. The medians
+were 14.3312 on code and 14.1788 on math, with TTFT 1.937–1.947 s and
+2.676–2.708 s. The shorter TTFT came with slower steady output and
+larger decode bursts than the best four-row path.
+
+The frozen TensorFold image measured 39.0949 code and 38.4764 math
+tokens/s at its server decode clock on the fresh prompts. The two
+repeats per workload reused cached prompt state and preserved the same
+output hashes. Dense and KV storage were set to BF16, KDA chunking
+off, context 512, and the target read the exact same checkpoint mount.
+Its decode counters showed 76.63 ms code and 74.35 ms math in the
+target forward per round, with 3.39 and 3.10 ms in its draft stage.
+The image uses quantized weights in the DFlash draft and a different
+cached draft revision. Its arithmetic and clock are distinct from
+the native output and CUDA trace checks. At 309e219, VybForge shards
+the draft MLP gate, up and down projections by output column. It
+keeps the original ordered dot products and rejoins projection results
+between the independently computed halves.
+
+The NCCL control at 116c26d checked four message sizes bit-for-bit
+on both Sparks. With registered windows and the zero-CTA policy,
+the 32 KiB means had medians of about 32.5 us per rank, compared with
+41.7–42.0 us for ordinary AllGather. The registered 128 KiB and
+512 KiB exchanges were slower. The installed communicator returned
+NCCL invalid usage for host one-sided RMA on both ranks. Preserve the
+ordinary collective pending a candidate that improves full decode.
+
+Live margin tracing at 0e22bdb matched all eight frozen greedy
+streams. The smaller of the first two draft top-logit gaps had AUC
+0.750 for short code and 0.921 for short math as a discriminator of
+rounds that emit more than two tokens. A 0.5 gap cutoff on the first
+draft alone would have selected three such short-output code rounds
+with one lost longer opportunity, and seven short-output math rounds
+with two lost longer opportunities. Actual serving with width chosen
+from the live gap is a distinct experiment.
+
+The pinned LLVM 18 compiler aborted while lowering shuffles after
+receiving the unsupported sm_121 target. Vyb compiler fix ce038f18
+checks the target registry before lowering, exits normally with a
+diagnostic on unsupported input, and still emits PTX for sm_86 and
+honors the CLI override of VYB_KERNEL_GPU. VybForge b0692f5 stages
+portable Vyb PTX and uses the Spark's assembler to load GB10 images
+explicitly. Both rank assemblers produced the same CUBIN manifest.
