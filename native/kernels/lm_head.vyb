@@ -657,15 +657,25 @@ glm_head_normalize_one(p<Int>) -> {
 
 // The existing greedy pick supplies the winner. Scan the captured
 // logits once more, excluding that ID, to measure the true runner-up.
-glm_head_probe_runner_up(p<Int>) -> {
+glm_head_probe_runner_up(p<Int>) -> { head_runner_up(p, false) }
+
+glm_head_probe_margins(p<Int>) -> { head_runner_up(p, true) }
+
+head_runner_up(p<Int>, batched<Bool>) -> {
     logits<Int> = ld_i64(p)
     selection<Int> = ld_i64(p + 8)
-    chosen<Int> = -1
-    if (ld_i64(p + 40) != 0) { chosen = ld_f64(selection) as Int }
-    else { chosen = ld_i64(selection) }
     pair<Int> = ld_i64(p + 16)
     first<Int> = ld_i64(p + 24)
     count<Int> = ld_i64(p + 32)
+    if (batched) {
+        row<Int> = blk_x()
+        logits = logits + row * count * 8
+        selection = selection + row * 16
+        pair = pair + row * 32 + 16
+    }
+    chosen<Int> = -1
+    if (ld_i64(p + 40) != 0) { chosen = ld_f64(selection) as Int }
+    else { chosen = ld_i64(selection) }
     t<Int> = tid_x()
     best<Float> = -2.0
     best_score<Float> = 0.0
@@ -699,9 +709,44 @@ glm_head_probe_runner_up(p<Int>) -> {
         stride = stride / 2
     }
     if (t == 0) {
+        if (batched) {
+            st_f64(pair - 16, ld_f64(selection))
+            st_f64(pair - 8, ld_f64(selection + 8))
+        }
         st_f64(pair, best)
         st_f64(pair + 8, best_score)
     }
+}
+
+glm_head_merge_margins(p<Int>) -> {
+    pairs<Int> = ld_i64(p)
+    margins<Int> = ld_i64(p + 8)
+    rows<Int> = ld_i64(p + 16)
+    row<Int> = tid_x()
+    if (row >= rows) { return }
+    first<Float> = -2.0
+    first_score<Float> = 0.0
+    second<Float> = -2.0
+    second_score<Float> = 0.0
+    for (candidate in 0..3) {
+        rank<Int> = candidate / 2
+        place<Int> = candidate % 2
+        pos<Int> = pairs + ((rank * rows + row) * 2 + place) * 16
+        id<Float> = ld_f64(pos)
+        score<Float> = ld_f64(pos + 8)
+        if (pick_head_pair(id, score, first, first_score)) {
+            second = first
+            second_score = first_score
+            first = id
+            first_score = score
+        } else if (pick_head_pair(id, score, second, second_score)) {
+            second = id
+            second_score = score
+        }
+    }
+    gap<Float> = -1.0
+    if (first >= 0.0 && second >= 0.0) { gap = first_score - second_score }
+    st_f64(margins + row * 8, gap)
 }
 
 glm_head_pick_rank_pair(p<Int>) -> { head_pick_rank_pair(p, 16) }

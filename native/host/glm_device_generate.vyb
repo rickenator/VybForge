@@ -644,8 +644,12 @@ struct DflashLookahead {
     check<Int>, args<Int>, pack<Int>, joint_accept<Int>, joint<GlmDflashJointHead>
 }
 
+struct DflashMargins {
+    runner<Int>, merge<Int>, params<Int>, pairs<Int>, gathered<Int>, output<Int>
+}
+
 struct DflashServing {
-    model<GlmDeviceDflash>, pack<Int>, accept<Int>, params<Int>, count<Int>, report<Int>, anchor<Int>, copy<DflashCopy>, tree<DflashTree>, narrow<DflashNarrow>, lookahead<DflashLookahead>
+    model<GlmDeviceDflash>, pack<Int>, accept<Int>, params<Int>, count<Int>, report<Int>, anchor<Int>, copy<DflashCopy>, tree<DflashTree>, narrow<DflashNarrow>, lookahead<DflashLookahead>, margins<DflashMargins>
 }
 
 dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<GlmDeviceToken> const>,
@@ -665,10 +669,13 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
     if (cache && (stack.tree.active || adaptive || history || prefill.batch_rows != 4)) { return DflashServing?() }
     if ((stack.tree.active || cache) && (env_get("VYBFORGE_DFLASH2_SELECTOR") else "0") != "0") { return DflashServing?() }
     if (pack == 0 || accept == 0) { return DflashServing?() }
+    trace_margins<Bool> = (env_get("VYBFORGE_DFLASH2_MARGIN_TRACE") else "0") == "1"
+    if (trace_margins && (stack.tree.active || adaptive || history || cache || prefill.batch_rows != 4 ||
+        (env_get("VYBFORGE_DFLASH2_SELECTOR") else "0") != "0")) { return DflashServing?() }
     anchor<Int> = prefill_verifier.memory
     head_tokens<Int> = prefill_verifier.head.tokens
     if (stack.tree.active) { anchor = verifier.memory; head_tokens = verifier.head.tokens }
-    model<GlmDeviceDflash> = glm_device_dflash_create(checkpoint, prefill, target, lm, anchor, stack.tree.active, cache && !joint_head)
+    model<GlmDeviceDflash> = glm_device_dflash_create(checkpoint, prefill, target, lm, anchor, stack.tree.active || trace_margins, cache && !joint_head)
     if (model.arena == 0) { return DflashServing?() }
     probe<Int> = 0
     append<Int> = 0
@@ -692,6 +699,8 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
     if (adaptive) { bytes = bytes + 160; host_bytes = 320 }
     if (cache) { bytes = bytes + 168; host_bytes = 320 }
     if (joint_head) { bytes = bytes + 80; host_bytes = 400 }
+    margin_start<Int> = bytes
+    if (trace_margins) { bytes = bytes + 160 + 96 + 192 + 24 }
     params<Int> = dev_alloc(bytes)
     host<Int> = pinned_alloc(host_bytes)
     if (params == 0 || host == 0) {
@@ -784,6 +793,22 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
             if (rc == 0) { rc = tensor_upload_on(stack.stream, lookahead.pack, host + 160, parameter_bytes) }
         }
     }
+    margins<DflashMargins> = DflashMargins { runner = 0, merge = 0, params = 0, pairs = 0, gathered = 0, output = 0 }
+    if (rc == 0 && trace_margins) {
+        margins.runner = module_func(lm, "glm_head_probe_margins")
+        margins.merge = module_func(lm, "glm_head_merge_margins")
+        margins.params = params + margin_start
+        margins.pairs = margins.params + 160
+        margins.gathered = margins.pairs + 96
+        margins.output = margins.gathered + 192
+        if (margins.runner == 0 || margins.merge == 0 || model.head.logits == 0) { rc = -1 }
+        if (rc == 0) {
+            device_parameter_block(host, [model.head.logits, model.head.candidates, margins.pairs,
+                target.first_vocab, 77440, 1, 0, 0, 0])
+            device_parameter_block(host + 80, [margins.gathered, margins.output, 3, 0, 0, 0, 0, 0, 0])
+            rc = tensor_upload_on(stack.stream, margins.params, host, 160)
+        }
+    }
     ready<Int> = cuda_stream_sync(stack.stream)
     pinned_free(host)
     if (rc != 0 || ready != 0) {
@@ -795,7 +820,7 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
         return DflashServing?()
     }
     return DflashServing?(DflashServing { model = model, pack = pack, accept = accept, params = params, count = count,
-        report = report, anchor = anchor, copy = copy, tree = tree, narrow = narrow, lookahead = lookahead })
+        report = report, anchor = anchor, copy = copy, tree = tree, narrow = narrow, lookahead = lookahead, margins = margins })
 }
 
 dflash_serving_close(draft<their<DflashServing>>) -> {
@@ -918,6 +943,15 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
                 lookahead_rounds = lookahead_rounds + 1
             } else {
                 if (glm_device_dflash_propose(borrow(draft.model), collective.comm, narrow) != 0) { return -1 }
+                if (draft.margins.runner != 0) {
+                    if (launch1_on(stack.stream, draft.margins.runner, 3, 256, draft.margins.params) != 0) { return -1 }
+                    freedom {
+                        if (ncclAllGather(draft.margins.pairs, draft.margins.gathered, 12, 8,
+                            collective.comm, stack.stream) != 0) { return -1 }
+                    }
+                    if (launch1_on(stack.stream, draft.margins.merge, 1, 32, draft.margins.params + 80) != 0 ||
+                        tensor_download_on(stack.stream, copy_flag, draft.margins.output, 24) != 0) { return -1 }
+                }
                 if (wanted == width - 1 && draft.lookahead.check != 0) {
                     postcheck = draft.lookahead.check
                     post_args = draft.lookahead.args
@@ -964,6 +998,17 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
         accepted_drafts<Int> = verified.committed_rows - 1
         accepted = accepted + accepted_drafts
         accepted_histogram[accepted_drafts] = accepted_histogram[accepted_drafts] + 1
+        if (rank == 0 && draft.margins.runner != 0 && wanted > 0) {
+            freedom {
+                gap0<Float> = at(from<loc<Float>>(copy_flag))
+                gap1<Float> = at(from<loc<Float>>(copy_flag + 8))
+                gap2<Float> = at(from<loc<Float>>(copy_flag + 16))
+                println("GLM_DEVICE_DFLASH_MARGINS round=" + rounds.to_string() +
+                    " wanted=" + wanted.to_string() + " accepted=" + accepted_drafts.to_string() +
+                    " first=" + gap0.to_string_precise() + " second=" + gap1.to_string_precise() +
+                    " third=" + gap2.to_string_precise())
+            }
+        }
         if (stack.tree.active && accepted_drafts > 0) {
             first_child<Int> = -1
             freedom { first_child = at(from<loc<Int>>(report + 40)) }
@@ -1443,7 +1488,10 @@ main()<Int> -> {
         if (tree) { host_bytes = host_bytes + stack.batch_rows * 8 }
     }
     if (mode == "lookup-sixteen") { host_bytes = (capacity + 2 * owner.batch_rows) * 8 }
-    if (dflash_mode) { host_bytes = (capacity + 4 * owner.batch_rows + 6) * 8 }
+    if (dflash_mode) {
+        host_bytes = (capacity + 4 * owner.batch_rows + 6) * 8
+        if ((env_get("VYBFORGE_DFLASH2_MARGIN_TRACE") else "0") == "1") { host_bytes = host_bytes + 24 }
+    }
     host<Int> = pinned_alloc(host_bytes)
     if (token.arena == 0 || host == 0) { return 4 }
     verifier<DeviceVerifier> = verifier_create(borrow(stack), borrow(token), lm, host)

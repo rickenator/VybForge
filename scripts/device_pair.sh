@@ -74,6 +74,7 @@ dflash_sha=
 dflash_selector=${VYBFORGE_DFLASH2_SELECTOR:-0}
 dflash_mma=${VYBFORGE_DFLASH2_MMA:-0}
 dflash_k4=${VYBFORGE_DFLASH2_K4:-0}
+dflash_margin_trace=${VYBFORGE_DFLASH2_MARGIN_TRACE:-0}
 dflash_copy=${VYBFORGE_DFLASH2_COPY:-0}
 case "$dflash_copy" in
     0) ;;
@@ -87,6 +88,10 @@ case "$dflash_mma" in
 esac
 case "$dflash_k4:$dflash_mma:$spec_mode" in
     0:*|1:0:dflash*) ;;
+    *) exit 2 ;;
+esac
+case "$dflash_margin_trace:$spec_mode" in
+    0:*|1:dflash) ;;
     *) exit 2 ;;
 esac
 case "$dflash_selector" in
@@ -234,6 +239,7 @@ if [[ -n $dflash_checkpoint ]]; then
     printf '%s\n' "$dflash_selector" >"$artifacts/draft-selector"
     printf '%s\n' "$dflash_mma" >"$artifacts/draft-mma"
     printf '%s\n' "$dflash_k4" >"$artifacts/draft-k4"
+    printf '%s\n' "$dflash_margin_trace" >"$artifacts/draft-margin-trace"
     printf '%s\n' "$dflash_copy" >"$artifacts/draft-copy"
     printf '%s\n' "$dflash_lookahead" >"$artifacts/draft-lookahead"
 fi
@@ -302,6 +308,7 @@ rank_env=(
     "VYBFORGE_DFLASH2_SELECTOR=$dflash_selector"
     "VYBFORGE_DFLASH2_MMA=$dflash_mma"
     "VYBFORGE_DFLASH2_K4=$dflash_k4"
+    "VYBFORGE_DFLASH2_MARGIN_TRACE=$dflash_margin_trace"
     "VYBFORGE_DFLASH2_COPY=$dflash_copy"
     "VYBFORGE_DFLASH2_LOOKAHEAD=$dflash_lookahead"
     "VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage"
