@@ -73,6 +73,7 @@ dflash_checkpoint=
 dflash_sha=
 dflash_selector=${VYBFORGE_DFLASH2_SELECTOR:-0}
 dflash_mma=${VYBFORGE_DFLASH2_MMA:-0}
+dflash_q4_mlp=${VYBFORGE_DFLASH2_Q4_MLP:-0}
 dflash_mlp_shards=${VYBFORGE_DFLASH2_MLP_SHARDS:-0}
 dflash_k4=${VYBFORGE_DFLASH2_K4:-0}
 dflash_margin_trace=${VYBFORGE_DFLASH2_MARGIN_TRACE:-0}
@@ -85,6 +86,10 @@ esac
 case "$dflash_mma" in
     0) ;;
     1) [[ $spec_mode == dflash* ]] || exit 2 ;;
+    *) exit 2 ;;
+esac
+case "$dflash_q4_mlp:$dflash_mma:$spec_mode" in
+    0:*|1:0:dflash*) ;;
     *) exit 2 ;;
 esac
 case "$dflash_mlp_shards:$dflash_mma:$spec_mode" in
@@ -265,6 +270,7 @@ if [[ -n $dflash_checkpoint ]]; then
     printf '%s\n' "$dflash_revision" >"$artifacts/draft-revision"
     printf '%s\n' "$dflash_selector" >"$artifacts/draft-selector"
     printf '%s\n' "$dflash_mma" >"$artifacts/draft-mma"
+    printf '%s\n' "$dflash_q4_mlp" >"$artifacts/draft-q4-mlp"
     printf '%s\n' "$dflash_mlp_shards" >"$artifacts/draft-mlp-shards"
     printf '%s\n' "$dflash_k4" >"$artifacts/draft-k4"
     printf '%s\n' "$dflash_margin_trace" >"$artifacts/draft-margin-trace"
@@ -275,6 +281,7 @@ fi
 kernels=(kda_decode glm_kda_batch dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 glm_exl3_stage_fused_reduce16 lm_head)
 if [[ -n $dflash_checkpoint ]]; then
     kernels+=(glm_dflash_block)
+    if [[ $dflash_q4_mlp == 1 ]]; then kernels+=(glm_dflash_q4); fi
     if [[ $dflash_mma == 1 ]]; then
         kernels+=(glm_dflash_mma)
     fi
@@ -349,6 +356,7 @@ rank_env=(
     "VYBFORGE_DFLASH2_CHECKPOINT=$dflash_checkpoint"
     "VYBFORGE_DFLASH2_SELECTOR=$dflash_selector"
     "VYBFORGE_DFLASH2_MMA=$dflash_mma"
+    "VYBFORGE_DFLASH2_Q4_MLP=$dflash_q4_mlp"
     "VYBFORGE_DFLASH2_MLP_SHARDS=$dflash_mlp_shards"
     "VYBFORGE_DFLASH2_K4=$dflash_k4"
     "VYBFORGE_DFLASH2_MARGIN_TRACE=$dflash_margin_trace"

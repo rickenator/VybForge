@@ -1,6 +1,7 @@
 // Loaded state and captured operations for one native DFlash transformer layer.
+import env::{env_get}
 import safetensors::{StIndex}
-import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import tensor::{module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_stream_sync, cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release}
 import device_bf16::{GlmBf16Layout, device_bf16_k4_name, device_bf16_stage, device_parameter_block}
 import glm_device_kda_load::{glm_device_read_slice}
@@ -11,7 +12,7 @@ share(all)
 struct GlmDflashLayerImage {
     arena<Int>, attention_conv<Int>, query<Int>, key<Int>, value<Int>, attention_out<Int>,
     mlp_conv<Int>, gate<Int>, up<Int>, down<Int>, input_norm<Int>, post_attention_norm<Int>,
-    qnorm<Int>, knorm<Int>, attention_base<Int>, mlp_base<Int>, k4<Bool>, sharded<Bool>
+    qnorm<Int>, knorm<Int>, attention_base<Int>, mlp_base<Int>, k4<Bool>, sharded<Bool>, q4_project<Int>
 }
 
 share(all)
@@ -19,7 +20,7 @@ glm_dflash_load_layer(index<their<StIndex> const>, layer<Int>, stream<Int>,
                       host<Int>, layout<GlmBf16Layout>, mlp_rank<Int>)<GlmDflashLayerImage> -> {
     empty<GlmDflashLayerImage> = GlmDflashLayerImage { arena = 0, attention_conv = 0, query = 0, key = 0, value = 0,
         attention_out = 0, mlp_conv = 0, gate = 0, up = 0, down = 0, input_norm = 0, post_attention_norm = 0,
-        qnorm = 0, knorm = 0, attention_base = 0, mlp_base = 0, k4 = false, sharded = false }
+        qnorm = 0, knorm = 0, attention_base = 0, mlp_base = 0, k4 = false, sharded = false, q4_project = 0 }
     names<[String;15]> = ["attention_conv.kernel_projection.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
         "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp_conv.kernel_projection.weight", "mlp.gate_proj.weight",
         "mlp.up_proj.weight", "mlp.down_proj.weight", "input_layernorm.weight", "post_attention_layernorm.weight",
@@ -28,6 +29,15 @@ glm_dflash_load_layer(index<their<StIndex> const>, layer<Int>, stream<Int>,
     second<[Int;15]> = [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 12288, 0, 0, 0, 0, 2, 2]
     third<[Int;15]> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4096, 4096]
     if (host == 0 || stream == 0 || layout.scratch == 0 || layer < 0 || layer >= 5 || mlp_rank < -1 || mlp_rank > 1) { return empty }
+    q4_pack<Int> = 0
+    q4_project<Int> = 0
+    if ((env_get("VYBFORGE_DFLASH2_Q4_MLP") else "0") == "1") {
+        q4_module<Int> = module_load_path("native/build/glm_dflash_q4.ptx")
+        if (q4_module == 0) { return empty }
+        q4_pack = module_func(q4_module, "glm_dflash_q4_pack")
+        q4_project = module_func(q4_module, "glm_dflash_q4_mlp")
+        if (q4_pack == 0 || q4_project == 0) { return empty }
+    }
     prefix<String> = "layers." + layer.to_string() + "."
     file_offsets<Vec<Int>> = Vec()
     device_offsets<Vec<Int>> = Vec()
@@ -46,7 +56,8 @@ glm_dflash_load_layer(index<their<StIndex> const>, layer<Int>, stream<Int>,
         file_offsets.push(position)
         device_offsets.push(bytes)
         sizes.push(span)
-        bytes = bytes + span
+        if (q4_pack != 0 && i >= 6 && i <= 8) { bytes = bytes + span / 128 * 36 }
+        else { bytes = bytes + span }
     }
     arena<Int> = dev_alloc(bytes)
     if (arena == 0) { return empty }
@@ -57,7 +68,13 @@ glm_dflash_load_layer(index<their<StIndex> const>, layer<Int>, stream<Int>,
         if (i < 9) {
             columns<Int> = first[i]
             if (mlp_rank >= 0 && i >= 6) { columns = columns / 2 }
-            if (device_bf16_stage(layout, stream, target, host, second[i], columns) != 0) { dev_free(arena); return empty }
+            rc<Int> = -1
+            if (q4_pack != 0 && i >= 6) {
+                rc = dflash_q4_stage(layout, stream, q4_pack, target, host, second[i], columns)
+            } else {
+                rc = device_bf16_stage(layout, stream, target, host, second[i], columns)
+            }
+            if (rc != 0) { dev_free(arena); return empty }
         } else {
             rc<Int> = tensor_upload_on(stream, target, host, span)
             ready<Int> = cuda_stream_sync(stream)
@@ -69,7 +86,21 @@ glm_dflash_load_layer(index<their<StIndex> const>, layer<Int>, stream<Int>,
         mlp_conv = arena + device_offsets.get(5), gate = arena + device_offsets.get(6), up = arena + device_offsets.get(7),
         down = arena + device_offsets.get(8), input_norm = arena + device_offsets.get(9),
         post_attention_norm = arena + device_offsets.get(10), qnorm = arena + device_offsets.get(11),
-        knorm = arena + device_offsets.get(12), attention_base = arena + device_offsets.get(13), mlp_base = arena + device_offsets.get(14), k4 = layout.k4, sharded = mlp_rank >= 0 }
+        knorm = arena + device_offsets.get(12), attention_base = arena + device_offsets.get(13), mlp_base = arena + device_offsets.get(14), k4 = layout.k4, sharded = mlp_rank >= 0, q4_project = q4_project }
+}
+
+dflash_q4_stage(layout<GlmBf16Layout>, stream<Int>, pack<Int>, target<Int>, source<Int>,
+                width<Int>, columns<Int>)<Int> -> {
+    bytes<Int> = width * columns * 2
+    if (width % 512 != 0 || columns % 256 != 0 || bytes > layout.bytes) { return -1 }
+    params<Int> = layout.scratch + layout.bytes
+    device_parameter_block(layout.host_args, [layout.scratch, target, width, columns, 0, 0, 0, 0, 0])
+    rc<Int> = tensor_upload_on(stream, params, layout.host_args, 72)
+    if (rc == 0) { rc = tensor_upload_on(stream, layout.scratch, source, bytes) }
+    if (rc == 0) { rc = launch1_on(stream, pack, (width / 64) * (columns / 256), 256, params) as Int }
+    ready<Int> = cuda_stream_sync(stream)
+    if (rc != 0) { return rc }
+    return ready
 }
 
 share(all)
@@ -108,8 +139,11 @@ dflash_cast(commands<their<DflashCommands>>, input<Int>, count<Int>) -> {
     dflash_command(commands, commands.cast, count / commands.cast_tile, 256, [input, commands.casts, count, 0, 0, 0, 0, 0, 0])
 }
 
-dflash_project(commands<their<DflashCommands>>, weights<Int>, output<Int>, width<Int>, columns<Int>, rows<Int>) -> {
-    dflash_command(commands, commands.project, columns / commands.project_tile * 8, 256,
+dflash_project(commands<their<DflashCommands>>, weights<Int>, output<Int>, width<Int>, columns<Int>, rows<Int>, q4<Int>) -> {
+    runner<Int> = commands.project
+    tile<Int> = commands.project_tile
+    if (q4 != 0) { runner = q4; tile = 256 }
+    dflash_command(commands, runner, columns / tile * 8, 256,
         [commands.casts, weights, commands.partials, rows, columns, width, 0, 8, 1])
     dflash_command(commands, commands.reduce, rows * columns / 256, 256,
         [commands.partials, output, rows, columns, 0, 0, 8, 0, 0])
@@ -164,7 +198,7 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
     if (weights.arena == 0 || input.stream == 0 || input.hidden == 0 || input.context == 0 ||
         input.cursor == 0 || input.kept == 0 || input.rope == 0 || input.workspace == 0 || input.output == 0 ||
         input.capacity < 8 || input.context_rows < 2 || input.context_rows > 8 ||
-        (weights.sharded && input.mma_module != 0)) { return empty }
+        ((weights.sharded || weights.q4_project != 0) && input.mma_module != 0)) { return empty }
 
     width<Int> = 4096
     expanded<Int> = 12288
@@ -227,12 +261,12 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
     }
     dflash_command(borrow(draft), norm, rows, 256, [input.hidden, 0, weights.input_norm, residual, normalized, 0, 0, 0, 0])
     dflash_cast(borrow(draft), normalized, rows * width)
-    dflash_project(borrow(draft), weights.attention_conv, coefficients, width, kv_width, rows)
+    dflash_project(borrow(draft), weights.attention_conv, coefficients, width, kv_width, rows, 0)
     dflash_command(borrow(draft), mix, rows * 16, 256, [normalized, weights.attention_base, coefficients, mixed, rows, 0, 0, 0, 0])
     dflash_cast(borrow(draft), mixed, rows * width)
-    dflash_project(borrow(draft), weights.query, query, width, width, rows)
-    dflash_project(borrow(draft), weights.key, key, width, kv_width, rows)
-    dflash_project(borrow(draft), weights.value, value, width, kv_width, rows)
+    dflash_project(borrow(draft), weights.query, query, width, width, rows, 0)
+    dflash_project(borrow(draft), weights.key, key, width, kv_width, rows, 0)
+    dflash_project(borrow(draft), weights.value, value, width, kv_width, rows, 0)
 
     dflash_command(borrow(draft), rotate_query, rows * 32, 128,
         [query, rotated, weights.qnorm, input.rope, input.cursor, 32, rows, input.capacity, 0])
@@ -244,19 +278,19 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
     dflash_command(borrow(draft), attend, rows * 32, 256,
         [rotated, cache_key, cache_value, attention, input.cursor, rows, input.capacity, 2048, 0])
     dflash_cast(borrow(draft), attention, rows * width)
-    dflash_project(borrow(draft), weights.attention_out, normalized, width, width, rows)
+    dflash_project(borrow(draft), weights.attention_out, normalized, width, width, rows, 0)
     dflash_command(borrow(draft), mix, rows * 16, 256, [normalized, weights.attention_base, coefficients, mixed, rows, 1, 0, 0, 0])
 
     dflash_command(borrow(draft), norm, rows, 256, [residual, mixed, weights.post_attention_norm, residual, normalized, 0, 0, 0, 0])
     dflash_cast(borrow(draft), normalized, rows * width)
-    dflash_project(borrow(draft), weights.mlp_conv, coefficients, width, kv_width, rows)
+    dflash_project(borrow(draft), weights.mlp_conv, coefficients, width, kv_width, rows, 0)
     dflash_command(borrow(draft), mix, rows * 16, 256, [normalized, weights.mlp_base, coefficients, mixed, rows, 0, 0, 0, 0])
     dflash_cast(borrow(draft), mixed, rows * width)
     local_expanded<Int> = expanded
     local_output<Int> = width
     if (weights.sharded) { local_expanded = expanded / 2; local_output = width / 2 }
-    dflash_project(borrow(draft), weights.gate, gate, width, local_expanded, rows)
-    dflash_project(borrow(draft), weights.up, up, width, local_expanded, rows)
+    dflash_project(borrow(draft), weights.gate, gate, width, local_expanded, rows, weights.q4_project)
+    dflash_project(borrow(draft), weights.up, up, width, local_expanded, rows, weights.q4_project)
     dflash_command(borrow(draft), swiglu, rows * local_expanded / 256, 256,
         [gate, up, activated, rows * local_expanded, 0, 0, 0, 0, 0])
 
@@ -269,7 +303,7 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
         dflash_command(borrow(draft), join, rows * expanded / 256, 256, [gate, activated, rows, expanded, 0, 0, 0, 0, 0])
     }
     dflash_cast(borrow(draft), activated, rows * expanded)
-    dflash_project(borrow(draft), weights.down, normalized, expanded, local_output, rows)
+    dflash_project(borrow(draft), weights.down, normalized, expanded, local_output, rows, weights.q4_project)
     if (weights.sharded) {
         down_graph = dflash_capture(borrow(draft), input.stream)
         draft = dflash_commands(staging, params + 2 * params_bytes, cast, project, reduce, input.workspace)
@@ -285,8 +319,8 @@ glm_dflash_layer_create(input<their<GlmDflashLayerInput> const>, weights<their<G
     append<DflashCommands> = dflash_commands(staging, params + (graph_slots - 1) * params_bytes,
         cast, module_func(input.bf16, append_project), reduce, input.workspace)
     dflash_cast(borrow(append), input.context, context_rows * width)
-    dflash_project(borrow(append), weights.key, key, width, kv_width, context_rows)
-    dflash_project(borrow(append), weights.value, value, width, kv_width, context_rows)
+    dflash_project(borrow(append), weights.key, key, width, kv_width, context_rows, 0)
+    dflash_project(borrow(append), weights.value, value, width, kv_width, context_rows, 0)
     dflash_command(borrow(append), rotate_key, context_rows * 8, 128,
         [key, cache_key, weights.knorm, input.rope, input.cursor, 8, context_rows, input.capacity, input.kept])
     dflash_command(borrow(append), write_values, context_rows * 4, 256,

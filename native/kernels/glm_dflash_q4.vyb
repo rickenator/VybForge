@@ -1,0 +1,97 @@
+// Each 256-column panel stores one 64-element group at a time. The
+// float scale is followed by eight planes of eight packed weights.
+q4_bf16(source<Int>, index<Int>)<Float32> -> {
+    return f32_from_bits((ld_u16(source + index * 2) as UInt32) << 16)
+}
+
+glm_dflash_q4_pack(params<Int>) -> {
+    source<Int> = ld_i64(params)
+    output<Int> = ld_i64(params + 8)
+    width<Int> = ld_i64(params + 16)
+    panels<Int> = ld_i64(params + 24) / 256
+    panel<Int> = blk_x() % panels
+    group<Int> = blk_x() / panels
+    lane<Int> = tid_x()
+    first<Int> = (panel * 256 + lane) * width + group * 64
+    dst<Int> = output + ((panel * (width / 64) + group) * 9 * 256 + lane) * 4
+    peak<Float32> = 0.0
+    for (i in 0..63) {
+        value<Float32> = q4_bf16(source, first + i)
+        if (value < 0.0) { value = -value }
+        if (value > peak) { peak = value }
+    }
+    scale<Float32> = peak / 7.0
+    inverse<Float32> = 0.0
+    if (scale != 0.0) { inverse = 1.0 / scale }
+    st_f32(dst, scale)
+    for (word in 0..7) {
+        packed<UInt32> = 0
+        for (i in 0..7) {
+            value<Float32> = q4_bf16(source, first + word * 8 + i) * inverse
+            if (value < 0.0) { value = value - 0.5 }
+            else { value = value + 0.5 }
+            code<UInt32> = ((value as Int) + 8) as UInt32
+            packed = packed | (code << ((i * 4) as UInt32))
+        }
+        st_u32(dst + (word + 1) * 1024, packed)
+    }
+}
+
+// This projection only proposes tokens. The separate GLM target stack
+// always verifies them with its original weights and arithmetic.
+glm_dflash_q4_mlp(params<Int>) -> {
+    input<Int> = ld_i64(params)
+    packed<Int> = ld_i64(params + 8)
+    partial<Int> = ld_i64(params + 16)
+    columns<Int> = ld_i64(params + 32)
+    width<Int> = ld_i64(params + 40)
+    panels<Int> = columns / 256
+    panel<Int> = blk_x() % panels
+    split<Int> = blk_x() / panels
+    groups<Int> = width / 64
+    per_split<Int> = groups / 8
+    group<Int> = split * per_split
+    end<Int> = group + per_split
+    weight<Int> = packed + ((panel * groups + group) * 9 * 256 + tid_x()) * 4
+    activation<Int> = input + group * 64 * 4
+    stride<Int> = width * 4
+    sum0<Float32> = 0.0
+    sum1<Float32> = 0.0
+    sum2<Float32> = 0.0
+    sum3<Float32> = 0.0
+    sum4<Float32> = 0.0
+    sum5<Float32> = 0.0
+    sum6<Float32> = 0.0
+    sum7<Float32> = 0.0
+    while (group < end) {
+        scale<Float32> = ld_f32(weight)
+        for (word in 1..8) {
+            q<UInt32> = ld_u32(weight + word * 1024)
+            for (i in 0..7) {
+                value<Float32> = (((q & 15) as Int) - 8) as Float32
+                value = value * scale
+                sum0 = sum0 + ld_f32(activation + stride * 0) * value
+                sum1 = sum1 + ld_f32(activation + stride * 1) * value
+                sum2 = sum2 + ld_f32(activation + stride * 2) * value
+                sum3 = sum3 + ld_f32(activation + stride * 3) * value
+                sum4 = sum4 + ld_f32(activation + stride * 4) * value
+                sum5 = sum5 + ld_f32(activation + stride * 5) * value
+                sum6 = sum6 + ld_f32(activation + stride * 6) * value
+                sum7 = sum7 + ld_f32(activation + stride * 7) * value
+                activation = activation + 4
+                q = q >> 4
+            }
+        }
+        weight = weight + 9 * 1024
+        group = group + 1
+    }
+    result<Int> = partial + (split * 8 * columns + panel * 256 + tid_x()) * 4
+    st_f32(result + columns * 0, sum0)
+    st_f32(result + columns * 4, sum1)
+    st_f32(result + columns * 8, sum2)
+    st_f32(result + columns * 12, sum3)
+    st_f32(result + columns * 16, sum4)
+    st_f32(result + columns * 20, sum5)
+    st_f32(result + columns * 24, sum6)
+    st_f32(result + columns * 28, sum7)
+}
