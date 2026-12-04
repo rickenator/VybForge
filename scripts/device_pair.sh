@@ -167,6 +167,7 @@ case "$kda_layout" in
 esac
 ffn_k4=${VYBFORGE_DEVICE_FFN_K4:-0}
 shared_packed=${VYBFORGE_DEVICE_SHARED_PACKED:-0}
+case "$shared_packed:$ffn_k4" in 0:*|1:1) ;; *) exit 2 ;; esac
 attn_k4=${VYBFORGE_DEVICE_ATTN_K4:-0}
 k4_columns=${VYBFORGE_DEVICE_K4_COLUMNS:-0}
 case "$k4_columns:$ffn_k4:$attn_k4" in 0:*|1:1:*|1:0:1) ;; *) exit 2 ;; esac
@@ -260,6 +261,7 @@ printf '%s\n' "$head_precast" >"$artifacts/head-precast"
 printf "%s\n" "$shared_overlap" >"$artifacts/shared-overlap"
 printf '%s\n' "$attn_prefetch" >"$artifacts/attn-prefetch"
 printf "%s\n" "$shared_shards" >"$artifacts/shared-shards"
+printf "%s\n" "$shared_packed" >"$artifacts/shared-packed"
 printf "%s:%s\n" "$router_stage" "$router_warps" >"$artifacts/router-mode"
 printf "%s\n" "$router_products" >"$artifacts/router-products"
 printf "%s\n" "$kda_beta_stage" >"$artifacts/kda-beta-stage"

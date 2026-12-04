@@ -4323,3 +4323,11 @@ The portable 32-bit EXL3 serving test at 3b7b4ad matched all
 Its short medians were 16.8559 code and 16.1381 math, close to
 the matching 64-bit-window control at 16.8697 and 16.1489.
 The routed strip pipeline remains the faster measured change.
+
+
+The aligned EXL3 activation loads at c8f06be matched the
+45-layer byte captures, the three rollbacks and the tree
+commit on each rank. The four-row fixture took
+143.764–146.614 ms, within the range of the 32-bit decoder
+control. The caller run is queued behind the exact gate
+experiments.
