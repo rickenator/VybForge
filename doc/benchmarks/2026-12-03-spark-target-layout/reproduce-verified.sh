@@ -48,9 +48,11 @@ hc_prefetch=${VYBFORGE_BENCH_HC_PREFETCH:-0}
 hc_defer_norm=${VYBFORGE_BENCH_HC_DEFER_NORM:-0}
 target_k8=${VYBFORGE_BENCH_TARGET_K8:-0}
 rows=${VYBFORGE_BENCH_DFLASH_ROWS:-4}
-case "$rows:$target_k8" in
-    4:0|4:1) spec_mode=dflash; gate_tree=1 ;;
-    8:0|8:1) spec_mode=dflash-wide; gate_tree=0 ;;
+adaptive=${VYBFORGE_BENCH_DFLASH_ADAPTIVE:-0}
+case "$rows:$target_k8:$adaptive" in
+    4:0:0|4:1:0) spec_mode=dflash; gate_tree=1 ;;
+    8:0:0|8:1:0) spec_mode=dflash-wide; gate_tree=0 ;;
+    8:0:1|8:1:1) spec_mode=dflash-adaptive-wide; gate_tree=0 ;;
     *) exit 2 ;;
 esac
 case "$draft_vocab_q4" in
