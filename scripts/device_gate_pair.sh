@@ -75,6 +75,12 @@ case "$router_stage:$router_warps" in 0:0|0:1|1:0|1:1) ;; *) exit 2 ;; esac
 shared_overlap=${VYBFORGE_DEVICE_SHARED_OVERLAP:-0}
 shared_shards=${VYBFORGE_DEVICE_SHARED_SHARDS:-0}
 case "$shared_overlap" in 0|1) ;; *) exit 2 ;; esac
+attn_prefetch=${VYBFORGE_DEVICE_ATTN_PREFETCH:-0}
+case "$attn_prefetch" in
+    0) ;;
+    1) [[ $shared_overlap == 1 ]] || exit 2 ;;
+    *) exit 2 ;;
+esac
 fast_plan=${VYBFORGE_DEVICE_FAST_PLAN:-0}
 stack_replay=${VYBFORGE_DEVICE_STACK_REPLAY:-0}
 case "$stack_replay" in 0|1) ;; *) exit 2 ;; esac
@@ -102,6 +108,7 @@ printf "%s\n" "$load_pipeline" >"$artifacts/load-pipeline"
 printf "%s\n" "$fast_plan" >"$artifacts/fast-plan"
 printf "%s\n" "$stack_replay" >"$artifacts/stack-replay"
 printf "%s\n" "$shared_overlap" >"$artifacts/shared-overlap"
+printf '%s\n' "$attn_prefetch" >"$artifacts/attn-prefetch"
 printf "%s\n" "$shared_shards" >"$artifacts/shared-shards"
 printf "%s:%s\n" "$router_stage" "$router_warps" >"$artifacts/router-mode"
 printf "%s\n" "$router_products" >"$artifacts/router-products"
@@ -170,6 +177,7 @@ nodes=("${TP_LEFTY:-lefty.tail62b3b3.ts.net}" "${TP_RIGHTY:-righty.tail62b3b3.ts
 peer=${TP_LEFTY_PEER_IP:-192.168.192.1}
 port=${TP_DEVICE_PORT:-18446}
 ptx=(native/build/{kda_decode,glm_kda_batch,dsa_mla,bfgemm,glm_bf16_row,layer,glm_shared_ffn,glm_route_select,exl3,exl3mv,glm_exl3_stage,glm_exl3_stage_pair,glm_exl3_stage_trellis,glm_exl3_stage_fused,glm_exl3_stage_fused_wide,glm_exl3_stage_fused_reduce,glm_exl3_stage_fused_reduce2,glm_exl3_stage_fused_reduce16,lm_head}.ptx)
+if [[ $attn_prefetch == 1 ]]; then ptx+=(native/build/glm_attention_prefetch.ptx); fi
 sm121=${VYBFORGE_DEVICE_SM121:-0}
 case "$sm121" in 0|1) ;; *) exit 2 ;; esac
 printf '%s\n' "$sm121" >"$artifacts/sm121"
@@ -209,6 +217,7 @@ gate_env=(
     "VYBFORGE_DEVICE_FAST_PLAN=$fast_plan"
     "VYBFORGE_DEVICE_STACK_REPLAY=$stack_replay"
     "VYBFORGE_DEVICE_SHARED_OVERLAP=$shared_overlap"
+    "VYBFORGE_DEVICE_ATTN_PREFETCH=$attn_prefetch"
     "VYBFORGE_DEVICE_SHARED_SHARDS=$shared_shards"
     "VYBFORGE_DEVICE_ROUTER_STAGE=$router_stage"
     "VYBFORGE_DEVICE_ROUTER_PRODUCTS=$router_products"

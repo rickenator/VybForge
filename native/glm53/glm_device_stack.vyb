@@ -6,7 +6,7 @@ import device_bf16::{device_bf16_k4_transpose_name, GlmBf16Layout, device_bf16_c
 import glm_device_catalog::{GlmDeviceCatalog, glm_device_catalog_empty}
 import tensor::{module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on, launch1_on}
 import cuda_graph::{cuda_graph_release, cuda_graph_enqueue, cuda_stream_sync, cuda_memset_zero_on, cuda_copy_on,
-    CudaCaptureFork, cuda_capture_fork_create, cuda_capture_fork_destroy, cuda_capture_fork_empty}
+    cuda_graph_begin_on, cuda_graph_end, CudaCaptureFork, cuda_capture_fork_create, cuda_capture_fork_destroy, cuda_capture_fork_empty}
 import glm_device_hc::{GlmDeviceHc, glm_device_hc_create_rows, glm_device_hc_enqueue, glm_device_hc_attention_enqueue}
 import glm_device_kda::{GlmDeviceKda, GlmKdaState, GlmKdaWeights, glm_device_kda_workspace_bytes, glm_device_kda_create,
     glm_device_kda_batch_workspace_bytes, glm_device_kda_head_graph_with_slots, glm_device_kda_enqueue,
@@ -28,10 +28,10 @@ import glm_device_expert_load::{GlmExpertWeightImage, GlmExpertPlan, glm_device_
     glm_device_expert_load_pipelined}
 import glm_device_shared::{GlmDeviceShared, glm_device_dense_workspace_bytes, glm_device_dense_create,
     glm_device_shared_create, glm_device_ffn_batch_workspace_bytes, glm_device_ffn_batch_create_layout,
-    glm_device_shared_enqueue, glm_device_residual_enqueue, glm_device_shared_exchange_create_layout, glm_device_dense_exchange_create, glm_device_shared_exchange_enqueue}
+    glm_device_shared_enqueue, glm_device_residual_enqueue, glm_device_shared_exchange_create_layout, glm_device_dense_exchange_create}
 import glm_device_collective::{GlmDeviceCollective}
 import glm_device_memory::{device_memory}
-import glm_device_moe::{glm_device_moe_enqueue, glm_device_moe_batch_enqueue}
+import glm_device_moe::{glm_device_moe_enqueue, glm_device_moe_batch_enqueue, glm_device_moe_exchange_enqueue}
 import glm_device_profile::{GlmDeviceLayerProfile, glm_device_profile_mark}
 import glm_device_layer::{glm_device_kda_layer_enqueue, glm_device_kda_dense_layer_enqueue, glm_device_dsa_layer_enqueue}
 
@@ -348,7 +348,7 @@ stack_capture_layer(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> 
     batch_route<GlmDeviceBatchRoute> = GlmDeviceBatchRoute { graph = 0, stream = 0, arena = 0, rows = 0,
         groups = 0, offsets = 0, assignments = 0, input_rows = 0, row_map = 0, weights = 0, status = 0 }
     experts<GlmDeviceExperts> = GlmDeviceExperts { graph = 0, stream = 0, params = 0, output = 0, route_graph = 0 }
-    ffn<GlmDeviceShared> = GlmDeviceShared { graph = 0, stream = 0, params = 0, residual = 0, reduced = 0, rows = 0, exchange = 0, unpack = 0 }
+    ffn<GlmDeviceShared> = GlmDeviceShared { graph = 0, stream = 0, params = 0, residual = 0, reduced = 0, rows = 0, exchange = 0, unpack = 0, prefetch = 0 }
     if (rows == 1) {
         if (layer < 3) {
             ffn = glm_device_dense_create(stream, modules.bf16, modules.layer, modules.hc, work.ffn,
@@ -403,6 +403,25 @@ stack_kda_weights(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<In
     return glm_kda_load_weights_from(catalog, dir, shards, layer, load, pinned, layout)
 }
 
+// The first 2 MiB fits in L2 and can be requested while the preceding layer exchanges its outputs.
+stack_attention_prefetch(stack<their<GlmDeviceStack>>, runner<Int>, weight<Int>, pinned<Int>)<Int> -> {
+    params<Int> = stack_alloc(stack, 8)
+    if (params == 0 || weight == 0) { return 0 }
+    freedom { at(from<loc<Int>>(pinned)) = weight }
+    rc<Int> = tensor_upload_on(stack.stream, params, pinned, 8)
+    if (rc != 0 || cuda_stream_sync(stack.stream) != 0 || cuda_graph_begin_on(stack.stream) != 0) { return 0 }
+    rc = launch1_on(stack.stream, runner, 128, 128, params) as Int
+    graph<Int> = cuda_graph_end(stack.stream, rc)
+    if (graph != 0) { stack.graphs.push(graph) }
+    return graph
+}
+
+stack_prefetch_after(layers<their<Vec<GlmStackLayer>>>, index<Int>, graph<Int>) -> {
+    previous<GlmStackLayer> = layers.get(index)
+    previous.ffn.prefetch = graph
+    layers.set(index, previous)
+}
+
 stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, rank<Int>, load<Int>, pinned<Int>, bf16_module<Int>,
                  bf16_layout<GlmBf16Layout>, expert_transfer<their<GlmExpertTransfer> const>,
                  retain_prefix<Bool>, scalar_view<Bool>, alternate_rows<Int>, tree_view<Bool>)<Bool> -> {
@@ -435,6 +454,17 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     setup<Int> = module_load_path(base + "exl3.ptx")
     if (kda_module == 0 || dsa_module == 0 || bf16_module == 0 || layer_module == 0 ||
         hc_module == 0 || router_module == 0 || exl_module == 0 || setup == 0) { return false }
+
+    prefetch_runner<Int> = 0
+    if ((env_get("VYBFORGE_DEVICE_ATTN_PREFETCH") else "0") == "1") {
+        if (scalar_view || batch_rows < 2 || rank < 0 ||
+            (env_get("VYBFORGE_DEVICE_SHARED_SHARDS") else "0") != "1" ||
+            (env_get("VYBFORGE_DEVICE_SHARED_OVERLAP") else "0") != "1") { return false }
+        prefetch_module<Int> = module_load_path(base + "glm_attention_prefetch.ptx")
+        if (prefetch_module == 0) { return false }
+        prefetch_runner = module_func(prefetch_module, "glm_attention_prefetch")
+        if (prefetch_runner == 0) { return false }
+    }
 
     ffn_k4<Bool> = (env_get("VYBFORGE_DEVICE_FFN_K4") else "0") == "1"
     attn_k4<Bool> = (env_get("VYBFORGE_DEVICE_ATTN_K4") else "0") == "1"
@@ -621,10 +651,12 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         attention<GlmStackAttention> = stack_empty_attention()
         scalar_attention<GlmStackAttention> = stack_empty_attention()
         alternate_attention<GlmStackAttention> = stack_empty_attention()
+        first_weight<Int> = 0
         if (layer % 4 == 3) {
             dsa<GlmDsaLayerImage> = stack_dsa_weights(borrow(plan.small), dir, shards, layer, load, pinned,
                 attention_layout, rank, stack.dsa_heads)
             if (!stack_track(stack, dsa.arena)) { return false }
+            first_weight = dsa.projection.q_a
             attention = stack_capture_dsa(stack, borrow(primary), modules, borrow(dsa.projection), borrow(dsa.mla), state_ptr, 0)
             if (attention.dsa_projection.output_graph == 0) { return false }
             if (scalar_view) {
@@ -646,6 +678,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
                 attention_layout, rank, stack.kda_heads, packed_kda, pack_kda_output)
             if (!stack_track(stack, kda.arena)) { return false }
             packed_bytes = packed_bytes + kda.packed_bytes
+            first_weight = kda.weights.query
             attention = stack_capture_kda(stack, borrow(primary), modules, borrow(kda.weights), state_ptr, saved, 0)
             if (attention.kda.graph == 0 && attention.sharded.arena == 0) { return false }
             if (scalar_view) {
@@ -663,6 +696,14 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
                 saved = saved + saved_span
             }
             state_ptr = state_ptr + layer_state_bytes
+        }
+        if (prefetch_runner != 0 && layer >= 3) {
+            graph<Int> = stack_attention_prefetch(stack, prefetch_runner, first_weight, pinned)
+            if (graph == 0) { return false }
+            stack_prefetch_after(borrow(primary_layers), layer - 1, graph)
+            if (alternate_rows > 0 || tree_view) {
+                stack_prefetch_after(borrow(alternate_layers), layer - 1, graph)
+            }
         }
         dense_ms = dense_ms + time_mono_millis() - dense_start
         table<Int> = 0
@@ -881,7 +922,7 @@ stack_submit_sharded_kda(layer<their<GlmStackLayer> const>,
     if (i < 3) {
         rc = glm_device_shared_enqueue(borrow(layer.ffn))
         if (rc == 0 && layer.ffn.exchange != 0) {
-            rc = glm_device_shared_exchange_enqueue(borrow(layer.ffn), collective.comm)
+            rc = glm_device_moe_exchange_enqueue(borrow(layer.ffn), collective)
         }
         if (rc != 0) { return rc }
         return glm_device_residual_enqueue(borrow(layer.ffn))

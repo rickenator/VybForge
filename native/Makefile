@@ -37,11 +37,13 @@ PTX     := $(addprefix $(ROOT)/native/build/, $(addsuffix .ptx, $(KERNELS)))
 
 GLM53_KERNELS := gemm bf16 exl3 exl3dq exl3mv exl3mv_compact glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 glm_exl3_stage_fused_reduce16 layer rmsnorm_blk bfgemm glm_bf16_row lm_head glm_dflash_block kda_decode glm_kda_batch dsa_mla glm_route_select glm_shared_ffn
 
-.PHONY: glm53-ptx glm53-tensorcore-ptx glm53-dflash-mma-ptx ridge-tensors ridge-tensors-check all verify gemm rmsnorm mathprobe layer gguf gguf-real q4k stack tensor decode gdecode ridge-kernels clean
+.PHONY: glm53-ptx glm53-prefetch-ptx glm53-tensorcore-ptx glm53-dflash-mma-ptx ridge-tensors ridge-tensors-check all verify gemm rmsnorm mathprobe layer gguf gguf-real q4k stack tensor decode gdecode ridge-kernels clean
 
 all: verify
 
 glm53-ptx: $(addprefix $(ROOT)/native/build/, $(addsuffix .ptx, $(GLM53_KERNELS)))
+
+glm53-prefetch-ptx: $(ROOT)/native/build/glm_attention_prefetch.ptx
 
 glm53-tensorcore-ptx: $(ROOT)/native/build/glm_bf16_tensorcore.ptx
 

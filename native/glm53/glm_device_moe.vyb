@@ -49,11 +49,24 @@ moe_submit(stream<Int>, route<Int>, experts<their<GlmDeviceExperts> const>,
     } else if (rc == 0) { rc = glm_device_shared_enqueue(shared) }
     if (rc != 0) { return rc }
     if (exchange) {
-        rc = glm_device_shared_exchange_enqueue(shared, collective.comm)
+        rc = glm_device_moe_exchange_enqueue(shared, collective)
         if (rc != 0) { return rc }
     } else if (distributed) {
         rc = glm_device_reduce_join(collective)
         if (rc != 0) { return rc }
     }
     return glm_device_residual_enqueue(shared)
+}
+
+share(all)
+glm_device_moe_exchange_enqueue(shared<their<GlmDeviceShared> const>,
+                                collective<their<GlmDeviceCollective> const>)<Int> -> {
+    if (shared.prefetch == 0) { return glm_device_shared_exchange_enqueue(shared, collective.comm) }
+    if (collective.shared_stream == 0) { return -1 }
+    rc<Int> = glm_device_overlap_enqueue(collective, shared.prefetch)
+    if (rc != 0) { return rc }
+    rc = glm_device_shared_exchange_enqueue(shared, collective.comm)
+    joined<Int> = glm_device_overlap_join(collective)
+    if (rc != 0) { return rc }
+    return joined
 }
