@@ -4716,3 +4716,12 @@ wide verifier. The paired gate matched both numerical references and
 all 40 CLI tokens matched greedy. The short code diagnostic measured
 5.27357 tokens/s over 24 timed arrivals, with p50/p95 of 186/198 ms.
 [Active router receipts](benchmarks/2026-12-03-spark-target-layout/wide-active-prefix/router-live/)
+
+The packed three-row DFlash proposal head at 6d2b1d4 passed the complete
+paired numerical and serving suite. Code reached 17.9574 accepted tokens/s
+and math 17.5204 over three runs of 144 measured tokens each. Extended
+code and math reached 17.7144 and 16.7461, respectively. Every one of the
+1,280 emitted tokens matched greedy and both ranks completed all eight
+requests. The original target vocabulary remains BF16. The same source
+is running through a clean repeat and matched BF16/int4 stage traces.
+[First paired packed DFlash suite](https://github.com/rickenator/VybForge/tree/70b63f1ca35afb384e2bce4be2e987835ca3213e/doc/benchmarks/2026-12-03-spark-target-layout/dflash-q4-vocab)
