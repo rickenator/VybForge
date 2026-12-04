@@ -1,0 +1,116 @@
+// Isolate communication and the ordered split-K sum on the paired link.
+import env::{env_get}
+import cuda_binding::{cuEventCreate, cuEventDestroy_v2, cuEventRecord, cuEventElapsedTime}
+import tensor::{tensor_init, module_load_path, dev_alloc, dev_free, pinned_alloc, pinned_free,
+    tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_stream_destroy}
+import glm_device_rank::{glm_device_comm_create, glm_device_comm_destroy}
+import glm_device_split_k_output::{GlmDeviceSplitKOutput, glm_device_split_k_output_create,
+    glm_device_split_k_output_create_ranked, glm_device_split_k_output_enqueue}
+
+measure(join<their<GlmDeviceSplitKOutput> const>, comm<Int>, first<Int>, last<Int>)<Float> -> {
+    stream<Int> = join.stream
+    freedom { if (cuEventRecord(first, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    for (repeat in 1..64) {
+        if (glm_device_split_k_output_enqueue(join, comm) != 0) { return -1.0 }
+    }
+    freedom { if (cuEventRecord(last, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    if (cuda_stream_sync(stream) != 0) { return -1.0 }
+    freedom {
+        ms<Float32> = 0.0
+        if (cuEventElapsedTime(loc(ms), first, last) != 0) { return -1.0 }
+        return (ms as Float) / 64.0
+    }
+}
+
+seed_partials(host<Int>, count<Int>, rank<Int>) -> {
+    freedom {
+        for (slice in 0..3) {
+            for (i in 0..count - 1) {
+                value<Float32> = (((i * 5 + rank * 7 + slice * 13) % 257 - 128) as Float32) / 16.0
+                // Retain the reference rounding even when the two ranks cancel.
+                if (i % 257 == 0) {
+                    value = 1.0
+                    if (slice == 0) {
+                        value = 16777216.0
+                        if (rank == 1) { value = -16777216.0 }
+                    }
+                }
+                at(from<loc<Float32>>(host + (slice * count + i) * 4)) = value
+            }
+        }
+    }
+}
+
+exercise(control<their<GlmDeviceSplitKOutput> const>, relay<their<GlmDeviceSplitKOutput> const>,
+          comm<Int>, host<Int>, out<Int>, rank<Int>, rows<Int>, first<Int>, last<Int>)<Int> -> {
+    if (control.local == 0 || relay.local == 0 || relay.relay_rank != rank) { return 3 }
+    count<Int> = rows * 4096
+    bytes<Int> = count * 8
+    seed_partials(host, count, rank)
+    stream<Int> = control.stream
+    if (tensor_upload_on(stream, control.local, host, count * 16) != 0 ||
+        tensor_upload_on(stream, relay.local, host, count * 16) != 0 ||
+        glm_device_split_k_output_enqueue(control, comm) != 0 ||
+        glm_device_split_k_output_enqueue(relay, comm) != 0 ||
+        tensor_download_on(stream, host, out, 2 * bytes) != 0 ||
+        cuda_stream_sync(stream) != 0) { return 4 }
+    freedom {
+        for (i in 0..count - 1) {
+            if (at(from<loc<Int>>(host + i * 8)) != at(from<loc<Int>>(host + bytes + i * 8))) {
+                println("ATTENTION_RELAY_MISMATCH rank=" + rank.to_string() + " rows=" + rows.to_string() +
+                    " coordinate=" + i.to_string())
+                return 5
+            }
+        }
+    }
+    println("ATTENTION_RELAY_EXACT rank=" + rank.to_string() + " rows=" + rows.to_string() +
+        " values=" + count.to_string())
+    for (trial in 0..5) {
+        name<String> = "allgather"
+        ms<Float> = 0.0
+        if (trial % 2 == 0) { ms = measure(control, comm, first, last) }
+        else {
+            name = "relay"
+            ms = measure(relay, comm, first, last)
+        }
+        if (ms <= 0.0) { return 6 }
+        println("ATTENTION_RELAY_TIME rank=" + rank.to_string() + " rows=" + rows.to_string() +
+            " mode=" + name + " trial=" + trial.to_string() + " gpu_ms=" + ms.to_string_precise())
+    }
+    return 0
+}
+
+main()<Int> -> {
+    rank<Int> = (env_get("RANK") else "0").to_int()
+    port<Int> = (env_get("PORT") else "18544").to_int()
+    peer<String> = env_get("PEER_IP") else "192.168.192.1"
+    if (rank < 0 || rank > 1 || tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    comm<Int> = glm_device_comm_create(rank, peer, port)
+    layer<Int> = module_load_path("layer.ptx")
+    first<Int> = 0
+    last<Int> = 0
+    host<Int> = pinned_alloc(16 * 4096 * 16)
+    out<Int> = dev_alloc(16 * 4096 * 16)
+    if (stream == 0 || comm == 0 || layer == 0 || host == 0 || out == 0) { return 2 }
+    freedom { if (cuEventCreate(loc(first), 0) != 0 || cuEventCreate(loc(last), 0) != 0) { return 2 } }
+    widths<[Int;4]> = [1, 4, 8, 16]
+    for (index in 0..3) {
+        rows<Int> = widths[index]
+        control<GlmDeviceSplitKOutput> = glm_device_split_k_output_create(stream, layer, out, rows, 4096)
+        relay<GlmDeviceSplitKOutput> = glm_device_split_k_output_create_ranked(stream, layer,
+            out + rows * 4096 * 8, rows, 4096, rank)
+        rc<Int> = exercise(borrow(control), borrow(relay), comm, host, out, rank, rows, first, last)
+        cuda_stream_sync(stream)
+        if (control.local != 0) { dev_free(control.local) }
+        if (relay.local != 0) { dev_free(relay.local) }
+        if (rc != 0) { return rc }
+    }
+    freedom { cuEventDestroy_v2(first); cuEventDestroy_v2(last) }
+    dev_free(out)
+    pinned_free(host)
+    glm_device_comm_destroy(comm)
+    cuda_stream_destroy(stream)
+    return 0
+}
