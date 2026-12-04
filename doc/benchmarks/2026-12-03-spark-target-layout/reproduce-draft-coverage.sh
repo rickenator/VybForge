@@ -79,18 +79,21 @@ for engine in dflash mtp; do
     for workload in code math; do
         case_tag="$tag-$engine-$workload"
         out="$artifacts/$case_tag"
-        "${native[@]}" "VYBFORGE_DEVICE_SPEC_MODE=$spec_mode" VYBFORGE_DEVICE_MTP_VERIFY_GPU=1 \
-            VYBFORGE_DEVICE_DRAFT_COVERAGE=1 VYBFORGE_DFLASH2_VOCAB_Q4=1 VYBFORGE_DEVICE_MTP_PROPOSAL_Q4=1 \
-            "VYBFORGE_DFLASH2_Q4_MLP=$q4_mlp" "VYBFORGE_DFLASH2_CHECKPOINT=$draft" \
-            "VYBFORGE_DEVICE_ARTIFACTS=$out" bash scripts/device_pair.sh "$workload" 160 "$case_tag"
+        if ! grep -aq "^GLM_DEVICE_GENERATE_DONE rank=0 emitted=160$" "$out/rank0.log" 2>/dev/null ||
+            ! grep -aq "^GLM_DEVICE_GENERATE_DONE rank=1 emitted=160$" "$out/rank1.log" 2>/dev/null; then
+            "${native[@]}" "VYBFORGE_DEVICE_SPEC_MODE=$spec_mode" VYBFORGE_DEVICE_MTP_VERIFY_GPU=1 \
+                VYBFORGE_DEVICE_DRAFT_COVERAGE=1 VYBFORGE_DFLASH2_VOCAB_Q4=1 VYBFORGE_DEVICE_MTP_PROPOSAL_Q4=1 \
+                "VYBFORGE_DFLASH2_Q4_MLP=$q4_mlp" "VYBFORGE_DFLASH2_CHECKPOINT=$draft" \
+                "VYBFORGE_DEVICE_ARTIFACTS=$out" bash scripts/device_pair.sh "$workload" 160 "$case_tag"
+        fi
         for rank in 0 1; do
             grep -aq "^GLM_DEVICE_GENERATE_DONE rank=$rank emitted=160$" "$out/rank$rank.log"
         done
         [[ $(grep -ac "^GLM_DEVICE_DRAFT_COVERAGE mode=$engine " "$out/rank0.log") == 159 ]]
-        VYBFORGE_BENCH_MODE=speculative "VYBFORGE_BENCH_WORKLOAD=$workload" \
+        env VYBFORGE_BENCH_MODE=speculative "VYBFORGE_BENCH_WORKLOAD=$workload" \
             "VYBFORGE_BENCH_FROM_NATIVE_LOG=$out/rank0.log" "VYBFORGE_BENCH_TRACE=$out/tokens.json" \
             "${benchmark[@]}" >"$out/diagnostic-replay.log"
-        "VYBFORGE_BENCH_WORKLOAD=$workload" VYBFORGE_BENCH_PARITY_CANDIDATE_MODE=speculative \
+        env "VYBFORGE_BENCH_WORKLOAD=$workload" VYBFORGE_BENCH_PARITY_CANDIDATE_MODE=speculative \
             "VYBFORGE_BENCH_PARITY_GREEDY=$greedy/$workload-1.json" \
             "VYBFORGE_BENCH_PARITY_SPECULATIVE=$out/tokens.json" \
             "${benchmark[@]}" | tee "$out/parity.log"
