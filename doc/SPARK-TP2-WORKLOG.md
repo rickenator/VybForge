@@ -4546,3 +4546,25 @@ captures, all retained prefixes and the tree gate. It spent
 ranks. Recent warm expert-order controls measured 77.119/57.102
 and 77.633/56.416 seconds. These runs show similar warm startup
 time. The paired serving run is queued.
+
+The same four-row warp target with the Lablup checkpoint
+matched all 1,280 native greedy tokens. It measured 15.1165
+code and 13.2878 math. Code required 63 verification rounds
+compared with Inco’s 54, and math required 72 instead of 57.
+The pinned Inco draft remains faster on the frozen suite.
+[Agentic comparison](benchmarks/2026-12-03-spark-target-layout/vocab-panel-agentic-w4-http/).
+
+The physical-order loader at 9188006 completed the full
+caller suite with exact output. It loaded routed weights in
+77.697 and 57.065 seconds and measured 16.7793 code and
+16.0249 math. The original expert order remains the default.
+
+The experimental DFly2 branch pins the public Q4_K GGUF at
+revision 07c46b4bab7f1f73e71c4dbcbade6e6485707219, with SHA-256
+996cd15615e832e1bd2aa647e10c3369851a5b9d45bb6916904d7e8829686673.
+The independent manifest comparison matched all 93 tensor
+names, dimensions, formats and offsets. The native reader
+rejected a truncated header. At fe31ebe, the Vyb upload
+path stages each rank’s half of the routed experts and the
+remaining packed tensors. The paired upload check is running.
+[DFly2 loader branch](https://github.com/rickenator/VybForge/tree/codex/spark-dfly2-loader)
