@@ -14,8 +14,11 @@ repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 analyzer="$repo/doc/benchmarks/2026-12-03-spark-dflash/account_block_trace.py"
 scratch=$(mktemp -d)
 trap 'rm -f "$scratch/rank0.sqlite" "$scratch/rank1.sqlite"; rmdir "$scratch"' EXIT
-remote="/tmp/vybforge-$tag"
+remote=/tmp/vybforge-device-$tag
 nodes=(lefty.tail62b3b3.ts.net righty.tail62b3b3.ts.net)
+if ! ssh -x "${nodes[0]}" "test -f $remote/rank0.nsys-rep"; then
+    remote=/tmp/vybforge-$tag
+fi
 
 for rank in 0 1; do
     local_hash=$(sha256sum "$data/rank$rank.nsys-rep")
