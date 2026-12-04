@@ -1,0 +1,87 @@
+// A native DSpark Markov head for the frozen GLM-5.3 Flash draft.
+import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_graph_enqueue, cuda_stream_sync}
+import device_bf16::{device_parameter_block}
+import safetensors::{StIndex}
+import glm_device_token::{GlmDeviceHeadBatch, glm_device_stage_vocab, ncclAllGather}
+import glm_device_dflash_context::{glm_dflash_tensor_offset}
+
+share(all)
+struct GlmDsparkHead {
+    arena<Int>, stream<Int>, project<Int>, local_pick<Int>, global_pick<Int>, params<Int>,
+    local<Int>, gathered<Int>, tokens<Int>, count<Int>
+}
+
+share(all)
+glm_dspark_head_empty()<GlmDsparkHead> -> {
+    return GlmDsparkHead { arena = 0, stream = 0, project = 0, local_pick = 0, global_pick = 0,
+        params = 0, local = 0, gathered = 0, tokens = 0, count = 0 }
+}
+
+share(all)
+glm_dspark_head_create(index<their<StIndex> const>, head<their<GlmDeviceHeadBatch> const>, lm<Int>,
+                       anchor<Int>, first_vocab<Int>)<GlmDsparkHead> -> {
+    empty<GlmDsparkHead> = glm_dspark_head_empty()
+    if (head.logits == 0 || head.rows < 1 || head.rows > 8 || anchor == 0 ||
+        (first_vocab != 0 && first_vocab != 77440)) { return empty }
+    w1<Int> = glm_dflash_tensor_offset(index, "markov_head.markov_w1.weight", 154880, 256, 0)
+    w2<Int> = glm_dflash_tensor_offset(index, "markov_head.markov_w2.weight", 154880, 256, 0)
+    project<Int> = module_func(lm, "glm_dspark_markov_project")
+    local_pick<Int> = module_func(lm, "glm_head_pick")
+    global_pick<Int> = module_func(lm, "glm_head_pick_rank_pair")
+    if (w1 < 0 || w2 < 0 || project == 0 || local_pick == 0 || global_pick == 0) { return empty }
+    left_size<Int> = 154880 * 512
+    right_size<Int> = 77440 * 512
+    blocks<Int> = 77440 / 8
+    args_bytes<Int> = head.rows * 240
+    arena<Int> = dev_alloc(left_size + right_size + blocks * 16 + 48 + head.rows * 8 + args_bytes)
+    if (arena == 0) { return empty }
+    chunk<Int> = 16 * 1024 * 1024
+    host<Int> = pinned_alloc(chunk)
+    if (host == 0) { dev_free(arena); return empty }
+    right<Int> = arena + left_size
+    partials<Int> = right + right_size
+    local<Int> = partials + blocks * 16
+    gathered<Int> = local + 16
+    tokens<Int> = gathered + 32
+    params<Int> = tokens + head.rows * 8
+    okay<Bool> = glm_device_stage_vocab(index.path, w1, arena, left_size, head.stream, host, chunk) &&
+        glm_device_stage_vocab(index.path, w2 + first_vocab * 512, right, right_size, head.stream, host, chunk)
+    if (!okay) { pinned_free(host); dev_free(arena); return empty }
+    previous<Int> = anchor
+    for (row in 0..head.rows - 1) {
+        args<Int> = host + row * 240
+        device_parameter_block(args, [head.logits + row * 77440 * 8, arena, right, previous, partials, first_vocab, 0, 0, 0])
+        device_parameter_block(args + 80, [partials, local, blocks, 0, 0, 0, 0, 0, 0])
+        previous = tokens + row * 8
+        device_parameter_block(args + 160, [gathered, previous, 1, 0, 0, 0, 0, 0, 0])
+    }
+    rc<Int> = tensor_upload_on(head.stream, params, host, args_bytes)
+    ready<Int> = cuda_stream_sync(head.stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0) { dev_free(arena); return empty }
+    return GlmDsparkHead { arena = arena, stream = head.stream, project = project, local_pick = local_pick,
+        global_pick = global_pick, params = params, local = local, gathered = gathered, tokens = tokens, count = head.rows }
+}
+
+share(all)
+glm_dspark_head_enqueue(state<their<GlmDsparkHead> const>, head<their<GlmDeviceHeadBatch> const>, comm<Int>)<Int> -> {
+    if (state.arena == 0 || comm == 0 || head.stream != state.stream || head.rows != state.count) { return -1 }
+    rc<Int> = cuda_graph_enqueue(head.graph, state.stream)
+    for (row in 0..state.count - 1) {
+        if (rc != 0) { return rc }
+        args<Int> = state.params + row * 240
+        rc = launch1_on(state.stream, state.project, 77440 / 8, 256, args) as Int
+        if (rc == 0) { rc = launch1_on(state.stream, state.local_pick, 1, 256, args + 80) as Int }
+        if (rc == 0) {
+            freedom { rc = ncclAllGather(state.local, state.gathered, 2, 8, comm, state.stream) as Int }
+        }
+        if (rc == 0) { rc = launch1_on(state.stream, state.global_pick, 1, 32, args + 160) as Int }
+    }
+    return rc
+}
+
+share(all)
+glm_dspark_head_destroy(state<their<GlmDsparkHead>>) -> {
+    if (state.arena != 0) { dev_free(state.arena); state.arena = 0 }
+}

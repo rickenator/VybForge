@@ -40,12 +40,12 @@ case "$layout" in checkpoint|coalesced) ;; *) printf 'Invalid BF16 layout: %s\n'
 spec_mode=${VYBFORGE_DEVICE_SPEC_MODE:-off}
 case "$spec_mode" in
     off) ;;
-    lookup|lookup-hybrid|lookup-sixteen|mtp|mtp-four|mtp-wide|mtp-mixed|mtp-tree|dflash|dflash-two|dflash-six|dflash-wide|dflash-tree|dflash-adaptive|dflash-adaptive-wide|dflash-confidence)
+    lookup|lookup-hybrid|lookup-sixteen|dspark|dspark-wide|mtp|mtp-four|mtp-wide|mtp-mixed|mtp-tree|dflash|dflash-two|dflash-six|dflash-wide|dflash-tree|dflash-adaptive|dflash-adaptive-wide|dflash-confidence)
         if [[ $layout != coalesced ]]; then
             printf 'Speculative verification requires coalesced BF16\n' >&2
             exit 2
         fi
-        if [[ $trace == 1 && (($spec_mode != mtp* && $spec_mode != dflash* && $spec_mode != lookup-sixteen) || $limit -lt 32) ]]; then
+        if [[ $trace == 1 && (($spec_mode != mtp* && $spec_mode != dflash* && $spec_mode != dspark* && $spec_mode != lookup-sixteen) || $limit -lt 32) ]]; then
             printf 'Speculative traces require a native draft mode and at least 32 output tokens\n' >&2
             exit 2
         fi
@@ -54,7 +54,7 @@ case "$spec_mode" in
 esac
 
 mtp_gpu_verify=${VYBFORGE_DEVICE_MTP_VERIFY_GPU:-0}
-case "$mtp_gpu_verify:$spec_mode" in 0:*|1:mtp*|1:dflash*) ;; *) exit 2 ;; esac
+case "$mtp_gpu_verify:$spec_mode" in 0:*|1:mtp*|1:dflash*|1:dspark*) ;; *) exit 2 ;; esac
 mtp_probe=${VYBFORGE_DEVICE_MTP_PROBE:-0}
 case "$mtp_probe:$spec_mode:$http" in
     0:*|1:mtp*:0) ;;
@@ -66,7 +66,7 @@ if [[ $spec_mode == *-tree && ($mtp_gpu_verify != 1 || $mtp_probe != 0 ||
     exit 2
 fi
 bench_mode=greedy
-if [[ $spec_mode == mtp* || $spec_mode == dflash* || $spec_mode == lookup-sixteen ]]; then
+if [[ $spec_mode == mtp* || $spec_mode == dflash* || $spec_mode == dspark* || $spec_mode == lookup-sixteen ]]; then
     bench_mode=speculative
 fi
 dflash_checkpoint=
@@ -93,7 +93,7 @@ case "$dflash_q4_mlp:$dflash_mma:$spec_mode" in
     *) exit 2 ;;
 esac
 case "$dflash_mlp_shards:$dflash_mma:$spec_mode" in
-    0:*|1:0:dflash*) ;;
+    0:*|1:0:dflash*|1:0:dspark*) ;;
     *) exit 2 ;;
 esac
 case "$dflash_k4:$dflash_mma:$spec_mode" in
@@ -131,6 +131,14 @@ if [[ $spec_mode == dflash* ]]; then
             ;;
         *) printf 'Unsupported DFlash2 checkpoint revision\n' >&2; exit 2 ;;
     esac
+elif [[ $spec_mode == dspark* ]]; then
+    dflash_checkpoint=${VYBFORGE_DSPARK_CHECKPOINT:-}
+    if [[ ! $dflash_checkpoint =~ ^/[A-Za-z0-9_./-]+$ ]]; then
+        printf 'DSpark requires the path to the pinned draft on both ranks\n' >&2
+        exit 2
+    fi
+    dflash_revision=738c283a7e860d7dafce5785161466bc556e5cae
+    dflash_sha=ba9fa654442311204a522afd59b0e37ad46aeb686ef41be768b0155970db66d2
 fi
 
 route_traffic=${VYBFORGE_DEVICE_ROUTE_TRAFFIC:-0}
@@ -285,7 +293,7 @@ fi
 kernels=(kda_decode glm_kda_batch dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 glm_exl3_stage_fused_reduce16 lm_head)
 if [[ -n $dflash_checkpoint ]]; then
     kernels+=(glm_dflash_block)
-    if [[ $dflash_q4_mlp == 1 ]]; then kernels+=(glm_dflash_q4); fi
+    if [[ $dflash_q4_mlp == 1 || $spec_mode == dspark* ]]; then kernels+=(glm_dflash_q4); fi
     if [[ $dflash_mma == 1 ]]; then
         kernels+=(glm_dflash_mma)
     fi
@@ -359,6 +367,7 @@ rank_env=(
     "VYBFORGE_DEVICE_MTP_PROBE=$mtp_probe"
     "VYBFORGE_DEVICE_MTP_VERIFY_GPU=$mtp_gpu_verify"
     "VYBFORGE_DFLASH2_CHECKPOINT=$dflash_checkpoint"
+    "VYBFORGE_DSPARK_CHECKPOINT=$dflash_checkpoint"
     "VYBFORGE_DFLASH2_SELECTOR=$dflash_selector"
     "VYBFORGE_DFLASH2_MMA=$dflash_mma"
     "VYBFORGE_DFLASH2_Q4_MLP=$dflash_q4_mlp"

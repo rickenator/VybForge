@@ -339,6 +339,57 @@ head_packed_record(batch<Int>, group<Int>, token<Float>, score<Float>,
 
 // Parameters: block candidates, final candidate, number of blocks.
 // Every non-finite row invalidates the local result; -2 denotes padding.
+// DSpark's previous-token embedding supplies a bias for every draft logit.
+// A warp owns one vocabulary entry. Keep the same stable token tie break
+// used by the subsequent rank gather.
+glm_dspark_markov_project(p<Int>) -> {
+    logits<Int> = ld_i64(p)
+    left<Int> = ld_i64(p + 8)
+    right<Int> = ld_i64(p + 16)
+    previous<Int> = ld_i64(ld_i64(p + 24))
+    partials<Int> = ld_i64(p + 32)
+    first<Int> = ld_i64(p + 40)
+    thread<Int> = tid_x()
+    warp<Int> = thread / 32
+    lane<Int> = thread % 32
+    word<Int> = blk_x() * 8 + warp
+    if (previous < 0 || previous >= 154880) { return }
+    x<Int> = left + previous * 512
+    w<Int> = right + word * 512
+    bias<Float32> = 0.0
+    for (part in 0..7) {
+        i<Int> = (part * 32 + lane) * 2
+        a<Float32> = ld_bf16(x + i) as Float32
+        b<Float32> = ld_bf16(w + i) as Float32
+        bias = bias + a * b
+    }
+    bias = bias + shfl_down_f32(bias, 16)
+    bias = bias + shfl_down_f32(bias, 8)
+    bias = bias + shfl_down_f32(bias, 4)
+    bias = bias + shfl_down_f32(bias, 2)
+    bias = bias + shfl_down_f32(bias, 1)
+    if (lane == 0) {
+        st_shared_f64(warp * 2, (first + word) as Float)
+        st_shared_f64(warp * 2 + 1, ld_f64(logits + word * 8) + (bias as Float))
+    }
+    kernel_barrier()
+    if (thread == 0) {
+        best<Float> = -2.0
+        score<Float> = 0.0
+        for (i in 0..7) {
+            candidate<Float> = ld_shared_f64(i * 2)
+            value<Float> = ld_shared_f64(i * 2 + 1)
+            if (pick_head_pair(candidate, value, best, score)) {
+                best = candidate
+                score = value
+            }
+        }
+        out<Int> = partials + blk_x() * 16
+        st_f64(out, best)
+        st_f64(out + 8, score)
+    }
+}
+
 glm_head_pick(p<Int>) -> {
     pairs<Int> = ld_i64(p)
     count<Int> = ld_i64(p + 16)

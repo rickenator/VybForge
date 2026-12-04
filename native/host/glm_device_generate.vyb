@@ -653,7 +653,7 @@ struct DflashServing {
 }
 
 dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<GlmDeviceToken> const>,
-                     verifier<their<DeviceVerifier> const>, prefill<their<GlmDeviceStack> const>, prefill_verifier<their<DeviceVerifier> const>, lm<Int>)<DflashServing?> -> {
+                     verifier<their<DeviceVerifier> const>, prefill<their<GlmDeviceStack> const>, prefill_verifier<their<DeviceVerifier> const>, lm<Int>, dspark<Bool>)<DflashServing?> -> {
     pack<Int> = module_func(lm, "glm_mtp_pack_drafts")
     accept<Int> = module_func(lm, "glm_mtp_accept_greedy")
     if (stack.tree.active) {
@@ -677,10 +677,13 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
     if (margin_rows != 0 && (stack.tree.active || history || cache || prefill.batch_rows != 4 ||
         (env_get("VYBFORGE_DFLASH2_SELECTOR") else "0") != "0")) { return DflashServing?() }
     if ((trace_margins && adaptive) || (adaptive_margins && stack.batch_rows != 2)) { return DflashServing?() }
+    if (dspark && (history || cache || adaptive || margin_rows != 0 || stack.tree.active ||
+        (env_get("VYBFORGE_DFLASH2_SELECTOR") else "0") != "0" ||
+        (env_get("VYBFORGE_DFLASH2_MMA") else "0") != "0")) { return DflashServing?() }
     anchor<Int> = prefill_verifier.memory
     head_tokens<Int> = prefill_verifier.head.tokens
     if (stack.tree.active) { anchor = verifier.memory; head_tokens = verifier.head.tokens }
-    model<GlmDeviceDflash> = glm_device_dflash_create(checkpoint, prefill, target, lm, anchor, stack.tree.active || margin_rows != 0, cache && !joint_head)
+    model<GlmDeviceDflash> = glm_device_dflash_create(checkpoint, prefill, target, lm, anchor, stack.tree.active || margin_rows != 0, cache && !joint_head, dspark)
     if (model.arena == 0) { return DflashServing?() }
     probe<Int> = 0
     append<Int> = 0
@@ -1450,10 +1453,10 @@ load_generation_stack(checkpoint<String>, rank<Int>, capacity<Int>, compute<Int>
     }
     if (mode == "mtp-mixed" || mode == "dflash-adaptive" || mode == "dflash-confidence") { return glm_device_stack_load_mixed(checkpoint, 83, 45, rank, capacity, compute, transfer, 4, 2) }
     if (mode == "mtp") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 2) }
-    if (mode == "mtp-wide" || mode == "dflash-wide") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 8) }
+    if (mode == "mtp-wide" || mode == "dflash-wide" || mode == "dspark-wide") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 8) }
     if (mode == "dflash-two") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 2) }
     if (mode == "dflash-six") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 6) }
-    if (mode == "mtp-four" || mode == "dflash") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 4) }
+    if (mode == "mtp-four" || mode == "dflash" || mode == "dspark") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 4) }
     if (mode == "lookup-sixteen") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 16) }
     if (mode == "lookup") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 4) }
     return glm_device_stack_load(checkpoint, 83, 45, rank, capacity, compute, transfer)
@@ -1474,7 +1477,8 @@ main()<Int> -> {
     if (tree && (replay || (env_get("VYBFORGE_DEVICE_MTP_VERIFY_GPU") else "0") != "1" ||
         (env_get("VYBFORGE_DEVICE_MTP_PROBE") else "0") != "0")) { return 1 }
     mtp_mode<Bool> = mode == "mtp-mixed" || mode == "mtp-tree" || mode == "mtp" || mode == "mtp-four" || mode == "mtp-wide"
-    dflash_mode<Bool> = adaptive || mode == "dflash" || mode == "dflash-two" || mode == "dflash-six" ||
+    dspark<Bool> = mode == "dspark" || mode == "dspark-wide"
+    dflash_mode<Bool> = dspark || adaptive || mode == "dflash" || mode == "dflash-two" || mode == "dflash-six" ||
         mode == "dflash-wide" || mode == "dflash-tree"
     if (mode != "off" && mode != "lookup" && mode != "lookup-hybrid" && mode != "lookup-sixteen" && !mtp_mode && !dflash_mode) { return 1 }
     rank<Int> = 0
@@ -1552,7 +1556,8 @@ main()<Int> -> {
     dflash<DflashServing?> = DflashServing?()
     if (dflash_mode) {
         path<String> = env_get("VYBFORGE_DFLASH2_CHECKPOINT") else ""
-        dflash = dflash_serving_open(path, borrow(stack), borrow(token), borrow(verifier), borrow(owner), borrow(prefill_verifier), lm)
+        if (dspark) { path = env_get("VYBFORGE_DSPARK_CHECKPOINT") else "" }
+        dflash = dflash_serving_open(path, borrow(stack), borrow(token), borrow(verifier), borrow(owner), borrow(prefill_verifier), lm, dspark)
         match (dflash) {
             loaded -> { device_memory(rank, "dflash_ready") }
             ? -> { return 4 }

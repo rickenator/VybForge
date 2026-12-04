@@ -27,7 +27,11 @@ glm_dflash_grouped_conv(p<Int>) -> {
 // The caller provides already normalized and rotated Q and K. The cache
 // contains committed context followed by this block's provisional keys.
 // One CTA owns a query and a head, and each warp evaluates one key at a time.
-glm_dflash_block_attention(p<Int>) -> {
+glm_dflash_block_attention(p<Int>) -> { dflash_block_attention(p, false) }
+
+glm_dspark_block_attention(p<Int>) -> { dflash_block_attention(p, true) }
+
+dflash_block_attention(p<Int>, dspark<Bool>) -> {
     queries<Int> = ld_i64(p)
     keys<Int> = ld_i64(p + 8)
     values<Int> = ld_i64(p + 16)
@@ -36,35 +40,54 @@ glm_dflash_block_attention(p<Int>) -> {
     rows<Int> = ld_i64(p + 40)
     capacity<Int> = ld_i64(p + 48)
     window<Int> = ld_i64(p + 56)
-    row<Int> = blk_x() / 32
-    head<Int> = blk_x() % 32
+    heads<Int> = 32
+    key_heads<Int> = 8
+    head_size<Int> = 128
+    group<Int> = 4
+    scale<Float32> = 0.08838834764831845
+    if (dspark) {
+        heads = 64
+        key_heads = 64
+        head_size = 64
+        group = 1
+        scale = 0.125
+    }
+    row<Int> = blk_x() / heads
+    head<Int> = blk_x() % heads
     if (past < 0 || rows < 1 || rows > 8 || row >= rows || past + rows > capacity ||
         window < 1 || window > 2048) { return }
     first<Int> = past + row - window + 1
     if (first < 0) { first = 0 }
     count<Int> = past + rows - first
+    if (dspark) { count = past + row + 1 - first }
     t<Int> = tid_x()
     lane<Int> = t % 32
     warp<Int> = t / 32
-    q<Int> = queries + (row * 32 + head) * 128 * 8
-    kv_head<Int> = head / 4
+    q<Int> = queries + (row * heads + head) * head_size * 8
+    kv_head<Int> = head / group
     q0<Float32> = ld_f64(q + lane * 8) as Float32
     q1<Float32> = ld_f64(q + (lane + 32) * 8) as Float32
-    q2<Float32> = ld_f64(q + (lane + 64) * 8) as Float32
-    q3<Float32> = ld_f64(q + (lane + 96) * 8) as Float32
+    q2<Float32> = 0.0
+    q3<Float32> = 0.0
+    if (!dspark) {
+        q2 = ld_f64(q + (lane + 64) * 8) as Float32
+        q3 = ld_f64(q + (lane + 96) * 8) as Float32
+    }
     i<Int> = warp
     while (i < count) {
-        k<Int> = keys + ((first + i) * 8 + kv_head) * 128 * 8
+        k<Int> = keys + ((first + i) * key_heads + kv_head) * head_size * 8
         dot<Float32> = q0 * (ld_f64(k + lane * 8) as Float32)
         dot = dot + q1 * (ld_f64(k + (lane + 32) * 8) as Float32)
-        dot = dot + q2 * (ld_f64(k + (lane + 64) * 8) as Float32)
-        dot = dot + q3 * (ld_f64(k + (lane + 96) * 8) as Float32)
+        if (!dspark) {
+            dot = dot + q2 * (ld_f64(k + (lane + 64) * 8) as Float32)
+            dot = dot + q3 * (ld_f64(k + (lane + 96) * 8) as Float32)
+        }
         dot = dot + shfl_down_f32(dot, 16)
         dot = dot + shfl_down_f32(dot, 8)
         dot = dot + shfl_down_f32(dot, 4)
         dot = dot + shfl_down_f32(dot, 2)
         dot = dot + shfl_down_f32(dot, 1)
-        if (lane == 0) { st_shared_f32(i * 4, dot * (0.08838834764831845 as Float32)) }
+        if (lane == 0) { st_shared_f32(i * 4, dot * scale) }
         i = i + 8
     }
     kernel_barrier()
@@ -110,25 +133,29 @@ glm_dflash_block_attention(p<Int>) -> {
         kernel_barrier()
         step = step / 2
     }
-    if (t < 128) {
+    if (t < head_size) {
         sum<Float32> = 0.0
         for (idx in 0..count - 1) {
-            v<Int> = values + (((first + idx) * 8 + kv_head) * 128 + t) * 8
+            v<Int> = values + (((first + idx) * key_heads + kv_head) * head_size + t) * 8
             sum = sum + ld_shared_f32(idx * 4) * (ld_f64(v) as Float32)
         }
-        st_f64(output + ((row * 32 + head) * 128 + t) * 8, (sum / ld_shared_f32(scratch)) as Float)
+        st_f64(output + ((row * heads + head) * head_size + t) * 8, (sum / ld_shared_f32(scratch)) as Float)
     }
 }
 
 // Use the same CUDA positional table for context keys and draft Q/K.
-glm_dflash_rope_table(p<Int>) -> {
+glm_dflash_rope_table(p<Int>) -> { dflash_rope_table(p, 64) }
+
+glm_dspark_rope_table(p<Int>) -> { dflash_rope_table(p, 32) }
+
+dflash_rope_table(p<Int>, pairs<Int>) -> {
     output<Int> = ld_i64(p)
     positions<Int> = ld_i64(p + 8)
     item<Int> = blk_x() * 256 + tid_x()
-    row<Int> = item / 64
+    row<Int> = item / pairs
     if (row >= positions) { return }
-    pair<Int> = item % 64
-    theta<Float> = (row as Float) * vexp(-9.210340371976184 * (pair as Float) / 64.0)
+    pair<Int> = item % pairs
+    theta<Float> = (row as Float) * vexp(-9.210340371976184 * (pair as Float) / (pairs as Float))
     st_f64(output + item * 16, vcos(theta))
     st_f64(output + item * 16 + 8, vsin(theta))
 }
@@ -170,10 +197,15 @@ glm_dflash_add_norm(p<Int>) -> {
 }
 
 // K uses the logical context cursor as its output row. Q stays compact.
-glm_dflash_rotate_query(p<Int>) -> { glm_dflash_rotate(p, false) }
-glm_dflash_rotate_key(p<Int>) -> { glm_dflash_rotate(p, true) }
+glm_dflash_rotate_query(p<Int>) -> { glm_dflash_rotate(p, false, 128) }
+glm_dflash_rotate_key(p<Int>) -> { glm_dflash_rotate(p, true, 128) }
 
-glm_dflash_rotate(p<Int>, append<Bool>) -> {
+glm_dspark_rotate_query(p<Int>) -> { glm_dflash_rotate(p, false, 64) }
+
+glm_dspark_rotate_key(p<Int>) -> { glm_dflash_rotate(p, true, 64) }
+
+glm_dflash_rotate(p<Int>, append<Bool>, head_size<Int>) -> {
+    pairs<Int> = head_size / 2
     heads<Int> = ld_i64(p + 40)
     rows<Int> = ld_i64(p + 48)
     limit<Int> = ld_i64(p + 56)
@@ -183,18 +215,18 @@ glm_dflash_rotate(p<Int>, append<Bool>) -> {
     position<Int> = ld_i64(ld_i64(p + 32)) + row
     if (row >= rows || position < 0 || position >= limit) { return }
     head<Int> = blk_x() % heads
-    source<Int> = ld_i64(p) + (row * heads + head) * 128 * 8
+    source<Int> = ld_i64(p) + (row * heads + head) * head_size * 8
     norm<Int> = ld_i64(p + 16)
-    rope<Int> = ld_i64(p + 24) + position * 64 * 16
+    rope<Int> = ld_i64(p + 24) + position * pairs * 16
     out_row<Int> = row
     if (append) { out_row = position }
-    output<Int> = ld_i64(p + 8) + (out_row * heads + head) * 128 * 8
+    output<Int> = ld_i64(p + 8) + (out_row * heads + head) * head_size * 8
     lane<Int> = tid_x()
     x<Float> = ld_f64(source + lane * 8)
     sum<Float> = x * x
     st_shared_f64(lane, sum)
     kernel_barrier()
-    step<Int> = 64
+    step<Int> = pairs
     while (step > 0) {
         if (lane < step) {
             sum = sum + ld_shared_f64(lane + step)
@@ -203,18 +235,22 @@ glm_dflash_rotate(p<Int>, append<Bool>) -> {
         kernel_barrier()
         step = step / 2
     }
-    inv<Float> = 1.0 / vsqrt(ld_shared_f64(0) / 128.0 + 1e-5, 40)
-    pair<Int> = lane % 64
+    inv<Float> = 1.0 / vsqrt(ld_shared_f64(0) / (head_size as Float) + 1e-5, 40)
+    pair<Int> = lane % pairs
     first<Float> = ld_f64(source + pair * 8) * inv * ld_bf16(norm + pair * 2)
-    second<Float> = ld_f64(source + (pair + 64) * 8) * inv * ld_bf16(norm + (pair + 64) * 2)
+    second<Float> = ld_f64(source + (pair + pairs) * 8) * inv * ld_bf16(norm + (pair + pairs) * 2)
     cosine<Float> = ld_f64(rope + pair * 16)
     sine<Float> = ld_f64(rope + pair * 16 + 8)
     rotated<Float> = first * cosine - second * sine
-    if (lane >= 64) { rotated = first * sine + second * cosine }
+    if (lane >= pairs) { rotated = first * sine + second * cosine }
     st_f64(output + lane * 8, rotated)
 }
 
-glm_dflash_write_values(p<Int>) -> {
+glm_dflash_write_values(p<Int>) -> { dflash_write_values(p, 1024) }
+
+glm_dspark_write_values(p<Int>) -> { dflash_write_values(p, 4096) }
+
+dflash_write_values(p<Int>, width<Int>) -> {
     source<Int> = ld_i64(p)
     output<Int> = ld_i64(p + 8)
     past<Int> = ld_i64(ld_i64(p + 16))
@@ -223,8 +259,8 @@ glm_dflash_write_values(p<Int>) -> {
     kept<Int> = ld_i64(p + 40)
     if (kept != 0) { rows = ld_i64(kept) }
     i<Int> = blk_x() * 256 + tid_x()
-    if (i < rows * 1024 && past >= 0 && past + rows <= capacity) {
-        st_f64(output + (past * 1024 + i) * 8, ld_f64(source + i * 8))
+    if (i < rows * width && past >= 0 && past + rows <= capacity) {
+        st_f64(output + (past * width + i) * 8, ld_f64(source + i * 8))
     }
 }
 
