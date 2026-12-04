@@ -145,7 +145,7 @@ printf '%s\n' "$rollback" >"$artifacts/rollback"
 mixed=${VYBFORGE_DEVICE_GATE_MIXED:-0}
 case "$mixed" in
     0) ;;
-    1) [[ $rows == 4 && $rollback == 1 && $kda_rotate == 1 ]] || exit 2 ;;
+    1) [[ ( $rows == 4 || $rows == 8 || $rows == 16 ) && $rollback == 1 && $kda_rotate == 1 ]] || exit 2 ;;
     *) exit 2 ;;
 esac
 printf '%s\n' "$mixed" >"$artifacts/mixed"

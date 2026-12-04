@@ -74,7 +74,7 @@ struct GlmDeviceStack {
     stream<Int>, capacity<Int>, batch_rows<Int>, kda_heads<Int>, dsa_heads<Int>, input<Int>, output<Int>, row_count<Int>,
     cursor_fn<Int>, cursor_args<Int>, state_slot<Int>, state_slots<Int>, commit_fn<Int>, commit_args<Int>, state_base<Int>, state_bytes<Int>, kda_meta<Int>, prefixes<Vec<GlmStackKdaPrefix>>, layers<Vec<GlmStackLayer>>,
     scalar_input<Int>, scalar_output<Int>, scalar_layers<Vec<GlmStackLayer>>,
-    alternate_input<Int>, alternate_output<Int>, alternate_cursor_args<Int>, alternate_layers<Vec<GlmStackLayer>>,
+    alternate_rows<Int>, alternate_input<Int>, alternate_output<Int>, alternate_cursor_args<Int>, alternate_layers<Vec<GlmStackLayer>>,
     kda_fork<CudaCaptureFork>, dsa_fork<CudaCaptureFork>, tree<GlmStackTree>, memory<Vec<Int>>, graphs<Vec<Int>>
 }
 
@@ -393,7 +393,7 @@ stack_kda_weights(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<In
 
 stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, rank<Int>, load<Int>, pinned<Int>, bf16_module<Int>,
                  bf16_layout<GlmBf16Layout>, expert_transfer<their<GlmExpertTransfer> const>,
-                 retain_prefix<Bool>, scalar_view<Bool>, two_row_view<Bool>, tree_view<Bool>)<Bool> -> {
+                 retain_prefix<Bool>, scalar_view<Bool>, alternate_rows<Int>, tree_view<Bool>)<Bool> -> {
     start_ms<Int> = time_mono_millis()
     stream<Int> = stack.stream
     cap<Int> = stack.capacity
@@ -444,7 +444,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     cache_bytes<Int> = cap * 768 * 8
     dsa_layers<Int> = depth / 4
     rotating<Bool> = retain_prefix && !scalar_view && (env_get("VYBFORGE_DEVICE_KDA_ROTATE") else "0") == "1"
-    if ((two_row_view || tree_view) && !rotating) { return false }
+    if ((alternate_rows > 0 || tree_view) && !rotating) { return false }
     if (batch_rows > 1 && (env_get("VYBFORGE_DEVICE_KDA_OVERLAP") else "0") == "1") {
         stack.kda_fork = cuda_capture_fork_create()
         if (stack.kda_fork.stream == 0) { return false }
@@ -535,10 +535,10 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         if (stage_module == 0 || stack.cursor_fn == 0 || stack.cursor_args == 0) { return false }
         device_parameter_block(pinned, [stack.row_count, batch_rows, cap, stack.kda_meta, 0, 0, 0, 0, 0])
         if (tensor_upload_on(load, stack.cursor_args, pinned, 72) != 0 || cuda_stream_sync(load) != 0) { return false }
-        if (two_row_view) {
+        if (alternate_rows > 0) {
             stack.alternate_cursor_args = stack_alloc(stack, 72)
             if (stack.alternate_cursor_args == 0) { return false }
-            device_parameter_block(pinned, [stack.row_count, 2, cap, stack.kda_meta, 0, 0, 0, 0, 0])
+            device_parameter_block(pinned, [stack.row_count, alternate_rows, cap, stack.kda_meta, 0, 0, 0, 0, 0])
             if (tensor_upload_on(load, stack.alternate_cursor_args, pinned, 72) != 0 || cuda_stream_sync(load) != 0) { return false }
         }
     }
@@ -577,16 +577,18 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         scalar = stack_workspace(stack, 1, experts, layer_module, shared_shards)
         if (!workspace_valid(borrow(scalar))) { return false }
     }
-    two<GlmStackWorkspace> = primary
-    alternate_width<Int> = batch_rows
-    if (two_row_view) { alternate_width = 2 }
-    two_modules<GlmStackModules> = modules
-    if (two_row_view || tree_view) {
-        two = stack_workspace(stack, alternate_width, experts, layer_module, shared_shards)
-        if (!workspace_valid(borrow(two))) { return false }
-        if (two_row_view && stage_layout == "paired-fused-reduce") {
-            two_modules.grouped = module_load_path(base + "glm_exl3_stage_fused_reduce2.ptx")
-            if (two_modules.grouped == 0) { return false }
+    alternate<GlmStackWorkspace> = primary
+    alternate_width<Int> = alternate_rows
+    if (tree_view) { alternate_width = batch_rows }
+    alternate_modules<GlmStackModules> = modules
+    if (alternate_rows > 0 || tree_view) {
+        alternate = stack_workspace(stack, alternate_width, experts, layer_module, shared_shards)
+        if (!workspace_valid(borrow(alternate))) { return false }
+        if (!tree_view && stage_layout == "paired-fused-reduce") {
+            alternate_stage<String> = base + "glm_exl3_stage_fused_reduce.ptx"
+            if (alternate_width == 2) { alternate_stage = base + "glm_exl3_stage_fused_reduce2.ptx" }
+            alternate_modules.grouped = module_load_path(alternate_stage)
+            if (alternate_modules.grouped == 0) { return false }
         }
     }
     primary_layers<Vec<GlmStackLayer>> = Vec()
@@ -606,7 +608,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         if (!stack_track(stack, ffn_weights.arena)) { return false }
         attention<GlmStackAttention> = stack_empty_attention()
         scalar_attention<GlmStackAttention> = stack_empty_attention()
-        two_attention<GlmStackAttention> = stack_empty_attention()
+        alternate_attention<GlmStackAttention> = stack_empty_attention()
         if (layer % 4 == 3) {
             dsa<GlmDsaLayerImage> = stack_dsa_weights(borrow(plan.small), dir, shards, layer, load, pinned,
                 attention_layout, rank, stack.dsa_heads)
@@ -617,14 +619,14 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
                 scalar_attention = stack_capture_dsa(stack, borrow(scalar), modules, borrow(dsa.projection), borrow(dsa.mla), state_ptr, 0)
                 if (scalar_attention.dsa_projection.output_graph == 0) { return false }
             }
-            if (two_row_view || tree_view) {
+            if (alternate_rows > 0 || tree_view) {
                 branch_rows<Int> = 0
                 if (tree_view) {
                     branch_rows = stack_tree_dsa_layer(stack, state_ptr, alternate_width, pinned)
                     if (branch_rows == 0) { return false }
                 }
-                two_attention = stack_capture_dsa(stack, borrow(two), two_modules, borrow(dsa.projection), borrow(dsa.mla), state_ptr, branch_rows)
-                if (two_attention.dsa_projection.output_graph == 0) { return false }
+                alternate_attention = stack_capture_dsa(stack, borrow(alternate), alternate_modules, borrow(dsa.projection), borrow(dsa.mla), state_ptr, branch_rows)
+                if (alternate_attention.dsa_projection.output_graph == 0) { return false }
             }
             state_ptr = state_ptr + cache_bytes
         } else {
@@ -638,11 +640,11 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
                 scalar_attention = stack_capture_kda(stack, borrow(scalar), modules, borrow(kda.weights), state_ptr, 0, 0)
                 if (scalar_attention.kda.graph == 0 && scalar_attention.sharded.arena == 0) { return false }
             }
-            if (two_row_view || tree_view) {
+            if (alternate_rows > 0 || tree_view) {
                 parents<Int> = 0
                 if (tree_view) { parents = stack.tree.parents }
-                two_attention = stack_capture_kda(stack, borrow(two), two_modules, borrow(kda.weights), state_ptr, 0, parents)
-                if (two_attention.kda.graph == 0 && two_attention.sharded.arena == 0) { return false }
+                alternate_attention = stack_capture_kda(stack, borrow(alternate), alternate_modules, borrow(kda.weights), state_ptr, 0, parents)
+                if (alternate_attention.kda.graph == 0 && alternate_attention.sharded.arena == 0) { return false }
             }
             if (retain_prefix && !rotating) {
                 stack.prefixes.push(GlmStackKdaPrefix { current = state_ptr, candidates = saved })
@@ -669,8 +671,8 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
             attention, borrow(primary_layers))) { return false }
         if (scalar_view && !stack_capture_layer(stack, borrow(scalar), modules, borrow(ffn_weights), table, layer,
             scalar_attention, borrow(scalar_layers))) { return false }
-        if ((two_row_view || tree_view) && !stack_capture_layer(stack, borrow(two), two_modules, borrow(ffn_weights), table, layer,
-            two_attention, borrow(alternate_layers))) { return false }
+        if ((alternate_rows > 0 || tree_view) && !stack_capture_layer(stack, borrow(alternate), alternate_modules, borrow(ffn_weights), table, layer,
+            alternate_attention, borrow(alternate_layers))) { return false }
         capture_ms = capture_ms + time_mono_millis() - capture_start
         println("GLM_DEVICE_STACK_READY rank=" + rank.to_string() + " layer=" + layer.to_string())
         device_memory(rank, "loader_layer_" + layer.to_string())
@@ -683,9 +685,10 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         stack.scalar_input = scalar.rows
         stack.scalar_output = scalar.rows + (depth % 2) * 16384 * 8
     }
-    if (two_row_view || tree_view) {
-        stack.alternate_input = two.rows
-        stack.alternate_output = two.rows + (depth % 2) * alternate_width * 16384 * 8
+    if (alternate_rows > 0 || tree_view) {
+        stack.alternate_rows = alternate_width
+        stack.alternate_input = alternate.rows
+        stack.alternate_output = alternate.rows + (depth % 2) * alternate_width * 16384 * 8
         stack.alternate_layers = alternate_layers
     }
     if (packed_kda) {
@@ -710,64 +713,67 @@ glm_device_stack_load(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<
 share(all)
 glm_device_stack_load_rows(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
                             compute<Int>, transfer<Int>, batch_rows<Int>)<GlmDeviceStack> -> {
-    return stack_load(dir, shards, depth, rank, capacity, compute, transfer, batch_rows, false, false, false, false)
+    return stack_load(dir, shards, depth, rank, capacity, compute, transfer, batch_rows, false, false, 0, false)
 }
 
 share(all)
 glm_device_stack_load_verify(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
                               compute<Int>, transfer<Int>, batch_rows<Int>)<GlmDeviceStack> -> {
-    return stack_load(dir, shards, depth, rank, capacity, compute, transfer, batch_rows, true, false, false, false)
+    return stack_load(dir, shards, depth, rank, capacity, compute, transfer, batch_rows, true, false, 0, false)
 }
 
 share(all)
 glm_device_stack_load_hybrid(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
                               compute<Int>, transfer<Int>)<GlmDeviceStack> -> {
-    return stack_load(dir, shards, depth, rank, capacity, compute, transfer, 4, true, true, false, false)
+    return stack_load(dir, shards, depth, rank, capacity, compute, transfer, 4, true, true, 0, false)
 }
 
 // Both graph widths use the same resident weights, KDA ring and DSA cache.
 share(all)
 glm_device_stack_load_mixed(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
-                            compute<Int>, transfer<Int>)<GlmDeviceStack> -> {
-    return stack_load(dir, shards, depth, rank, capacity, compute, transfer, 4, true, false, true, false)
+                            compute<Int>, transfer<Int>, wide_rows<Int>, narrow_rows<Int>)<GlmDeviceStack> -> {
+    return stack_load(dir, shards, depth, rank, capacity, compute, transfer, wide_rows, true, false, narrow_rows, false)
 }
 
 // The owner retains the memory and graphs. This descriptor selects the
-// two-row launch parameters and tracks the same device state cursor.
+// alternate launch parameters and tracks the same device state cursor.
 share(all)
-glm_device_stack_two_row_view(owner<their<GlmDeviceStack> const>)<GlmDeviceStack> -> {
-    return GlmDeviceStack { stream = owner.stream, capacity = owner.capacity, batch_rows = 2,
+glm_device_stack_alternate_view(owner<their<GlmDeviceStack> const>)<GlmDeviceStack> -> {
+    return GlmDeviceStack { stream = owner.stream, capacity = owner.capacity, batch_rows = owner.alternate_rows,
         kda_heads = owner.kda_heads, dsa_heads = owner.dsa_heads, input = owner.alternate_input, output = owner.alternate_output,
         row_count = owner.row_count, cursor_fn = owner.cursor_fn, cursor_args = owner.alternate_cursor_args,
         state_slot = owner.state_slot, state_slots = owner.state_slots, commit_fn = owner.commit_fn,
         commit_args = owner.commit_args, state_base = owner.state_base, state_bytes = owner.state_bytes, kda_meta = owner.kda_meta,
         prefixes = Vec(), layers = owner.alternate_layers, scalar_input = 0, scalar_output = 0, scalar_layers = Vec(),
-        alternate_input = 0, alternate_output = 0, alternate_cursor_args = 0, alternate_layers = Vec(),
+        alternate_rows = 0, alternate_input = 0, alternate_output = 0, alternate_cursor_args = 0, alternate_layers = Vec(),
         kda_fork = cuda_capture_fork_empty(), dsa_fork = cuda_capture_fork_empty(), tree = stack_tree_empty(), memory = Vec(), graphs = Vec() }
 }
 
 share(all)
 glm_device_stack_load_tree(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
                            compute<Int>, transfer<Int>)<GlmDeviceStack> -> {
-    return stack_load(dir, shards, depth, rank, capacity, compute, transfer, 4, true, false, false, true)
+    return stack_load(dir, shards, depth, rank, capacity, compute, transfer, 4, true, false, 0, true)
 }
 
 share(all)
 glm_device_stack_tree_view(owner<their<GlmDeviceStack> const>)<GlmDeviceStack> -> {
-    decoder<GlmDeviceStack> = glm_device_stack_two_row_view(owner)
-    decoder.batch_rows = owner.batch_rows
+    decoder<GlmDeviceStack> = glm_device_stack_alternate_view(owner)
     decoder.tree = owner.tree
     decoder.tree.active = true
     return decoder
 }
 
 stack_load(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
-           compute<Int>, transfer<Int>, batch_rows<Int>, retain_prefix<Bool>, scalar_view<Bool>, two_row_view<Bool>, tree_view<Bool>)<GlmDeviceStack> -> {
+           compute<Int>, transfer<Int>, batch_rows<Int>, retain_prefix<Bool>, scalar_view<Bool>, alternate_rows<Int>, tree_view<Bool>)<GlmDeviceStack> -> {
     stack<GlmDeviceStack> = GlmDeviceStack { stream = compute, capacity = capacity, batch_rows = batch_rows, kda_heads = 64, dsa_heads = 64, input = 0, output = 0, row_count = 0,
-        cursor_fn = 0, cursor_args = 0, state_slot = 0, state_slots = 0, commit_fn = 0, commit_args = 0, state_base = 0, state_bytes = 0, kda_meta = 0, prefixes = Vec(), layers = Vec(), scalar_input = 0, scalar_output = 0, scalar_layers = Vec(), alternate_input = 0, alternate_output = 0, alternate_cursor_args = 0, alternate_layers = Vec(),
+        cursor_fn = 0, cursor_args = 0, state_slot = 0, state_slots = 0, commit_fn = 0, commit_args = 0, state_base = 0, state_bytes = 0, kda_meta = 0, prefixes = Vec(), layers = Vec(), scalar_input = 0, scalar_output = 0, scalar_layers = Vec(), alternate_rows = 0, alternate_input = 0, alternate_output = 0, alternate_cursor_args = 0, alternate_layers = Vec(),
         kda_fork = cuda_capture_fork_empty(), dsa_fork = cuda_capture_fork_empty(), tree = stack_tree_empty(), memory = Vec(), graphs = Vec() }
     if (compute == 0 || transfer == 0 || depth < 1 || depth > 45 || rank < 0 || rank > 1 ||
         shards <= 0 || capacity < batch_rows || capacity > 512 || batch_rows < 1 || batch_rows > 16 || (retain_prefix && batch_rows < 2)) { return stack }
+    if (alternate_rows != 0 &&
+        ((alternate_rows != 2 && alternate_rows != 4) || alternate_rows >= batch_rows || !retain_prefix || scalar_view || tree_view)) {
+        return stack
+    }
     kda_layout<String> = env_get("VYBFORGE_DEVICE_KDA_LAYOUT") else "replicated"
     if (kda_layout == "head-sharded") { stack.kda_heads = 32 }
     else if (kda_layout != "replicated") { return stack }
@@ -801,7 +807,7 @@ stack_load(dir<String>, shards<Int>, depth<Int>, rank<Int>, capacity<Int>,
         if (pipelined) { expert_transfer = glm_device_expert_transfer_open(dir, shards, transfer) }
         if (!pipelined || expert_transfer.stream != 0) {
             ready = stack_build(borrow(stack), dir, shards, depth, rank, transfer, host, bf16_module, layout,
-                borrow(expert_transfer), retain_prefix, scalar_view, two_row_view, tree_view)
+                borrow(expert_transfer), retain_prefix, scalar_view, alternate_rows, tree_view)
         }
         device_memory(rank, "loader_before_staging_release")
         glm_device_expert_transfer_close(borrow(expert_transfer))

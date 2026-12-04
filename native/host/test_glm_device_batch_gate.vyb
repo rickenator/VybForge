@@ -8,7 +8,7 @@ import device_bf16::{device_parameter_block}
 import glm_numerical_trace::{glm_gate_begin, glm_gate_write_ptr}
 import glm_device_rank::{glm_device_comm_create}
 import glm_device_collective::{GlmDeviceCollective, glm_device_collective_create}
-import glm_device_stack::{GlmDeviceStack, glm_device_stack_load_rows, glm_device_stack_load_verify, glm_device_stack_reset, glm_device_stack_enqueue, glm_device_stack_gate_enqueue_rows, glm_device_stack_retain_prefix, glm_device_stack_report_experts, glm_device_stack_load_mixed, glm_device_stack_two_row_view,
+import glm_device_stack::{GlmDeviceStack, glm_device_stack_load_rows, glm_device_stack_load_verify, glm_device_stack_reset, glm_device_stack_enqueue, glm_device_stack_gate_enqueue_rows, glm_device_stack_retain_prefix, glm_device_stack_report_experts, glm_device_stack_load_mixed, glm_device_stack_alternate_view,
     glm_device_stack_load_tree, glm_device_stack_tree_view, glm_device_stack_commit_tree,
     GlmDraftTaps, glm_device_stack_open_taps, glm_device_stack_enqueue_tapped}
 import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_token_create, glm_device_head_batch_create, glm_device_head_batch_enqueue}
@@ -129,10 +129,23 @@ gate_prefill(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceColle
     return 1
 }
 
-// Alternate four and two rows on the same KDA ring and DSA cache.
+// Alternate causal windows on the same KDA ring and DSA cache.
 gate_prefill_mixed(wide<their<GlmDeviceStack> const>, narrow<their<GlmDeviceStack> const>,
                    collective<their<GlmDeviceCollective> const>, wide_embed<GateEmbedding>,
                    narrow_embed<GateEmbedding>, ids<Int>, host<Int>)<Int> -> {
+    if (narrow.batch_rows == 4) {
+        if (!gate_window(wide, collective, wide_embed, ids, host, 20, 0, 3) ||
+            glm_device_stack_retain_prefix(wide, 3) != 0 ||
+            !gate_window(narrow, collective, narrow_embed, ids + 3 * 8, host, 20, 3, 4) ||
+            glm_device_stack_retain_prefix(narrow, 4) != 0 ||
+            !gate_window(wide, collective, wide_embed, ids + 7 * 8, host, 20, 7, 8) ||
+            glm_device_stack_retain_prefix(wide, 8) != 0 ||
+            !gate_window(narrow, collective, narrow_embed, ids + 15 * 8, host, 20, 15, 4) ||
+            glm_device_stack_retain_prefix(narrow, 4) != 0 ||
+            !gate_window(narrow, collective, narrow_embed, ids + 19 * 8, host, 20, 19, 1) ||
+            glm_device_stack_retain_prefix(narrow, 1) != 0) { return -1 }
+        return 0
+    }
     if (!gate_window(wide, collective, wide_embed, ids + 28 * 8, host, 20, 0, 1) ||
         glm_device_stack_retain_prefix(wide, 1) != 0) { return -1 }
     for (part in 0..2) {
@@ -149,7 +162,13 @@ gate_prefill_mixed(wide<their<GlmDeviceStack> const>, narrow<their<GlmDeviceStac
 load_gate_stack(checkpoint<String>, rank<Int>, compute<Int>, transfer<Int>, rollback<Bool>, rows<Int>,
                 mixed<Bool>, tree_mode<Bool>)<GlmDeviceStack> -> {
     if (tree_mode) { return glm_device_stack_load_tree(checkpoint, 83, 45, rank, 32, compute, transfer) }
-    if (mixed) { return glm_device_stack_load_mixed(checkpoint, 83, 45, rank, 32, compute, transfer) }
+    if (mixed) {
+        capacity<Int> = 32
+        narrow<Int> = 2
+        if (rows > 4) { narrow = 4 }
+        if (rows == 16) { capacity = 48 }
+        return glm_device_stack_load_mixed(checkpoint, 83, 45, rank, capacity, compute, transfer, rows, narrow)
+    }
     if (rollback || rows > 4) {
         capacity<Int> = 32
         if (rows == 16) { capacity = 48 }
@@ -277,7 +296,8 @@ main()<Int> -> {
     tree_mode<Bool> = (env_get("VYBFORGE_DEVICE_GATE_TREE") else "0") == "1"
     width<Int> = (env_get("VYBFORGE_DEVICE_GATE_ROWS") else "4").to_int()
     if (width != 2 && width != 4 && width != 6 && width != 8 && width != 16) { return 2 }
-    if ((mixed || tree_mode) && (width != 4 || !rollback)) { return 2 }
+    if (mixed && ((width != 4 && width != 8 && width != 16) || !rollback)) { return 2 }
+    if (tree_mode && (width != 4 || !rollback)) { return 2 }
     if (tree_mode && (mixed || replay)) { return 2 }
     stack<GlmDeviceStack> = load_gate_stack(checkpoint, rank, compute, transfer, rollback, width, mixed, tree_mode)
     if (stack.input == 0 || stack.layers.len() != 45) { return 3 }
@@ -311,7 +331,7 @@ main()<Int> -> {
     decode_embedding<GateEmbedding> = embedding
     last_prefill<Int> = -1
     if (mixed || tree_mode) {
-        decode = glm_device_stack_two_row_view(borrow(stack))
+        decode = glm_device_stack_alternate_view(borrow(stack))
         if (tree_mode) { decode = glm_device_stack_tree_view(borrow(stack)) }
         decode_width<Int> = decode.batch_rows
         decode_head = glm_device_head_batch_create(borrow(token), lm, decode.output, decode_width, true)
@@ -366,11 +386,13 @@ main()<Int> -> {
     if (rollback) {
         retained<String> = "1,2,3"
         if (width == 2 || mixed) { retained = "1" }
-        if (width > 4) { retained = (20 % width).to_string() }
+        if (width > 4 && !mixed) { retained = (20 % width).to_string() }
+        if (mixed && width == 8) { retained = "3,1" }
+        if (mixed && width == 16) { retained = "3,8,1" }
         println("GLM_DEVICE_GATE_ROLLBACK_OK rank=" + rank.to_string() + " retained_prefix_lengths=" + retained)
     }
     if (mixed) {
-        println("GLM_DEVICE_GATE_MIXED_OK rank=" + rank.to_string() + " widths=4,2")
+        println("GLM_DEVICE_GATE_MIXED_OK rank=" + rank.to_string() + " widths=" + width.to_string() + "," + decode.batch_rows.to_string())
     }
     if (tree_mode) {
         println("GLM_DEVICE_GATE_TREE_OK rank=" + rank.to_string() + " followed_commit_layers=45")
