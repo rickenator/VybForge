@@ -5198,3 +5198,29 @@ directly from its pinned verifier report. Its paired benchmark
 is queued.
 [Vyb ownership fix](https://github.com/rickenator/Vyb/commit/a93fdc2f)
 [Native pinned-verdict source](https://github.com/rickenator/VybForge/commit/674f7e8)
+
+The allocation-free adaptive verdict at 674f7e8 matched both
+45-layer numerical captures, mixed rollback, and all 1,280
+caller IDs. Short medians were 19.7585 and 19.0149. Process
+RSS between the first and eighth completed requests rose
+68 KiB on Lefty and 96 KiB on Righty. The report still shows
+a small host RSS trend despite removing the verdict vector.
+
+The separate draft context overlap candidate at b63ee60 reached
+19.2952 code and 18.9150 math tokens/s with exact parity.
+The adaptive version runs the same overlap during four-row
+windows and retains serial projection during two-row windows.
+Its mixed gate passed both captures and its caller suite is queued.
+[Fixed four-row context overlap receipts](https://github.com/rickenator/VybForge/tree/6cd67a2/doc/benchmarks/2026-12-03-spark-target-layout/draft-context-overlap)
+
+Vyb ee508469 removes a 65,536-slot scan from retired buffer release
+and uses one lock across the pool and string registry. The CPU
+verdict probe took 32.38 seconds with the original quarantine and
+0.19 seconds with the indexed version. The eight-thread, 1.2 million
+buffer stress passed both directly and with AddressSanitizer.
+168 language tests passed. The full native executable linked on
+Godzilla after ad381b81 exported the same positioned-read helper
+available to the JIT. VybForge 5fdce26 stages the compiler and
+runtime by digest for the paired AOT benchmark.
+[Quarantine and native-link source](https://github.com/rickenator/Vyb/commit/ad381b81)
+[Paired AOT source](https://github.com/rickenator/VybForge/commit/5fdce26)
