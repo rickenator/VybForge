@@ -645,7 +645,7 @@ struct DflashLookahead {
 }
 
 struct DflashMargins {
-    runner<Int>, merge<Int>, params<Int>, pairs<Int>, gathered<Int>, output<Int>
+    runner<Int>, merge<Int>, params<Int>, pairs<Int>, gathered<Int>, output<Int>, rows<Int>, adaptive<Bool>
 }
 
 struct DflashServing {
@@ -670,12 +670,17 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
     if ((stack.tree.active || cache) && (env_get("VYBFORGE_DFLASH2_SELECTOR") else "0") != "0") { return DflashServing?() }
     if (pack == 0 || accept == 0) { return DflashServing?() }
     trace_margins<Bool> = (env_get("VYBFORGE_DFLASH2_MARGIN_TRACE") else "0") == "1"
-    if (trace_margins && (stack.tree.active || adaptive || history || cache || prefill.batch_rows != 4 ||
+    adaptive_margins<Bool> = (env_get("VYBFORGE_DEVICE_SPEC_MODE") else "") == "dflash-confidence"
+    margin_rows<Int> = 0
+    if (trace_margins) { margin_rows = 3 }
+    if (adaptive_margins) { margin_rows = 1 }
+    if (margin_rows != 0 && (stack.tree.active || history || cache || prefill.batch_rows != 4 ||
         (env_get("VYBFORGE_DFLASH2_SELECTOR") else "0") != "0")) { return DflashServing?() }
+    if ((trace_margins && adaptive) || (adaptive_margins && stack.batch_rows != 2)) { return DflashServing?() }
     anchor<Int> = prefill_verifier.memory
     head_tokens<Int> = prefill_verifier.head.tokens
     if (stack.tree.active) { anchor = verifier.memory; head_tokens = verifier.head.tokens }
-    model<GlmDeviceDflash> = glm_device_dflash_create(checkpoint, prefill, target, lm, anchor, stack.tree.active || trace_margins, cache && !joint_head)
+    model<GlmDeviceDflash> = glm_device_dflash_create(checkpoint, prefill, target, lm, anchor, stack.tree.active || margin_rows != 0, cache && !joint_head)
     if (model.arena == 0) { return DflashServing?() }
     probe<Int> = 0
     append<Int> = 0
@@ -700,7 +705,7 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
     if (cache) { bytes = bytes + 168; host_bytes = 320 }
     if (joint_head) { bytes = bytes + 80; host_bytes = 400 }
     margin_start<Int> = bytes
-    if (trace_margins) { bytes = bytes + 160 + 96 + 192 + 24 }
+    if (margin_rows > 0) { bytes = bytes + 160 + margin_rows * 104 }
     params<Int> = dev_alloc(bytes)
     host<Int> = pinned_alloc(host_bytes)
     if (params == 0 || host == 0) {
@@ -793,19 +798,20 @@ dflash_serving_open(checkpoint<String>, stack<their<GlmDeviceStack> const>, targ
             if (rc == 0) { rc = tensor_upload_on(stack.stream, lookahead.pack, host + 160, parameter_bytes) }
         }
     }
-    margins<DflashMargins> = DflashMargins { runner = 0, merge = 0, params = 0, pairs = 0, gathered = 0, output = 0 }
-    if (rc == 0 && trace_margins) {
+    margins<DflashMargins> = DflashMargins { runner = 0, merge = 0, params = 0, pairs = 0, gathered = 0, output = 0,
+        rows = margin_rows, adaptive = adaptive_margins }
+    if (rc == 0 && margin_rows > 0) {
         margins.runner = module_func(lm, "glm_head_probe_margins")
         margins.merge = module_func(lm, "glm_head_merge_margins")
         margins.params = params + margin_start
         margins.pairs = margins.params + 160
-        margins.gathered = margins.pairs + 96
-        margins.output = margins.gathered + 192
+        margins.gathered = margins.pairs + margin_rows * 32
+        margins.output = margins.gathered + margin_rows * 64
         if (margins.runner == 0 || margins.merge == 0 || model.head.logits == 0) { rc = -1 }
         if (rc == 0) {
             device_parameter_block(host, [model.head.logits, model.head.candidates, margins.pairs,
                 target.first_vocab, 77440, 1, 0, 0, 0])
-            device_parameter_block(host + 80, [margins.gathered, margins.output, 3, 0, 0, 0, 0, 0, 0])
+            device_parameter_block(host + 80, [margins.gathered, margins.output, margin_rows, 0, 0, 0, 0, 0, 0])
             rc = tensor_upload_on(stack.stream, margins.params, host, 160)
         }
     }
@@ -915,9 +921,9 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
                 glm_device_reduce_join(collective) != 0 || cuda_stream_sync(stack.stream) != 0) { return -1 }
         }
         narrow<Bool> = draft.narrow.args != 0 &&
-            (narrow_next || (adaptive_wide && limit - emitted <= stack.batch_rows))
+            (narrow_next || ((adaptive_wide || draft.margins.adaptive) && limit - emitted <= stack.batch_rows))
         window_width<Int> = width
-        if (narrow) { window_width = stack.batch_rows; narrow_rounds = narrow_rounds + 1 }
+        if (narrow) { window_width = stack.batch_rows }
         wanted<Int> = window_width - 1
         if (limit - emitted < window_width) { wanted = limit - emitted - 1 }
         freedom {
@@ -943,14 +949,26 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
                 lookahead_rounds = lookahead_rounds + 1
             } else {
                 if (glm_device_dflash_propose(borrow(draft.model), collective.comm, narrow) != 0) { return -1 }
-                if (draft.margins.runner != 0) {
-                    if (launch1_on(stack.stream, draft.margins.runner, 3, 256, draft.margins.params) != 0) { return -1 }
+                if (draft.margins.runner != 0 && (!draft.margins.adaptive || wanted > 1)) {
+                    rows<Int> = draft.margins.rows
+                    if (launch1_on(stack.stream, draft.margins.runner, rows, 256, draft.margins.params) != 0) { return -1 }
                     freedom {
-                        if (ncclAllGather(draft.margins.pairs, draft.margins.gathered, 12, 8,
+                        if (ncclAllGather(draft.margins.pairs, draft.margins.gathered, rows * 4, 8,
                             collective.comm, stack.stream) != 0) { return -1 }
                     }
                     if (launch1_on(stack.stream, draft.margins.merge, 1, 32, draft.margins.params + 80) != 0 ||
-                        tensor_download_on(stack.stream, copy_flag, draft.margins.output, 24) != 0) { return -1 }
+                        tensor_download_on(stack.stream, copy_flag, draft.margins.output, rows * 8) != 0) { return -1 }
+                    if (draft.margins.adaptive) {
+                        if (cuda_stream_sync(stack.stream) != 0) { return -1 }
+                        freedom { narrow = at(from<loc<Float>>(copy_flag)) < 0.5 }
+                        if (narrow) {
+                            window_width = stack.batch_rows
+                            wanted = window_width - 1
+                            freedom { at(from<loc<Int>>(counts)) = wanted }
+                            if (tensor_upload_on(stack.stream, draft.count, counts, 8) != 0 ||
+                                cuda_copy_on(stack.stream, verifier.memory, draft.anchor, 8) != 0) { return -1 }
+                        }
+                    }
                 }
                 if (wanted == width - 1 && draft.lookahead.check != 0) {
                     postcheck = draft.lookahead.check
@@ -959,6 +977,7 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
             }
         }
         reuse_lookahead = false
+        if (narrow) { narrow_rounds = narrow_rounds + 1 }
         verified<GlmVerifiedTokens> = GlmVerifiedTokens { emitted = Vec(), committed_rows = 0, stopped = true }
         if (stack.tree.active) {
             if (wanted >= 2) {
@@ -998,7 +1017,7 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
         accepted_drafts<Int> = verified.committed_rows - 1
         accepted = accepted + accepted_drafts
         accepted_histogram[accepted_drafts] = accepted_histogram[accepted_drafts] + 1
-        if (rank == 0 && draft.margins.runner != 0 && wanted > 0) {
+        if (rank == 0 && draft.margins.runner != 0 && !draft.margins.adaptive && wanted > 0) {
             freedom {
                 gap0<Float> = at(from<loc<Float>>(copy_flag))
                 gap1<Float> = at(from<loc<Float>>(copy_flag + 8))
@@ -1016,7 +1035,7 @@ generate_dflash(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifie
         }
         // After a first-position rejection, try one cheaper window before
         // returning to the full proposal block. Both ranks see the verdict.
-        narrow_next = !narrow && verified.committed_rows == 1
+        narrow_next = !draft.margins.adaptive && !narrow && verified.committed_rows == 1
         if (adaptive_wide) {
             // Expand only after consecutive fully verified narrow windows.
             // Keep the wide path while at least six target rows are useful.
@@ -1421,7 +1440,7 @@ load_generation_stack(checkpoint<String>, rank<Int>, capacity<Int>, compute<Int>
     if (mode == "dflash-adaptive-wide") {
         return glm_device_stack_load_mixed(checkpoint, 83, 45, rank, capacity, compute, transfer, 8, 4)
     }
-    if (mode == "mtp-mixed" || mode == "dflash-adaptive") { return glm_device_stack_load_mixed(checkpoint, 83, 45, rank, capacity, compute, transfer, 4, 2) }
+    if (mode == "mtp-mixed" || mode == "dflash-adaptive" || mode == "dflash-confidence") { return glm_device_stack_load_mixed(checkpoint, 83, 45, rank, capacity, compute, transfer, 4, 2) }
     if (mode == "mtp") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 2) }
     if (mode == "mtp-wide" || mode == "dflash-wide") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 8) }
     if (mode == "dflash-two") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 2) }
@@ -1441,7 +1460,7 @@ main()<Int> -> {
     capacity<Int> = 512
     mode<String> = env_get("VYBFORGE_DEVICE_SPEC_MODE") else "off"
     tree<Bool> = mode == "mtp-tree" || mode == "dflash-tree"
-    adaptive<Bool> = mode == "dflash-adaptive" || mode == "dflash-adaptive-wide"
+    adaptive<Bool> = mode == "dflash-adaptive" || mode == "dflash-adaptive-wide" || mode == "dflash-confidence"
     mixed<Bool> = mode == "mtp-mixed" || adaptive || tree
     replay<Bool> = (env_get("VYBFORGE_DEVICE_STACK_REPLAY") else "0") == "1"
     if (tree && (replay || (env_get("VYBFORGE_DEVICE_MTP_VERIFY_GPU") else "0") != "1" ||
