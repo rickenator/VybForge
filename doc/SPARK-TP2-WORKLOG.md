@@ -4362,3 +4362,10 @@ leaves the target's original reduction order intact. The
 host binary and GPU PTX build. Validation covers retained
 prefixes of one, nine, fifteen and sixteen on both ranks and
 an end-to-end comparison with the frozen greedy output.
+
+The packed shared-expert input projections at 063afde matched
+both 45-layer byte captures, all three retained prefixes and
+the complete tree commit. Its four-row windows took
+142.344–152.600 ms. The corresponding uncompressed vector-load
+control ranged from 143.764 to 146.614 ms. The paired serving
+run is queued.
