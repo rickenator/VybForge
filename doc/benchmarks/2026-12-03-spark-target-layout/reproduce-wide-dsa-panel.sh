@@ -33,6 +33,7 @@ VYBFORGE_DEVICE_GATE_ROWS=16 VYBFORGE_DEVICE_GATE_ROLLBACK=1 \
     bash scripts/device_gate_pair.sh "$tag-gate" "$gate"
 (cd "$gate" && sha256sum -c "$repo/doc/benchmarks/2026-12-03-spark-target-layout/target-gate/numeric.sha256") |
     tee "$gate/numeric-check.log"
+if [[ ${VYBFORGE_DEVICE_GATE_ACTIVE_PREFIX:-0} == 1 ]]; then exit 0; fi
 
 export VYBFORGE_DEVICE_SPEC_MODE=lookup-sixteen
 VYBFORGE_DEVICE_ARTIFACTS="$base/$tag-cli" bash scripts/device_pair.sh code 40 "$tag-cli"

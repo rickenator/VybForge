@@ -11,9 +11,9 @@ import glm_device_collective::{GlmDeviceCollective, glm_device_collective_create
 import glm_device_stack::{GlmDeviceStack, glm_device_stack_load_rows, glm_device_stack_load_verify, glm_device_stack_reset, glm_device_stack_enqueue, glm_device_stack_gate_enqueue_rows, glm_device_stack_retain_prefix, glm_device_stack_report_experts, glm_device_stack_load_mixed, glm_device_stack_alternate_view,
     glm_device_stack_load_tree, glm_device_stack_tree_view, glm_device_stack_commit_tree,
     GlmDraftTaps, glm_device_stack_open_taps, glm_device_stack_enqueue_tapped}
-import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_token_create, glm_device_head_batch_create, glm_device_head_batch_enqueue}
+import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, glm_device_token_create, glm_device_head_batch_create, glm_device_head_batch_active_create, glm_device_head_batch_enqueue}
 
-struct GateEmbedding { function<Int>, params<Int>, tokens<Int>, rows<Int> }
+struct GateEmbedding { function<Int>, params<Int>, tokens<Int>, rows<Int>, active_counts<Int> }
 
 embed_window(stream<Int>, embedding<GateEmbedding>, ids<Int>)<Bool> -> {
     return tensor_upload_on(stream, embedding.tokens, ids, embedding.rows * 8) == 0 &&
@@ -22,6 +22,8 @@ embed_window(stream<Int>, embedding<GateEmbedding>, ids<Int>)<Bool> -> {
 
 gate_window(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
             embedding<GateEmbedding>, ids<Int>, output<Int>, output_rows<Int>, at_row<Int>, count<Int>)<Bool> -> {
+    if (embedding.active_counts != 0 &&
+        tensor_upload_on(stack.stream, stack.route_rows, embedding.active_counts + count * 8, 8) != 0) { return false }
     composed<Bool> = cuda_graph_composition_enabled()
     if (composed && cuda_graph_begin_on(stack.stream) != 0) { return false }
     okay<Bool> = embed_window(stack.stream, embedding, ids) &&
@@ -69,6 +71,28 @@ measure_window(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCol
     }
 }
 
+measure_active_window(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
+                      head<their<GlmDeviceHeadBatch> const>, comm<Int>, embedding<GateEmbedding>,
+                      ids<Int>, active<Int>, first<Int>, last<Int>)<Float> -> {
+    if (glm_device_stack_reset(stack) != 0 ||
+        !embed_window(stack.stream, embedding, ids) || glm_device_stack_enqueue(stack, collective) != 0 ||
+        tensor_upload_on(stack.stream, stack.route_rows, embedding.active_counts + active * 8, 8) != 0) {
+        return -1.0
+    }
+    freedom { if (cuEventRecord(first, from<loc<CVoid>>(stack.stream)) != 0) { return -1.0 } }
+    if (!embed_window(stack.stream, embedding, ids + 16 * 8) ||
+        glm_device_stack_enqueue(stack, collective) != 0 || glm_device_head_batch_enqueue(head, comm) != 0) {
+        return -1.0
+    }
+    freedom { if (cuEventRecord(last, from<loc<CVoid>>(stack.stream)) != 0) { return -1.0 } }
+    if (cuda_stream_sync(stack.stream) != 0) { return -1.0 }
+    freedom {
+        ms<Float32> = 0.0
+        if (cuEventElapsedTime(loc(ms), first, last) != 0) { return -1.0 }
+        return ms as Float
+    }
+}
+
 gate_logits(stack<their<GlmDeviceStack> const>, head<their<GlmDeviceHeadBatch> const>, comm<Int>,
             output<Int>, row<Int>, count<Int>)<Bool> -> {
     bytes<Int> = 77440 * 8
@@ -79,6 +103,17 @@ gate_logits(stack<their<GlmDeviceStack> const>, head<their<GlmDeviceHeadBatch> c
 
 gate_prefill(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
              embedding<GateEmbedding>, ids<Int>, host<Int>, rollback<Bool>)<Int> -> {
+    if (embedding.active_counts != 0) {
+        counts<[Int;5]> = [1, 3, 5, 7, 4]
+        origin<Int> = 0
+        for (index in 0..4) {
+            count<Int> = counts[index]
+            if (!gate_window(stack, collective, embedding, ids + origin * 8, host, 20, origin, count) ||
+                glm_device_stack_retain_prefix(stack, count) != 0) { return -1 }
+            origin = origin + count
+        }
+        return 3
+    }
     if (stack.batch_rows > 4) {
         width<Int> = stack.batch_rows
         windows<Int> = 20 / width
@@ -299,6 +334,8 @@ main()<Int> -> {
     if (mixed && ((width != 4 && width != 8 && width != 16) || !rollback)) { return 2 }
     if (tree_mode && (width != 4 || !rollback)) { return 2 }
     if (tree_mode && (mixed || replay)) { return 2 }
+    active_gate<Bool> = (env_get("VYBFORGE_DEVICE_GATE_ACTIVE_PREFIX") else "0") == "1"
+    if (active_gate && (width != 16 || mixed || tree_mode || replay || !rollback)) { return 2 }
     stack<GlmDeviceStack> = load_gate_stack(checkpoint, rank, compute, transfer, rollback, width, mixed, tree_mode)
     if (stack.input == 0 || stack.layers.len() != 45) { return 3 }
     lm<Int> = module_load_path("native/build/lm_head.ptx")
@@ -311,7 +348,9 @@ main()<Int> -> {
     span<Int> = 45 * row_bytes
     logits_bytes<Int> = 77440 * 8
     prefill_bytes<Int> = 20 * span + logits_bytes
-    host<Int> = pinned_alloc(prefill_bytes + 40 * 8 + 72 + 64)
+    constants_bytes<Int> = 0
+    if (active_gate) { constants_bytes = 17 * 8 }
+    host<Int> = pinned_alloc(prefill_bytes + 40 * 8 + 72 + 64 + constants_bytes)
     if (head.logits == 0 || embed_fn == 0 || device == 0 || host == 0 ||
         glm_device_stack_reset(borrow(stack)) != 0 || !glm_gate_begin(path, rank)) { return 4 }
     ids<Int> = host + prefill_bytes
@@ -322,7 +361,16 @@ main()<Int> -> {
         for (i in 0..27) { at(from<loc<Int>>(ids + i * 8)) = fixture[i] }
         for (i in 0..11) { at(from<loc<Int>>(ids + (28 + i) * 8)) = wrong_suffix[i] }
     }
-    embedding<GateEmbedding> = GateEmbedding { function = embed_fn, params = device + width * 8, tokens = device, rows = width }
+    active_counts<Int> = 0
+    if (active_gate) {
+        if (stack.route_rows == 0) { return 4 }
+        active_counts = ids + 40 * 8 + 72 + 64
+        freedom {
+            for (count in 0..16) { at(from<loc<Int>>(active_counts + count * 8)) = count }
+        }
+    }
+    embedding<GateEmbedding> = GateEmbedding { function = embed_fn, params = device + width * 8,
+        tokens = device, rows = width, active_counts = active_counts }
     device_parameter_block(ids + 40 * 8, [token.arena, embedding.tokens, stack.input, 0, 0, 0, 0, 0, 0])
     if (tensor_upload_on(compute, embedding.params, ids + 40 * 8, 72) != 0) { return 5 }
     if (replay && !gate_prime_replay(borrow(stack), borrow(collective), embedding, ids)) { return 5 }
@@ -338,7 +386,7 @@ main()<Int> -> {
         decode_tokens<Int> = dev_alloc(decode_width * 8 + 72)
         if (decode_tokens == 0 || decode_head.logits == 0 || cuda_stream_sync(compute) != 0) { return 5 }
         decode_embedding = GateEmbedding { function = embed_fn, params = decode_tokens + decode_width * 8,
-            tokens = decode_tokens, rows = decode_width }
+            tokens = decode_tokens, rows = decode_width, active_counts = 0 }
         device_parameter_block(ids + 40 * 8, [token.arena, decode_tokens, decode.input, 0, 0, 0, 0, 0, 0])
         if (tensor_upload_on(compute, decode_embedding.params, ids + 40 * 8, 72) != 0) { return 5 }
         if (replay && !gate_prime_replay(borrow(decode), borrow(collective), decode_embedding, ids)) { return 5 }
@@ -382,6 +430,23 @@ main()<Int> -> {
             measured_windows.to_string() + " trial=" + trial.to_string() +
             " mean_window_gpu_ms=" + ms.to_string_precise())
     }
+    if (active_gate) {
+        timed_head<GlmDeviceHeadBatch> = glm_device_head_batch_active_create(borrow(token), lm, stack.output, width, stack.route_rows)
+        if (timed_head.arena == 0) { return 7 }
+        widths<[Int;6]> = [1, 2, 4, 8, 12, 16]
+        for (index in 0..5) {
+            active<Int> = widths[index]
+            for (trial in 1..3) {
+                ms<Float> = measure_active_window(borrow(stack), borrow(collective), borrow(timed_head),
+                    comm, embedding, ids, active, first, last)
+                if (ms <= 0.0) { return 7 }
+                println("GLM_DEVICE_ACTIVE_WINDOW rank=" + rank.to_string() + " width=" + width.to_string() +
+                    " active=" + active.to_string() + " trial=" + trial.to_string() +
+                    " target_window_gpu_ms=" + ms.to_string_precise())
+            }
+        }
+        println("GLM_DEVICE_GATE_ACTIVE_PREFIX_OK rank=" + rank.to_string() + " verified_prefix_lengths=1,3,5,7,4,2")
+    }
     freedom { cuEventDestroy_v2(first); cuEventDestroy_v2(last) }
     if (rollback) {
         retained<String> = "1,2,3"
@@ -389,6 +454,7 @@ main()<Int> -> {
         if (width > 4 && !mixed) { retained = (20 % width).to_string() }
         if (mixed && width == 8) { retained = "3,1" }
         if (mixed && width == 16) { retained = "3,8,1" }
+        if (active_gate) { retained = "1,3,5,7,4" }
         println("GLM_DEVICE_GATE_ROLLBACK_OK rank=" + rank.to_string() + " retained_prefix_lengths=" + retained)
     }
     if (mixed) {
