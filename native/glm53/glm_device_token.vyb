@@ -188,6 +188,14 @@ glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residua
         if (rows == 2) { project_name = "glm_head_project_packed_two" }
         vocab_tile = 16
     }
+    precast<Int> = 0
+    if ((rows == 3 || rows == 4) && (env_get("VYBFORGE_DEVICE_HEAD_PRECAST") else "0") == "1") {
+        project_name = "glm_head_project_precast_three"
+        if (rows == 4) { project_name = "glm_head_project_precast_four" }
+        vocab_tile = 16
+        precast = module_func(lm, "glm_head_precast")
+        if (precast == 0) { return empty }
+    }
     project<Int> = module_func(lm, project_name)
     local_pick<Int> = module_func(lm, "glm_head_pick")
     if (normalize == 0 || project == 0 || local_pick == 0) { return empty }
@@ -198,9 +206,13 @@ glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residua
     block_bytes<Int> = rows * blocks * 16
     logits_bytes<Int> = 0
     if (capture) { logits_bytes = rows * words * 8 }
-    arena<Int> = dev_alloc(act_bytes + block_bytes + rows * 56 + 320 + logits_bytes)
+    prep_bytes<Int> = 0
+    if (precast != 0) { prep_bytes = rows * 4096 * 4 + 80 }
+    arena<Int> = dev_alloc(act_bytes + block_bytes + rows * 56 + 320 + logits_bytes + prep_bytes)
     if (arena == 0) { return empty }
-    host<Int> = pinned_alloc(320)
+    arg_bytes<Int> = 320
+    if (precast != 0) { arg_bytes = 400 }
+    host<Int> = pinned_alloc(arg_bytes)
     if (host == 0) { dev_free(arena); return empty }
     blocks_out<Int> = arena + act_bytes
     candidates<Int> = blocks_out + block_bytes
@@ -212,16 +224,24 @@ glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residua
     device_parameter_block(host, [residual, state.head_norm, arena, 0, 0, 0, 0, 0, 0])
     activation<Int> = arena
     if (normalized) { activation = residual }
+    precast_args<Int> = params + 320 + logits_bytes
+    if (precast != 0) {
+        converted<Int> = precast_args + 80
+        device_parameter_block(host + 320, [activation, converted, 0, 0, 0, 0, 0, 0, 0])
+        activation = converted
+    }
     device_parameter_block(host + 80, [activation, state.head_weights, blocks_out, 4096, words,
         state.first_vocab, logits, rows, 0])
     device_parameter_block(host + 160, [blocks_out, candidates, blocks, 0, 0, 0, 0, 0, 0])
     device_parameter_block(host + 240, [gathered, tokens, rows, 0, 0, 0, 0, 0, 0])
     stream<Int> = state.stream
     rc<Int> = tensor_upload_on(stream, params, host, 320)
+    if (rc == 0 && precast != 0) { rc = tensor_upload_on(stream, precast_args, host + 320, 80) }
     ready<Int> = cuda_stream_sync(stream)
     pinned_free(host)
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(arena); return empty }
     if (!normalized) { rc = launch1_on(stream, normalize, rows, 256, params) as Int }
+    if (rc == 0 && precast != 0) { rc = launch1_on(stream, precast, rows * 16, 256, precast_args) as Int }
     if (rc == 0) { rc = launch1_on(stream, project, blocks, 256, params + 80) as Int }
     if (rc == 0) { rc = launch1_on(stream, local_pick, rows, 256, params + 160) as Int }
     graph<Int> = cuda_graph_end(stream, rc)

@@ -230,12 +230,29 @@ head_half_warp_sum(even_acc<Float32>, odd_acc<Float32>)<Float> -> {
     return even + odd
 }
 
-glm_head_project_packed_one(p<Int>) -> { glm_head_project_packed(p, 1) }
-glm_head_project_packed_two(p<Int>) -> { glm_head_project_packed(p, 2) }
+glm_head_project_packed_one(p<Int>) -> { glm_head_project_packed(p, 1, false) }
+glm_head_project_packed_two(p<Int>) -> { glm_head_project_packed(p, 2, false) }
 
-glm_head_project_packed_four(p<Int>) -> { glm_head_project_packed(p, 4) }
+glm_head_project_packed_four(p<Int>) -> { glm_head_project_packed(p, 4, false) }
 
-glm_head_project_packed(p<Int>, rows<Int>) -> {
+glm_head_project_precast_three(p<Int>) -> { glm_head_project_packed(p, 3, true) }
+
+glm_head_project_precast_four(p<Int>) -> { glm_head_project_packed(p, 4, true) }
+
+glm_head_precast(p<Int>) -> {
+    source<Int> = ld_i64(p)
+    output<Int> = ld_i64(p + 8)
+    index<Int> = blk_x() * 256 + tid_x()
+    value<Float32> = ld_f64(source + index * 8) as Float32
+    st_f32(output + index * 4, value)
+}
+
+head_activation(x<Int>, index<Int>, precast<Bool>)<Float32> -> {
+    if (precast) { return ld_f32n(x + index * 4) }
+    return ld_f64(x + index * 8) as Float32
+}
+
+glm_head_project_packed(p<Int>, rows<Int>, precast<Bool>) -> {
     x<Int> = ld_i64(p)
     w<Int> = ld_i64(p + 8)
     pairs<Int> = ld_i64(p + 16)
@@ -263,20 +280,19 @@ glm_head_project_packed(p<Int>, rows<Int>) -> {
             pair<UInt32> = ld_u32(start + k * 2)
             left<Float32> = f32_from_bits(pair << 16)
             right<Float32> = f32_from_bits(pair & (4294901760 as UInt32))
-            even0 = even0 + (ld_f64(x + k * 8) as Float32) * left
-            odd0 = odd0 + (ld_f64(x + (k + 1) * 8) as Float32) * right
+            even0 = even0 + head_activation(x, k, precast) * left
+            odd0 = odd0 + head_activation(x, k + 1, precast) * right
             if (rows > 1) {
-                next<Int> = x + width * 8
-                even1 = even1 + (ld_f64(next + k * 8) as Float32) * left
-                odd1 = odd1 + (ld_f64(next + (k + 1) * 8) as Float32) * right
+                even1 = even1 + head_activation(x, width + k, precast) * left
+                odd1 = odd1 + head_activation(x, width + k + 1, precast) * right
             }
             if (rows > 2) {
-                third<Int> = x + 2 * width * 8
-                fourth<Int> = x + 3 * width * 8
-                even2 = even2 + (ld_f64(third + k * 8) as Float32) * left
-                odd2 = odd2 + (ld_f64(third + (k + 1) * 8) as Float32) * right
-                even3 = even3 + (ld_f64(fourth + k * 8) as Float32) * left
-                odd3 = odd3 + (ld_f64(fourth + (k + 1) * 8) as Float32) * right
+                even2 = even2 + head_activation(x, 2 * width + k, precast) * left
+                odd2 = odd2 + head_activation(x, 2 * width + k + 1, precast) * right
+            }
+            if (rows > 3) {
+                even3 = even3 + head_activation(x, 3 * width + k, precast) * left
+                odd3 = odd3 + head_activation(x, 3 * width + k + 1, precast) * right
             }
             k = k + 32
         }
@@ -290,11 +306,11 @@ glm_head_project_packed(p<Int>, rows<Int>) -> {
     }
     if (rows > 2) {
         sum2<Float> = head_half_warp_sum(even2, odd2)
+        if (lane == 0) { head_packed_record(2, group, token, sum2, logits, row, count) }
+    }
+    if (rows > 3) {
         sum3<Float> = head_half_warp_sum(even3, odd3)
-        if (lane == 0) {
-            head_packed_record(2, group, token, sum2, logits, row, count)
-            head_packed_record(3, group, token, sum3, logits, row, count)
-        }
+        if (lane == 0) { head_packed_record(3, group, token, sum3, logits, row, count) }
     }
     kernel_barrier()
     if (t < rows) {

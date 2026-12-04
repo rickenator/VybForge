@@ -242,6 +242,10 @@ printf "%s\n" "$load_pipeline" >"$artifacts/load-pipeline"
 printf "%s\n" "$fast_plan" >"$artifacts/fast-plan"
 printf "%s\n" "$stack_replay" >"$artifacts/stack-replay"
 printf "%s\n" "$head_packed" >"$artifacts/head-packed"
+head_precast=${VYBFORGE_DEVICE_HEAD_PRECAST:-0}
+case "$head_precast" in 0|1) ;; *) exit 2 ;; esac
+printf '%s\n' "$head_precast" >"$artifacts/head-precast"
+
 printf "%s\n" "$shared_overlap" >"$artifacts/shared-overlap"
 printf '%s\n' "$attn_prefetch" >"$artifacts/attn-prefetch"
 printf "%s\n" "$shared_shards" >"$artifacts/shared-shards"
@@ -332,6 +336,7 @@ rank_env=(
     "VYBFORGE_DEVICE_FAST_PLAN=$fast_plan"
     "VYBFORGE_DEVICE_STACK_REPLAY=$stack_replay"
     "VYBFORGE_DEVICE_HEAD_PACKED=$head_packed"
+    "VYBFORGE_DEVICE_HEAD_PRECAST=$head_precast"
     "VYBFORGE_DEVICE_SHARED_OVERLAP=$shared_overlap"
     "VYBFORGE_DEVICE_ATTN_PREFETCH=$attn_prefetch"
     "VYBFORGE_DEVICE_SHARED_SHARDS=$shared_shards"
