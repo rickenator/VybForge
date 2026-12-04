@@ -4282,3 +4282,38 @@ serving test is running. The vector-load variant at c8f06be
 passes ptxas and emits two aligned 128-bit activation loads per
 eight-term routed dot without altering the arithmetic order.
 Its paired numerical gate is queued.
+
+
+The funnel-shift kernel at 49031b9 passed both 45-layer byte
+comparisons, all retained prefixes, and the tree commit.
+The four-row fixture took 142.195–148.118 ms. This overlaps the
+portable 32-bit and direct-warp results. The paired HTTP runs
+will quantify the compiler change on caller throughput.
+
+The native verifier at 857cf7f reports positive caller gaps
+alongside the original p50 and p95. The raw timestamps reproduce
+the new statistics for all eight routed-pipeline trials. Short
+code p50 positive gaps were 164–165 ms and p95 positive gaps
+174–178 ms. Short math measured 165–167 ms and 176–177 ms.
+The caller resolution is one millisecond. Multiple token frames
+can share a timestamp, which is why the original p50 is zero.
+
+Vyb 3685ee7b exposes an explicit evict-first global word load.
+Its pinned test compiler is `/tmp/vybforge-vyb-stream-bin/vyb`
+with SHA-256
+`cc216acca170b7ca0ea08fffd53b25127cf70777def81ee466f01f74744dbaed`.
+The GPU fixture emits `ld.global.cs.u32` and passes ptxas.
+VybForge 32f1751 on `codex/spark-exl3-stream` uses it for the
+four loads in the pipelined routed weight stripe. It uses the
+same Vyb packed decoder and FP32 partials as the 04770d0
+control. Both the clean paired gate and benchmark are queued.
+
+The experiment at 063afde stores the shared expert's two
+4096-input BF16 projections in the existing lossless exponent
+format. The stored per-rank gate and up shrink when enough tiles
+use packed exponents, and each exception keeps its original
+BF16 words. The new path is opt-in with
+`VYBFORGE_DEVICE_SHARED_PACKED=1` on the rank-sharded K4
+configuration. The host serving build passes. The full paired
+gate and serving benchmark at the same EXL3 configuration as
+the vector activation load control are queued.
