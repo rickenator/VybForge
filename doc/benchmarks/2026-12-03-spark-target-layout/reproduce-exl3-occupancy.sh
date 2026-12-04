@@ -28,7 +28,8 @@ for rank in 0 1; do
     ssh -x -o ConnectTimeout=5 "$node" "mkdir $stage"
     scp -q "$bundle" "$node:$stage/input.tar"
     ssh -x -o ConnectTimeout=5 "$node" "cd $stage && tar -xf input.tar"
-    printf -v launch '%q ' timeout 45s env "RANK=$rank" "VYB_STDLIB=$toolchain/stdlib" +        "$toolchain/build/vyb" --module-path native/tensor --module-path "$toolchain/bindings/cuda" "$test_source"
+    printf -v launch '%q ' timeout 45s env "RANK=$rank" "VYB_STDLIB=$toolchain/stdlib" \
+        "$toolchain/build/vyb" --module-path native/tensor --module-path "$toolchain/bindings/cuda" "$test_source"
     ssh -x -o ConnectTimeout=5 "$node" "cd $stage && $launch" >"$out/rank$rank.log" 2>&1
     [[ $(grep -c "^EXL3_OCCUPANCY rank=$rank " "$out/rank$rank.log") -eq 4 ]]
 done
