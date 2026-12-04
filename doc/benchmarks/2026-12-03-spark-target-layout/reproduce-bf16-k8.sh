@@ -7,7 +7,9 @@ fi
 run=$1
 fixture=$(realpath "$2")
 out=$(realpath -m "$3")
-[[ $(stat -c %s "$fixture") == 262144 ]] || exit 2
+rows=${VYBFORGE_BF16_PAIRS_ROWS:-4}
+case "$rows" in 4|16) ;; *) exit 2 ;; esac
+[[ $(stat -c %s "$fixture") -ge $((rows * 4096 * 8)) ]] || exit 2
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 cd "$repo"
 export VYB_STDLIB=/tmp/vyb-multiline-borrow/stdlib
@@ -39,7 +41,7 @@ for rank in 0 1; do
 done
 for rank in 0 1; do
     ssh -o ConnectTimeout=5 "${nodes[rank]}" \
-        "cd $stage && timeout -k 15s 240s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_BF16_PROBE_K8=1 VYBFORGE_BF16_PAIRS_ROWS=${VYBFORGE_BF16_PAIRS_ROWS:-4} VYBFORGE_BF16_PAIRS_COLUMNS=${VYBFORGE_BF16_PAIRS_COLUMNS:-4096} VYBFORGE_BF16_PAIRS_SPLITS=${VYBFORGE_BF16_PAIRS_SPLITS:-8} VYBFORGE_BF16_PAIRS_FIXTURE=$stage/input.bin RANK=$rank $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/json --module-path native/torchload --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda native/host/test_glm_bf16_column_pairs.vyb" \
+        "cd $stage && timeout -k 15s 240s env VYB_STDLIB=$toolchain/stdlib VYBFORGE_BF16_PROBE_K8=1 VYBFORGE_BF16_PAIRS_ROWS=$rows VYBFORGE_BF16_PAIRS_COLUMNS=${VYBFORGE_BF16_PAIRS_COLUMNS:-4096} VYBFORGE_BF16_PAIRS_SPLITS=${VYBFORGE_BF16_PAIRS_SPLITS:-8} VYBFORGE_BF16_PAIRS_FIXTURE=$stage/input.bin RANK=$rank $toolchain/build/vyb --module-path native/glm53 --module-path native/tensor --module-path native/json --module-path native/torchload --module-path $toolchain/stdlib/network --module-path $toolchain/bindings/cuda native/host/test_glm_bf16_column_pairs.vyb" \
         >"$out/rank$rank.log" 2>&1 &
     pids+=("$!")
 done
