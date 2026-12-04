@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ $# -lt 1 || $# -gt 2 || ! $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
-    printf 'Usage: %s RUN_TAG [vocab-panel-exl-pipeline|vocab-panel-hc-warp|vocab-panel|vocab-panel-q4|vocab-precast|dsa-panel|dsa-batch|kda-dense-warp]\n' "$0" >&2
+    printf 'Usage: %s RUN_TAG [vocab-panel-exl-pipeline|vocab-panel-hc-dot4a|vocab-panel-hc-warp|vocab-panel|vocab-panel-q4|vocab-precast|dsa-panel|dsa-batch|kda-dense-warp]\n' "$0" >&2
     exit 2
 fi
 tag=$1
@@ -21,6 +21,7 @@ case "$variant" in
     dsa-panel) dsa_batch=1; dsa_panel=1 ;;
     vocab-precast) dsa_batch=1; head_precast=1 ;;
     vocab-panel-exl-pipeline) dsa_batch=1; dsa_panel=1; head_precast=1; exl3_warp_load=2 ;;
+    vocab-panel-hc-dot4a) dsa_batch=1; dsa_panel=1; head_precast=1; hc_balance=warp; draft_q4=dot ;;
     vocab-panel-hc-warp) dsa_batch=1; dsa_panel=1; head_precast=1; hc_balance=warp ;;
     vocab-panel) dsa_batch=1; dsa_panel=1; head_precast=1 ;;
     vocab-panel-q4) dsa_batch=1; dsa_panel=1; head_precast=1; draft_q4=1 ;;
@@ -43,7 +44,7 @@ git -C "$repo" worktree add --detach "$root" "$commit"
 cd "$root"
 export VYB_STDLIB="$stdlib"
 kernels=(glm53-ptx)
-if ((draft_q4)); then kernels+=(glm53-draft-q4-ptx); fi
+if [[ $draft_q4 != 0 ]]; then kernels+=(glm53-draft-q4-ptx); fi
 make -j3 -f native/Makefile VYB="$compiler" "${kernels[@]}"
 
 native=(

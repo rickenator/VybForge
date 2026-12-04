@@ -4342,3 +4342,23 @@ caller comparisons, with 16.8500 code and 16.1056 math median
 accepted tokens/s. On this configuration the single PTX shift
 did not improve caller throughput over the portable two-word
 window. Keep it on the compiler experiment branch.
+
+
+The integer-dot draft on the DSA panel, vocabulary staging
+and warp hyperconnection target at 5a9295f reached 17.0900 code
+and 16.9992 math accepted tokens/s. The longer code and math
+runs reached 17.2848 and 15.6284. Both 45-layer captures passed
+and all 1,280 caller token IDs matched native greedy.
+The clean reproducer supports `vocab-panel-hc-dot4a`. The
+additional trial uses the routed strip pipeline with this
+integer-dot draft at 04770d0.
+[Integer-dot native serving and numerical receipts](benchmarks/2026-12-03-spark-target-layout/vocab-panel-hc-dot4a-http/).
+
+The checked-in padded-route prototype at 552ff7c accepts a
+device-resident causal row count for the sixteen-row lookup
+verifier. The expert grouper clears the full physical slot
+array, gathers only valid rows in the active prefix, and
+leaves the target's original reduction order intact. The
+host binary and GPU PTX build. Validation covers retained
+prefixes of one, nine, fifteen and sixteen on both ranks and
+an end-to-end comparison with the frozen greedy output.
