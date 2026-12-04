@@ -40,7 +40,7 @@ case "$layout" in checkpoint|coalesced) ;; *) printf 'Invalid BF16 layout: %s\n'
 spec_mode=${VYBFORGE_DEVICE_SPEC_MODE:-off}
 case "$spec_mode" in
     off) ;;
-    lookup|lookup-hybrid|lookup-sixteen|mtp|mtp-four|mtp-wide|mtp-mixed|mtp-tree|dflash|dflash-two|dflash-six|dflash-wide|dflash-tree|dflash-adaptive)
+    lookup|lookup-hybrid|lookup-sixteen|mtp|mtp-four|mtp-wide|mtp-mixed|mtp-tree|dflash|dflash-two|dflash-six|dflash-wide|dflash-tree|dflash-adaptive|dflash-adaptive-wide)
         if [[ $layout != coalesced ]]; then
             printf 'Speculative verification requires coalesced BF16\n' >&2
             exit 2
@@ -91,7 +91,7 @@ case "$dflash_k4:$dflash_mma:$spec_mode" in
 esac
 case "$dflash_selector" in
     0) ;;
-    1) [[ $spec_mode == dflash* ]] || exit 2 ;;
+    1) [[ $spec_mode == dflash* && $spec_mode != dflash-adaptive-wide ]] || exit 2 ;;
     *) exit 2 ;;
 esac
 dflash_lookahead=${VYBFORGE_DFLASH2_LOOKAHEAD:-0}
