@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ $# != 2 || ! $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
-    printf 'Usage: %s RUN_TAG prefetch|deferred|target-k8\n' "$0" >&2
+    printf 'Usage: %s RUN_TAG prefetch|deferred|target-k8|draft-projections|kda-phased\n' "$0" >&2
     exit 2
 fi
 target_k8=0
+draft_projections=0
+kda_phased=0
 case "$2" in
     prefetch) commit=d544f44; variant=VYBFORGE_DEVICE_HC_PREFETCH=1 ;;
     deferred) commit=a9182ee; variant=VYBFORGE_DEVICE_HC_DEFER_NORM=1 ;;
     target-k8) commit=a49e7ee; variant=VYBFORGE_DEVICE_HC_DEFER_NORM=1; target_k8=1 ;;
+    draft-projections|kda-phased)
+        commit=3f9f77d
+        variant=VYBFORGE_DEVICE_HC_DEFER_NORM=1
+        target_k8=1
+        draft_projections=1
+        if [[ $2 == kda-phased ]]; then commit=a408745; kda_phased=1; fi
+        ;;
     *) exit 2 ;;
 esac
 repo=$(git rev-parse --show-toplevel)
@@ -54,6 +63,8 @@ env \
     VYBFORGE_DEVICE_STACK_REPLAY=0 \
     VYBFORGE_DFLASH2_Q4_MLP=dot \
     VYBFORGE_DFLASH2_VOCAB_Q4=1 \
+    "VYBFORGE_DFLASH2_Q4_QUERY_OUTPUT=$draft_projections" \
+    "VYBFORGE_DEVICE_KDA_PHASED=$kda_phased" \
     VYBFORGE_DFLASH2_CHECKPOINT=/tmp/vybforge-dflash-context-dflash-context-v1/model.safetensors \
     "VYBFORGE_DEVICE_NSYS=${VYBFORGE_DEVICE_NSYS:-1}" \
     VYBFORGE_DEVICE_SPEC_MODE=dflash \
