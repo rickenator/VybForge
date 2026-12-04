@@ -25,3 +25,32 @@ Then run the analysis on the two SQLite files.
 ```bash
 python3 account_paired_collectives.py rank0.sqlite rank1.sqlite > collective-pairs.tsv
 ```
+
+The repeat with expert traffic counters enabled generated the same
+40 tokens as the deferred-denominator trace. Each of the 42 routed
+producer intervals corresponds to the expert counts from its layer
+in the fourth round. The rank with more unique routed weights had a
+longer producer interval in 34 of the 38 layers with unequal weight
+buffers. The rank with fewer routed weights had the longer NCCL
+interval in 34 of those 38 layers. Total routed bytes were 6.146 GB
+on Lefty and 6.108 GB on Righty. Per-layer imbalances can create
+waiting even when the two totals are close.
+
+Run the same 40-token request with the route counters enabled from
+the clean a9182ee checkout. Set `PROFILE_SCRIPT` to the absolute path
+of `reproduce-hc-profile.sh` from this archive's parent directory.
+
+```bash
+VYBFORGE_DEVICE_NSYS=0 VYBFORGE_DEVICE_ROUTE_TRAFFIC=1 \
+  bash "$PROFILE_SCRIPT" ROUTE_RUN_TAG deferred
+```
+
+On the ledger branch, set `ARCHIVE` to the absolute path to this
+directory. The Vyb comparison uses the frozen deferred trace table.
+
+```bash
+VYBFORGE_BENCH_EXPERT_LEFT="$ARCHIVE/deferred-traffic/rank0.log" \
+VYBFORGE_BENCH_EXPERT_RIGHT="$ARCHIVE/deferred-traffic/rank1.log" \
+VYBFORGE_BENCH_EXPERT_TRACE="$ARCHIVE/deferred/collective-pairs.tsv" \
+  /tmp/vyb-multiline-borrow/build/vyb-short-circuit native/host/glm_bench_route_skew.vyb
+```

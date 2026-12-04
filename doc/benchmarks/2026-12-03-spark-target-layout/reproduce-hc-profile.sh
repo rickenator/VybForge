@@ -53,6 +53,6 @@ env \
     VYBFORGE_DFLASH2_Q4_MLP=dot \
     VYBFORGE_DFLASH2_VOCAB_Q4=1 \
     VYBFORGE_DFLASH2_CHECKPOINT=/tmp/vybforge-dflash-context-dflash-context-v1/model.safetensors \
-    VYBFORGE_DEVICE_NSYS=1 \
+    "VYBFORGE_DEVICE_NSYS=${VYBFORGE_DEVICE_NSYS:-1}" \
     VYBFORGE_DEVICE_SPEC_MODE=dflash \
     "$variant" "VYBFORGE_DEVICE_ARTIFACTS=$base/$tag" bash scripts/device_pair.sh code 40 "$tag"

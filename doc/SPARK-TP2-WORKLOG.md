@@ -4798,3 +4798,24 @@ d0ea3cb packs the exact checkpoint words and retains each ordered
 split. PTX contains one aligned vector load for eight weights.
 [Paired shared denominator serving receipt](https://github.com/rickenator/VybForge/tree/63281ca/doc/benchmarks/2026-12-03-spark-target-layout/hc-defer-norm)
 [BF16 K8 fixture and source](https://github.com/rickenator/VybForge/commit/d0ea3cb)
+
+The shared-denominator repeat at a9182ee reached 18.2440 code and
+17.8328 math tokens/s, again with exact captures and 1,280 matching
+caller IDs. The BF16 K8 probes passed 131,072 four-row and 524,288
+sixteen-row partial comparisons per rank. Four-row K8 took
+0.1049–0.1144 ms against 0.1367–0.1425 ms on K4. Sixteen-row K8 took
+0.1715–0.1780 ms against 0.1865–0.1985 ms with matching CTA geometry.
+The four-row target at a49e7ee passed numerical parity and rollback.
+The active wide integration at a2d730a builds and is queued.
+[Shared denominator repeat](https://github.com/rickenator/VybForge/tree/279e0b1/doc/benchmarks/2026-12-03-spark-target-layout/hc-defer-norm)
+[BF16 partials and timings](benchmarks/2026-12-03-spark-target-layout/bf16-k8/)
+
+Three paired profiles of the fourth code window show 91 collectives.
+A rank reached a collective sooner relative to its preceding
+collective and spent longer inside NCCL in 83–85 of those calls.
+The routed-weight replay matched all 40 token IDs from the captured
+run. The Vyb comparison found that higher routed bytes aligned with
+longer producer time and shorter time in NCCL in 34 of the 38
+unequal-traffic layers, counted separately. This quantifies the
+producer imbalance behind much of the observed NCCL time.
+[Collective and routed traffic receipts](benchmarks/2026-12-03-spark-target-layout/paired-collective-skew/)
