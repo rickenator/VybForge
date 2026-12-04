@@ -4833,3 +4833,16 @@ The true lookup generation replay and changing-prefix gate at
 expert output per row, transports it, restores its original assignment,
 and calls the ordinary ordered combine. It will measure exactness and
 incremental exchange cost at four and sixteen rows.
+
+The clean repeat at a49e7ee reached 18.5019 code and 18.1223 math
+tokens/s, with extended runs at 18.2973 and 17.2146. Each of the
+1,280 caller IDs matched and both numerical captures passed.
+[Four-row K8 release suites](https://github.com/rickenator/VybForge/tree/efbfcf2/doc/benchmarks/2026-12-03-spark-target-layout/bf16-k8-target)
+
+The wide K8 median over paired full-window gate timings was 448.927 ms,
+compared with 457.717 ms on the K4 control. Its true sparse lookup
+run matched all 40 greedy IDs and slowed to 4.84164 from 5.27357.
+Changing active widths 1, 3, 5, 7, 4 and 2 passed on both ranks.
+The adaptive tile at 3ee8810 uses all lanes for narrow prefixes while
+writing zero partials for padded rows. Its live gate is running.
+[Wide K8 gate and real lookup run](https://github.com/rickenator/VybForge/tree/5d22b29/doc/benchmarks/2026-12-03-spark-target-layout/wide-bf16-k8)
