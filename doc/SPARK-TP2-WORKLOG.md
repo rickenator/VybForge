@@ -4197,3 +4197,12 @@ strip before decoding the current strip. The checksum gate and
 paired serving suite use the same layer shapes and reduction
 order. Offline PTX assembly used 40 registers and 18,496 bytes
 of shared memory per block for both warp kernels, with no spills.
+
+
+The Q4 draft combined with the exact DSA panel and the pre-cast
+vocabulary projection passed all eight greedy streams at ac42593.
+Its medians were 16.5746 code and 16.4797 math. The short code
+requests used 56 verification rounds versus 54 with the BF16
+draft, and short math used 54 versus 57. The frozen verifier
+offers both settings. The combined Q4 run reuses the numerical
+gate from the same target configuration and same source commit.

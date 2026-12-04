@@ -20,6 +20,11 @@ serving. The detailed receipts contain each run, first-token time,
 decode percentiles, and peak device use.
 [Serving receipts](vocab-panel-http/) and [rank captures](vocab-panel-gate/).
 
+The optional Q4 draft on the same target configuration reached
+16.5746 code and **16.4797 math**, with all 1,280 tokens matching.
+Use the runner variant `vocab-panel-q4` with a fresh tag to reproduce it.
+[Q4 combination receipts](vocab-panel-q4-http/)
+
 ## Earlier measurements
 
 The DSA panel projection at `a043f09` reached 16.4590 code and 15.8224
