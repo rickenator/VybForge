@@ -27,3 +27,13 @@ VYBFORGE_BENCH_DFLASH_Q4_QUERY_OUTPUT=1 \
   bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh \
   RUN_TAG vocab-panel-exl-pipeline-hc-dot4a
 ```
+
+An independent clean run from `3f9f77d` reproduced the short-workload
+gain. Code reached 19.0199 tokens/s and math 18.5519. Extended code
+reached 18.4781 and extended math 16.7073. Both full numerical files
+matched again, both ranks completed all eight requests, and every
+one of the 1,280 caller IDs matched native greedy.
+
+Sampled device memory peaked at 129,889,710,080 bytes on Lefty and
+129,720,274,944 bytes on Righty. The repeat's raw caller timing,
+latency, memory and parity records are in [http-repeat](http-repeat/).
