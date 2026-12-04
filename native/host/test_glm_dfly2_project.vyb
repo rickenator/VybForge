@@ -1,5 +1,6 @@
 // Compare graph replays with an independent scalar Q4_K decode.
 import env::{env_get}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventDestroy_v2, cuEventElapsedTime}
 import io::{open_read, close}
 import tensor::{tensor_init, module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free,
     tensor_upload_on, tensor_download_on}
@@ -48,6 +49,79 @@ dfly2_q4_reference(row<Int>, feature<Int>)<Float32> -> {
     return value as Float32
 }
 
+// The third replay exercises accumulation across all 16 quant blocks. Dyadic
+// inputs keep the scalar reference independent of the GPU reduction order.
+dfly2_test_feature(trial<Int>, row<Int>, term<Int>, width<Int>)<Int> -> {
+    if (trial == 0) { return row * 769 }
+    if (trial == 1) { return width - 1 - row * 769 }
+    return (term * 137 + row * 197) % width
+}
+
+dfly2_test_input(trial<Int>, term<Int>)<Float32> -> {
+    if (trial < 2) { return 1.0 }
+    return (((term % 7) - 3) as Float32) * (0.125 as Float32)
+}
+
+dfly2_benchmark(projections<their<Vec<GlmDfly2Projection>> const>, stream<Int>, first<Int>, last<Int>)<Float> -> {
+    iterations<Int> = 128
+    freedom { if (cuEventRecord(first, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    for (repeat in 1..iterations) {
+        for (index in 0..projections.len() - 1) {
+            if (glm_dfly2_q4_projection_enqueue(projections.get(index)) != 0) { return -1.0 }
+        }
+    }
+    freedom { if (cuEventRecord(last, from<loc<CVoid>>(stream)) != 0) { return -1.0 } }
+    if (cuda_stream_sync(stream) != 0) { return -1.0 }
+    freedom {
+        ms<Float32> = 0.0
+        if (cuEventElapsedTime(loc(ms), first, last) != 0) { return -1.0 }
+        return (ms as Float) * 1000.0 / (iterations as Float)
+    }
+}
+
+dfly2_compare_projection(stream<Int>, packed<Int>, input<Int>, output<Int>, width<Int>, columns<Int>,
+                         batched<GlmDfly2Projection>)<Bool> -> {
+    base<Int> = module_load_path("native/build/rq4k.ptx")
+    kernel<Int> = module_func(base, "gemv_q4k_v")
+    if (kernel == 0) { return false }
+    first<Int> = 0
+    last<Int> = 0
+    freedom {
+        if (cuEventCreate(loc(first), 0) != 0) { return false }
+        if (cuEventCreate(loc(last), 0) != 0) {
+            cuEventDestroy_v2(first)
+            return false
+        }
+    }
+    singles<Vec<GlmDfly2Projection>> = Vec()
+    batch<Vec<GlmDfly2Projection>> = Vec()
+    batch.push(batched)
+    for (row in 0..5) {
+        projection<GlmDfly2Projection> = glm_dfly2_q4_projection_create(stream, kernel, packed,
+            input + row * width * 4, output + row * columns * 4, width, columns)
+        if (projection.graph == 0) { break }
+        singles.push(projection)
+    }
+    okay<Bool> = singles.len() == 6
+    if (okay) {
+        // Warm both shapes, then interleave three measurements of each.
+        okay = dfly2_benchmark(borrow(singles), stream, first, last) >= 0.0 &&
+            dfly2_benchmark(borrow(batch), stream, first, last) >= 0.0
+    }
+    if (okay) {
+        for (trial in 1..3) {
+            scalar_us<Float> = dfly2_benchmark(borrow(singles), stream, first, last)
+            batch_us<Float> = dfly2_benchmark(borrow(batch), stream, first, last)
+            if (scalar_us < 0.0 || batch_us < 0.0) { okay = false; break }
+            println("GLM_DFLY2_PROJECTION_TIME trial=" + trial.to_string() +
+                " scalar6_us=" + scalar_us.to_string_precise() + " batch6_us=" + batch_us.to_string_precise())
+        }
+    }
+    for (row in 0..singles.len() - 1) { glm_dfly2_q4_projection_destroy(singles.get(row)) }
+    freedom { cuEventDestroy_v2(last); cuEventDestroy_v2(first) }
+    return okay
+}
+
 dfly2_test_projection(plan<their<GlmDfly2Plan> const>, weight<their<GlmDfly2Weight> const>,
                       stream<Int>, arena<Int>, kernel<Int>, device<Int>, host<Int>, rows<Int>)<Bool> -> {
     width<Int> = weight.dims.get(0)
@@ -69,15 +143,18 @@ dfly2_test_projection(plan<their<GlmDfly2Plan> const>, weight<their<GlmDfly2Weig
         device, output, width, columns)
     if (projection.graph == 0) { return false }
     okay<Bool> = true
-    for (trial in 0..1) {
-        feature_start<Int> = 0
-        direction<Int> = 1
-        if (trial == 1) { feature_start = width - 1; direction = -1 }
+    trials<Int> = 2
+    if (rows == 6) { trials = 3 }
+    for (trial in 0..trials - 1) {
+        terms<Int> = 1
+        if (trial == 2) { terms = 32 }
         freedom {
             for (i in 0..rows * width - 1) { at(from<loc<UInt32>>(host + i * 4)) = 0 }
             for (row in 0..rows - 1) {
-                feature<Int> = feature_start + direction * row * 769
-                at(from<loc<Float32>>(host + (row * width + feature) * 4)) = 1.0
+                for (term in 0..terms - 1) {
+                    feature<Int> = dfly2_test_feature(trial, row, term, width)
+                    at(from<loc<Float32>>(host + (row * width + feature) * 4)) = dfly2_test_input(trial, term)
+                }
             }
         }
         okay = tensor_upload_on(stream, device, host, input_bytes) == 0 &&
@@ -87,13 +164,20 @@ dfly2_test_projection(plan<their<GlmDfly2Plan> const>, weight<their<GlmDfly2Weig
         if (!okay) { break }
         row_bytes<Int> = width / 256 * 144
         for (row in 0..rows - 1) {
-            feature<Int> = feature_start + direction * row * 769
             for (i in 0..columns - 1) {
-                expected<Float32> = dfly2_q4_reference(packed + i * row_bytes, feature)
+                expected<Float> = 0.0
+                for (term in 0..terms - 1) {
+                    feature<Int> = dfly2_test_feature(trial, row, term, width)
+                    value<Float> = dfly2_q4_reference(packed + i * row_bytes, feature) as Float
+                    expected = expected + value * (dfly2_test_input(trial, term) as Float)
+                }
                 actual<Float32> = 0.0
                 freedom { actual = at(from<loc<Float32>>(observed + (row * columns + i) * 4)) }
-                if (actual != expected) {
-                    println("GLM_DFLY2_PROJECTION_MISMATCH feature=" + feature.to_string() +
+                difference<Float> = (actual as Float) - expected
+                tolerance<Float> = 0.0
+                if (trial == 2) { tolerance = 0.000002 }
+                if (!(difference >= -tolerance && difference <= tolerance)) {
+                    println("GLM_DFLY2_PROJECTION_MISMATCH trial=" + trial.to_string() +
                         " input_row=" + row.to_string() + " column=" + i.to_string())
                     okay = false
                     break
@@ -102,6 +186,9 @@ dfly2_test_projection(plan<their<GlmDfly2Plan> const>, weight<their<GlmDfly2Weig
             if (!okay) { break }
         }
         if (!okay) { break }
+    }
+    if (okay && rows == 6) {
+        okay = dfly2_compare_projection(stream, arena + weight.target, device, output, width, columns, projection)
     }
     glm_dfly2_q4_projection_destroy(projection)
     return okay
@@ -144,6 +231,8 @@ main()<Int> -> {
     if (arena != 0) { dev_free(arena) }
     cuda_stream_destroy(stream)
     if (!okay) { return 4 }
-    println("GLM_DFLY2_PROJECTION_OK rank=" + rank.to_string() + " values=" + (2 * rows * 1536).to_string())
+    trials<Int> = 2
+    if (rows == 6) { trials = 3 }
+    println("GLM_DFLY2_PROJECTION_OK rank=" + rank.to_string() + " values=" + (trials * rows * 1536).to_string())
     return 0
 }

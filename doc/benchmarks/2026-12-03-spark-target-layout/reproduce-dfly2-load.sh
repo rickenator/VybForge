@@ -41,15 +41,17 @@ if [[ ${VYBFORGE_DFLY2_PROJECT_PROBE:-0} == 1 ]]; then
     [[ ${actual%% *} == "$expected_compiler" ]]
     driver=native/host/test_glm_dfly2_project.vyb
     sources[0]=$driver
+    mkdir -p native/build
     source=native/kernels/rq4k.vyb
     ptx=native/build/rq4k.ptx
     details='values=3072$'
     if [[ $batch == 1 ]]; then
         source=native/kernels/glm_dfly2_q4k_batch.vyb
         ptx=native/build/glm_dfly2_q4k_batch.ptx
-        details='values=18432$'
+        details='values=27648$'
+        VYB_STDLIB=/tmp/vyb-multiline-borrow/stdlib "$compiler" --kernel native/kernels/rq4k.vyb --ptx native/build/rq4k.ptx
+        sources+=(native/build/rq4k.ptx)
     fi
-    mkdir -p "$(dirname "$ptx")"
     VYB_STDLIB=/tmp/vyb-multiline-borrow/stdlib "$compiler" --kernel "$source" --ptx "$ptx"
     sources+=(native/glm53/glm_device_dfly2_projection.vyb "$ptx")
     proof=GLM_DFLY2_PROJECTION_OK
