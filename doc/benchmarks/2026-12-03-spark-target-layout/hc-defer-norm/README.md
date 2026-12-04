@@ -18,3 +18,27 @@ VYBFORGE_BENCH_DFLASH_VOCAB_Q4=1 VYBFORGE_BENCH_HC_DEFER_NORM=1 \
   bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh \
   RUN_TAG vocab-panel-exl-pipeline-hc-dot4a
 ```
+
+The clean repeat matched both frozen captures and all 1,280 output IDs.
+The code median was 18.244 tokens/s.
+The math median was 17.8328 tokens/s.
+
++
+
+In the fourth profiled code round, projection and preparation
+
++
+
+together took 13.293 ms on Lefty and 14.323 ms on Righty. The
+
++
+
+prefetch-only trace measured 13.771 and 13.773 ms. The one
+
++
+
+profiled round had a different collective wait distribution.
+
++
+
+See the serving repeat for the end-to-end rate.
