@@ -1,9 +1,14 @@
 // Measure the decode-sized two-rank exchange with the current NCCL.
 import env::{env_get}
-import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime, cuEventDestroy_v2}
+import cuda_binding::{cuEventCreate, cuEventRecord, cuEventElapsedTime, cuEventDestroy_v2, cuDeviceGet, cuMemHostAlloc}
 import tensor::{tensor_init, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on}
 import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_stream_destroy, cuda_memset_zero_on}
 import glm_device_rank::{glm_device_comm_create, glm_device_comm_destroy}
+
+share(all)
+cuDeviceGetAttribute(value<loc<CInt>>, attribute<CInt>, device<CInt>)<CInt>
+share(all)
+cuMemHostGetDevicePointer_v2(device_ptr<loc<Int>>, host_ptr<loc<CVoid>>, flags<CUInt>)<CInt>
 
 share(all)
 pncclAllGather(source<Int>, dest<Int>, count<Int>, dtype<CInt>, comm<Int>, stream<Int>)<CInt>
@@ -36,14 +41,16 @@ exchange(buffer<Int>, window<Int>, bytes<Int>, rank<Int>, wait_desc<Int>,
 }
 
 trial(buffer<Int>, window<Int>, bytes<Int>, rank<Int>, wait_desc<Int>, host<Int>, barrier<Int>,
-      comm<Int>, stream<Int>, first<Int>, last<Int>, label<String>)<Int> -> {
-    if (cuda_memset_zero_on(stream, buffer, bytes * 2) != 0) { return 1 }
+      comm<Int>, stream<Int>, first<Int>, last<Int>, label<String>, mapped_host<Int>)<Int> -> {
+    io<Int> = host
+    if (mapped_host != 0) { io = mapped_host + rank * bytes }
+    else if (cuda_memset_zero_on(stream, buffer, bytes * 2) != 0) { return 1 }
     freedom {
         for (i in 0..bytes / 8 - 1) {
-            at(from<loc<Int>>(host + i * 8)) = rank * 1000000 + i + 1
+            at(from<loc<Int>>(io + i * 8)) = rank * 1000000 + i + 1
         }
     }
-    if (tensor_upload_on(stream, buffer + rank * bytes, host, bytes) != 0) { return 1 }
+    if (mapped_host == 0 && tensor_upload_on(stream, buffer + rank * bytes, host, bytes) != 0) { return 1 }
     // Fence size changes before a peer can send to the previous test's slots.
     freedom {
         if (pncclAllGather(barrier + rank * 8, barrier, 1, 8, comm, stream) != 0) { return 1 }
@@ -69,11 +76,15 @@ trial(buffer<Int>, window<Int>, bytes<Int>, rank<Int>, wait_desc<Int>, host<Int>
             " bytes=" + bytes.to_string() + " trial=" + sample.to_string() +
             " mean_us=" + ((ms as Float) * 1000.0 / 48.0).to_string_precise())
     }
-    if (tensor_download_on(stream, host, buffer, 2 * bytes) != 0 || cuda_stream_sync(stream) != 0) { return 1 }
+    received<Int> = mapped_host
+    if (received == 0) {
+        if (tensor_download_on(stream, host, buffer, 2 * bytes) != 0 || cuda_stream_sync(stream) != 0) { return 1 }
+        received = host
+    }
     freedom {
         for (peer in 0..1) {
             for (i in 0..bytes / 8 - 1) {
-                if (at(from<loc<Int>>(host + peer * bytes + i * 8)) != peer * 1000000 + i + 1) { return 1 }
+                if (at(from<loc<Int>>(received + peer * bytes + i * 8)) != peer * 1000000 + i + 1) { return 1 }
             }
         }
     }
@@ -87,7 +98,19 @@ main()<Int> -> {
     rank<Int> = (env_get("RANK") else "-1").to_int()
     port<Int> = (env_get("PORT") else "18591").to_int()
     peer<String> = env_get("PEER_IP") else "192.168.192.1"
-    if ((mode != "device" && mode != "window" && mode != "rma") || rank < 0 || rank > 1 || tensor_init() != 0) { return 1 }
+    if ((mode != "device" && mode != "window" && mode != "rma" && mode != "mapped") || rank < 0 || rank > 1 || tensor_init() != 0) { return 1 }
+    // CUDA driver attribute IDs for GPUDirect RDMA and DMA-BUF support.
+    freedom {
+        device<CInt> = 0
+        direct<CInt> = -1
+        dmabuf<CInt> = -1
+        if (cuDeviceGet(loc(device), 0) != 0) { return 2 }
+        direct_rc<CInt> = cuDeviceGetAttribute(loc(direct), 116, device)
+        dmabuf_rc<CInt> = cuDeviceGetAttribute(loc(dmabuf), 124, device)
+        println("NCCL_EXCHANGE_CUDA rank=" + rank.to_string() +
+            " rdma=" + (direct as Int).to_string() + " rdma_rc=" + (direct_rc as Int).to_string() +
+            " dmabuf=" + (dmabuf as Int).to_string() + " dmabuf_rc=" + (dmabuf_rc as Int).to_string())
+    }
     comm<Int> = glm_device_comm_create(rank, peer, port)
     stream<Int> = cuda_stream_nonblocking()
     if (comm == 0 || stream == 0) { return 2 }
@@ -97,8 +120,19 @@ main()<Int> -> {
     buffer<Int> = 0
     window<Int> = 0
     wait_desc<Int> = 0
+    mapped_host<Int> = 0
     if (mode == "device") { buffer = dev_alloc(slab) }
-    else {
+    else if (mode == "mapped") {
+        freedom {
+            rc<CInt> = cuMemHostAlloc(loc(mapped_host), slab, 2)
+            if (rc == 0) { rc = cuMemHostGetDevicePointer_v2(loc(buffer), from<loc<CVoid>>(mapped_host), 0) }
+            if (rc != 0) {
+                println("NCCL_EXCHANGE_MAPPED_ALLOC rc=" + (rc as Int).to_string())
+                if (mapped_host != 0) { pinned_free(mapped_host) }
+                return 3
+            }
+        }
+    } else {
         freedom {
             rc<Int> = pncclMemAlloc(loc(buffer), slab) as Int
             if (rc != 0) { println("NCCL_EXCHANGE_ALLOC rc=" + rc.to_string()); return 3 }
@@ -125,7 +159,7 @@ main()<Int> -> {
     sizes<[Int;4]> = [32, 32768, 131072, 524288]
     for (i in 0..3) {
         bytes<Int> = sizes[i]
-        rc<Int> = trial(buffer, window, bytes, rank, wait_desc, host, barrier, comm, stream, first, last, mode)
+        rc<Int> = trial(buffer, window, bytes, rank, wait_desc, host, barrier, comm, stream, first, last, mode, mapped_host)
         if (rc != 0) {
             println("NCCL_EXCHANGE_FAIL rank=" + rank.to_string() + " bytes=" + bytes.to_string() + " rc=" + rc.to_string())
             return 4
@@ -136,7 +170,8 @@ main()<Int> -> {
         freedom {
             if (pncclCommWindowDeregister(comm, window) != 0 || pncclMemFree(buffer) != 0) { return 5 }
         }
-    } else { dev_free(buffer) }
+    } else if (mapped_host != 0) { pinned_free(mapped_host) }
+    else { dev_free(buffer) }
     dev_free(barrier)
     pinned_free(host)
     cuda_stream_destroy(stream)
