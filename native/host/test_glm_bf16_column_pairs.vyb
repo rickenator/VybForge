@@ -27,6 +27,7 @@ main()<Int> -> {
     fixture<String> = env_get("VYBFORGE_BF16_PAIRS_FIXTURE") else ""
     lossless<Bool> = (env_get("VYBFORGE_BF16_PROBE_LOSSLESS") else "0") == "1"
     bitpair<Bool> = (env_get("VYBFORGE_BF16_PROBE_BITPAIR") else "0") == "1"
+    k8<Bool> = (env_get("VYBFORGE_BF16_PROBE_K8") else "0") == "1"
     k4<Bool> = (env_get("VYBFORGE_BF16_PROBE_K4") else "0") == "1"
     row_groups<Bool> = (env_get("VYBFORGE_BF16_PROBE_ROW_GROUPS") else "0") == "1"
     vector_load<Bool> = (env_get("VYBFORGE_BF16_PROBE_K4_VECTOR") else "0") == "1"
@@ -38,8 +39,10 @@ main()<Int> -> {
     columns<Int> = (env_get("VYBFORGE_BF16_PAIRS_COLUMNS") else "4096").to_int()
     splits<Int> = (env_get("VYBFORGE_BF16_PAIRS_SPLITS") else "8").to_int()
     tile<Int> = (env_get("VYBFORGE_BF16_PROBE_THREADS") else "256").to_int()
+    if (k8 && (k4 || row_groups || vector_load || column_tiles || unroll || lossless ||
+        (rows != 4 && rows != 16))) { return 1 }
     if ((row_groups && (!k4 || rows != 16 || tile != 256 || vector_load || column_tiles || unroll)) ||
-        (bitpair && (!lossless || rows != 4 || tile != 256)) || ((vector_load || column_tiles) && (!k4 || tile != 256)) || (vector_load && column_tiles) || fixture == "" || (!row_groups && rows != 1 && rows != 2 && ((!lossless && !k4) || rows != 4)) || rank < 0 || rank > 1 ||
+        (bitpair && (!lossless || rows != 4 || tile != 256)) || ((vector_load || column_tiles) && (!k4 || tile != 256)) || (vector_load && column_tiles) || fixture == "" || (!row_groups && !k8 && rows != 1 && rows != 2 && ((!lossless && !k4) || rows != 4)) || rank < 0 || rank > 1 ||
         ((unroll || lossless || k4) && (tile != 32 && tile != 64 && tile != 128 && tile != 256)) ||
         (unroll && rows != 2) || (k4 && ((!row_groups && rows != 4) || lossless)) || (lossless && rows < 2) || columns < 32 || columns > 4096 || columns % 32 != 0 ||
         (splits != 4 && splits != 8) || tensor_init() != 0) { return 1 }
@@ -86,6 +89,15 @@ main()<Int> -> {
         }
         if (device_bf16_stage(layout, stream, packed_weights, host, width, columns) != 0) { return 3 }
     }
+    if (k8) {
+        packed_weights = dev_alloc(weight_bytes)
+        layout.transpose = module_func(module_handle, "glm_bf16_transpose_k4")
+        if (packed_weights == 0 || layout.transpose == 0 ||
+            device_bf16_stage(layout, stream, weights, host, width, columns) != 0) { return 3 }
+        layout.transpose = module_func(module_handle, "glm_bf16_transpose_k8")
+        if (layout.transpose == 0 ||
+            device_bf16_stage(layout, stream, packed_weights, host, width, columns) != 0) { return 3 }
+    }
     if (!glm_device_read_slice(fixture, 0, host, rows * width * 8)) { return 4 }
     x32<Int> = host + rows * width * 8
     freedom {
@@ -110,6 +122,8 @@ main()<Int> -> {
     if (vector_load || column_tiles) { control_name = "glm_bf16_batch_four_k4" }
     if (bitpair) { control_name = "glm_bf16_batch_four_lossless_p" }
     if (row_groups) { control_name = "glm_bf16_batch_sixteen_k4" }
+    if (k8 && rows == 4) { control_name = "glm_bf16_batch_four_k4" }
+    if (k8 && rows == 16) { control_name = "glm_bf16_batch_sixteen_k4" }
     reference<Int> = module_func(module_handle, control_name)
     candidate_name<String> = "pairs"
     entry<String> = "glm_bf16_batch_pairs_p"
@@ -151,6 +165,12 @@ main()<Int> -> {
         entry = "glm_bf16_batch_sixteen_k4_row_groups"
         tile_columns = 64
     }
+    if (k8) {
+        candidate_name = "k8"
+        entry = "glm_bf16_batch_four_k8"
+        threads = 256
+        if (rows == 16) { entry = "glm_bf16_batch_sixteen_k8"; tile_columns = 64 }
+    }
     candidate_module<Int> = module_handle
     if (async_copy) {
         candidate_name = "k4_async"
@@ -188,7 +208,7 @@ main()<Int> -> {
     for (trial in 0..3) {
         graph<Int> = control
         name<String> = "original"
-        if (vector_load || column_tiles || row_groups) { name = "k4" }
+        if (vector_load || column_tiles || row_groups || k8) { name = "k4" }
         if (async_copy) { name = "k4_columns" }
         if (bitpair) { name = "lossless" }
         if (trial == 1 || trial == 2) { graph = candidate; name = candidate_name }
