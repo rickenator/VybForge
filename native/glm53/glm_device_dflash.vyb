@@ -22,7 +22,7 @@ import glm_device_dflash_selector::{GlmDflashSelector, glm_dflash_selector_empty
 
 share(all)
 struct GlmDeviceDflash {
-    stream<Int>, arena<Int>, rope<Int>, cursor<Int>, kept<Int>, params<Int>, embed<Int>, norm<Int>, advance<Int>,
+    stream<Int>, arena<Int>, rope<Int>, cursor<Int>, kept<Int>, params<Int>, embed<Int>, norm<Int>, advance<Int>, proposal_rows<Int>,
     taps<GlmDraftTaps>, context<GlmDflashContext>, head<GlmDeviceHeadBatch>, short_head<GlmDeviceHeadBatch>,
     selector<GlmDflashSelector>, markov<GlmDsparkHead>, tokens<Int>, normalized<Int>, weights<Vec<Int>>, layers<Vec<GlmDflashLayer>>
 }
@@ -31,7 +31,7 @@ share(all)
 glm_device_dflash_create(checkpoint<String>, stack<their<GlmDeviceStack> const>, target<their<GlmDeviceToken> const>,
                           lm<Int>, anchor<Int>, capture_logits<Bool>, lookahead<Bool>, dspark<Bool>)<GlmDeviceDflash> -> {
     model<GlmDeviceDflash> = GlmDeviceDflash { stream = stack.stream, arena = 0, rope = 0, cursor = 0,
-        kept = 0, params = 0, embed = 0, norm = 0, advance = 0,
+        kept = 0, params = 0, embed = 0, norm = 0, advance = 0, proposal_rows = 8,
         taps = GlmDraftTaps { data = 0, params = 0, contract = 0, width = 0, target_input = 0, layers = Vec() },
         context = GlmDflashContext { arena = 0, graph = 0, stream = 0, output = 0 },
         head = glm_device_head_empty(), short_head = glm_device_head_empty(), selector = glm_dflash_selector_empty(), markov = glm_dspark_head_empty(), tokens = 0, normalized = 0, weights = Vec(), layers = Vec() }
@@ -108,6 +108,10 @@ dflash_open(model<their<GlmDeviceDflash>>, checkpoint<String>, stack<their<GlmDe
     }
     mlp_rank<Int> = -1
     if ((env_get("VYBFORGE_DFLASH2_MLP_SHARDS") else "0") == "1") { mlp_rank = target.first_vocab / 77440 }
+    // Causal DSpark proposals cannot observe the unused suffix rows.
+    if (dspark && stack.batch_rows == 4 && (env_get("VYBFORGE_DFLASH2_Q4_MLP") else "0") != "1") {
+        model.proposal_rows = 4
+    }
     okay<Bool> = true
     for (i in 0..4) {
         weights<GlmDflashLayerImage> = glm_block_draft_load_layer(borrow(index), i, model.stream, host, layout, mlp_rank, dspark)
@@ -119,7 +123,7 @@ dflash_open(model<their<GlmDeviceDflash>>, checkpoint<String>, stack<their<GlmDe
         inputs<GlmDflashLayerInput> = GlmDflashLayerInput { stream = model.stream, block_module = block_module, mma_module = mma_module,
             bf16 = bf16, layer_module = layer_module, ffn = ffn, hidden = src, output = dst, context = model.context.output,
             cursor = model.cursor, kept = model.kept, rope = model.rope, workspace = model.arena,
-            context_rows = stack.batch_rows, capacity = capacity }
+            context_rows = stack.batch_rows, proposal_rows = model.proposal_rows, capacity = capacity }
         graph<GlmDflashLayer> = glm_dflash_layer_create(borrow(inputs), borrow(weights))
         if (graph.arena == 0) { okay = false; break }
         model.layers.push(graph)
@@ -171,14 +175,14 @@ glm_device_dflash_reset(model<their<GlmDeviceDflash> const>)<Int> -> {
 share(all)
 glm_device_dflash_propose(model<their<GlmDeviceDflash> const>, comm<Int>, short<Bool>)<Int> -> {
     if (model.layers.len() != 5 || comm == 0) { return -1 }
-    rc<Int> = launch1_on(model.stream, model.embed, 8 * 16, 256, model.params) as Int
+    rc<Int> = launch1_on(model.stream, model.embed, model.proposal_rows * 16, 256, model.params) as Int
     for (i in 0..4) {
         if (rc != 0) { return rc }
         layer<GlmDflashLayer> = model.layers.get(i)
         rc = glm_dflash_layer_propose(borrow(layer), comm)
     }
     if (rc != 0) { return rc }
-    rc = launch1_on(model.stream, model.norm, 8, 256, model.params + 80) as Int
+    rc = launch1_on(model.stream, model.norm, model.proposal_rows, 256, model.params + 80) as Int
     if (rc != 0) { return rc }
     if (model.markov.arena != 0) { return glm_dspark_head_enqueue(borrow(model.markov), borrow(model.head), comm) }
     if (short && model.short_head.arena != 0) {
