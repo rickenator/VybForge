@@ -100,6 +100,55 @@ glm_hc_packed_project_prefetch(p<Int>) -> { glm_hc_packed_project_core(p, false,
 // following prepare kernel applies the same FP64 division to each dot.
 glm_hc_packed_project_deferred_norm(p<Int>) -> { glm_hc_packed_project_core(p, false, true, true) }
 
+// Two coefficient columns share the residual loads. Independent accumulators
+// keep the original term order within each lane, then use the same warp tree.
+glm_hc_packed_project_columns_deferred(p<Int>) -> {
+    row<Int> = blk_x() / 12
+    pair<Int> = blk_x() % 12
+    lane<Int> = tid_x()
+    hidden<Int> = ld_i64(p) + row * 16384 * 8
+    first<Int> = ld_i64(p + 8) + pair * 2 * 16384 * 2
+    second<Int> = first + 16384 * 2
+    dot0<Float> = 0.0
+    dot1<Float> = 0.0
+    squares<Float> = 0.0
+    k<Int> = lane
+    while (k < 16384) {
+        x0<Float> = ld_f64(hidden + k * 8)
+        x1<Float> = ld_f64(hidden + (k + 32) * 8)
+        w00<Float> = ld_bf16(first + k * 2)
+        w01<Float> = ld_bf16(first + (k + 32) * 2)
+        w10<Float> = ld_bf16(second + k * 2)
+        w11<Float> = ld_bf16(second + (k + 32) * 2)
+        dot0 = dot0 + x0 * w00
+        dot1 = dot1 + x0 * w10
+        dot0 = dot0 + x1 * w01
+        dot1 = dot1 + x1 * w11
+        if (pair == 0) {
+            squares = squares + x0 * x0
+            squares = squares + x1 * x1
+        }
+        k = k + 64
+    }
+    shift<Int> = 16
+    while (shift > 0) {
+        dot0 = dot0 + shfl_down_f64(dot0, shift)
+        dot1 = dot1 + shfl_down_f64(dot1, shift)
+        if (pair == 0) { squares = squares + shfl_down_f64(squares, shift) }
+        shift = shift / 2
+    }
+    if (lane == 0) {
+        output<Int> = ld_i64(p + 16) + (row * 24 + pair * 2) * 8
+        st_f64(output, dot0)
+        st_f64(output + 8, dot1)
+        if (pair == 0) {
+            denominators<Int> = ld_i64(p + 32)
+            eps<Float> = ld_f64(p + 24)
+            st_f64(denominators + row * 8, vsqrt(squares / 16384.0 + eps, 40))
+        }
+    }
+}
+
 glm_hc_packed_project_core(p<Int>, shared_norm<Bool>, prefetch<Bool>, deferred_norm<Bool>) -> {
     hidden<Int> = ld_i64(p)
     packed<Int> = ld_i64(p + 8)

@@ -46,6 +46,7 @@ commit=$(cat "$receipt/$variant-http/commit")
 draft_vocab_q4=${VYBFORGE_BENCH_DFLASH_VOCAB_Q4:-0}
 hc_prefetch=${VYBFORGE_BENCH_HC_PREFETCH:-0}
 hc_defer_norm=${VYBFORGE_BENCH_HC_DEFER_NORM:-0}
+hc_defer_columns=${VYBFORGE_BENCH_HC_DEFER_COLUMNS:-0}
 target_k8=${VYBFORGE_BENCH_TARGET_K8:-0}
 case "$draft_vocab_q4" in
     0) ;;
@@ -88,6 +89,7 @@ native=(
     "VYBFORGE_DEVICE_HC_BALANCE=$hc_balance"
     "VYBFORGE_DEVICE_HC_PREFETCH=$hc_prefetch"
     "VYBFORGE_DEVICE_HC_DEFER_NORM=$hc_defer_norm"
+    "VYBFORGE_DEVICE_HC_DEFER_COLUMNS=$hc_defer_columns"
     "VYBFORGE_DEVICE_TARGET_K8=$target_k8"
     VYBFORGE_DEVICE_KDA_LAYOUT=head-sharded
     VYBFORGE_DEVICE_DSA_LAYOUT=head-sharded
