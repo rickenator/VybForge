@@ -74,6 +74,7 @@ dflash_sha=
 dflash_selector=${VYBFORGE_DFLASH2_SELECTOR:-0}
 dflash_mma=${VYBFORGE_DFLASH2_MMA:-0}
 dflash_q4_mlp=${VYBFORGE_DFLASH2_Q4_MLP:-0}
+dflash_q4_query_output=${VYBFORGE_DFLASH2_Q4_QUERY_OUTPUT:-0}
 dflash_mlp_shards=${VYBFORGE_DFLASH2_MLP_SHARDS:-0}
 dflash_k4=${VYBFORGE_DFLASH2_K4:-0}
 dflash_margin_trace=${VYBFORGE_DFLASH2_MARGIN_TRACE:-0}
@@ -330,6 +331,7 @@ if [[ -n $dflash_checkpoint ]]; then
     printf '%s\n' "$dflash_selector" >"$artifacts/draft-selector"
     printf '%s\n' "$dflash_mma" >"$artifacts/draft-mma"
     printf '%s\n' "$dflash_q4_mlp" >"$artifacts/draft-q4-mlp"
+    printf '%s\n' "$dflash_q4_query_output" >"$artifacts/draft-q4-query-output"
     printf "%s\n" "${VYBFORGE_DFLASH2_VOCAB_Q4:-0}" >"$artifacts/draft-vocab-q4"
     printf '%s\n' "$dflash_mlp_shards" >"$artifacts/draft-mlp-shards"
     printf '%s\n' "$dflash_k4" >"$artifacts/draft-k4"
@@ -450,6 +452,7 @@ rank_env=(
     "VYBFORGE_DFLASH2_SELECTOR=$dflash_selector"
     "VYBFORGE_DFLASH2_MMA=$dflash_mma"
     "VYBFORGE_DFLASH2_Q4_MLP=$dflash_q4_mlp"
+    "VYBFORGE_DFLASH2_Q4_QUERY_OUTPUT=$dflash_q4_query_output"
     "VYBFORGE_DFLASH2_VOCAB_Q4=${VYBFORGE_DFLASH2_VOCAB_Q4:-0}"
     "VYBFORGE_DFLASH2_MLP_SHARDS=$dflash_mlp_shards"
     "VYBFORGE_DFLASH2_K4=$dflash_k4"

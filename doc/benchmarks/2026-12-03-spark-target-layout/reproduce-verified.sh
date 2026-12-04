@@ -44,6 +44,7 @@ case "$variant" in
 esac
 commit=$(cat "$receipt/$variant-http/commit")
 draft_vocab_q4=${VYBFORGE_BENCH_DFLASH_VOCAB_Q4:-0}
+draft_q4_query_output=${VYBFORGE_BENCH_DFLASH_Q4_QUERY_OUTPUT:-0}
 hc_prefetch=${VYBFORGE_BENCH_HC_PREFETCH:-0}
 hc_defer_norm=${VYBFORGE_BENCH_HC_DEFER_NORM:-0}
 target_k8=${VYBFORGE_BENCH_TARGET_K8:-0}
@@ -117,6 +118,7 @@ native=(
     VYBFORGE_DEVICE_HEAD_PACKED=1
     "VYBFORGE_DEVICE_HEAD_PRECAST=$head_precast"
     "VYBFORGE_DFLASH2_Q4_MLP=$draft_q4"
+    "VYBFORGE_DFLASH2_Q4_QUERY_OUTPUT=$draft_q4_query_output"
     "VYBFORGE_DFLASH2_VOCAB_Q4=$draft_vocab_q4"
     "VYBFORGE_DEVICE_DSA_BATCH=$dsa_batch"
     "VYBFORGE_DEVICE_DSA_PANEL=$dsa_panel"
