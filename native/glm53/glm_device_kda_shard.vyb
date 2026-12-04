@@ -1,21 +1,21 @@
 // Two ranks own disjoint KDA heads. Gather their ordered output partials.
-import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
-import cuda_graph::{cuda_stream_sync, CudaCaptureFork, cuda_capture_fork_empty}
-import device_bf16::{device_parameter_block}
+import tensor::{dev_free}
+import cuda_graph::{CudaCaptureFork, cuda_capture_fork_empty}
 import glm_device_kda::{GlmKdaWeights, GlmKdaState, GlmDeviceKda, glm_device_kda_head_graph_with_batch_state,
     glm_device_kda_enqueue, glm_device_kda_destroy}
-import glm_device_token::{ncclAllGather}
+import glm_device_split_k_output::{GlmDeviceSplitKOutput, glm_device_split_k_output_empty,
+    glm_device_split_k_output_create_ranked, glm_device_split_k_output_enqueue}
 
 share(all)
 struct GlmDeviceKdaHeadShard {
-    arena<Int>, reduce<Int>, params<Int>, gathered<Int>, count<Int>, rows<Int>, local<GlmDeviceKda>
+    arena<Int>, join<GlmDeviceSplitKOutput>, local<GlmDeviceKda>
 }
 
 share(all)
 glm_device_kda_head_shard_empty()<GlmDeviceKdaHeadShard> -> {
     empty_local<GlmDeviceKda> = GlmDeviceKda { graph = 0, stream = 0, params = 0, output = 0 }
     return GlmDeviceKdaHeadShard {
-        arena = 0, reduce = 0, params = 0, gathered = 0, count = 0, rows = 0, local = empty_local
+        arena = 0, join = glm_device_split_k_output_empty(), local = empty_local
     }
 }
 
@@ -42,7 +42,7 @@ glm_device_kda_head_shard_with_slots(stream<Int>, kda<Int>, bf16<Int>, layer<Int
                                     state<their<GlmKdaState> const>, rows<Int>, prefixes<Int>,
                                     slot<Int>, slots<Int>, fork<CudaCaptureFork>, parents<Int>)<GlmDeviceKdaHeadShard> -> {
     return glm_device_kda_head_shard_batch_state(stream, kda, bf16, layer, scratch, input, output,
-        weights, state, rows, prefixes, slot, slots, fork, parents, 0, 0, 0, 0)
+        weights, state, rows, prefixes, slot, slots, fork, parents, 0, 0, 0, 0, -1)
 }
 
 share(all)
@@ -50,42 +50,23 @@ glm_device_kda_head_shard_batch_state(stream<Int>, kda<Int>, bf16<Int>, layer<In
                                      input<Int>, output<Int>, weights<their<GlmKdaWeights> const>,
                                      state<their<GlmKdaState> const>, rows<Int>, prefixes<Int>,
                                      slot<Int>, slots<Int>, fork<CudaCaptureFork>, parents<Int>,
-                                     batch_recur<Int>, records<Int>, compact_meta<Int>, live<Int>)<GlmDeviceKdaHeadShard> -> {
+                                     batch_recur<Int>, records<Int>, compact_meta<Int>, live<Int>, rank<Int>)<GlmDeviceKdaHeadShard> -> {
     empty<GlmDeviceKdaHeadShard> = glm_device_kda_head_shard_empty()
     if (stream == 0 || layer == 0 || bf16 == 0 || output == 0 || rows < 1 || rows > 16) { return empty }
-    reduce<Int> = module_func(layer, "gemm32_r")
-    if (reduce == 0) { return empty }
-    count<Int> = rows * 4096 * 4
-    span<Int> = count * 4
-    arena<Int> = dev_alloc(3 * span + 72)
-    if (arena == 0) { return empty }
+    join<GlmDeviceSplitKOutput> = glm_device_split_k_output_create_ranked(stream, layer, output, rows, 4096, rank)
+    if (join.local == 0) { return empty }
     local<GlmDeviceKda> = glm_device_kda_head_graph_with_batch_state(stream, kda, bf16, layer, scratch,
-        input, arena, weights, state, rows, prefixes, 32, slot, slots, fork, parents, batch_recur, records, compact_meta, live)
-    if (local.graph == 0) { dev_free(arena); return empty }
-    host<Int> = pinned_alloc(72)
-    if (host == 0) { glm_device_kda_destroy(borrow(local)); dev_free(arena); return empty }
-    gathered<Int> = arena + span
-    params<Int> = gathered + 2 * span
-    device_parameter_block(host, [gathered, output, rows, 4096, 0, 0, 8, 0, 0])
-    rc<Int> = tensor_upload_on(stream, params, host, 72)
-    ready<Int> = cuda_stream_sync(stream)
-    pinned_free(host)
-    if (rc != 0 || ready != 0) { glm_device_kda_destroy(borrow(local)); dev_free(arena); return empty }
-    return GlmDeviceKdaHeadShard { arena = arena, reduce = reduce, params = params,
-        gathered = gathered, count = count, rows = rows, local = local }
+        input, join.local, weights, state, rows, prefixes, 32, slot, slots, fork, parents, batch_recur, records, compact_meta, live)
+    if (local.graph == 0) { dev_free(join.local); return empty }
+    return GlmDeviceKdaHeadShard { arena = join.local, join = join, local = local }
 }
 
 share(all)
 glm_device_kda_head_shard_enqueue(projection<their<GlmDeviceKdaHeadShard> const>, comm<Int>)<Int> -> {
     if (projection.arena == 0 || comm == 0) { return -1 }
-    stream<Int> = projection.local.stream
     rc<Int> = glm_device_kda_enqueue(borrow(projection.local))
     if (rc != 0) { return rc }
-    freedom {
-        rc = ncclAllGather(projection.local.output, projection.gathered, projection.count, 7, comm, stream) as Int
-    }
-    if (rc != 0) { return rc }
-    return launch1_on(stream, projection.reduce, projection.rows * 16, 256, projection.params) as Int
+    return glm_device_split_k_output_enqueue(borrow(projection.join), comm)
 }
 
 share(all)

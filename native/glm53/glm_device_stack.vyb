@@ -18,7 +18,7 @@ import glm_device_dsa::{GlmDsaInputs, GlmDsaCache, GlmDeviceDsa, GlmDsaWeights, 
 import glm_device_dsa_projection::{GlmDeviceDsaProjection, GlmDsaProjectionWeights, glm_device_dsa_projection_workspace_rows, glm_device_dsa_projection_create_forked}
 import glm_device_dsa_load::{GlmDsaLayerImage, glm_dsa_load_scratch_bytes, glm_dsa_load_weights_from, glm_dsa_load_head_shard}
 import glm_device_split_k_output::{GlmDeviceSplitKOutput, glm_device_split_k_output_empty,
-    glm_device_split_k_output_create, glm_device_split_k_output_enqueue}
+    glm_device_split_k_output_create_ranked, glm_device_split_k_output_enqueue}
 import glm_device_ffn_load::{GlmFfnLayerImage, glm_ffn_layer_load_stack}
 import glm_device_route::{GlmDeviceRoute, glm_device_route_create_layout, GlmDeviceBatchRoute, glm_device_batch_route_create_prefix}
 import glm_device_experts::{GlmExpertWorkspace, GlmDeviceExperts, glm_expert_workspace, glm_expert_workspace_bytes,
@@ -142,7 +142,7 @@ glm_device_stack_reset(stack<their<GlmDeviceStack> const>)<Int> -> {
     return cuda_memset_zero_on(stack.stream, stack.state_slot, 8)
 }
 
-stack_workspace(stack<their<GlmDeviceStack>>, width<Int>, expert_work<GlmExpertWorkspace>, layer_module<Int>, shared_shards<Bool>)<GlmStackWorkspace> -> {
+stack_workspace(stack<their<GlmDeviceStack>>, width<Int>, expert_work<GlmExpertWorkspace>, layer_module<Int>, shared_shards<Bool>, rank<Int>)<GlmStackWorkspace> -> {
     kda_bytes<Int> = glm_device_kda_workspace_bytes()
     ffn_bytes<Int> = glm_device_dense_workspace_bytes()
     if (stack.kda_heads == 32) { kda_bytes = glm_device_kda_head_workspace_bytes(width, 32) }
@@ -168,8 +168,8 @@ stack_workspace(stack<their<GlmDeviceStack>>, width<Int>, expert_work<GlmExpertW
         ffn = stack_alloc(stack, ffn_bytes), exchange = exchange, experts = expert_work
     }
     if (stack.dsa_heads == 32 && work.attn != 0) {
-        work.dsa_join = glm_device_split_k_output_create(stack.stream, layer_module,
-            workspace_attention_output(borrow(work)), width, 4096)
+        work.dsa_join = glm_device_split_k_output_create_ranked(stack.stream, layer_module,
+            workspace_attention_output(borrow(work)), width, 4096, rank)
         if (!stack_track(stack, work.dsa_join.local)) { work.dsa_projection = 0 }
     }
     if (shared_shards && exchange == 0) { work.ffn = 0 }
@@ -296,7 +296,7 @@ stack_dsa_weights(catalog<their<GlmDeviceCatalog> const>, dir<String>, shards<In
 }
 
 stack_capture_kda(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> const>, modules<GlmStackModules>,
-                  weights<their<GlmKdaWeights> const>, state_base<Int>, saved<Int>, parents<Int>)<GlmStackAttention> -> {
+                  weights<their<GlmKdaWeights> const>, state_base<Int>, saved<Int>, parents<Int>, rank<Int>)<GlmStackAttention> -> {
     state<GlmKdaState> = glm_device_kda_state_at_heads(state_base, stack.kda_heads)
     attn<GlmStackAttention> = stack_empty_attention()
     input<Int> = workspace_attention_input(work)
@@ -310,7 +310,7 @@ stack_capture_kda(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> co
         if (work.width == 16 && (env_get("VYBFORGE_DEVICE_KDA_LIVE") else "0") == "1") { live = stack.route_rows }
         attn.sharded = glm_device_kda_head_shard_batch_state(stack.stream, modules.kda, modules.bf16, modules.layer,
             work.kda, input, output, weights, borrow(state), work.width, saved, stack.state_slot, stack.state_slots,
-            stack.kda_fork, parents, batch_recur, records, stack.kda_meta, live)
+            stack.kda_fork, parents, batch_recur, records, stack.kda_meta, live, rank)
         if (attn.sharded.arena != 0) {
             stack_graph(stack, attn.sharded.local.graph, attn.sharded.local.params)
             stack_track(stack, attn.sharded.arena)
@@ -636,11 +636,11 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     if (shared_shards && bf16_layout.transpose == 0) { return false }
     packed_shared<Bool> = (env_get("VYBFORGE_DEVICE_SHARED_PACKED") else "0") == "1"
     if (packed_shared && (!shared_shards || !ffn_k4)) { return false }
-    primary<GlmStackWorkspace> = stack_workspace(stack, batch_rows, experts, layer_module, shared_shards)
+    primary<GlmStackWorkspace> = stack_workspace(stack, batch_rows, experts, layer_module, shared_shards, rank)
     if (!workspace_valid(borrow(primary))) { return false }
     scalar<GlmStackWorkspace> = primary
     if (scalar_view) {
-        scalar = stack_workspace(stack, 1, experts, layer_module, shared_shards)
+        scalar = stack_workspace(stack, 1, experts, layer_module, shared_shards, rank)
         if (!workspace_valid(borrow(scalar))) { return false }
     }
     alternate<GlmStackWorkspace> = primary
@@ -648,7 +648,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     if (tree_view) { alternate_width = batch_rows }
     alternate_modules<GlmStackModules> = modules
     if (alternate_rows > 0 || tree_view) {
-        alternate = stack_workspace(stack, alternate_width, experts, layer_module, shared_shards)
+        alternate = stack_workspace(stack, alternate_width, experts, layer_module, shared_shards, rank)
         if (!workspace_valid(borrow(alternate))) { return false }
         if (!tree_view && stage_layout == "paired-fused-reduce") {
             alternate_stage<String> = base + "glm_exl3_stage_fused_reduce.ptx"
@@ -705,16 +705,16 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
             if (!stack_track(stack, kda.arena)) { return false }
             packed_bytes = packed_bytes + kda.packed_bytes
             first_weight = kda.weights.query
-            attention = stack_capture_kda(stack, borrow(primary), modules, borrow(kda.weights), state_ptr, saved, 0)
+            attention = stack_capture_kda(stack, borrow(primary), modules, borrow(kda.weights), state_ptr, saved, 0, rank)
             if (attention.kda.graph == 0 && attention.sharded.arena == 0) { return false }
             if (scalar_view) {
-                scalar_attention = stack_capture_kda(stack, borrow(scalar), modules, borrow(kda.weights), state_ptr, 0, 0)
+                scalar_attention = stack_capture_kda(stack, borrow(scalar), modules, borrow(kda.weights), state_ptr, 0, 0, rank)
                 if (scalar_attention.kda.graph == 0 && scalar_attention.sharded.arena == 0) { return false }
             }
             if (alternate_rows > 0 || tree_view) {
                 parents<Int> = 0
                 if (tree_view) { parents = stack.tree.parents }
-                alternate_attention = stack_capture_kda(stack, borrow(alternate), alternate_modules, borrow(kda.weights), state_ptr, 0, parents)
+                alternate_attention = stack_capture_kda(stack, borrow(alternate), alternate_modules, borrow(kda.weights), state_ptr, 0, parents, rank)
                 if (alternate_attention.kda.graph == 0 && alternate_attention.sharded.arena == 0) { return false }
             }
             if (retain_prefix && !rotating) {
