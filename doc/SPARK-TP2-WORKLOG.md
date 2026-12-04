@@ -4433,3 +4433,11 @@ the frozen four-row caller suite are queued. The verifier
 continues to use the same target weights and native greedy
 receipts.
 [Lablup model card](https://huggingface.co/lablup/GLM-5.3-Flash-DFlash2-Agentic)
+
+The lossless shared-expert candidate at 063afde matched
+all 1,280 caller tokens, with 16.8638 code and 16.1399 math
+medians. The matched unpacked vector-load control reached
+16.9771 and 16.3080. Keep the packed representation opt-in.
+The sampled device peaks were 129,885,315,072 bytes on Lefty
+and 129,659,871,232 bytes on Righty. This serving run showed
+no device-wide peak reduction.
