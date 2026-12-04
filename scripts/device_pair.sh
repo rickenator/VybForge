@@ -166,6 +166,7 @@ case "$kda_layout" in
     *) exit 2 ;;
 esac
 ffn_k4=${VYBFORGE_DEVICE_FFN_K4:-0}
+shared_packed=${VYBFORGE_DEVICE_SHARED_PACKED:-0}
 attn_k4=${VYBFORGE_DEVICE_ATTN_K4:-0}
 k4_columns=${VYBFORGE_DEVICE_K4_COLUMNS:-0}
 case "$k4_columns:$ffn_k4:$attn_k4" in 0:*|1:1:*|1:0:1) ;; *) exit 2 ;; esac
@@ -356,6 +357,7 @@ rank_env=(
     "VYBFORGE_DEVICE_ROUTER_WARPS=$router_warps"
     "VYBFORGE_DEVICE_KDA_BETA_STAGE=$kda_beta_stage"
     "VYBFORGE_DEVICE_FFN_K4=$ffn_k4"
+    "VYBFORGE_DEVICE_SHARED_PACKED=$shared_packed"
     "VYBFORGE_DEVICE_ATTN_K4=$attn_k4"
     "VYBFORGE_DEVICE_K4_COLUMNS=$k4_columns"
     "VYBFORGE_DEVICE_KDA_ROTATE=$kda_rotate"

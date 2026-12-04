@@ -388,7 +388,7 @@ stack_capture_layer(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> 
     if (layer >= 3 && work.exchange != 0) {
         ffn = glm_device_shared_exchange_create_layout(stream, modules.bf16, modules.layer, modules.hc, work.ffn,
             ffn_input, weights.gate, weights.up, weights.down, ffn_rows + span,
-            ffn_rows + 2 * span, middle, ffn_input + span, destination, rows, work.exchange, modules.ffn_k4)
+            ffn_rows + 2 * span, middle, ffn_input + span, destination, rows, work.exchange, modules.ffn_k4, weights.packed_base)
     }
     if (!stack_graph(stack, ffn.graph, ffn.params)) { return false }
     layers.push(GlmStackLayer { before_attn = before_attn, before_ffn = before_ffn, attention = attention,
@@ -612,6 +612,8 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     experts<GlmExpertWorkspace> = glm_expert_workspace(exl_module, stream, expert_work, had, map, map + 4112)
     shared_shards<Bool> = depth > 3 && (env_get("VYBFORGE_DEVICE_SHARED_SHARDS") else "0") == "1"
     if (shared_shards && bf16_layout.transpose == 0) { return false }
+    packed_shared<Bool> = (env_get("VYBFORGE_DEVICE_SHARED_PACKED") else "0") == "1"
+    if (packed_shared && (!shared_shards || !ffn_k4)) { return false }
     primary<GlmStackWorkspace> = stack_workspace(stack, batch_rows, experts, layer_module, shared_shards)
     if (!workspace_valid(borrow(primary))) { return false }
     scalar<GlmStackWorkspace> = primary
@@ -645,8 +647,10 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
         dense_start<Int> = time_mono_millis()
         ffn_rank<Int> = -1
         if (shared_shards && (layer >= 3 || dense_shards)) { ffn_rank = rank }
+        shared_base<Int> = 0
+        if (packed_shared && layer >= 3) { shared_base = 109 }
         ffn_weights<GlmFfnLayerImage> = glm_ffn_layer_load_stack(
-            borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout, ffn_rank, ffn_transpose)
+            borrow(plan.small), dir, shards, layer, load, pinned, bf16_layout, ffn_rank, ffn_transpose, shared_base)
         if (!stack_track(stack, ffn_weights.arena)) { return false }
         attention<GlmStackAttention> = stack_empty_attention()
         scalar_attention<GlmStackAttention> = stack_empty_attention()
