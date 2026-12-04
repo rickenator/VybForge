@@ -70,12 +70,18 @@ glm_device_hc_create_variant(stream<Int>, hc_module<Int>, streams<Int>, weights<
         denominator = module_func(hc_module, "glm_hc_row_denominator")
         if (denominator == 0) { return empty }
     }
-    project<Int> = module_func(hc_module, project_name)
     prepare_name<String> = "glm_hc_prepare"
     if (parallel) { prepare_name = "glm_hc_prepare_parallel" }
     if ((env_get("VYBFORGE_DEVICE_HC_BALANCE") else "serial") == "warp") {
         prepare_name = "glm_hc_prepare_warp"
     }
+    if ((env_get("VYBFORGE_DEVICE_HC_DEFER_NORM") else "0") == "1") {
+        if (prepare_name != "glm_hc_prepare_warp" ||
+            (project_name != "glm_hc_packed_project" && project_name != "glm_hc_packed_project_prefetch")) { return empty }
+        project_name = "glm_hc_packed_project_deferred_norm"
+        prepare_name = "glm_hc_prepare_warp_deferred_norm"
+    }
+    project<Int> = module_func(hc_module, project_name)
     prepare<Int> = module_func(hc_module, prepare_name)
     residual<Int> = module_func(hc_module, "glm_shared_hc_apply")
     if (project == 0 || prepare == 0 || residual == 0) { return empty }
@@ -85,7 +91,7 @@ glm_device_hc_create_variant(stream<Int>, hc_module<Int>, streams<Int>, weights<
     host<Int> = pinned_alloc(bytes)
     if (host == 0) { dev_free(params); return empty }
     device_parameter_block(host, [streams, weights, projection, 0, params + bytes, 0, 0, 0, 0])
-    device_parameter_block(host + 80, [streams, projection, constants, prepared, rows, 0, 0, 0, 0])
+    device_parameter_block(host + 80, [streams, projection, constants, prepared, rows, 0, 0, params + bytes, 0])
     device_parameter_block(host + 160, [attn_output, 0, streams, prepared + rows * 4096 * 8, residual_out, rows, 0, 0, 0])
     freedom {
         at(from<loc<Float>>(host + 24)) = 1e-5

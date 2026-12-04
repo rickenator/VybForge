@@ -66,10 +66,10 @@ glm_shared_hc_apply(p<Int>) -> {
 
 // One warp computes one coefficient of the GLM-5.3 FFN hyperconnection
 // from the 4 x 4096 residuals and checkpoint-order BF16 weights.
-glm_hc_packed_project(p<Int>) -> { glm_hc_packed_project_core(p, false, false) }
+glm_hc_packed_project(p<Int>) -> { glm_hc_packed_project_core(p, false, false, false) }
 
 // Project the 24 coefficients against one row-wide denominator.
-glm_hc_packed_project_with_norm(p<Int>) -> { glm_hc_packed_project_core(p, true, false) }
+glm_hc_packed_project_with_norm(p<Int>) -> { glm_hc_packed_project_core(p, true, false, false) }
 
 glm_hc_row_denominator(p<Int>) -> {
     hidden<Int> = ld_i64(p) + blk_x() * 16384 * 8
@@ -94,9 +94,13 @@ glm_hc_row_denominator(p<Int>) -> {
 }
 
 // Issue independent loads while preserving each lane's accumulation order.
-glm_hc_packed_project_prefetch(p<Int>) -> { glm_hc_packed_project_core(p, false, true) }
+glm_hc_packed_project_prefetch(p<Int>) -> { glm_hc_packed_project_core(p, false, true, false) }
 
-glm_hc_packed_project_core(p<Int>, shared_norm<Bool>, prefetch<Bool>) -> {
+// The first coefficient for each row publishes its denominator. The
+// following prepare kernel applies the same FP64 division to each dot.
+glm_hc_packed_project_deferred_norm(p<Int>) -> { glm_hc_packed_project_core(p, false, true, true) }
+
+glm_hc_packed_project_core(p<Int>, shared_norm<Bool>, prefetch<Bool>, deferred_norm<Bool>) -> {
     hidden<Int> = ld_i64(p)
     packed<Int> = ld_i64(p + 8)
     output<Int> = ld_i64(p + 16)
@@ -104,7 +108,9 @@ glm_hc_packed_project_core(p<Int>, shared_norm<Bool>, prefetch<Bool>) -> {
     item<Int> = blk_x()
     lane<Int> = tid_x()
     x<Int> = hidden + (item / 24) * 16384 * 8
-    w<Int> = packed + (item % 24) * 16384 * 2
+    column<Int> = item % 24
+    w<Int> = packed + column * 16384 * 2
+    track_squares<Bool> = !shared_norm && (!deferred_norm || column == 0)
     acc<Float> = 0.0
     squares<Float> = 0.0
     k<Int> = lane
@@ -122,27 +128,37 @@ glm_hc_packed_project_core(p<Int>, shared_norm<Bool>, prefetch<Bool>) -> {
             acc = acc + x1 * w1
             acc = acc + x2 * w2
             acc = acc + x3 * w3
-            squares = squares + x0 * x0
-            squares = squares + x1 * x1
-            squares = squares + x2 * x2
-            squares = squares + x3 * x3
+            if (track_squares) {
+                squares = squares + x0 * x0
+                squares = squares + x1 * x1
+                squares = squares + x2 * x2
+                squares = squares + x3 * x3
+            }
             k = k + 128
         }
     } else {
         while (k < 16384) {
             v<Float> = ld_f64(x + k * 8)
             acc = acc + v * ld_bf16(w + k * 2)
-            if (!shared_norm) { squares = squares + v * v }
+            if (track_squares) { squares = squares + v * v }
             k = k + 32
         }
     }
     shift<Int> = 16
     while (shift > 0) {
         acc = acc + shfl_down_f64(acc, shift)
-        if (!shared_norm) { squares = squares + shfl_down_f64(squares, shift) }
+        if (track_squares) { squares = squares + shfl_down_f64(squares, shift) }
         shift = shift / 2
     }
     if (lane == 0) {
+        if (deferred_norm) {
+            st_f64(output + item * 8, acc)
+            if (column == 0) {
+                denominators<Int> = ld_i64(p + 32)
+                st_f64(denominators + (item / 24) * 8, vsqrt(squares / 16384.0 + eps, 40))
+            }
+            return
+        }
         norm<Float> = 0.0
         if (shared_norm) {
             denominator<Int> = ld_i64(p + 32)
@@ -285,12 +301,12 @@ glm_hc_balance(start<Int>, stride<Int>, eps<Float>) -> {
     }
 }
 
-glm_hc_coefficients(coefficients<Int>, constants<Int>, post<Int>, a<Int>, hc_eps<Float>) -> {
+glm_hc_coefficients(coefficients<Int>, constants<Int>, post<Int>, a<Int>, hc_eps<Float>, norm<Float>) -> {
     pre_scale<Float> = ld_f64(constants + 24 * 8)
     post_scale<Float> = ld_f64(constants + 25 * 8)
     comb_scale<Float> = ld_f64(constants + 26 * 8)
-    pre<Float> = ld_f64(coefficients + a * 8) * pre_scale + ld_f64(constants + a * 8)
-    expand<Float> = ld_f64(coefficients + (a + 4) * 8) * post_scale + ld_f64(constants + (a + 4) * 8)
+    pre<Float> = (ld_f64(coefficients + a * 8) / norm) * pre_scale + ld_f64(constants + a * 8)
+    expand<Float> = (ld_f64(coefficients + (a + 4) * 8) / norm) * post_scale + ld_f64(constants + (a + 4) * 8)
     st_shared_f64(a, 1.0 / (1.0 + vexp(-pre)) + hc_eps)
     st_f64(post + a * 8, 2.0 / (1.0 + vexp(-expand)))
 
@@ -299,7 +315,7 @@ glm_hc_coefficients(coefficients<Int>, constants<Int>, post<Int>, a<Int>, hc_eps
     b<Int> = 0
     while (b < 4) {
         slot<Int> = first + b
-        z<Float> = ld_f64(coefficients + slot * 8) * comb_scale + ld_f64(constants + slot * 8)
+        z<Float> = (ld_f64(coefficients + slot * 8) / norm) * comb_scale + ld_f64(constants + slot * 8)
         if (z > max_logit) { max_logit = z }
         st_shared_f64(slot, z)
         b = b + 1
@@ -322,9 +338,9 @@ glm_hc_coefficients(coefficients<Int>, constants<Int>, post<Int>, a<Int>, hc_eps
 
 // Keep each row and column sum in its original order. Disjoint vectors
 // within one Sinkhorn pass can be normalized by independent lanes.
-glm_hc_prepare_parallel(p<Int>) -> { glm_hc_prepare_core(p, true, false) }
-glm_hc_prepare_warp(p<Int>) -> { glm_hc_prepare_core(p, true, true) }
-glm_hc_prepare(p<Int>) -> { glm_hc_prepare_core(p, false, false) }
+glm_hc_prepare_parallel(p<Int>) -> { glm_hc_prepare_core(p, true, false, false) }
+glm_hc_prepare_warp(p<Int>) -> { glm_hc_prepare_core(p, true, true, false) }
+glm_hc_prepare(p<Int>) -> { glm_hc_prepare_core(p, false, false, false) }
 
 // Each of the first 16 lanes keeps one matrix cell in a register.
 // The remaining lanes also execute the shuffles with the full warp mask.
@@ -346,7 +362,9 @@ glm_hc_balance_warp(comb<Int>, lane<Int>, eps<Float>) -> {
     if (lane < 16) { st_f64(comb + cell * 8, value) }
 }
 
-glm_hc_prepare_core(p<Int>, parallel<Bool>, warp_balance<Bool>) -> {
+glm_hc_prepare_warp_deferred_norm(p<Int>) -> { glm_hc_prepare_core(p, true, true, true) }
+
+glm_hc_prepare_core(p<Int>, parallel<Bool>, warp_balance<Bool>, deferred_norm<Bool>) -> {
     streams<Int> = ld_i64(p)
     projection<Int> = ld_i64(p + 8)
     constants<Int> = ld_i64(p + 16)
@@ -360,11 +378,15 @@ glm_hc_prepare_core(p<Int>, parallel<Bool>, warp_balance<Bool>) -> {
     post<Int> = output + (rows * 4096 + row * 4) * 8
     comb<Int> = output + (rows * 4100 + row * 16) * 8
     if (warp_balance) {
-        if (thread < 4) { glm_hc_coefficients(coefficients, constants, post, thread, hc_eps) }
+        if (thread < 4) {
+            norm<Float> = 1.0
+            if (deferred_norm) { norm = ld_f64(ld_i64(p + 56) + row * 8) }
+            glm_hc_coefficients(coefficients, constants, post, thread, hc_eps, norm)
+        }
         kernel_barrier()
         if (thread < 32) { glm_hc_balance_warp(comb, thread, hc_eps) }
     } else if (parallel) {
-        if (thread < 4) { glm_hc_coefficients(coefficients, constants, post, thread, hc_eps) }
+        if (thread < 4) { glm_hc_coefficients(coefficients, constants, post, thread, hc_eps, 1.0) }
         kernel_barrier()
         for (iteration in 0..19) {
             if (iteration > 0) {
@@ -376,7 +398,7 @@ glm_hc_prepare_core(p<Int>, parallel<Bool>, warp_balance<Bool>) -> {
         }
         if (thread < 16) { st_f64(comb + thread * 8, ld_shared_f64(8 + thread)) }
     } else if (thread == 0) {
-        for (a in 0..3) { glm_hc_coefficients(coefficients, constants, post, a, hc_eps) }
+        for (a in 0..3) { glm_hc_coefficients(coefficients, constants, post, a, hc_eps, 1.0) }
         for (iteration in 0..19) {
             if (iteration > 0) {
                 for (a in 0..3) { glm_hc_balance(8 + a * 4, 1, hc_eps) }
