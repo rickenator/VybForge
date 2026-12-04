@@ -5154,3 +5154,47 @@ tokens/s for the routed weights alone. The numbers describe this
 route sequence under the measured streaming-bandwidth assumption.
 They use group counts and packed bytes per expert. The analogous
 full math diagnostic is queued.
+
+The adaptive two/four-row K8 build at 6862187 reached 19.7558 code
+and 19.0375 math tokens/s with both full captures and all 1,280
+greedy IDs exact. Short code used eight narrow windows and math
+used nine. Extended code and math reached 18.4568 and 16.5498.
+The matched four/eight-row alternative reached 17.9328 and
+18.0678 on the two short workloads. The register-prefetched K8
+alternative reached 19.0049 and 18.5854. The phased KDA and route
+grouping combination reached 18.9250 and 18.1749. Each candidate
+matched its frozen captures and all caller tokens.
+[Adaptive two/four-row serving receipts](https://github.com/rickenator/VybForge/tree/40bd363/doc/benchmarks/2026-12-03-spark-target-layout/adaptive-two-k8)
+
+The complete math route replay accounted for 2,394 layer-window
+pairs over 57 windows. It matched every caller ID. The original
+rank layout represents 419,708,510,208 packed bytes along the
+synchronized layer critical path. Perfect balance over the same
+measured routes would reduce it to 369,746,817,024 bytes and
+estimate 97.21 tokens/s for routed weights alone at the sampled
+226.051 GB/s per Spark.
+[Code and math route receipts](https://github.com/rickenator/VybForge/tree/054a625/doc/benchmarks/2026-12-03-spark-target-layout/route-windows)
+
+The EXL3 panel occupancy probe reported two blocks per SM for the
+large expert panel and three for the small one on both Sparks.
+The small pipelined panel used 10,304 shared bytes and 80 registers
+per thread. Godzilla ptxas accepted a 64-register ceiling without
+reported spill loads or stores. A CUDA driver JIT probe will check
+the actual register count and occupancy before a full wide run.
+[Measured occupancy receipts](https://github.com/rickenator/VybForge/tree/6f1b15b/doc/benchmarks/2026-12-03-spark-target-layout/wide-exl3-panel/occupancy)
+
+Repeated request logs showed a small upward host RSS slope. A
+CPU-only Vyb probe reproduced a 18,992 KiB increase between the
+first and fifth samples over 400,000 calls, for both initialized
+and overwritten structs holding an owned token vector. The caller
+deep-copied the result and abandoned the transferred buffer. Vyb
+a93fdc2f gives the destination that ownership directly and copies
+borrowed returns before the source can be released. Host AOT,
+175 language tests, and all 21 frozen production PTX hashes passed.
+The fixed AOT probe sampled 260 KiB and 248 KiB growth over that
+interval for declaration and overwrite respectively. The adaptive
+VybForge server at 674f7e8 also reads the checked token IDs
+directly from its pinned verifier report. Its paired benchmark
+is queued.
+[Vyb ownership fix](https://github.com/rickenator/Vyb/commit/a93fdc2f)
+[Native pinned-verdict source](https://github.com/rickenator/VybForge/commit/674f7e8)
