@@ -66,10 +66,10 @@ glm_shared_hc_apply(p<Int>) -> {
 
 // One warp computes one coefficient of the GLM-5.3 FFN hyperconnection
 // from the 4 x 4096 residuals and checkpoint-order BF16 weights.
-glm_hc_packed_project(p<Int>) -> { glm_hc_packed_project_core(p, false) }
+glm_hc_packed_project(p<Int>) -> { glm_hc_packed_project_core(p, false, false) }
 
 // Project the 24 coefficients against one row-wide denominator.
-glm_hc_packed_project_with_norm(p<Int>) -> { glm_hc_packed_project_core(p, true) }
+glm_hc_packed_project_with_norm(p<Int>) -> { glm_hc_packed_project_core(p, true, false) }
 
 glm_hc_row_denominator(p<Int>) -> {
     hidden<Int> = ld_i64(p) + blk_x() * 16384 * 8
@@ -93,7 +93,10 @@ glm_hc_row_denominator(p<Int>) -> {
     }
 }
 
-glm_hc_packed_project_core(p<Int>, shared_norm<Bool>) -> {
+// Issue independent loads while preserving each lane's accumulation order.
+glm_hc_packed_project_prefetch(p<Int>) -> { glm_hc_packed_project_core(p, false, true) }
+
+glm_hc_packed_project_core(p<Int>, shared_norm<Bool>, prefetch<Bool>) -> {
     hidden<Int> = ld_i64(p)
     packed<Int> = ld_i64(p + 8)
     output<Int> = ld_i64(p + 16)
@@ -105,11 +108,33 @@ glm_hc_packed_project_core(p<Int>, shared_norm<Bool>) -> {
     acc<Float> = 0.0
     squares<Float> = 0.0
     k<Int> = lane
-    while (k < 16384) {
-        v<Float> = ld_f64(x + k * 8)
-        acc = acc + v * ld_bf16(w + k * 2)
-        if (!shared_norm) { squares = squares + v * v }
-        k = k + 32
+    if (prefetch) {
+        while (k < 16384) {
+            x0<Float> = ld_f64(x + k * 8)
+            x1<Float> = ld_f64(x + (k + 32) * 8)
+            x2<Float> = ld_f64(x + (k + 64) * 8)
+            x3<Float> = ld_f64(x + (k + 96) * 8)
+            w0<Float> = ld_bf16(w + k * 2)
+            w1<Float> = ld_bf16(w + (k + 32) * 2)
+            w2<Float> = ld_bf16(w + (k + 64) * 2)
+            w3<Float> = ld_bf16(w + (k + 96) * 2)
+            acc = acc + x0 * w0
+            acc = acc + x1 * w1
+            acc = acc + x2 * w2
+            acc = acc + x3 * w3
+            squares = squares + x0 * x0
+            squares = squares + x1 * x1
+            squares = squares + x2 * x2
+            squares = squares + x3 * x3
+            k = k + 128
+        }
+    } else {
+        while (k < 16384) {
+            v<Float> = ld_f64(x + k * 8)
+            acc = acc + v * ld_bf16(w + k * 2)
+            if (!shared_norm) { squares = squares + v * v }
+            k = k + 32
+        }
     }
     shift<Int> = 16
     while (shift > 0) {

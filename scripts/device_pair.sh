@@ -160,6 +160,7 @@ esac
 
 route_traffic=${VYBFORGE_DEVICE_ROUTE_TRAFFIC:-0}
 hc_balance=${VYBFORGE_DEVICE_HC_BALANCE:-serial}
+hc_prefetch=${VYBFORGE_DEVICE_HC_PREFETCH:-0}
 hc_shared_norm=${VYBFORGE_DEVICE_HC_SHARED_NORM:-0}
 hc_pair_norm=${VYBFORGE_DEVICE_HC_PAIR_NORM:-0}
 dense_shards=${VYBFORGE_DEVICE_DENSE_SHARDS:-0}
@@ -451,6 +452,7 @@ rank_env=(
     "VYBFORGE_DEVICE_EXL3_WARP_HADAMARD=$exl3_warp_hadamard"
     "VYBFORGE_DEVICE_ROUTE_TRAFFIC=$route_traffic"
     "VYBFORGE_DEVICE_HC_BALANCE=$hc_balance"
+    "VYBFORGE_DEVICE_HC_PREFETCH=$hc_prefetch"
     "VYBFORGE_DEVICE_HC_SHARED_NORM=$hc_shared_norm"
     "VYBFORGE_DEVICE_HC_PAIR_NORM=$hc_pair_norm"
     "VYBFORGE_DEVICE_HC_PAIR=$hc_pair"
