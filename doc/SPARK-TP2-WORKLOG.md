@@ -4740,3 +4740,13 @@ Each message carries one FP32 value per output, compared with four in
 each direction for the existing all-gather. The paired launcher is
 checking both numerical outputs and caller throughput before adopting it.
 [Ordered attention exchange implementation](https://github.com/rickenator/VybForge/commit/3557bb2)
+
+The clean packed DFlash repeat at the same 6d2b1d4 source returned
+17.8904 code and 17.5055 math tokens/s with exact parity on all eight
+requests. Matched traces on its fourth code round put BF16 proposal
+vocabulary at 3.11–3.16 ms and the packed scan at 1.09–1.38 ms. The full
+draft phase was 11.57–11.58 ms and 11.19–11.21 ms, respectively. The
+target remained roughly 137–141 ms. Both profiled rounds emitted
+three tokens. The proposal scan accounts for a small share of the
+remaining end-to-end latency.
+[Independent repeat and matched traces](https://github.com/rickenator/VybForge/tree/9195ceedeaa01824f7b7ee69f5ab67a9f595c2e0/doc/benchmarks/2026-12-03-spark-target-layout/dflash-q4-vocab)
