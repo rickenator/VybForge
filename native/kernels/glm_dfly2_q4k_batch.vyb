@@ -1,0 +1,135 @@
+// Six row-major FP32 projections share each packed Q4_K weight load.
+// Weight and lane mapping follow gemv_q4k_v in rq4k.vyb.
+dfly2_q4k_batch6(p<Int>) -> {
+    weights<Int> = ld_i64(p)
+    input<Int> = ld_i64(p + 8)
+    output<Int> = ld_i64(p + 16)
+    columns<Int> = ld_i64(p + 32)
+    width<Int> = ld_i64(p + 40)
+    thread<Int> = tid_x()
+    lane<Int> = thread % 32
+    column<Int> = blk_x() * 16 + thread / 32
+    if (column >= columns) { return }
+
+    group<Int> = lane / 8
+    feature<Int> = group * 64 + lane % 8 * 4
+    shift<UInt32> = ((group % 2) * 16) as UInt32
+    upper<UInt32> = (0 as UInt32) - (group / 2) as UInt32
+    lower<UInt32> = ~upper
+    blocks<Int> = width / 256
+    packed_row<Int> = weights + column * blocks * 144
+    sum0<Float32> = 0.0
+    sum1<Float32> = 0.0
+    sum2<Float32> = 0.0
+    sum3<Float32> = 0.0
+    sum4<Float32> = 0.0
+    sum5<Float32> = 0.0
+    block<Int> = 0
+    while (block < blocks) {
+        packed<Int> = packed_row + block * 144
+        scale<Float32> = ld_f16(packed)
+        minimum<Float32> = ld_f16(packed + 2)
+        scales<UInt32> = ld_u32(packed + 4) >> shift
+        minima<UInt32> = ld_u32(packed + 8) >> shift
+        mixed<UInt32> = ld_u32(packed + 12) >> shift
+        codes<UInt32> = ld_u32(packed + 16 + lane * 4)
+        s0<UInt32> = ((scales & 63) & lower) | (((mixed & 15) | (((scales >> 6) & 3) << 4)) & upper)
+        m0<UInt32> = ((minima & 63) & lower) | ((((mixed >> 4) & 15) | (((minima >> 6) & 3) << 4)) & upper)
+        s1<UInt32> = (((scales >> 8) & 63) & lower) | ((((mixed >> 8) & 15) | (((scales >> 14) & 3) << 4)) & upper)
+        m1<UInt32> = (((minima >> 8) & 63) & lower) | ((((mixed >> 12) & 15) | (((minima >> 14) & 3) << 4)) & upper)
+        scale0<Float32> = scale * (s0 as Float32)
+        scale1<Float32> = scale * (s1 as Float32)
+        min0<Float32> = minimum * (m0 as Float32)
+        min1<Float32> = minimum * (m1 as Float32)
+        w0<Float32> = scale0 * (((codes >> 0) & 15) as Float32) - min0
+        w1<Float32> = scale0 * (((codes >> 8) & 15) as Float32) - min0
+        w2<Float32> = scale0 * (((codes >> 16) & 15) as Float32) - min0
+        w3<Float32> = scale0 * (((codes >> 24) & 15) as Float32) - min0
+        w4<Float32> = scale1 * (((codes >> 4) & 15) as Float32) - min1
+        w5<Float32> = scale1 * (((codes >> 12) & 15) as Float32) - min1
+        w6<Float32> = scale1 * (((codes >> 20) & 15) as Float32) - min1
+        w7<Float32> = scale1 * (((codes >> 28) & 15) as Float32) - min1
+
+        address<Int> = input + (block * 256 + feature) * 4
+        stride<Int> = width * 4
+
+        sum0 = sum0 + ld_v4_f32(address + 0, 0) * w0
+        sum0 = sum0 + ld_v4_f32(address + 0, 1) * w1
+        sum0 = sum0 + ld_v4_f32(address + 0, 2) * w2
+        sum0 = sum0 + ld_v4_f32(address + 0, 3) * w3
+        sum0 = sum0 + ld_v4_f32(address + 128, 0) * w4
+        sum0 = sum0 + ld_v4_f32(address + 128, 1) * w5
+        sum0 = sum0 + ld_v4_f32(address + 128, 2) * w6
+        sum0 = sum0 + ld_v4_f32(address + 128, 3) * w7
+        address = address + stride
+
+        sum1 = sum1 + ld_v4_f32(address + 0, 0) * w0
+        sum1 = sum1 + ld_v4_f32(address + 0, 1) * w1
+        sum1 = sum1 + ld_v4_f32(address + 0, 2) * w2
+        sum1 = sum1 + ld_v4_f32(address + 0, 3) * w3
+        sum1 = sum1 + ld_v4_f32(address + 128, 0) * w4
+        sum1 = sum1 + ld_v4_f32(address + 128, 1) * w5
+        sum1 = sum1 + ld_v4_f32(address + 128, 2) * w6
+        sum1 = sum1 + ld_v4_f32(address + 128, 3) * w7
+        address = address + stride
+
+        sum2 = sum2 + ld_v4_f32(address + 0, 0) * w0
+        sum2 = sum2 + ld_v4_f32(address + 0, 1) * w1
+        sum2 = sum2 + ld_v4_f32(address + 0, 2) * w2
+        sum2 = sum2 + ld_v4_f32(address + 0, 3) * w3
+        sum2 = sum2 + ld_v4_f32(address + 128, 0) * w4
+        sum2 = sum2 + ld_v4_f32(address + 128, 1) * w5
+        sum2 = sum2 + ld_v4_f32(address + 128, 2) * w6
+        sum2 = sum2 + ld_v4_f32(address + 128, 3) * w7
+        address = address + stride
+
+        sum3 = sum3 + ld_v4_f32(address + 0, 0) * w0
+        sum3 = sum3 + ld_v4_f32(address + 0, 1) * w1
+        sum3 = sum3 + ld_v4_f32(address + 0, 2) * w2
+        sum3 = sum3 + ld_v4_f32(address + 0, 3) * w3
+        sum3 = sum3 + ld_v4_f32(address + 128, 0) * w4
+        sum3 = sum3 + ld_v4_f32(address + 128, 1) * w5
+        sum3 = sum3 + ld_v4_f32(address + 128, 2) * w6
+        sum3 = sum3 + ld_v4_f32(address + 128, 3) * w7
+        address = address + stride
+
+        sum4 = sum4 + ld_v4_f32(address + 0, 0) * w0
+        sum4 = sum4 + ld_v4_f32(address + 0, 1) * w1
+        sum4 = sum4 + ld_v4_f32(address + 0, 2) * w2
+        sum4 = sum4 + ld_v4_f32(address + 0, 3) * w3
+        sum4 = sum4 + ld_v4_f32(address + 128, 0) * w4
+        sum4 = sum4 + ld_v4_f32(address + 128, 1) * w5
+        sum4 = sum4 + ld_v4_f32(address + 128, 2) * w6
+        sum4 = sum4 + ld_v4_f32(address + 128, 3) * w7
+        address = address + stride
+
+        sum5 = sum5 + ld_v4_f32(address + 0, 0) * w0
+        sum5 = sum5 + ld_v4_f32(address + 0, 1) * w1
+        sum5 = sum5 + ld_v4_f32(address + 0, 2) * w2
+        sum5 = sum5 + ld_v4_f32(address + 0, 3) * w3
+        sum5 = sum5 + ld_v4_f32(address + 128, 0) * w4
+        sum5 = sum5 + ld_v4_f32(address + 128, 1) * w5
+        sum5 = sum5 + ld_v4_f32(address + 128, 2) * w6
+        sum5 = sum5 + ld_v4_f32(address + 128, 3) * w7
+        block = block + 1
+    }
+
+    offset<Int> = 16
+    while (offset > 0) {
+        sum0 = sum0 + shfl_down_f32(sum0, offset)
+        sum1 = sum1 + shfl_down_f32(sum1, offset)
+        sum2 = sum2 + shfl_down_f32(sum2, offset)
+        sum3 = sum3 + shfl_down_f32(sum3, offset)
+        sum4 = sum4 + shfl_down_f32(sum4, offset)
+        sum5 = sum5 + shfl_down_f32(sum5, offset)
+        offset = offset / 2
+    }
+    if (lane == 0) {
+        st_f32(output + (column) * 4, sum0)
+        st_f32(output + (1 * columns + column) * 4, sum1)
+        st_f32(output + (2 * columns + column) * 4, sum2)
+        st_f32(output + (3 * columns + column) * 4, sum3)
+        st_f32(output + (4 * columns + column) * 4, sum4)
+        st_f32(output + (5 * columns + column) * 4, sum5)
+    }
+}

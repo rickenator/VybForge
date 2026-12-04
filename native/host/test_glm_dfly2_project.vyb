@@ -1,4 +1,4 @@
-// Compare two graph replays with an independent scalar Q4_K decode.
+// Compare graph replays with an independent scalar Q4_K decode.
 import env::{env_get}
 import io::{open_read, close}
 import tensor::{tensor_init, module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free,
@@ -49,11 +49,11 @@ dfly2_q4_reference(row<Int>, feature<Int>)<Float32> -> {
 }
 
 dfly2_test_projection(plan<their<GlmDfly2Plan> const>, weight<their<GlmDfly2Weight> const>,
-                      stream<Int>, arena<Int>, kernel<Int>, device<Int>, host<Int>)<Bool> -> {
+                      stream<Int>, arena<Int>, kernel<Int>, device<Int>, host<Int>, rows<Int>)<Bool> -> {
     width<Int> = weight.dims.get(0)
     columns<Int> = weight.dims.get(1)
-    input_bytes<Int> = width * 4
-    result_bytes<Int> = columns * 4
+    input_bytes<Int> = rows * width * 4
+    result_bytes<Int> = rows * columns * 4
     output<Int> = device + input_bytes
     observed<Int> = host + input_bytes
     packed<Int> = observed + result_bytes
@@ -69,12 +69,16 @@ dfly2_test_projection(plan<their<GlmDfly2Plan> const>, weight<their<GlmDfly2Weig
         device, output, width, columns)
     if (projection.graph == 0) { return false }
     okay<Bool> = true
-    features<[Int;2]> = [0, width - 1]
     for (trial in 0..1) {
-        feature<Int> = features[trial]
+        feature_start<Int> = 0
+        direction<Int> = 1
+        if (trial == 1) { feature_start = width - 1; direction = -1 }
         freedom {
-            for (i in 0..width - 1) { at(from<loc<UInt32>>(host + i * 4)) = 0 }
-            at(from<loc<Float32>>(host + feature * 4)) = 1.0
+            for (i in 0..rows * width - 1) { at(from<loc<UInt32>>(host + i * 4)) = 0 }
+            for (row in 0..rows - 1) {
+                feature<Int> = feature_start + direction * row * 769
+                at(from<loc<Float32>>(host + (row * width + feature) * 4)) = 1.0
+            }
         }
         okay = tensor_upload_on(stream, device, host, input_bytes) == 0 &&
             glm_dfly2_q4_projection_enqueue(projection) == 0 &&
@@ -82,15 +86,20 @@ dfly2_test_projection(plan<their<GlmDfly2Plan> const>, weight<their<GlmDfly2Weig
             cuda_stream_sync(stream) == 0
         if (!okay) { break }
         row_bytes<Int> = width / 256 * 144
-        for (i in 0..columns - 1) {
-            expected<Float32> = dfly2_q4_reference(packed + i * row_bytes, feature)
-            actual<Float32> = 0.0
-            freedom { actual = at(from<loc<Float32>>(observed + i * 4)) }
-            if (actual != expected) {
-                println("GLM_DFLY2_PROJECTION_MISMATCH feature=" + feature.to_string() + " row=" + i.to_string())
-                okay = false
-                break
+        for (row in 0..rows - 1) {
+            feature<Int> = feature_start + direction * row * 769
+            for (i in 0..columns - 1) {
+                expected<Float32> = dfly2_q4_reference(packed + i * row_bytes, feature)
+                actual<Float32> = 0.0
+                freedom { actual = at(from<loc<Float32>>(observed + (row * columns + i) * 4)) }
+                if (actual != expected) {
+                    println("GLM_DFLY2_PROJECTION_MISMATCH feature=" + feature.to_string() +
+                        " input_row=" + row.to_string() + " column=" + i.to_string())
+                    okay = false
+                    break
+                }
             }
+            if (!okay) { break }
         }
         if (!okay) { break }
     }
@@ -114,19 +123,27 @@ main()<Int> -> {
     if (weight.dtype != 12 || weight.dims.len() != 2 || weight.dims.get(0) != 4096 || weight.dims.get(1) != 1536) { return 2 }
     stream<Int> = cuda_stream_nonblocking()
     if (stream == 0) { return 3 }
-    module_handle<Int> = module_load_path("native/build/rq4k.ptx")
-    kernel<Int> = module_func(module_handle, "gemv_q4k_v")
+    rows<Int> = 1
+    module_path<String> = "native/build/rq4k.ptx"
+    entry_name<String> = "gemv_q4k_v"
+    if ((env_get("VYBFORGE_DFLY2_PROJECT_BATCH") else "") == "1") {
+        rows = 6
+        module_path = "native/build/glm_dfly2_q4k_batch.ptx"
+        entry_name = "dfly2_q4k_batch6"
+    }
+    module_handle<Int> = module_load_path(module_path)
+    kernel<Int> = module_func(module_handle, entry_name)
     arena<Int> = glm_dfly2_stage_weights(borrow(plan), stream)
-    io_bytes<Int> = (4096 + 1536) * 4
+    io_bytes<Int> = rows * (4096 + 1536) * 4
     device<Int> = dev_alloc(io_bytes)
     host<Int> = pinned_alloc(io_bytes + weight.bytes)
     okay<Bool> = kernel != 0 && arena != 0 && device != 0 && host != 0 &&
-        dfly2_test_projection(borrow(plan), borrow(weight), stream, arena, kernel, device, host)
+        dfly2_test_projection(borrow(plan), borrow(weight), stream, arena, kernel, device, host, rows)
     if (host != 0) { pinned_free(host) }
     if (device != 0) { dev_free(device) }
     if (arena != 0) { dev_free(arena) }
     cuda_stream_destroy(stream)
     if (!okay) { return 4 }
-    println("GLM_DFLY2_PROJECTION_OK rank=" + rank.to_string() + " values=3072")
+    println("GLM_DFLY2_PROJECTION_OK rank=" + rank.to_string() + " values=" + (2 * rows * 1536).to_string())
     return 0
 }

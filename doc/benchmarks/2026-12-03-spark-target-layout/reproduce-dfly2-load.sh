@@ -31,6 +31,7 @@ sources=(
     native/torchload/*.vyb
     native/json/*.vyb
 )
+batch=${VYBFORGE_DFLY2_PROJECT_BATCH:-0}
 proof=GLM_DFLY2_UPLOAD_OK
 details='tensors=93 '
 if [[ ${VYBFORGE_DFLY2_PROJECT_PROBE:-0} == 1 ]]; then
@@ -40,12 +41,18 @@ if [[ ${VYBFORGE_DFLY2_PROJECT_PROBE:-0} == 1 ]]; then
     [[ ${actual%% *} == "$expected_compiler" ]]
     driver=native/host/test_glm_dfly2_project.vyb
     sources[0]=$driver
+    source=native/kernels/rq4k.vyb
     ptx=native/build/rq4k.ptx
+    details='values=3072$'
+    if [[ $batch == 1 ]]; then
+        source=native/kernels/glm_dfly2_q4k_batch.vyb
+        ptx=native/build/glm_dfly2_q4k_batch.ptx
+        details='values=18432$'
+    fi
     mkdir -p "$(dirname "$ptx")"
-    VYB_STDLIB=/tmp/vyb-multiline-borrow/stdlib "$compiler" --kernel native/kernels/rq4k.vyb --ptx "$ptx"
+    VYB_STDLIB=/tmp/vyb-multiline-borrow/stdlib "$compiler" --kernel "$source" --ptx "$ptx"
     sources+=(native/glm53/glm_device_dfly2_projection.vyb "$ptx")
     proof=GLM_DFLY2_PROJECTION_OK
-    details='values=3072$'
 fi
 tar -cf "$bundle" "${sources[@]}"
 sha256sum "$bundle" "$driver" >"$out/input.sha256"
@@ -73,6 +80,7 @@ done
 for rank in 0 1; do
     node=${nodes[$rank]}
     launch=(timeout -k 15s 300s env "RANK=$rank" "VYBFORGE_DFLY2_GGUF=$weights/model.gguf"
+        "VYBFORGE_DFLY2_PROJECT_BATCH=$batch"
         "VYB_STDLIB=$toolchain/stdlib" "$toolchain/build/vyb"
         --module-path native/gguf --module-path native/glm53 --module-path native/tensor
         --module-path native/torchload --module-path native/json
