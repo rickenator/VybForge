@@ -26,3 +26,8 @@ VYBFORGE_BENCH_DFLASH_VOCAB_Q4=1 \
   bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verified.sh \
   RUN_TAG vocab-panel-exl-pipeline-hc-dot4a
 ```
+
+The independent clean repeat of the same source reached 17.8904 tokens/s
+on code and 17.5055 on math. Both captures matched again, and every
+emitted token across all eight requests matched the same greedy receipts.
+See the repeat directories for raw arrivals and rank memory samples.
