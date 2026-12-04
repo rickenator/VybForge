@@ -2,7 +2,7 @@
 import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
 import device_bf16::{device_parameter_block}
-import glm_device_dfly2_load::{GlmDfly2Plan, GlmDfly2Weight}
+import glm_device_dfly2_load::{GlmDfly2Plan, glm_dfly2_weight_address}
 
 share(all)
 struct GlmDfly2Projection {
@@ -156,37 +156,19 @@ glm_dfly2_attention_create(stream<Int>, module_handle<Int>, weights<GlmDfly2Atte
     return GlmDfly2Projection { graph = graph, params = params, stream = stream }
 }
 
-dfly2_matrix(plan<their<GlmDfly2Plan> const>, arena<Int>, name<String>, dtype<Int>, shape<[Int;3]>)<Int> -> {
-    for (index in 0..plan.tensors.len() - 1) {
-        weight<GlmDfly2Weight> = plan.tensors.get(index)
-        if (weight.name == name) {
-            if (weight.dtype != dtype) { return 0 }
-            dimensions<Int> = 3
-            if (shape[2] == 0) { dimensions = 2 }
-            if (shape[1] == 0) { dimensions = 1 }
-            if (weight.dims.len() != dimensions) { return 0 }
-            for (axis in 0..dimensions - 1) {
-                if (weight.dims.get(axis) != shape[axis]) { return 0 }
-            }
-            return arena + weight.target
-        }
-    }
-    return 0
-}
-
 share(all)
 glm_dfly2_attention_weights(plan<their<GlmDfly2Plan> const>, arena<Int>, layer<Int>)<GlmDfly2AttentionWeights> -> {
     prefix<String> = "blk." + layer.to_string() + ".attn_"
     return GlmDfly2AttentionWeights {
         query = GlmDfly2QueryWeights {
-            down = dfly2_matrix(plan, arena, prefix + "q_a.weight", 12, [4096, 1536, 0]),
-            norm = dfly2_matrix(plan, arena, prefix + "q_a_norm.weight", 0, [1536, 0, 0]),
-            up = dfly2_matrix(plan, arena, prefix + "q_b.weight", 12, [1536, 16384, 0])
+            down = glm_dfly2_weight_address(plan, arena, prefix + "q_a.weight", 12, [4096, 1536, 0]),
+            norm = glm_dfly2_weight_address(plan, arena, prefix + "q_a_norm.weight", 0, [1536, 0, 0]),
+            up = glm_dfly2_weight_address(plan, arena, prefix + "q_b.weight", 12, [1536, 16384, 0])
         },
-        kv_down = dfly2_matrix(plan, arena, prefix + "kv_a_mqa.weight", 12, [4096, 512, 0]),
-        kv_norm = dfly2_matrix(plan, arena, prefix + "kv_a_norm.weight", 0, [512, 0, 0]),
-        key = dfly2_matrix(plan, arena, prefix + "k_b.weight", 8, [256, 512, 64]),
-        value = dfly2_matrix(plan, arena, prefix + "v_b.weight", 8, [512, 256, 64]),
-        output = dfly2_matrix(plan, arena, prefix + "output.weight", 12, [16384, 4096, 0])
+        kv_down = glm_dfly2_weight_address(plan, arena, prefix + "kv_a_mqa.weight", 12, [4096, 512, 0]),
+        kv_norm = glm_dfly2_weight_address(plan, arena, prefix + "kv_a_norm.weight", 0, [512, 0, 0]),
+        key = glm_dfly2_weight_address(plan, arena, prefix + "k_b.weight", 8, [256, 512, 64]),
+        value = glm_dfly2_weight_address(plan, arena, prefix + "v_b.weight", 8, [512, 256, 64]),
+        output = glm_dfly2_weight_address(plan, arena, prefix + "output.weight", 12, [16384, 4096, 0])
     }
 }

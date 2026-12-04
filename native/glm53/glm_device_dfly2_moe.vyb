@@ -1,0 +1,45 @@
+import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_stream_sync}
+import device_bf16::{device_parameter_block}
+import glm_device_dfly2_projection::{GlmDfly2Projection}
+import glm_device_dfly2_load::{GlmDfly2Plan, glm_dfly2_weight_address}
+
+share(all)
+struct GlmDfly2Routes {
+    ids<Int>, weights<Int>
+}
+
+share(all)
+glm_dfly2_router_workspace_bytes()<Int> -> { return 8 * 6 * 128 * 4 }
+
+// Capture routing for six resident activation rows. Both ranks evaluate
+// the same router so each can dispatch the selected expert IDs it owns.
+share(all)
+glm_dfly2_router_create(plan<their<GlmDfly2Plan> const>, arena<Int>, layer<Int>, stream<Int>,
+                        module_handle<Int>, input<Int>, scratch<Int>, routes<GlmDfly2Routes>)<GlmDfly2Projection> -> {
+    empty<GlmDfly2Projection> = GlmDfly2Projection { graph = 0, params = 0, stream = 0 }
+    if (arena == 0 || stream == 0 || module_handle == 0 || input == 0 || scratch == 0 ||
+        routes.ids == 0 || routes.weights == 0) { return empty }
+    prefix<String> = "blk." + layer.to_string()
+    gate<Int> = glm_dfly2_weight_address(plan, arena, prefix + ".ffn_gate_inp.weight", 0, [4096, 128, 0])
+    bias<Int> = glm_dfly2_weight_address(plan, arena, prefix + ".exp_probs_b.bias", 0, [128, 0, 0])
+    project<Int> = module_func(module_handle, "dfly2_router_project6")
+    select_fn<Int> = module_func(module_handle, "dfly2_router_select6")
+    if (gate == 0 || bias == 0 || project == 0 || select_fn == 0) { return empty }
+    bytes<Int> = 2 * 72
+    params<Int> = dev_alloc(bytes)
+    if (params == 0) { return empty }
+    host<Int> = pinned_alloc(bytes)
+    if (host == 0) { dev_free(params); return empty }
+    device_parameter_block(host, [input, gate, scratch, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 72, [scratch, bias, routes.ids, routes.weights, 0, 0, 0, 0, 0])
+    rc<Int> = tensor_upload_on(stream, params, host, bytes)
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(params); return empty }
+    rc = launch1_on(stream, project, 128, 256, params) as Int
+    if (rc == 0) { rc = launch1_on(stream, select_fn, 6, 128, params + 72) as Int }
+    graph<Int> = cuda_graph_end(stream, rc)
+    if (graph == 0) { dev_free(params); return empty }
+    return GlmDfly2Projection { graph = graph, params = params, stream = stream }
+}

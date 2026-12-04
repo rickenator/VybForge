@@ -1,0 +1,121 @@
+import io::{open_read, close}
+import tensor::{dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, tensor_download_on}
+import cuda_graph::{cuda_stream_sync}
+import st_offsets::{st_read_fd}
+import glm_device_dfly2_load::{GlmDfly2Plan, GlmDfly2Weight}
+import glm_device_dfly2_moe::{GlmDfly2Routes, glm_dfly2_router_workspace_bytes, glm_dfly2_router_create}
+import glm_device_dfly2_projection::{GlmDfly2Projection, glm_dfly2_q4_projection_enqueue, glm_dfly2_q4_projection_destroy}
+
+dfly2_copy_router(plan<their<GlmDfly2Plan> const>, name<String>, host<Int>)<Bool> -> {
+    for (index in 0..plan.tensors.len() - 1) {
+        item<GlmDfly2Weight> = plan.tensors.get(index)
+        if (item.name == name) {
+            match (open_read(plan.path)) {
+                file -> {
+                    okay<Bool> = st_read_fd(file.fd, item.source, host, item.bytes)
+                    close(file)
+                    return okay
+                }
+                ? -> { return false }
+            }
+        }
+    }
+    return false
+}
+
+dfly2_ref_routes(input<Int>, gate<Int>, bias<Int>, ids<Int>, weights<Int>, terms<Int>)<Bool> -> {
+    for (row in 0..5) {
+        choice<Vec<Float>> = Vec()
+        probs<Vec<Float>> = Vec()
+        for (expert in 0..127) {
+            logit<Float> = 0.0
+            correction<Float> = 0.0
+            freedom {
+                for (term in 0..terms - 1) {
+                    feature<Int> = (row * 769 + term * 137) % 4096
+                    x<Float> = at(from<loc<Float32>>(input + (row * 4096 + feature) * 4)) as Float
+                    w<Float> = at(from<loc<Float32>>(gate + (expert * 4096 + feature) * 4)) as Float
+                    logit = logit + x * w
+                }
+                correction = at(from<loc<Float32>>(bias + expert * 4)) as Float
+            }
+            prob<Float> = 1.0 / (1.0 + exp(-logit))
+            probs.push(prob)
+            choice.push(prob + correction)
+        }
+        expected<[Int;3]> = [0, 0, 0]
+        total<Float> = 0.0
+        for (slot in 0..2) {
+            peak<Float> = -1e30
+            selected<Int> = 0
+            for (expert in 0..127) {
+                score<Float> = choice.get(expert)
+                if (score > peak) { peak = score; selected = expert }
+            }
+            expected[slot] = selected
+            total = total + probs.get(selected)
+            choice.set(selected, -1e30)
+        }
+        for (slot in 0..2) {
+            actual_id<Int> = 0
+            result<Float> = 0.0
+            freedom {
+                actual_id = at(from<loc<Int>>(ids + (row * 3 + slot) * 8))
+                result = at(from<loc<Float32>>(weights + (row * 3 + slot) * 4)) as Float
+            }
+            wanted<Float> = 2.5 * probs.get(expected[slot]) / total
+            if (expected[slot] != actual_id || !(abs(wanted - result) <= 0.000002)) {
+                println("GLM_DFLY2_ROUTER_MISMATCH row=" + row.to_string() + " slot=" + slot.to_string())
+                return false
+            }
+        }
+    }
+    return true
+}
+
+share(all)
+dfly2_test_router(plan<their<GlmDfly2Plan> const>, stream<Int>, module_handle<Int>, arena<Int>)<Bool> -> {
+    input_bytes<Int> = 6 * 4096 * 4
+    ids_bytes<Int> = 6 * 3 * 8
+    weights_bytes<Int> = 6 * 3 * 4
+    output_bytes<Int> = ids_bytes + weights_bytes
+    routed<Int> = input_bytes + output_bytes
+    gate_bytes<Int> = 128 * 4096 * 4
+    device<Int> = dev_alloc(routed + glm_dfly2_router_workspace_bytes())
+    host<Int> = pinned_alloc(routed + gate_bytes + 128 * 4)
+    okay<Bool> = device != 0 && host != 0
+    if (okay) {
+        ids<Int> = device + input_bytes
+        routes<GlmDfly2Routes> = GlmDfly2Routes { ids = ids, weights = ids + ids_bytes }
+        graph<GlmDfly2Projection> = glm_dfly2_router_create(plan, arena, 0, stream, module_handle, device,
+            device + routed, routes)
+        data<Int> = host + routed
+        okay = graph.graph != 0 && dfly2_copy_router(plan, "blk.0.ffn_gate_inp.weight", data) &&
+            dfly2_copy_router(plan, "blk.0.exp_probs_b.bias", data + gate_bytes)
+        if (okay) {
+            for (trial in 0..1) {
+                terms<Int> = 1
+                if (trial == 1) { terms = 17 }
+                freedom {
+                    for (i in 0..input_bytes / 4 - 1) { at(from<loc<UInt32>>(host + i * 4)) = 0 }
+                    for (row in 0..5) {
+                        for (term in 0..terms - 1) {
+                            feature<Int> = (row * 769 + term * 137) % 4096
+                            at(from<loc<Float32>>(host + (row * 4096 + feature) * 4)) = ((term % 5 + 1) as Float32) / 2.0
+                        }
+                    }
+                }
+                okay = tensor_upload_on(stream, device, host, input_bytes) == 0 &&
+                    glm_dfly2_q4_projection_enqueue(graph) == 0 &&
+                    tensor_download_on(stream, host + input_bytes, ids, output_bytes) == 0 &&
+                    cuda_stream_sync(stream) == 0 &&
+                    dfly2_ref_routes(host, data, data + gate_bytes, host + input_bytes, host + input_bytes + ids_bytes, terms)
+                if (!okay) { break }
+            }
+        }
+        glm_dfly2_q4_projection_destroy(graph)
+    }
+    if (device != 0) { dev_free(device) }
+    if (host != 0) { pinned_free(host) }
+    return okay
+}

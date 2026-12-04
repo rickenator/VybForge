@@ -1,0 +1,90 @@
+// Eight experts per CTA and eight slices of the activation width. Each
+// lane reuses its router coefficient across the six draft positions.
+dfly2_router_project6(p<Int>) -> {
+    inputs<Int> = ld_i64(p)
+    weights<Int> = ld_i64(p + 8)
+    partial<Int> = ld_i64(p + 16)
+    tid<Int> = tid_x()
+    lane<Int> = tid % 32
+    expert<Int> = blk_x() % 16 * 8 + tid / 32
+    part<Int> = blk_x() / 16
+    col<Int> = part * 512 + lane
+    sum0<Float32> = 0.0
+    sum1<Float32> = 0.0
+    sum2<Float32> = 0.0
+    sum3<Float32> = 0.0
+    sum4<Float32> = 0.0
+    sum5<Float32> = 0.0
+    while (col < (part + 1) * 512) {
+        w<Float32> = ld_f32(weights + (expert * 4096 + col) * 4)
+        slot<Int> = inputs + col * 4
+        sum0 = sum0 + ld_f32(slot) * w
+        sum1 = sum1 + ld_f32(slot + 16384) * w
+        sum2 = sum2 + ld_f32(slot + 32768) * w
+        sum3 = sum3 + ld_f32(slot + 49152) * w
+        sum4 = sum4 + ld_f32(slot + 65536) * w
+        sum5 = sum5 + ld_f32(slot + 81920) * w
+        col = col + 32
+    }
+    offset<Int> = 16
+    while (offset > 0) {
+        sum0 = sum0 + shfl_down_f32(sum0, offset)
+        sum1 = sum1 + shfl_down_f32(sum1, offset)
+        sum2 = sum2 + shfl_down_f32(sum2, offset)
+        sum3 = sum3 + shfl_down_f32(sum3, offset)
+        sum4 = sum4 + shfl_down_f32(sum4, offset)
+        sum5 = sum5 + shfl_down_f32(sum5, offset)
+        offset = offset / 2
+    }
+    if (lane == 0) {
+        address<Int> = partial + (part * 768 + expert) * 4
+        st_f32(address, sum0)
+        st_f32(address + 512, sum1)
+        st_f32(address + 1024, sum2)
+        st_f32(address + 1536, sum3)
+        st_f32(address + 2048, sum4)
+        st_f32(address + 2560, sum5)
+    }
+}
+
+// The correction bias selects experts. The unbiased sigmoid values
+// carry the model's normalized mixture weights.
+dfly2_router_select6(p<Int>) -> {
+    partial<Int> = ld_i64(p)
+    bias<Int> = ld_i64(p + 8)
+    ids<Int> = ld_i64(p + 16)
+    weights<Int> = ld_i64(p + 24)
+    row<Int> = blk_x()
+    expert<Int> = tid_x()
+    x<Float32> = 0.0
+    for (part in 0..7) {
+        x = x + ld_f32(partial + (part * 768 + row * 128 + expert) * 4)
+    }
+    base<Float32> = (1.0 as Float32) / ((1.0 as Float32) +
+        ex2_f32(x * (-1.4426950408889634 as Float32)))
+    st_shared_f32(expert * 4, base + ld_f32(bias + expert * 4))
+    st_shared_f32(512 + expert * 4, base)
+    kernel_barrier()
+    if (expert == 0) {
+        total<Float32> = 0.0
+        for (slot in 0..2) {
+            best<Float32> = -1e30 as Float32
+            chosen<Int> = 0
+            for (candidate in 0..127) {
+                score<Float32> = ld_shared_f32(candidate * 4)
+                if (score > best) { chosen = candidate; best = score }
+            }
+            raw<Float32> = ld_shared_f32(512 + chosen * 4)
+            st_i64(ids + (row * 3 + slot) * 8, chosen)
+            st_f32(weights + (row * 3 + slot) * 4, raw)
+            st_shared_f32(chosen * 4, -1e30 as Float32)
+            total = total + raw
+        }
+        for (slot in 0..2) {
+            address<Int> = weights + (row * 3 + slot) * 4
+            result<Float32> = 0.0
+            if (total > 0.0) { result = ld_f32(address) / total * (2.5 as Float32) }
+            st_f32(address, result)
+        }
+    }
+}
