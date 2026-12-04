@@ -38,6 +38,13 @@ export VYBFORGE_DEVICE_HEAD_PACKED=1 VYBFORGE_DEVICE_HEAD_WIDE_PACKED=1 VYBFORGE
 export VYBFORGE_DEVICE_SPEC_MODE=lookup-sixteen VYBFORGE_DEVICE_HTTP=0 VYBFORGE_DEVICE_ORACLE_IDS="$line"
 base=${VYBFORGE_BENCH_ARTIFACT_ROOT:-$HOME/Projects/VybForge/artifacts/tp2/native-diagnostics-20261201}
 out="$base/$tag"
+if [[ ${VYBFORGE_BENCH_ORACLE_NUMERIC_GATE:-0} == 1 ]]; then
+    gate="$base/$tag-gate"
+    VYBFORGE_DEVICE_GATE_ROWS=16 VYBFORGE_DEVICE_GATE_TREE=0 VYBFORGE_DEVICE_GATE_ACTIVE_PREFIX=1 \
+        VYBFORGE_DEVICE_GATE_ROLLBACK=1 bash scripts/device_gate_pair.sh "$tag-gate" "$gate"
+    (cd "$gate" && sha256sum -c "$repo/doc/benchmarks/2026-12-03-spark-target-layout/target-gate/numeric.sha256") |
+        tee "$gate/numeric-check.log"
+fi
 VYBFORGE_DEVICE_ARTIFACTS="$out" bash scripts/device_pair.sh "$workload" 160 "$tag"
 for rank in 0 1; do
     grep -q "^GLM_DEVICE_ORACLE_DIAGNOSTIC rank=$rank rows=16$" "$out/rank$rank.log"

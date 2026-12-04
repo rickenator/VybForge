@@ -89,7 +89,7 @@ $(ROOT)/native/build/glm_exl3_stage_fused_wide.ptx: KERNEL_FLAGS = --kernel-shar
 $(ROOT)/native/build/glm_exl3_stage_fused_reduce.ptx: KERNEL_FLAGS = --kernel-shared 18496
 $(ROOT)/native/build/glm_exl3_stage_fused_reduce2.ptx: KERNEL_FLAGS = --kernel-shared 6208
 $(ROOT)/native/build/glm_exl3_stage_fused_reduce16.ptx: KERNEL_FLAGS = --kernel-shared 34880
-$(ROOT)/native/build/glm_exl3_stage_fused_reduce_panel.ptx: KERNEL_FLAGS = --kernel-shared 10304
+$(ROOT)/native/build/glm_exl3_stage_fused_reduce_panel.ptx: KERNEL_FLAGS = --kernel-shared 10560
 $(ROOT)/native/build/glm_exl3_stage_fused.ptx $(ROOT)/native/build/glm_exl3_stage_fused_wide.ptx: $(ROOT)/native/kernels/exl3_stage_trellis_dot.vyb
 $(ROOT)/native/build/glm_exl3_stage_fused_reduce.ptx $(ROOT)/native/build/glm_exl3_stage_fused_reduce2.ptx $(ROOT)/native/build/glm_exl3_stage_fused_reduce16.ptx $(ROOT)/native/build/glm_exl3_stage_fused_reduce_panel.ptx: $(ROOT)/native/kernels/exl3_fused_reduce.vyb $(ROOT)/native/kernels/exl3_stage_trellis_dot.vyb
 $(ROOT)/native/build/glm_exl3_stage_trellis.ptx: KERNEL_FLAGS = --kernel-shared 9216

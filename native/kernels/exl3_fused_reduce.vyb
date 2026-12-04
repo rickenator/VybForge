@@ -30,9 +30,13 @@ fused_k_reduce_with_panel(p<Int>, grouped<Bool>, column_major<Bool>, rolling_win
         origin = ld_u32(offsets + group * 4) as Int
         rows = (ld_u32(offsets + (group + 1) * 4) as Int) - origin
     }
+    // Adjacent sixteen-lane output rows use opposite halves of the
+    // shared-memory banks during ordered reduction.
+    partial_stride<Int> = 32 * 16
+    if (panel_rows > 0) { partial_stride = partial_stride + 16 }
     if (panel_rows == 0 || rows <= panel_rows) {
         fused_k_reduce_panel(weight, input, output, columns, width, col_tile, origin, rows,
-            column_major, rolling_window, load_mode, singleton_mask)
+            column_major, rolling_window, load_mode, singleton_mask, partial_stride)
         return
     }
     end<Int> = origin + rows
@@ -40,7 +44,7 @@ fused_k_reduce_with_panel(p<Int>, grouped<Bool>, column_major<Bool>, rolling_win
         count<Int> = end - origin
         if (count > panel_rows) { count = panel_rows }
         fused_k_reduce_panel(weight, input, output, columns, width, col_tile, origin, count,
-            column_major, rolling_window, load_mode, singleton_mask)
+            column_major, rolling_window, load_mode, singleton_mask, partial_stride)
         origin = origin + count
     }
 }
@@ -49,7 +53,7 @@ fused_k_reduce_with_panel(p<Int>, grouped<Bool>, column_major<Bool>, rolling_win
 // sees the reference dot products and the same ordered split reduction.
 fused_k_reduce_panel(weight<Int>, input<Int>, output<Int>, columns<Int>, width<Int>, col_tile<Int>,
                      origin<Int>, rows<Int>, column_major<Bool>, rolling_window<Bool>,
-                     load_mode<Int>, singleton_mask<Int>) -> {
+                     load_mode<Int>, singleton_mask<Int>, partial_stride<Int>) -> {
     col_tiles<Int> = columns / 16
     thread<Int> = tid_x()
     col<Int> = thread % 16
@@ -189,7 +193,7 @@ fused_k_reduce_panel(weight<Int>, input<Int>, output<Int>, columns<Int>, width<I
             for (row in 0..rows - 1) {
                 x<Int> = input + ((origin + row) * width + (block * 32 + split) * 8) * 4
                 partial<Float32> = trellis_dot8(x, w0, w1, w2, w3, w4, w5, w6, w7)
-                st_shared_f32(partial_base + ((row * 32 + split) * 16 + col) * 4, partial)
+                st_shared_f32(partial_base + (row * partial_stride + split * 16 + col) * 4, partial)
             }
         }
         warp_word0 = next_warp_word0
@@ -200,7 +204,7 @@ fused_k_reduce_panel(weight<Int>, input<Int>, output<Int>, columns<Int>, width<I
                 // Keep the identical ordered FP32 additions across chunks.
                 terms<Int> = (pending + 1) * 32
                 for (i in 0..terms - 1) {
-                    running = running + ld_shared_f32(2112 + ((output_row * 32 + i) * 16 + col) * 4)
+                    running = running + ld_shared_f32(2112 + (output_row * partial_stride + i * 16 + col) * 4)
                 }
             }
             kernel_barrier()
