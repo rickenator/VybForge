@@ -4145,3 +4145,28 @@ hyperconnection projection, and 10.972 ms exclusive NCCL. The
 new aa89add probe keeps each hyperconnection balance cell in a
 register and preserves the ordered FP64 sums via warp shuffles.
 The exact gate is queued for that kernel.
+
+The completed BF16 DSpark four-row suite at ac42593 matched both
+numerical captures and all 1,280 generated IDs. It measured
+14.6327 code and 13.3730 math accepted tokens/s. The four-row
+draft reached full acceptance in 21 of 61 code windows and 18 of
+68 math windows in the short runs. The eight-row target gate
+matched both numerical files at 226.860–231.744 ms per
+verification. At that measured target cost, even eight emitted
+tokens per window allow about 35.3 tok/s before draft and
+synchronization overhead. This bound describes the current
+eight-row implementation.
+
+The corrected Q4 DFlash draft at ac42593 emitted 15.7154 code
+and 15.6573 math tokens/s. All 1,280 IDs were exact. The old
+Q4 medians were 8.36528 and 8.34347. The integer-dot draft
+variant at 5a9295f uses native FP32 activation reads and signed
+DP4A with per-group activation scales. The target verifier
+uses the same files and arithmetic.
+
+The aa89add hyperconnection warp variant passed both 138-tensor
+captures and the rollback and tree gates. Its warmed four-row
+fixture measured 138.076–144.312 ms versus 142.458–147.855 ms
+with the DSA-panel baseline. The isolated column-pair variant
+measured 147.916–156.614 ms. The warp variant is running the
+HTTP suite with DSA panels and vocabulary pre-casting.
