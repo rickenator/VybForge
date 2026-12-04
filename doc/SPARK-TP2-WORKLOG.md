@@ -4782,3 +4782,33 @@ between DFlash and native MTP reduces the minimum verifier rounds from
 53 to 51 on code and from 57 to 52 on math, before either draft's cost
 is counted. The small reduction redirects work to target verification.
 [Matched draft coverage](benchmarks/2026-12-03-spark-target-layout/draft-coverage/)
+
+Projection load prefetch at d544f44 produced 18.1109 code and 17.6449
+
+math tokens/s. Its clean repeat reached 18.1223 and 17.6579. Both runs
+
+matched both full paired captures and all 1,280 caller IDs. The fourth
+
+code window spent 9.552–9.558 ms in the new projection versus
+
+11.615–12.976 ms in the packed DFlash control.
+
+[Paired prefetch suites and profile](https://github.com/rickenator/VybForge/tree/945777e/doc/benchmarks/2026-12-03-spark-target-layout/hc-project-prefetch)
+
+
+
+Publishing one denominator per hyperconnection row at a9182ee reached
+
+18.1841 code and 17.7668 math on the same suite with both captures
+
+and all caller IDs exact. The independent repeat and same-round trace
+
+have been launched on the pair. The native BF16 K8 comparison at
+
+d0ea3cb packs the exact checkpoint words and retains each ordered
+
+split. PTX contains one aligned vector load for eight weights.
+
+[Paired shared denominator serving receipt](https://github.com/rickenator/VybForge/tree/63281ca/doc/benchmarks/2026-12-03-spark-target-layout/hc-defer-norm)
+
+[BF16 K8 fixture and source](https://github.com/rickenator/VybForge/commit/d0ea3cb)
