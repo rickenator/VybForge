@@ -5,6 +5,12 @@ import exl3_stage_trellis_dot::{decode_weight, decode_trellis_window, trellis_do
 
 share(all)
 fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>, load_mode<Int>, singleton_mask<Int>) -> {
+    fused_k_reduce_with_panel(p, grouped, column_major, rolling_window, load_mode, singleton_mask, 0)
+}
+
+share(all)
+fused_k_reduce_with_panel(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>,
+                          load_mode<Int>, singleton_mask<Int>, panel_rows<Int>) -> {
     columns<Int> = ld_i64(p + 24)
     width<Int> = ld_i64(p + 176)
     col_tiles<Int> = columns / 16
@@ -24,6 +30,27 @@ fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>, 
         origin = ld_u32(offsets + group * 4) as Int
         rows = (ld_u32(offsets + (group + 1) * 4) as Int) - origin
     }
+    if (panel_rows == 0 || rows <= panel_rows) {
+        fused_k_reduce_panel(weight, input, output, columns, width, col_tile, origin, rows,
+            column_major, rolling_window, load_mode, singleton_mask)
+        return
+    }
+    end<Int> = origin + rows
+    while (origin < end) {
+        count<Int> = end - origin
+        if (count > panel_rows) { count = panel_rows }
+        fused_k_reduce_panel(weight, input, output, columns, width, col_tile, origin, count,
+            column_major, rolling_window, load_mode, singleton_mask)
+        origin = origin + count
+    }
+}
+
+// Large groups replay the same weights in smaller panels. Each row still
+// sees the reference dot products and the same ordered split reduction.
+fused_k_reduce_panel(weight<Int>, input<Int>, output<Int>, columns<Int>, width<Int>, col_tile<Int>,
+                     origin<Int>, rows<Int>, column_major<Bool>, rolling_window<Bool>,
+                     load_mode<Int>, singleton_mask<Int>) -> {
+    col_tiles<Int> = columns / 16
     thread<Int> = tid_x()
     col<Int> = thread % 16
     output_row<Int> = thread / 16

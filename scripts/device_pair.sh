@@ -304,6 +304,7 @@ if [[ -n $dflash_checkpoint ]]; then
 fi
 
 kernels=(kda_decode glm_kda_batch dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 glm_exl3_stage_fused_reduce16 lm_head)
+if [[ ${VYBFORGE_DEVICE_EXL3_PANEL:-0} == 1 ]]; then kernels+=(glm_exl3_stage_fused_reduce_panel); fi
 if [[ -n $dflash_checkpoint ]]; then
     kernels+=(glm_dflash_block)
     if [[ $dflash_q4_mlp != 0 ]]; then kernels+=(glm_dflash_q4); fi
@@ -401,6 +402,7 @@ rank_env=(
     "VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage"
     "VYBFORGE_DEVICE_EXL3_PREFETCH=$exl3_prefetch"
     "VYBFORGE_DEVICE_EXL3_WARP_LOAD=$exl3_warp_load"
+    "VYBFORGE_DEVICE_EXL3_PANEL=${VYBFORGE_DEVICE_EXL3_PANEL:-0}"
     "VYBFORGE_DEVICE_EXL3_SINGLETON=$exl3_singleton"
     "VYBFORGE_DEVICE_EXL3_WARP_HADAMARD=$exl3_warp_hadamard"
     "VYBFORGE_DEVICE_ROUTE_TRAFFIC=$route_traffic"
