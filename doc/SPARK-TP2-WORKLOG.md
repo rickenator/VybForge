@@ -4568,3 +4568,22 @@ rejected a truncated header. At fe31ebe, the Vyb upload
 path stages each rank’s half of the routed experts and the
 remaining packed tensors. The paired upload check is running.
 [DFly2 loader branch](https://github.com/rickenator/VybForge/tree/codex/spark-dfly2-loader)
+
+DFly2 loaded all 93 checkpoint tensors into a packed CUDA arena of
+3,157,257,472 bytes per rank on Lefty and Righty. The first query
+projection replayed on an explicit stream and matched 3,072 scalar
+Q4_K reference values per rank. Reproduce with
+`VYBFORGE_DFLY2_PROJECT_PROBE=1 bash doc/benchmarks/2026-12-03-spark-target-layout/reproduce-dfly2-load.sh TAG`
+on the DFly2 branch.
+[Raw upload and projection receipts](https://github.com/rickenator/VybForge/tree/4f0338a/doc/benchmarks/2026-12-03-spark-target-layout/dfly2-probes)
+
+The projection fixture exposed a Vyb ownership bug. An owned
+temporary created on the right of a short-circuit expression was
+released outside its defining block, causing LLVM dominance errors
+and an erroneous successful exit. Vyb scopes cleanups to the
+evaluated operand and loop condition and now fails the build on
+an invalid function. The original reproducer passed both AOT
+verification and JIT execution. The Vyb runner passed 75 ownership
+tests and 46 basic tests using compiler SHA-256
+b84e8eeee0bc774e4e2f3323e55fdbed16e290b4e8ba1f531a373e07110322d5.
+[Vyb compiler fix](https://github.com/rickenator/Vyb/commit/87a148e4)
