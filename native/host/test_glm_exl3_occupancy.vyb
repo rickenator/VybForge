@@ -1,0 +1,54 @@
+import env::{env_get}
+import cuda_binding::{cuDeviceGet}
+import tensor::{tensor_init, module_load_path, module_func}
+
+share(all)
+cuDeviceGetAttribute(value<loc<CInt>>, attribute<CInt>, device<CInt>)<CInt>
+share(all)
+cuFuncGetAttribute(value<loc<CInt>>, attribute<CInt>, function<loc<CVoid>>)<CInt>
+share(all)
+cuOccupancyMaxActiveBlocksPerMultiprocessor(result<loc<CInt>>, function<loc<CVoid>>,
+                                             threads<CInt>, dynamic_shared<Int>)<CInt>
+
+report(rank<Int>, path<String>, name<String>)<Bool> -> {
+    module_handle<Int> = module_load_path("native/build/" + path + ".ptx")
+    if (module_handle == 0) { return false }
+    function<Int> = module_func(module_handle, name)
+    if (function == 0) { return false }
+    freedom {
+        handle<loc<CVoid>> = from<loc<CVoid>>(function)
+        shared<CInt> = 0
+        registers<CInt> = 0
+        blocks<CInt> = 0
+        if (cuFuncGetAttribute(loc(shared), 1, handle) != 0 ||
+            cuFuncGetAttribute(loc(registers), 4, handle) != 0 ||
+            cuOccupancyMaxActiveBlocksPerMultiprocessor(loc(blocks), handle, 256, 0) != 0) { return false }
+        println("EXL3_OCCUPANCY rank=" + rank.to_string() + " module=" + path + " kernel=" + name +
+            " shared_bytes=" + (shared as Int).to_string() + " registers=" + (registers as Int).to_string() +
+            " blocks_per_sm=" + (blocks as Int).to_string())
+    }
+    return true
+}
+
+main()<Int> -> {
+    rank<Int> = (env_get("RANK") else "0").to_int()
+    if (tensor_init() != 0) { return 1 }
+    freedom {
+        device<CInt> = 0
+        sms<CInt> = 0
+        threads<CInt> = 0
+        shared<CInt> = 0
+        if (cuDeviceGet(loc(device), 0) != 0 ||
+            cuDeviceGetAttribute(loc(sms), 16, device) != 0 ||
+            cuDeviceGetAttribute(loc(threads), 39, device) != 0 ||
+            cuDeviceGetAttribute(loc(shared), 81, device) != 0) { return 2 }
+        println("EXL3_DEVICE rank=" + rank.to_string() + " sms=" + (sms as Int).to_string() +
+            " threads_per_sm=" + (threads as Int).to_string() + " shared_bytes_per_sm=" + (shared as Int).to_string())
+    }
+    modules<[String;2]> = ["glm_exl3_stage_fused_reduce16", "glm_exl3_stage_fused_reduce_panel"]
+    for (i in 0..1) {
+        if (!report(rank, modules[i], "mvnodB_det_grouped_trellis_fused_warp") ||
+            !report(rank, modules[i], "mvnodB_det_grouped_trellis_fused_warp_pipeline")) { return 3 }
+    }
+    return 0
+}
