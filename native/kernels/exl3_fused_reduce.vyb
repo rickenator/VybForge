@@ -5,11 +5,38 @@ import exl3_stage_trellis_dot::{decode_weight, decode_trellis_window, trellis_do
 
 share(all)
 fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>, load_mode<Int>, singleton_mask<Int>) -> {
+    fused_k_reduce_tile(p, grouped, column_major, rolling_window, load_mode, singleton_mask, blk_x())
+}
+
+// Valid expert IDs occupy a contiguous prefix. Schedule only their tiles
+// on a fixed grid while retaining the original tile reduction order.
+share(all)
+fused_k_reduce_workers(p<Int>) -> {
+    groups<Int> = ld_i64(p + 208)
+    first<Int> = 0
+    last<Int> = ld_i64(p + 192)
+    while (first < last) {
+        middle<Int> = (first + last) / 2
+        expert<Int> = ld_u32(groups + middle * 4) as Int
+        if (expert == 4294967295) { last = middle }
+        else { first = middle + 1 }
+    }
+    tasks<Int> = first * (ld_i64(p + 24) / 16)
+    tile<Int> = blk_x()
+    while (tile < tasks) {
+        fused_k_reduce_tile(p, true, false, false, 3, 0, tile)
+        kernel_barrier()
+        tile = tile + grid_x()
+    }
+}
+
+fused_k_reduce_tile(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>,
+                    load_mode<Int>, singleton_mask<Int>, tile<Int>) -> {
     columns<Int> = ld_i64(p + 24)
     width<Int> = ld_i64(p + 176)
     col_tiles<Int> = columns / 16
-    group<Int> = blk_x() / col_tiles
-    col_tile<Int> = blk_x() % col_tiles
+    group<Int> = tile / col_tiles
+    col_tile<Int> = tile % col_tiles
     ids<Int> = ld_i64(p + 208)
     id<Int> = ld_u32(ids + group * 4) as Int
     if (id == 4294967295) { return }
@@ -70,9 +97,9 @@ fused_k_reduce(p<Int>, grouped<Bool>, column_major<Bool>, rolling_window<Bool>, 
             dst<Int> = (thread / 8) * 132 + (thread % 8) * 16
             if (!prefetch) {
                 k_tile<Int> = block * 16 + thread / 8
-                tile<Int> = k_tile * col_tiles + col_tile
-                if (column_major) { tile = col_tile * (width / 16) + k_tile }
-                src<Int> = weight + tile * 128 + (thread % 8) * 16
+                weight_tile<Int> = k_tile * col_tiles + col_tile
+                if (column_major) { weight_tile = col_tile * (width / 16) + k_tile }
+                src<Int> = weight + weight_tile * 128 + (thread % 8) * 16
                 word0 = ld_v4_u32(src, 0)
                 word1 = ld_v4_u32(src, 1)
                 word2 = ld_v4_u32(src, 2)

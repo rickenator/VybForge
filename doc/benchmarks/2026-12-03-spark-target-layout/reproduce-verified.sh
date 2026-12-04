@@ -43,6 +43,16 @@ case "$variant" in
     *) printf 'Unknown verification variant %s\n' "$variant" >&2; exit 2 ;;
 esac
 commit=$(cat "$receipt/$variant-http/commit")
+exl3_workers=${VYBFORGE_BENCH_EXL3_WORKERS:-0}
+case "$exl3_workers" in
+    0) ;;
+    1)
+        [[ $variant == vocab-panel-exl-pipeline-hc-dot4a ]]
+        [[ -z $(git -C "$repo" status --porcelain) ]]
+        commit=$(git -C "$repo" rev-parse HEAD)
+        ;;
+    *) exit 2 ;;
+esac
 artifacts=$(realpath -m "${VYBFORGE_BENCH_ARTIFACT_ROOT:-$repo/artifacts/tp2}")
 draft=${VYBFORGE_BENCH_DRAFT_PATH:-/tmp/vybforge-dflash-context-dflash-context-v1/model.safetensors}
 compiler=$(realpath "${VYBFORGE_BENCH_BUILD_VYB:-/tmp/vyb-multiline-borrow/build/vyb-short-circuit}")
@@ -69,6 +79,7 @@ native=(
     VYBFORGE_DEVICE_EXL3_STAGE=paired-fused-reduce
     VYBFORGE_DEVICE_EXL3_WARP_HADAMARD=1
     "VYBFORGE_DEVICE_EXL3_WARP_LOAD=$exl3_warp_load"
+    "VYBFORGE_DEVICE_EXL3_WORKERS=$exl3_workers"
     VYBFORGE_DEVICE_DENSE_SHARDS=1
     VYBFORGE_DEVICE_FFN_K4=1
     VYBFORGE_DEVICE_ATTN_K4=1
