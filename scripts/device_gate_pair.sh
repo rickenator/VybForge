@@ -120,6 +120,7 @@ case "$exl3_warp_hadamard" in 0|1) ;; *) exit 2 ;; esac
 exl3_stage=${VYBFORGE_DEVICE_EXL3_STAGE:-default}
 exl3_prefetch=${VYBFORGE_DEVICE_EXL3_PREFETCH:-0}
 exl3_warp_load=${VYBFORGE_DEVICE_EXL3_WARP_LOAD:-0}
+exl3_singleton=${VYBFORGE_DEVICE_EXL3_SINGLETON:-0}
 case "$exl3_prefetch:$exl3_warp_load:$exl3_stage" in
     0:0:*|1:0:paired-fused-reduce|0:1:paired-fused-reduce) ;;
     *) exit 2 ;;
@@ -210,6 +211,7 @@ gate_env=(
     "VYBFORGE_DEVICE_EXL3_STAGE=$exl3_stage"
     "VYBFORGE_DEVICE_EXL3_PREFETCH=$exl3_prefetch"
     "VYBFORGE_DEVICE_EXL3_WARP_LOAD=$exl3_warp_load"
+    "VYBFORGE_DEVICE_EXL3_SINGLETON=$exl3_singleton"
     "VYBFORGE_DEVICE_EXL3_WARP_HADAMARD=$exl3_warp_hadamard"
     "VYBFORGE_DEVICE_ROUTE_TRAFFIC=$route_traffic"
     "VYBFORGE_DEVICE_HC_BALANCE=$hc_balance"
