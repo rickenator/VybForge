@@ -4889,3 +4889,22 @@ over seven proposal logits. The wider Modal verification is
 queued behind the four-row comparison. AOT and PTX builds
 passed. The seven-row kernel assembled with no local spills.
 [Seven-proposal implementation](https://github.com/rickenator/VybForge/commit/d346fac)
+
+The sixteen-row active-projection branch finished its true lookup
+generation at 5.19143 tokens/s over 24 timed arrivals, with all 40
+output IDs exact. Two lookup proposals were accepted in 37 passes.
+[Changing-width and autoregressive receipts](https://github.com/rickenator/VybForge/tree/c4a5149/doc/benchmarks/2026-12-03-spark-target-layout/wide-k8-active-projections)
+
+The first Modal target gate matched both rank hashes. Source a03f234
+fixes the serving code that assumed exactly five draft layers. Both
+proposal replay and context append now process the loaded six-layer
+graph. The superseded queued jobs were withdrawn before serving and
+the corrected full run was queued.
+[Six-layer replay fix](https://github.com/rickenator/VybForge/commit/a03f234)
+
+At cf54aa5, the eight-row K8 target uses two four-row groups per block.
+The KDA, DSA, and shared expert paths now cover every projection column
+with that grouping, including rank-sharded output and the separate
+packed matrices. AOT and PTX compilation passed. The complete paired
+45-layer gate and eight-row Modal caller study are queued.
+[Eight-row target source](https://github.com/rickenator/VybForge/commit/cf54aa5)
