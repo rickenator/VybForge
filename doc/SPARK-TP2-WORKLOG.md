@@ -4973,3 +4973,46 @@ Its frozen verification run with the learned Inco selector is queued.
 The independent packed shortlist test at 93e6c55 checks positive
 and negative zero, negative scores, ties, nonfinite values and
 the tail tile against the native reference.
+
+Eight-row Modal serving at cf54aa5 completed with both numerical
+captures and all 1,280 greedy IDs exact. Its short medians were
+15.5794 code and 14.4491 math. Code needed 45 verification passes
+instead of 57 in the four-row Modal run. Math needed 47 instead of
+60. The lower pass count did not offset the wider target.
+[Eight-row caller receipts](https://github.com/rickenator/VybForge/tree/7d2a4ef/doc/benchmarks/2026-12-03-spark-target-layout/eight-k8)
+
+Both Sparks reported zero for the CUDA GPUDirect RDMA and DMA-BUF
+attributes. All NCCL probe arms returned the exact payloads.
+Mapped host allocation did not consistently beat the two bracketed
+device controls. Forcing LL cost a median 216.90 and 820.79 µs at
+128 and 512 KiB, compared with 37.22–39.99 and 71.14–107.49 µs for
+default protocol selection.
+[NCCL measurements and reproduction](https://github.com/rickenator/VybForge/tree/69a315b/doc/benchmarks/2026-12-03-spark-target-layout/nccl-mapped)
+
+The sixteen-row EXL3 smaller-panel gate at 7e78d30 matched both
+frozen files and retained-prefix rollback. At active widths 1, 2,
+4, 8, 12 and 16 the median paired event timings were 189.815,
+196.804, 226.784, 292.164, 352.579 and 406.713 ms. The previous
+combined layout took 446.623 ms at sixteen rows. The sparse caller
+experiment and a separate prefetch comparison are queued.
+
+The packed shortlist probe at 93e6c55 failed on both ranks. PTX
+from the pinned compiler used a signed comparison for two UInt32
+score keys. VybForge 53bc3aa widens the keys before comparison and
+now emits unsigned PTX comparisons. The source fix in Vyb at
+4dc62bcf uses unsigned predicates for ordered comparisons of
+unsigned integer operands. The new JIT regression failed on the
+old compiler and passed on the fixed one. A clean build passed 18
+expression, nine type and 19 kernel tests. Its UInt32 GPU fixture
+emits `setp.gt.u32`, where the pinned compiler emits `setp.gt.s32`.
+Paired shortlist tests are queued with both fixes independently.
+The six-row frozen target gate passed. The superseded selector
+serving run was withdrawn while waiting for the pair.
+[Vyb compiler source fix](https://github.com/rickenator/Vyb/commit/4dc62bcf)
+
+The phased KDA caller suite at a408745 reached 19.1108 tokens/s
+on code and 18.8162 on math. Extended code and math measured
+18.6964 and 16.8994. Both captures and all 1,280 emitted IDs
+matched. A clean repeat is queued. The ordered parallel route
+group candidate e75aefa also builds and is queued.
+[Paired KDA serving evidence](https://github.com/rickenator/VybForge/tree/codex/spark-kda-phased/doc/benchmarks/2026-12-03-spark-target-layout/kda-phased)
