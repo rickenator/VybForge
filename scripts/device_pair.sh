@@ -144,6 +144,7 @@ fi
 route_traffic=${VYBFORGE_DEVICE_ROUTE_TRAFFIC:-0}
 hc_balance=${VYBFORGE_DEVICE_HC_BALANCE:-serial}
 hc_shared_norm=${VYBFORGE_DEVICE_HC_SHARED_NORM:-0}
+hc_pair_norm=${VYBFORGE_DEVICE_HC_PAIR_NORM:-0}
 dense_shards=${VYBFORGE_DEVICE_DENSE_SHARDS:-0}
 case "$dense_shards" in 0|1) ;; *) exit 2 ;; esac
 hc_pair=${VYBFORGE_DEVICE_HC_PAIR:-0}
@@ -154,6 +155,10 @@ esac
 case "$hc_shared_norm" in 0|1) ;; *) exit 2 ;; esac
 hc_columns=${VYBFORGE_DEVICE_HC_COLUMNS:-0}
 case "$hc_columns:$hc_pair:$hc_shared_norm" in 0:*|1:0:0) ;; *) exit 2 ;; esac
+case "$hc_pair_norm:$hc_columns:$hc_pair:$hc_shared_norm" in
+    0:*|1:0:0:0) ;;
+    *) exit 2 ;;
+esac
 case "$route_traffic:$hc_balance" in
     0:serial|0:parallel|1:serial|1:parallel|0:warp|1:warp) ;;
     *) printf "Invalid diagnostics or hyperconnection mode\n" >&2; exit 2 ;;
@@ -402,6 +407,7 @@ rank_env=(
     "VYBFORGE_DEVICE_ROUTE_TRAFFIC=$route_traffic"
     "VYBFORGE_DEVICE_HC_BALANCE=$hc_balance"
     "VYBFORGE_DEVICE_HC_SHARED_NORM=$hc_shared_norm"
+    "VYBFORGE_DEVICE_HC_PAIR_NORM=$hc_pair_norm"
     "VYBFORGE_DEVICE_HC_PAIR=$hc_pair"
     "VYBFORGE_DEVICE_HC_COLUMNS=$hc_columns"
     "VYBFORGE_DEVICE_DENSE_SHARDS=$dense_shards"

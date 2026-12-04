@@ -129,6 +129,42 @@ glm_hc_packed_project_core(p<Int>, shared_norm<Bool>) -> {
     }
 }
 
+// Two warps keep independent coefficient accumulators. The first
+// computes their common denominator using the reference lane order.
+glm_hc_packed_project_pair_norm(p<Int>) -> {
+    group<Int> = blk_x()
+    row<Int> = group / 12
+    warp<Int> = tid_x() / 32
+    lane<Int> = tid_x() % 32
+    coefficient<Int> = (group % 12) * 2 + warp
+    x<Int> = ld_i64(p) + row * 16384 * 8
+    w<Int> = ld_i64(p + 8) + coefficient * 16384 * 2
+    acc<Float> = 0.0
+    squares<Float> = 0.0
+    k<Int> = lane
+    while (k < 16384) {
+        value<Float> = ld_f64(x + k * 8)
+        acc = acc + value * ld_bf16(w + k * 2)
+        if (warp == 0) { squares = squares + value * value }
+        k = k + 32
+    }
+    shift<Int> = 16
+    while (shift > 0) {
+        acc = acc + shfl_down_f64(acc, shift)
+        if (warp == 0) { squares = squares + shfl_down_f64(squares, shift) }
+        shift = shift / 2
+    }
+    if (warp == 0 && lane == 0) {
+        eps<Float> = ld_f64(p + 24)
+        st_shared_f64(0, vsqrt(squares / 16384.0 + eps, 40))
+    }
+    kernel_barrier()
+    if (lane == 0) {
+        output<Int> = ld_i64(p + 16)
+        st_f64(output + (row * 24 + coefficient) * 8, acc / ld_shared_f64(0))
+    }
+}
+
 // Two coefficient columns share each FP64 activation load and norm.
 // Both dot products retain the original accumulation and shuffle order.
 glm_hc_packed_project_columns(p<Int>) -> {
