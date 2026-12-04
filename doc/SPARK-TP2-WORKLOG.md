@@ -4647,3 +4647,20 @@ put the six-row DFly2 body at 14.07 ms, its five correction steps at
 those vocabulary scans by projecting the draft body rows together.
 Each emitted token still goes through exact EXL3 target verification.
 [Paired stage profile](https://github.com/rickenator/VybForge/tree/2b6ffa5cdd27af86a1ad02c421d3ee44427fbe70/doc/benchmarks/2026-12-03-spark-target-layout/dfly2-probes/device-dfly2-profile-six-v1)
+
+The wide verifier experiments reproduced their 45-layer captures on both
+Sparks. The 40-token code diagnostics preserved the frozen greedy prefix,
+with 24 timed tokens per run. The active expert baseline measured 3.07771
+tokens/s, the DSA panel measured 3.56718, the live vocabulary panel
+measured 3.80892, and the live FFN panel measured 3.81801. Each completed
+diagnostic requested 18 lookup candidates and accepted two across 37
+target passes. Full serving still uses the faster four-row baseline.
+[Wide comparison and reproduction](benchmarks/2026-12-03-spark-target-layout/wide-active-prefix/)
+
+The body-only DFly2 proposal head passed the full suite with all 1,280 IDs
+equal to greedy. Code measured 9.55477 tokens/s and math 9.2054. The
+corrected four-row draft kept more accepted candidates. The int4
+vocabulary experiment keeps the correction stage and compresses only its
+proposal head. The target retains its original BF16 vocabulary shard.
+[Parallel proposal head receipts](https://github.com/rickenator/VybForge/tree/fb1522d/doc/benchmarks/2026-12-03-spark-target-layout/dfly2-body-head-http)
+[Draft-only cache implementation](https://github.com/rickenator/VybForge/commit/b71b46c)
