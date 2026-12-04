@@ -261,10 +261,31 @@ glm_hc_coefficients(coefficients<Int>, constants<Int>, post<Int>, a<Int>, hc_eps
 
 // Keep each row and column sum in its original order. Disjoint vectors
 // within one Sinkhorn pass can be normalized by independent lanes.
-glm_hc_prepare_parallel(p<Int>) -> { glm_hc_prepare_core(p, true) }
-glm_hc_prepare(p<Int>) -> { glm_hc_prepare_core(p, false) }
+glm_hc_prepare_parallel(p<Int>) -> { glm_hc_prepare_core(p, true, false) }
+glm_hc_prepare_warp(p<Int>) -> { glm_hc_prepare_core(p, true, true) }
+glm_hc_prepare(p<Int>) -> { glm_hc_prepare_core(p, false, false) }
 
-glm_hc_prepare_core(p<Int>, parallel<Bool>) -> {
+// Each of the first 16 lanes keeps one matrix cell in a register.
+// The remaining lanes also execute the shuffles with the full warp mask.
+glm_hc_balance_warp(comb<Int>, lane<Int>, eps<Float>) -> {
+    cell<Int> = lane % 16
+    row<Int> = cell / 4 * 4
+    col<Int> = cell % 4
+    value<Float> = ld_shared_f64(8 + cell)
+    for (iteration in 0..19) {
+        if (iteration > 0) {
+            sum<Float> = 0.0
+            for (i in 0..3) { sum = sum + shfl_idx_f64(value, row + i) }
+            value = value / (sum + eps)
+        }
+        sum<Float> = 0.0
+        for (i in 0..3) { sum = sum + shfl_idx_f64(value, col + i * 4) }
+        value = value / (sum + eps)
+    }
+    if (lane < 16) { st_f64(comb + cell * 8, value) }
+}
+
+glm_hc_prepare_core(p<Int>, parallel<Bool>, warp_balance<Bool>) -> {
     streams<Int> = ld_i64(p)
     projection<Int> = ld_i64(p + 8)
     constants<Int> = ld_i64(p + 16)
@@ -277,7 +298,11 @@ glm_hc_prepare_core(p<Int>, parallel<Bool>) -> {
     coefficients<Int> = projection + row * 24 * 8
     post<Int> = output + (rows * 4096 + row * 4) * 8
     comb<Int> = output + (rows * 4100 + row * 16) * 8
-    if (parallel) {
+    if (warp_balance) {
+        if (thread < 4) { glm_hc_coefficients(coefficients, constants, post, thread, hc_eps) }
+        kernel_barrier()
+        if (thread < 32) { glm_hc_balance_warp(comb, thread, hc_eps) }
+    } else if (parallel) {
         if (thread < 4) { glm_hc_coefficients(coefficients, constants, post, thread, hc_eps) }
         kernel_barrier()
         for (iteration in 0..19) {
