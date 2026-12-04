@@ -5124,3 +5124,33 @@ passed. The complete paired gate and caller run are queued.
 The standalone EXL3 occupancy probe reached Lefty but its launcher
 passed a literal plus sign to the remote environment command. The
 launcher was corrected at 4e5b0b5 and the probe is queued again.
+
+Head-local KDA preparation at 4e8495b reached 19.2488 code and
+18.8014 math tokens/s, with extended rates of 18.6432 and 16.9972.
+Both captures and all 1,280 emitted IDs matched. The combined
+head-local preparation and parallel route grouping source 6955832
+is queued for the same checks. Both the adaptive four/two-row K8
+candidate and the fixed four-row register-prefetch candidate matched
+the frozen numerical captures. The adaptive gate successfully
+replayed both widths and the retained-prefix rollback.
+[Head-local preparation results](https://github.com/rickenator/VybForge/tree/4799a2a/doc/benchmarks/2026-12-03-spark-target-layout/kda-prepare-batch)
+[Combined candidate source](https://github.com/rickenator/VybForge/commit/6955832)
+
+The short causal Modal graph at ae0d1e3 matched all 1,280 caller
+token IDs and reached 18.3043 code and 17.2249 math tokens/s.
+Extended code reached 18.8976 and extended math reached 16.8028.
+The reduction from eight to four draft projection rows kept the
+same verification round counts as the earlier fixed four-row
+target with the original Modal proposal graph.
+[Short Modal graph and raw receipts](https://github.com/rickenator/VybForge/tree/88fa710/doc/benchmarks/2026-12-03-spark-target-layout/modal-dflash-four)
+
+The route-window code diagnostic at c797e5a matched all 160 greedy
+IDs and accounted for 2,310 layer-window pairs over 55 windows.
+The sum of per-layer rank maxima was 414,004,371,456 logical expert
+bytes. Perfectly equalizing the same expert traversals would reduce
+that figure to 367,008,325,632 bytes. At the sampled bandwidth of
+226.051 GB/s per Spark, these estimates give 86.82 and 97.93
+tokens/s for the routed weights alone. The numbers describe this
+route sequence under the measured streaming-bandwidth assumption.
+They use group counts and packed bytes per expert. The analogous
+full math diagnostic is queued.
