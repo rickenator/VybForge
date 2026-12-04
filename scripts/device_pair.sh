@@ -152,6 +152,12 @@ if [[ $spec_mode == dfly2* ]]; then
     dfly2_revision=07c46b4bab7f1f73e71c4dbcbade6e6485707219
 fi
 
+dfly2_proposal_head=${VYBFORGE_DFLY2_PROPOSAL_HEAD:-corrected}
+case "$spec_mode:$dfly2_proposal_head" in
+    *:corrected|dfly2*:body) ;;
+    *) exit 2 ;;
+esac
+
 route_traffic=${VYBFORGE_DEVICE_ROUTE_TRAFFIC:-0}
 hc_balance=${VYBFORGE_DEVICE_HC_BALANCE:-serial}
 hc_shared_norm=${VYBFORGE_DEVICE_HC_SHARED_NORM:-0}
@@ -327,6 +333,7 @@ fi
 if [[ -n $dfly2_checkpoint ]]; then
     printf '%s  %s\n' "$dfly2_sha" "$dfly2_checkpoint" >"$artifacts/draft.sha256"
     printf '%s\n' "$dfly2_revision" >"$artifacts/draft-revision"
+    printf '%s\n' "$dfly2_proposal_head" >"$artifacts/draft-proposal-head"
 fi
 
 kernels=(kda_decode glm_kda_batch dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 glm_exl3_stage_fused_reduce16 lm_head)
@@ -422,6 +429,7 @@ rank_env=(
     "VYBFORGE_DEVICE_KDA_OVERLAP=$kda_overlap"
     "VYBFORGE_DEVICE_SPEC_MODE=$spec_mode"
     "VYBFORGE_DFLY2_GGUF=$dfly2_checkpoint"
+    "VYBFORGE_DFLY2_PROPOSAL_HEAD=$dfly2_proposal_head"
     "VYBFORGE_DEVICE_MTP_PROBE=$mtp_probe"
     "VYBFORGE_DEVICE_MTP_VERIFY_GPU=$mtp_gpu_verify"
     "VYBFORGE_DFLASH2_CHECKPOINT=$dflash_checkpoint"
