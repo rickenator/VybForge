@@ -1,0 +1,179 @@
+import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
+import tensor::{dev_alloc, dev_free, pinned_alloc, pinned_free, module_func, tensor_upload_on, launch1_on}
+import device_bf16::{device_bf16_k4_name, device_bf16_params_rows, device_bf16_enqueue_rows, device_parameter_block}
+import glm_device_dspine_bridge::{GlmDspineStash}
+import glm_device_token::{GlmDeviceToken, GlmDeviceHeadBatch, ncclAllGather}
+
+share(all)
+struct GlmDspineRefine {
+    arena<Int>, stream<Int>, shortlist<Int>, local<Int>, gathered<Int>, merge<Int>, params<Int>, steps<Vec<Int>>
+}
+
+share(all)
+glm_dspine_refine_empty()<GlmDspineRefine> -> {
+    return GlmDspineRefine { arena = 0, stream = 0, shortlist = 0, local = 0,
+        gathered = 0, merge = 0, params = 0, steps = Vec() }
+}
+
+struct DspineRefineKernels {
+    embed<Int>, gate<Int>, hidden<Int>, score<Int>, project<Int>, reduce<Int>, norm<Int>, pick<Int>
+}
+
+struct DspineRefineWorkspace {
+    codes<Int>, messages<Int>, partials<Int>, projection<Int>, raw<Int>, normalized<Int>, scores<Int>, local<Int>, gathered<Int>
+}
+
+refine_shortlist(stream<Int>, block<Int>, logits<Int>, first_vocab<Int>, rows<Int>, first<Int>,
+                 second<Int>, params<Int>, host<Int>)<[Int;2]> -> {
+    top<Int> = module_func(block, "glm_dflash_topk_logits")
+    merge<Int> = module_func(block, "glm_dflash_topk_merge")
+    if (top == 0 || merge == 0) { return [0, 0] }
+    grids<[Int;4]> = [0, 0, 0, 0]
+    count<Int> = 77440
+    input<Int> = logits
+    for (stage_id in 0..3) {
+        blocks<Int> = (count + 255) / 256
+        output<Int> = first
+        if (stage_id % 2 != 0) { output = second }
+        device_parameter_block(host + stage_id * 80, [input, output, count, blocks, first_vocab, 0, 0, 0, 0])
+        grids[stage_id] = rows * blocks
+        input = output
+        count = blocks * 16
+    }
+    if (count != 16 || tensor_upload_on(stream, params, host, 320) != 0 ||
+        cuda_stream_sync(stream) != 0 || cuda_graph_begin_on(stream) != 0) { return [0, 0] }
+    rc<Int> = launch1_on(stream, top, grids[0], 256, params) as Int
+    for (stage_id in 1..3) {
+        if (rc != 0) { break }
+        rc = launch1_on(stream, merge, grids[stage_id], 256, params + stage_id * 80) as Int
+    }
+    return [cuda_graph_end(stream, rc), input]
+}
+
+refine_step(stream<Int>, kernels<DspineRefineKernels>, work<DspineRefineWorkspace>,
+            stash<GlmDspineStash>, target<their<GlmDeviceToken> const>, norm_weight<Int>,
+            tokens<Int>, candidates<Int>, position<Int>, params<Int>, host<Int>)<Int> -> {
+    row<Int> = position + 1
+    device_parameter_block(host, [stash.codebook, tokens + (position - 1) * 8, work.codes, 0, 0, 0, 0, 0, 0])
+    device_bf16_params_rows(host + 80, work.codes, stash.gate_weights, work.partials, work.projection, 1024, 1536, 2)
+    device_parameter_block(host + 240, [work.projection, stash.gates + row * 1536 * 8,
+        stash.bias, work.messages, 0, 0, 0, 0, 0])
+    device_bf16_params_rows(host + 320, work.messages, stash.write_weights, work.partials, work.projection, 512, 4096, 2)
+    device_parameter_block(host + 480, [stash.raw + row * 4096 * 4, work.projection,
+        stash.rms + row * 4, work.raw, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 560, [work.raw, norm_weight, work.normalized, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 640, [work.normalized, target.head_weights, candidates + position * 16 * 16,
+        work.scores, target.first_vocab, 0, 0, 0, 0])
+    device_parameter_block(host + 720, [work.scores, work.local, 16, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 800, [work.gathered, tokens + position * 8, 1, 0, 0, 0, 0, 0, 0])
+    if (tensor_upload_on(stream, params, host, 880) != 0 ||
+        cuda_stream_sync(stream) != 0 || cuda_graph_begin_on(stream) != 0) { return 0 }
+    rc<Int> = launch1_on(stream, kernels.embed, 8, 256, params) as Int
+    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, kernels.project, kernels.reduce, params + 80, 1536, 2) }
+    if (rc == 0) { rc = launch1_on(stream, kernels.gate, 4, 256, params + 240) as Int }
+    if (rc == 0) { rc = device_bf16_enqueue_rows(stream, kernels.project, kernels.reduce, params + 320, 4096, 2) }
+    if (rc == 0) { rc = launch1_on(stream, kernels.hidden, 16, 256, params + 480) as Int }
+    if (rc == 0) { rc = launch1_on(stream, kernels.norm, 1, 256, params + 560) as Int }
+    if (rc == 0) { rc = launch1_on(stream, kernels.score, 16, 256, params + 640) as Int }
+    if (rc == 0) { rc = launch1_on(stream, kernels.pick, 1, 256, params + 720) as Int }
+    return cuda_graph_end(stream, rc)
+}
+
+share(all)
+glm_dspine_refine_create(stash<GlmDspineStash>, target<their<GlmDeviceToken> const>,
+                         head<their<GlmDeviceHeadBatch> const>, bf16<Int>, reduction<Int>,
+                         block<Int>, bridge_module<Int>, lm<Int>, norm_weight<Int>)<GlmDspineRefine> -> {
+    result<GlmDspineRefine> = glm_dspine_refine_empty()
+    rows<Int> = head.rows
+    if (rows < 2 || rows > 15 || head.logits == 0 || head.stream == 0 ||
+        stash.write_weights == 0 || target.head_weights == 0 || norm_weight == 0) { return result }
+    stream<Int> = head.stream
+    kernels<DspineRefineKernels> = DspineRefineKernels {
+        embed = module_func(bridge_module, "glm_dspine_embed_predecessor"),
+        gate = module_func(bridge_module, "glm_dspine_terminal_message"),
+        hidden = module_func(bridge_module, "glm_dspine_terminal_hidden"),
+        score = module_func(bridge_module, "glm_dspine_score_shortlist"),
+        project = module_func(bf16, device_bf16_k4_name(2)),
+        reduce = module_func(reduction, "gemm32_r"),
+        norm = module_func(lm, "glm_draft_context_norm"),
+        pick = module_func(lm, "glm_head_pick")
+    }
+    result.merge = module_func(lm, "glm_head_pick_rank_pair")
+    if (kernels.embed == 0 || kernels.gate == 0 || kernels.hidden == 0 || kernels.score == 0 ||
+        kernels.project == 0 || kernels.reduce == 0 || kernels.norm == 0 || kernels.pick == 0 || result.merge == 0) { return result }
+
+    shortlist_bytes<Int> = rows * 303 * 16 * 16
+    code_bytes<Int> = 2 * 1024 * 4
+    message_bytes<Int> = 2 * 512 * 4
+    partial_bytes<Int> = 2 * 8 * 4096 * 4
+    projection_bytes<Int> = 2 * 4096 * 8
+    hidden_bytes<Int> = 4096 * 8
+    scratch_bytes<Int> = 2 * shortlist_bytes + code_bytes + message_bytes + partial_bytes +
+        projection_bytes + 2 * hidden_bytes + 16 * 16 + 48
+    result.arena = dev_alloc(scratch_bytes + 320 + (rows - 1) * 880)
+    if (result.arena == 0) { return result }
+    result.stream = stream
+    host<Int> = pinned_alloc(880)
+    if (host == 0) { glm_dspine_refine_destroy(borrow(result)); return result }
+    first<Int> = result.arena
+    second<Int> = first + shortlist_bytes
+    codes<Int> = second + shortlist_bytes
+    messages<Int> = codes + code_bytes
+    partials<Int> = messages + message_bytes
+    projection<Int> = partials + partial_bytes
+    raw<Int> = projection + projection_bytes
+    normalized<Int> = raw + hidden_bytes
+    scores<Int> = normalized + hidden_bytes
+    result.local = scores + 16 * 16
+    result.gathered = result.local + 16
+    params<Int> = result.gathered + 32
+    result.params = params + 320
+    work<DspineRefineWorkspace> = DspineRefineWorkspace {
+        codes = codes, messages = messages, partials = partials, projection = projection,
+        raw = raw, normalized = normalized, scores = scores, local = result.local, gathered = result.gathered
+    }
+    shortlist<[Int;2]> = refine_shortlist(stream, block, head.logits, target.first_vocab, rows, first, second, params, host)
+    result.shortlist = shortlist[0]
+    okay<Bool> = result.shortlist != 0
+    for (i in 1..rows - 1) {
+        if (!okay) { break }
+        graph<Int> = refine_step(stream, kernels, work, stash, target, norm_weight, head.tokens,
+            shortlist[1], i, result.params + (i - 1) * 880, host)
+        if (graph == 0) { okay = false }
+        else { result.steps.push(graph) }
+    }
+    cuda_stream_sync(stream)
+    pinned_free(host)
+    if (!okay) { glm_dspine_refine_destroy(borrow(result)) }
+    return result
+}
+
+share(all)
+glm_dspine_refine_enqueue(refine<their<GlmDspineRefine> const>, comm<Int>)<Int> -> {
+    if (refine.arena == 0 || comm == 0) { return -1 }
+    rc<Int> = cuda_graph_enqueue(refine.shortlist, refine.stream)
+    for (i in 0..refine.steps.len() - 1) {
+        if (rc != 0) { return rc }
+        rc = cuda_graph_enqueue(refine.steps.get(i), refine.stream)
+        if (rc != 0) { return rc }
+        freedom { rc = ncclAllGather(refine.local, refine.gathered, 2, 8, comm, refine.stream) as Int }
+        if (rc != 0) { return rc }
+        rc = launch1_on(refine.stream, refine.merge, 1, 32, refine.params + i * 880 + 800) as Int
+    }
+    return rc
+}
+
+share(all)
+glm_dspine_refine_destroy(refine<their<GlmDspineRefine>>) -> {
+    if (refine.arena == 0) { return }
+    cuda_stream_sync(refine.stream)
+    if (refine.shortlist != 0) { cuda_graph_release(refine.shortlist, 0) }
+    i<Int> = 0
+    while (i < refine.steps.len()) {
+        cuda_graph_release(refine.steps.get(i), 0)
+        i = i + 1
+    }
+    dev_free(refine.arena)
+    refine.arena = 0
+    refine.steps = Vec()
+}

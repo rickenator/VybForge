@@ -7,13 +7,20 @@ import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_bf16_k4_na
     device_bf16_stage, device_bf16_params_rows, device_bf16_enqueue_rows, device_parameter_block}
 
 share(all)
+struct GlmDspineStash {
+    raw<Int>, rms<Int>, gates<Int>, codebook<Int>, bias<Int>, gate_weights<Int>, write_weights<Int>
+}
+
+share(all)
 struct GlmDspineBridge {
-    arena<Int>, stream<Int>, graphs<Vec<Int>>
+    arena<Int>, stream<Int>, cuda_module<Int>, graphs<Vec<Int>>, stash<GlmDspineStash>
 }
 
 share(all)
 glm_dspine_bridge_empty()<GlmDspineBridge> -> {
-    return GlmDspineBridge { arena = 0, stream = 0, graphs = Vec() }
+    return GlmDspineBridge { arena = 0, stream = 0, cuda_module = 0, graphs = Vec(),
+        stash = GlmDspineStash { raw = 0, rms = 0, gates = 0, codebook = 0, bias = 0,
+            gate_weights = 0, write_weights = 0 } }
 }
 
 struct DspineBridgeKernels {
@@ -21,7 +28,7 @@ struct DspineBridgeKernels {
 }
 
 struct DspineBridgeWorkspace {
-    raw<Int>, rms<Int>, features<Int>, messages<Int>, partials<Int>, projected<Int>, codebook<Int>, bias<Int>, gates<Int>
+    raw<Int>, rms<Int>, features<Int>, messages<Int>, partials<Int>, projected<Int>, gate_values<Int>, codebook<Int>, bias<Int>, gates<Int>
 }
 
 bridge_copy_codebook(checkpoint<String>, offset<Int>, stream<Int>, device<Int>, host<Int>, staging_bytes<Int>)<Bool> -> {
@@ -45,8 +52,8 @@ bridge_capture(stream<Int>, kernels<DspineBridgeKernels>, workspace<DspineBridge
     device_bf16_params_rows(host + 80, workspace.raw, readout, workspace.partials, workspace.projected, 4096, 1024, rows)
     device_parameter_block(host + 240, [workspace.projected, workspace.features, workspace.codebook, anchor, 0, 0, 0, 0, 0])
     device_bf16_params_rows(host + 320, workspace.features, workspace.gates, workspace.partials,
-        workspace.projected, 1024, 1536, rows)
-    device_parameter_block(host + 480, [workspace.projected, workspace.bias, workspace.messages, 0, 0, 0, 0, 0, 0])
+        workspace.gate_values, 1024, 1536, rows)
+    device_parameter_block(host + 480, [workspace.gate_values, workspace.bias, workspace.messages, 0, 0, 0, 0, 0, 0])
     device_bf16_params_rows(host + 560, workspace.messages, write, workspace.partials, workspace.projected, 512, 4096, rows)
     device_parameter_block(host + 720, [workspace.raw, workspace.projected, workspace.rms, hidden, 0, 0, 0, 0, 0])
     if (tensor_upload_on(stream, params, host, 800) != 0 ||
@@ -99,8 +106,9 @@ glm_dspine_bridge_create(checkpoint<String>, stream<Int>, bf16<Int>, reduction<I
     message_bytes<Int> = 16 * 512 * 4
     partial_bytes<Int> = 8 * raw_bytes
     projected_bytes<Int> = 16 * 4096 * 8
+    gate_value_bytes<Int> = 16 * 1536 * 8
     resident_bytes<Int> = code_bytes + 1024 + gate_bytes + raw_bytes + rms_bytes + feature_bytes +
-        message_bytes + partial_bytes + projected_bytes + 5 * layer_bytes
+        message_bytes + partial_bytes + projected_bytes + gate_value_bytes + 5 * layer_bytes
     host<Int> = pinned_alloc(readout_bytes + 800)
     if (host == 0) { return bridge }
     initialized<Bool> = glm_device_read_slice(checkpoint, ready_offset, host, 1)
@@ -120,6 +128,7 @@ glm_dspine_bridge_create(checkpoint<String>, stream<Int>, bf16<Int>, reduction<I
         return glm_dspine_bridge_empty()
     }
     bridge.stream = stream
+    bridge.cuda_module = cuda_module
     bias<Int> = bridge.arena + code_bytes
     gates<Int> = bias + 1024
     raw<Int> = gates + gate_bytes
@@ -128,10 +137,13 @@ glm_dspine_bridge_create(checkpoint<String>, stream<Int>, bf16<Int>, reduction<I
     messages<Int> = features + feature_bytes
     partials<Int> = messages + message_bytes
     projected<Int> = partials + partial_bytes
-    layer_weights<Int> = projected + projected_bytes
+    gate_values<Int> = projected + projected_bytes
+    layer_weights<Int> = gate_values + gate_value_bytes
+    bridge.stash = GlmDspineStash { raw = raw, rms = rms, gates = gate_values, codebook = bridge.arena,
+        bias = bias, gate_weights = gates, write_weights = layer_weights + 4 * layer_bytes + readout_bytes }
     workspace<DspineBridgeWorkspace> = DspineBridgeWorkspace {
         raw = raw, rms = rms, features = features, messages = messages, partials = partials,
-        projected = projected, codebook = bridge.arena, bias = bias, gates = gates
+        projected = projected, gate_values = gate_values, codebook = bridge.arena, bias = bias, gates = gates
     }
     okay<Bool> = bridge_copy_codebook(checkpoint, code_offset, stream, bridge.arena, host, readout_bytes) &&
         glm_device_read_slice(checkpoint, bias_offset, host, 1024) &&

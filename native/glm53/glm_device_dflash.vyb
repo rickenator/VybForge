@@ -6,6 +6,8 @@ import cuda_graph::{cuda_stream_sync, cuda_memset_zero_on}
 import device_bf16::{GlmBf16Layout, device_bf16_layout_create, device_bf16_k4_transpose_name, device_parameter_block}
 import glm_device_kda_load::{glm_device_read_slice}
 import glm_device_stack::{GlmDeviceStack, GlmDraftTaps, glm_device_stack_open_taps}
+import glm_device_dspine_refine::{GlmDspineRefine, glm_dspine_refine_empty, glm_dspine_refine_create,
+    glm_dspine_refine_enqueue, glm_dspine_refine_destroy}
 import glm_device_dspine_bridge::{GlmDspineBridge, glm_dspine_bridge_empty, glm_dspine_bridge_create,
     glm_dspine_bridge_enqueue, glm_dspine_bridge_destroy}
 import glm_device_dflash_context::{GlmDflashContext, glm_dflash_context_create, glm_dflash_context_enqueue,
@@ -25,7 +27,7 @@ import glm_device_dflash_selector::{GlmDflashSelector, glm_dflash_selector_empty
 share(all)
 struct GlmDeviceDflash {
     stream<Int>, arena<Int>, rope<Int>, cursor<Int>, kept<Int>, params<Int>, embed<Int>, norm<Int>, advance<Int>, proposal_rows<Int>,
-    taps<GlmDraftTaps>, context<GlmDflashContext>, bridge<GlmDspineBridge>, head<GlmDeviceHeadBatch>, short_head<GlmDeviceHeadBatch>,
+    taps<GlmDraftTaps>, context<GlmDflashContext>, bridge<GlmDspineBridge>, refine<GlmDspineRefine>, head<GlmDeviceHeadBatch>, short_head<GlmDeviceHeadBatch>,
     selector<GlmDflashSelector>, markov<GlmDsparkHead>, tokens<Int>, normalized<Int>, weights<Vec<Int>>, layers<Vec<GlmDflashLayer>>
 }
 
@@ -36,7 +38,7 @@ glm_device_dflash_create(checkpoint<String>, stack<their<GlmDeviceStack> const>,
         kept = 0, params = 0, embed = 0, norm = 0, advance = 0, proposal_rows = 8,
         taps = GlmDraftTaps { data = 0, params = 0, contract = 0, width = 0, target_input = 0, layers = Vec() },
         context = GlmDflashContext { arena = 0, graph = 0, stream = 0, output = 0 },
-        bridge = glm_dspine_bridge_empty(),
+        bridge = glm_dspine_bridge_empty(), refine = glm_dspine_refine_empty(),
         head = glm_device_head_empty(), short_head = glm_device_head_empty(), selector = glm_dflash_selector_empty(), markov = glm_dspark_head_empty(), tokens = 0, normalized = 0, weights = Vec(), layers = Vec() }
     use_bridge<Bool> = (env_get("VYBFORGE_DFLASH2_DSPINE") else "0") == "1"
     if (stack.batch_rows < 2 || stack.batch_rows > 16 || anchor == 0 || checkpoint == "" ||
@@ -155,9 +157,16 @@ dflash_open(model<their<GlmDeviceDflash>>, checkpoint<String>, stack<their<GlmDe
     if (dspark) { proposals = normalized }
     proposal_rows<Int> = stack.batch_rows - 1
     if (lookahead) { proposal_rows = 7 }
-    model.head = glm_device_head_normalized_rows_create(target, lm, proposals, proposal_rows, use_selector || capture_logits || dspark)
+    refine_requested<Bool> = model.bridge.arena != 0 && (env_get("VYBFORGE_DSPINE_REFINE") else "0") == "1"
+    model.head = glm_device_head_normalized_rows_create(target, lm, proposals, proposal_rows,
+        use_selector || capture_logits || dspark || refine_requested)
     if (model.head.arena == 0) { return false }
     model.tokens = model.head.tokens
+    if (refine_requested) {
+        model.refine = glm_dspine_refine_create(model.bridge.stash, target, borrow(model.head), bf16, layer_module,
+            block_module, model.bridge.cuda_module, lm, norm_weight)
+        if (model.refine.arena == 0) { return false }
+    }
     if (dspark) {
         model.markov = glm_dspark_head_create(borrow(index), borrow(model.head), lm, anchor, target.first_vocab)
         if (model.markov.arena == 0) { return false }
@@ -205,7 +214,11 @@ glm_device_dflash_propose(model<their<GlmDeviceDflash> const>, comm<Int>, short<
     if (model.selector.arena != 0) {
         return glm_dflash_selector_enqueue(borrow(model.selector), borrow(model.head), comm)
     }
-    return glm_device_head_batch_enqueue(borrow(model.head), comm)
+    rc = glm_device_head_batch_enqueue(borrow(model.head), comm)
+    if (rc == 0 && model.refine.arena != 0) {
+        rc = glm_dspine_refine_enqueue(borrow(model.refine), comm)
+    }
+    return rc
 }
 
 share(all)
@@ -228,6 +241,7 @@ glm_device_dflash_destroy(model<their<GlmDeviceDflash>>) -> {
     glm_dflash_selector_destroy(borrow(model.selector))
     glm_device_head_batch_destroy(borrow(model.short_head))
     glm_device_head_batch_destroy(borrow(model.head))
+    glm_dspine_refine_destroy(borrow(model.refine))
     glm_dspine_bridge_destroy(borrow(model.bridge))
     glm_dflash_context_destroy(borrow(model.context))
     if (model.layers.len() > 0) {

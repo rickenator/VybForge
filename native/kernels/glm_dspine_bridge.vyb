@@ -81,6 +81,12 @@ glm_dspine_normalize_features(p<Int>) -> {
     }
 }
 
+dspine_gated_value(receiver<Float32>, predecessor<Float32>, offset<Float32>, message<Float32>)<Float32> -> {
+    gate_input<Float32> = dspine_bf16(dspine_bf16(receiver + predecessor) + offset)
+    gate<Float32> = dspine_bf16((1.0 / (1.0 + vexp(-(gate_input as Float)))) as Float32)
+    return dspine_bf16(gate * message)
+}
+
 // Each packed row holds the receiver projection followed by the
 // predecessor gate projection and the predecessor message.
 glm_dspine_gate_message(p<Int>) -> {
@@ -97,9 +103,7 @@ glm_dspine_gate_message(p<Int>) -> {
         predecessor<Float32> = dspine_bf16(ld_f64(earlier + 512 * 8) as Float32)
         message<Float32> = dspine_bf16(ld_f64(earlier + 1024 * 8) as Float32)
         offset<Float32> = ld_bf16(bias + channel * 2) as Float32
-        gate_input<Float32> = dspine_bf16(dspine_bf16(receiver + predecessor) + offset)
-        gate<Float32> = dspine_bf16((1.0 / (1.0 + vexp(-(gate_input as Float)))) as Float32)
-        result = dspine_bf16(gate * message)
+        result = dspine_gated_value(receiver, predecessor, offset, message)
     }
     st_f32(output + index * 4, result)
 }
@@ -119,4 +123,78 @@ glm_dspine_add_write(p<Int>) -> {
         value = dspine_bf16(value + scaled)
     }
     st_f64(output + index * 8, value as Float)
+}
+
+// The terminal pass conditions each candidate row on the token
+// selected for its predecessor instead of a continuous feature.
+glm_dspine_embed_predecessor(p<Int>) -> {
+    codebook<Int> = ld_i64(p)
+    token<Int> = ld_i64(ld_i64(p + 8))
+    output<Int> = ld_i64(p + 16)
+    index<Int> = blk_x() * 256 + tid_x()
+    value<Float32> = 0.0
+    if (index < 1024 && token >= 0 && token < 154880) {
+        value = ((ld_bf16(codebook + (token * 1024 + index) * 2) as Float32) * (32.0 as Float32)) as Float32
+    }
+    st_f32(output + index * 4, value)
+}
+
+glm_dspine_terminal_message(p<Int>) -> {
+    sender<Int> = ld_i64(p)
+    receiver<Int> = ld_i64(p + 8)
+    bias<Int> = ld_i64(p + 16)
+    output<Int> = ld_i64(p + 24)
+    index<Int> = blk_x() * 256 + tid_x()
+    value<Float32> = 0.0
+    if (index < 512) {
+        recv<Float32> = dspine_bf16(ld_f64(receiver + index * 8) as Float32)
+        pred<Float32> = dspine_bf16(ld_f64(sender + (512 + index) * 8) as Float32)
+        message<Float32> = dspine_bf16(ld_f64(sender + (1024 + index) * 8) as Float32)
+        offset<Float32> = ld_bf16(bias + index * 2) as Float32
+        value = dspine_gated_value(recv, pred, offset, message)
+    }
+    st_f32(output + index * 4, value)
+}
+
+glm_dspine_terminal_hidden(p<Int>) -> {
+    raw<Int> = ld_i64(p)
+    projection<Int> = ld_i64(p + 8)
+    rms<Int> = ld_i64(p + 16)
+    output<Int> = ld_i64(p + 24)
+    index<Int> = blk_x() * 256 + tid_x()
+    value<Float32> = ld_f32(raw + index * 4)
+    update<Float32> = dspine_bf16(ld_f64(projection + index * 8) as Float32)
+    scale<Float32> = ld_f32(rms)
+    scaled<Float32> = dspine_bf16((update * scale) as Float32)
+    st_f64(output + index * 8, dspine_bf16(value + scaled) as Float)
+}
+
+glm_dspine_score_shortlist(p<Int>) -> {
+    state<Int> = ld_i64(p)
+    weights<Int> = ld_i64(p + 8)
+    candidates<Int> = ld_i64(p + 16)
+    output<Int> = ld_i64(p + 24) + blk_x() * 16
+    first<Int> = ld_i64(p + 32)
+    token<Float> = ld_f64(candidates + blk_x() * 16)
+    if (token < (first as Float) || token >= ((first + 77440) as Float)) {
+        if (tid_x() == 0) {
+            st_f64(output, -1.0)
+            st_f64(output + 8, -1e30)
+        }
+        return
+    }
+    words<Int> = weights + ((token as Int) - first) * 4096 * 2
+    score<Float32> = 0.0
+    column<Int> = tid_x()
+    while (column < 4096) {
+        x<Float32> = ld_f64(state + column * 8) as Float32
+        w<Float32> = ld_bf16(words + column * 2) as Float32
+        score = score + x * w
+        column = column + 256
+    }
+    total<Float32> = dspine_block_sum(score)
+    if (tid_x() == 0) {
+        st_f64(output, token)
+        st_f64(output + 8, total as Float)
+    }
 }
