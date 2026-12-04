@@ -116,7 +116,16 @@ if [[ $spec_mode == dflash* ]]; then
         printf 'DFlash requires the path to the pinned draft checkpoint on both ranks\n' >&2
         exit 2
     fi
-    dflash_sha=8931dc522be0aa31760a7463f8d2f8044fa3e6d40be2e87aa08e9fd17bfd6683
+    dflash_revision=${VYBFORGE_DFLASH2_REVISION:-7d74cdd881ed7e32c31175984a67823127b66cfe}
+    case "$dflash_revision" in
+        7d74cdd881ed7e32c31175984a67823127b66cfe)
+            dflash_sha=8931dc522be0aa31760a7463f8d2f8044fa3e6d40be2e87aa08e9fd17bfd6683
+            ;;
+        bf582e4eacc1810f76656d1811693ff6c6737d2a)
+            dflash_sha=b038e1d9d1e7833fa3880c2c0135ba9b673013f03da1b29fb831931584759dac
+            ;;
+        *) printf 'Unsupported DFlash2 checkpoint revision\n' >&2; exit 2 ;;
+    esac
 fi
 
 route_traffic=${VYBFORGE_DEVICE_ROUTE_TRAFFIC:-0}
@@ -246,6 +255,7 @@ printf '%s\n' "$spec_mode" >"$artifacts/spec-mode"
 printf '%s\n' "$exl3_warp_hadamard" >"$artifacts/exl3-warp-hadamard"
 if [[ -n $dflash_checkpoint ]]; then
     printf '%s  %s\n' "$dflash_sha" "$dflash_checkpoint" >"$artifacts/draft.sha256"
+    printf '%s\n' "$dflash_revision" >"$artifacts/draft-revision"
     printf '%s\n' "$dflash_selector" >"$artifacts/draft-selector"
     printf '%s\n' "$dflash_mma" >"$artifacts/draft-mma"
     printf '%s\n' "$dflash_mlp_shards" >"$artifacts/draft-mlp-shards"
