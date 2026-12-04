@@ -31,3 +31,9 @@ VYBFORGE_BENCH_EXL3_PANEL=1 \
 
 From `41f556b`, add `VYBFORGE_BENCH_EXL3_WARP_LOAD=2` to use the
 pipelined warp loads.
+
+The pipelined CLI run matched all 40 greedy IDs and reached 5.61666
+tokens/s over 24 timed arrivals, with 2,644 ms TTFT and 173/190 ms
+p50/p95 decode gaps. The gate used 41f556b. The CLI recorded the
+subsequent documentation-only commit 6ed5c3f, with identical native
+source and launchers. [Raw pipeline runs](pipeline/)
