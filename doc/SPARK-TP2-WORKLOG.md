@@ -5038,3 +5038,25 @@ captures, retained-prefix rollback and the tree gate. Its full
 caller comparison is queued. The 103e2cc wide variant splits expert
 groups above four rows into separate dispatch groups while
 preserving rank assignment order. Host and PTX builds passed.
+
+The parallel route group run at e75aefa reached 19.2051 tokens/s on
+short code and 18.7769 on short math. The extended rates were 18.5950
+and 16.9074. Both frozen captures and all 1,280 emitted IDs matched.
+The combined phased KDA and route grouping test is queued.
+[Paired route grouping receipts](https://github.com/rickenator/VybForge/tree/codex/spark-parallel-route-group/doc/benchmarks/2026-12-03-spark-target-layout/parallel-route-group)
+
+The pipelined smaller-panel lookup run matched all 40 greedy output
+IDs and reached 5.61666 tokens/s. The numerical gate recorded
+41f556b and the CLI recorded documentation-only 6ed5c3f, with
+identical native source and launchers. The updated wide reproducer
+uses a detached source checkout for both parts. The independent
+expert panel dispatch at 103e2cc also passed both numerical captures
+and changing-width rollback. Its fixture timings were slower at
+most widths. Keep the sequential panel baseline with pipelined loads.
+[Paired pipelined panel receipts](https://github.com/rickenator/VybForge/tree/16513ab/doc/benchmarks/2026-12-03-spark-target-layout/wide-exl3-panel/pipeline)
+
+Source 4e8495b captures the causal KDA preparation for all
+verification rows in one head-local block while retaining the
+exact per-head computation. Host and PTX builds passed. The paired
+gate and caller run are queued, along with the four-row Modal
+proposal graph and the adaptive four/eight-row Inco comparison.
