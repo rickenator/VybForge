@@ -65,6 +65,8 @@ native=(
 if [[ -n ${SSH_AUTH_SOCK:-} ]]; then native+=("SSH_AUTH_SOCK=$SSH_AUTH_SOCK"); fi
 
 gate="$artifacts/$tag"
-"${native[@]}" VYBFORGE_DEVICE_GATE_ROWS=4 VYBFORGE_DEVICE_GATE_ROLLBACK=1 \
+rows=${VYBFORGE_DFLY2_GATE_ROWS:-4}
+case "$rows" in 4|6) ;; *) exit 2 ;; esac
+"${native[@]}" "VYBFORGE_DEVICE_GATE_ROWS=$rows" VYBFORGE_DEVICE_GATE_ROLLBACK=1 \
     bash scripts/device_gate_pair.sh "$tag" "$gate"
 (cd "$gate" && sha256sum -c "$receipt/target-gate/numeric.sha256") | tee "$gate/numeric-check.log"

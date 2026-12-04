@@ -200,7 +200,7 @@ case "$tree" in
     *) exit 2 ;;
 esac
 if [[ $dsa_donate == 1 && ( $tree == 1 || $rows == 1 ) ]]; then exit 2; fi
-if [[ -n $dfly_path && ( $rows != 4 || $dsa_donate != 1 || $mixed == 1 ) ]]; then exit 2; fi
+if [[ -n $dfly_path && ( ( $rows != 4 && $rows != 6 ) || $dsa_donate != 1 || $mixed == 1 ) ]]; then exit 2; fi
 printf '%s\n' "$dsa_donate" >"$artifacts/dsa-donate"
 printf '%s\n' "$tree" >"$artifacts/tree"
 stage="/tmp/vybforge-device-gate-$run"

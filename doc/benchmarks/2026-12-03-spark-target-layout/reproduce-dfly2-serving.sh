@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 1 || ! $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
-    printf 'Usage: %s RUN_TAG\n' "$0" >&2
+if [[ $# -lt 1 || $# -gt 2 || ! $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+    printf 'Usage: %s RUN_TAG [dfly2|dfly2-four]\n' "$0" >&2
     exit 2
 fi
 tag=$1
+mode=${2:-dfly2}
+case "$mode" in dfly2|dfly2-four) ;; *) exit 2 ;; esac
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 artifacts=$(realpath -m "${VYBFORGE_BENCH_ARTIFACT_ROOT:-$repo/artifacts/tp2}")
 compiler=$(realpath "${VYBFORGE_BENCH_BUILD_VYB:-/tmp/vyb-multiline-borrow/build/vyb-short-circuit}")
@@ -63,7 +65,7 @@ native=(
 if [[ -n ${SSH_AUTH_SOCK:-} ]]; then native+=("SSH_AUTH_SOCK=$SSH_AUTH_SOCK"); fi
 
 trial="$artifacts/$tag"
-"${native[@]}" VYBFORGE_DEVICE_HTTP=1 VYBFORGE_DEVICE_SPEC_MODE=dfly2 VYBFORGE_DEVICE_MTP_VERIFY_GPU=1 \
+"${native[@]}" VYBFORGE_DEVICE_HTTP=1 "VYBFORGE_DEVICE_SPEC_MODE=$mode" VYBFORGE_DEVICE_MTP_VERIFY_GPU=1 \
     "VYBFORGE_DEVICE_ARTIFACTS=$trial" bash scripts/device_pair.sh code 160 "$tag"
 
 greedy="$repo/doc/benchmarks/2026-12-02-spark-paired-fixed-http"

@@ -1366,7 +1366,8 @@ struct Dfly2Serving {
 dfly2_serving_open(path<String>, stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> const>,
                    verifier<their<DeviceVerifier> const>, lm<Int>, transfer<Int>, rank<Int>)<Dfly2Serving?> -> {
     plan<GlmDfly2Plan> = glm_dfly2_weight_plan(path, rank)
-    if (plan.bytes <= 0 || stack.batch_rows != 6) { return Dfly2Serving?() }
+    width<Int> = stack.batch_rows
+    if (plan.bytes <= 0 || (width != 4 && width != 6)) { return Dfly2Serving?() }
     modules<GlmDfly2Modules> = GlmDfly2Modules {
         hc = module_load_path("native/build/glm_dfly2_hc.ptx"),
         attention = module_load_path("native/build/glm_dfly2_attention.ptx"),
@@ -1385,8 +1386,8 @@ dfly2_serving_open(path<String>, stack<their<GlmDeviceStack> const>, token<their
     okay<Bool> = false
     if (draft.stream != 0 && controls != 0 && host != 0) {
         count<Int> = controls + 144
-        device_parameter_block(host, [verifier.memory, draft.ids + 8, count, 6, 0, 0, 0, 0, 0])
-        device_parameter_block(host + 72, [verifier.memory, verifier.head.tokens, count, 6, count + 8, 0, 0, 0, 0])
+        device_parameter_block(host, [verifier.memory, draft.ids + 8, count, width, 0, 0, 0, 0, 0])
+        device_parameter_block(host + 72, [verifier.memory, verifier.head.tokens, count, width, count + 8, 0, 0, 0, 0])
         okay = tensor_upload_on(stack.stream, controls, host, 144) == 0
         okay = cuda_stream_sync(stack.stream) == 0 && okay
     }
@@ -1409,8 +1410,8 @@ dfly2_serving_close(draft<their<Dfly2Serving>>) -> {
 generate_dfly2(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier> const>,
                 collective<their<GlmDeviceCollective> const>, serving<their<Dfly2Serving> const>,
                 ids<their<Vec<Int> const>>, host<Int>, limit<Int>, rank<Int>, client<Int>)<Int> -> {
-    width<Int> = 6
-    if (stack.batch_rows != width || ids.len() == 0 || limit < 1 || ids.len() + limit + width - 1 > stack.capacity ||
+    width<Int> = stack.batch_rows
+    if ((width != 4 && width != 6) || ids.len() == 0 || limit < 1 || ids.len() + limit + width - 1 > stack.capacity ||
         glm_device_stack_reset(stack) != 0) { return -1 }
     windows<Int> = (ids.len() + width - 1) / width
     for (i in 0..windows * width - 1) {
@@ -1445,7 +1446,7 @@ generate_dfly2(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier
     accepted<Int> = 0
     histogram<[Int;6]> = [0, 0, 0, 0, 0, 0]
     while (emitted < limit) {
-        wanted<Int> = min(5, limit - emitted - 1)
+        wanted<Int> = min(width - 1, limit - emitted - 1)
         anchor<Int> = verifier.head.tokens + last * 8
         last_hidden<Int> = stack.output + last * 4096 * 8
         freedom { at(from<loc<Int>>(requested)) = wanted }
@@ -1479,7 +1480,7 @@ generate_dfly2(stack<their<GlmDeviceStack> const>, verifier<their<DeviceVerifier
     for (i in 1..5) { rates = rates + "," + histogram[i].to_string() }
     println("GLM_DEVICE_DFLY2 rank=" + rank.to_string() + " emitted=" + emitted.to_string() +
         " rounds=" + rounds.to_string() + " proposed=" + proposed.to_string() + " accepted=" + accepted.to_string() +
-        " by_accepted_drafts=" + rates)
+        " window_rows=" + width.to_string() + " by_accepted_drafts=" + rates)
     device_memory(rank, "request_done")
     return emitted
 }
@@ -1604,7 +1605,7 @@ load_generation_stack(checkpoint<String>, rank<Int>, capacity<Int>, compute<Int>
     if (mode == "mtp-wide" || mode == "dflash-wide" || mode == "dspark-wide") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 8) }
     if (mode == "dflash-two") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 2) }
     if (mode == "dflash-six" || mode == "dfly2") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 6) }
-    if (mode == "mtp-four" || mode == "dflash" || mode == "dspark") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 4) }
+    if (mode == "mtp-four" || mode == "dflash" || mode == "dspark" || mode == "dfly2-four") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 4) }
     if (mode == "lookup-sixteen") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 16) }
     if (mode == "lookup") { return glm_device_stack_load_verify(checkpoint, 83, 45, rank, capacity, compute, transfer, 4) }
     return glm_device_stack_load(checkpoint, 83, 45, rank, capacity, compute, transfer)
@@ -1628,7 +1629,7 @@ main()<Int> -> {
     dspark<Bool> = mode == "dspark" || mode == "dspark-wide"
     dflash_mode<Bool> = dspark || adaptive || mode == "dflash" || mode == "dflash-two" || mode == "dflash-six" ||
         mode == "dflash-wide" || mode == "dflash-tree"
-    if (mode != "off" && mode != "lookup" && mode != "lookup-hybrid" && mode != "lookup-sixteen" && !mtp_mode && !dflash_mode && mode != "dfly2") { return 1 }
+    if (mode != "off" && mode != "lookup" && mode != "lookup-hybrid" && mode != "lookup-sixteen" && !mtp_mode && !dflash_mode && mode != "dfly2" && mode != "dfly2-four") { return 1 }
     rank<Int> = 0
     if ((env_get("RANK") else "0") == "1") { rank = 1 }
     peer<String> = env_get("PEER_IP") else "192.168.192.1"
@@ -1712,7 +1713,7 @@ main()<Int> -> {
         }
     }
     dfly2<Dfly2Serving?> = Dfly2Serving?()
-    if (mode == "dfly2") {
+    if (mode == "dfly2" || mode == "dfly2-four") {
         path<String> = env_get("VYBFORGE_DFLY2_GGUF") else ""
         dfly2 = dfly2_serving_open(path, borrow(stack), borrow(token), borrow(verifier), lm, transfer, rank)
         match (dfly2) {

@@ -87,20 +87,34 @@ glm_dfly2_decode_create(plan<their<GlmDfly2Plan> const>, arena<Int>, stack<their
 }
 
 share(all)
-glm_dfly2_decode_enqueue(draft<their<GlmDfly2Decode> const>, collective<their<GlmDeviceCollective> const>,
-                          anchor<Int>, committed<Int>, last_hidden<Int>, wanted<Int>)<Int> -> {
-    if (draft.stream == 0 || collective.compute != draft.stream || anchor == 0 || committed == 0 ||
-        last_hidden == 0 || wanted < 1 || wanted > 5) { return -1 }
+glm_dfly2_decode_prepare(draft<their<GlmDfly2Decode> const>, collective<their<GlmDeviceCollective> const>,
+                          anchor<Int>, committed<Int>, last_hidden<Int>)<Int> -> {
+    if (draft.stream == 0 || collective.compute != draft.stream || anchor == 0 || committed == 0 || last_hidden == 0) { return -1 }
     rc<Int> = cuda_copy_on(draft.stream, draft.ids, anchor, 8)
     if (rc == 0) { rc = cuda_copy_on(draft.stream, draft.control, committed, 8) }
     if (rc == 0) { rc = cuda_copy_on(draft.stream, draft.last_hidden, last_hidden, 4096 * 8) }
     if (rc == 0) { rc = glm_dfly2_body_enqueue(borrow(draft.body), collective) }
+    return rc
+}
+
+share(all)
+glm_dfly2_decode_pick(draft<their<GlmDfly2Decode> const>, collective<their<GlmDeviceCollective> const>, slot<Int>)<Int> -> {
+    if (slot < 1 || slot > 5) { return -1 }
+    rc<Int> = glm_device_head_batch_enqueue(borrow(draft.head), collective.comm)
+    if (rc == 0) { rc = cuda_copy_on(draft.stream, draft.ids + slot * 8, draft.head.tokens, 8) }
+    return rc
+}
+
+share(all)
+glm_dfly2_decode_enqueue(draft<their<GlmDfly2Decode> const>, collective<their<GlmDeviceCollective> const>,
+                          anchor<Int>, committed<Int>, last_hidden<Int>, wanted<Int>)<Int> -> {
+    if (wanted < 1 || wanted > 5) { return -1 }
+    rc<Int> = glm_dfly2_decode_prepare(draft, collective, anchor, committed, last_hidden)
     if (rc == 0) { rc = glm_dfly2_correction_enqueue(borrow(draft.correction), 0) }
     for (slot in 1..wanted) {
         if (rc != 0) { break }
         rc = glm_dfly2_correction_enqueue(borrow(draft.correction), slot)
-        if (rc == 0) { rc = glm_device_head_batch_enqueue(borrow(draft.head), collective.comm) }
-        if (rc == 0) { rc = cuda_copy_on(draft.stream, draft.ids + slot * 8, draft.head.tokens, 8) }
+        if (rc == 0) { rc = glm_dfly2_decode_pick(draft, collective, slot) }
     }
     return rc
 }

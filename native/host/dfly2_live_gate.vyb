@@ -5,7 +5,10 @@ import cuda_graph::{cuda_stream_sync}
 import glm_device_collective::{GlmDeviceCollective}
 import glm_device_token::{GlmDeviceToken}
 import glm_device_dfly2_decode::{GlmDfly2Decode, GlmDfly2Modules, glm_dfly2_decode_create,
-    glm_dfly2_decode_enqueue, glm_dfly2_decode_destroy}
+    glm_dfly2_decode_enqueue, glm_dfly2_decode_destroy, glm_dfly2_decode_prepare, glm_dfly2_decode_pick}
+import glm_device_dfly2_correction::{glm_dfly2_correction_enqueue}
+import glm_device_profile::{GlmDeviceLayerProfile, glm_device_profile_open, glm_device_profile_mark,
+    glm_device_profile_report, glm_device_profile_close}
 import glm_device_stack::{GlmDeviceStack, GlmDsaDonation, glm_device_stack_dsa_donation}
 import glm_device_dfly2_load::{GlmDfly2Plan}
 import glm_device_dfly2_projection::{GlmDfly2AttentionContext}
@@ -82,6 +85,31 @@ dfly2_live_body_gate(stack<their<GlmDeviceStack> const>, collective<their<GlmDev
     return okay
 }
 
+// Boundaries are draft body, slot zero, then correction and head per slot.
+dfly2_live_profile(draft<their<GlmDfly2Decode> const>, collective<their<GlmDeviceCollective> const>, rank<Int>,
+                   anchor<Int>, committed<Int>, hidden<Int>)<Bool> -> {
+    profile<GlmDeviceLayerProfile> = glm_device_profile_open(12)
+    okay<Bool> = glm_device_profile_mark(borrow(profile), draft.stream, 0) == 0 &&
+        glm_dfly2_decode_prepare(draft, collective, anchor, committed, hidden) == 0 &&
+        glm_device_profile_mark(borrow(profile), draft.stream, 1) == 0 &&
+        glm_dfly2_correction_enqueue(borrow(draft.correction), 0) == 0 &&
+        glm_device_profile_mark(borrow(profile), draft.stream, 2) == 0
+    for (slot in 1..5) {
+        if (!okay) { break }
+        okay = glm_dfly2_correction_enqueue(borrow(draft.correction), slot) == 0 &&
+            glm_device_profile_mark(borrow(profile), draft.stream, 2 * slot + 1) == 0 &&
+            glm_dfly2_decode_pick(draft, collective, slot) == 0 &&
+            glm_device_profile_mark(borrow(profile), draft.stream, 2 * slot + 2) == 0
+    }
+    okay = cuda_stream_sync(draft.stream) == 0 && okay
+    if (okay) {
+        println("GLM_DFLY2_PROFILE rank=" + rank.to_string() + " order=body,anchor,correction1,head1,correction2,head2,correction3,head3,correction4,head4,correction5,head5")
+        okay = glm_device_profile_report(borrow(profile), rank)
+    }
+    glm_device_profile_close(borrow(profile))
+    return okay
+}
+
 share(all)
 dfly2_live_decode_gate(stack<their<GlmDeviceStack> const>, collective<their<GlmDeviceCollective> const>,
                       plan<their<GlmDfly2Plan> const>, arena<Int>, token<their<GlmDeviceToken> const>,
@@ -127,6 +155,7 @@ dfly2_live_decode_gate(stack<their<GlmDeviceStack> const>, collective<their<GlmD
                     " committed=" + committed.to_string() + " ids=" + ids)
             }
         }
+        if (okay) { okay = dfly2_live_profile(borrow(draft), collective, plan.rank, anchor, committed_ptr, target_hidden) }
         freedom {
             if (last != 0) { cuEventDestroy_v2(last) }
             if (first != 0) { cuEventDestroy_v2(first) }

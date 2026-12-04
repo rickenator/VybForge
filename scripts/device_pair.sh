@@ -40,7 +40,7 @@ case "$layout" in checkpoint|coalesced) ;; *) printf 'Invalid BF16 layout: %s\n'
 spec_mode=${VYBFORGE_DEVICE_SPEC_MODE:-off}
 case "$spec_mode" in
     off) ;;
-    lookup|lookup-hybrid|lookup-sixteen|dfly2|dspark|dspark-wide|mtp|mtp-four|mtp-wide|mtp-mixed|mtp-tree|dflash|dflash-two|dflash-six|dflash-wide|dflash-tree|dflash-adaptive|dflash-adaptive-wide|dflash-confidence)
+    lookup|lookup-hybrid|lookup-sixteen|dfly2|dfly2-four|dspark|dspark-wide|mtp|mtp-four|mtp-wide|mtp-mixed|mtp-tree|dflash|dflash-two|dflash-six|dflash-wide|dflash-tree|dflash-adaptive|dflash-adaptive-wide|dflash-confidence)
         if [[ $layout != coalesced ]]; then
             printf 'Speculative verification requires coalesced BF16\n' >&2
             exit 2
@@ -54,7 +54,7 @@ case "$spec_mode" in
 esac
 
 mtp_gpu_verify=${VYBFORGE_DEVICE_MTP_VERIFY_GPU:-0}
-case "$mtp_gpu_verify:$spec_mode" in 0:*|1:mtp*|1:dflash*|1:dfly2|1:dspark*) ;; *) exit 2 ;; esac
+case "$mtp_gpu_verify:$spec_mode" in 0:*|1:mtp*|1:dflash*|1:dfly2*|1:dspark*) ;; *) exit 2 ;; esac
 mtp_probe=${VYBFORGE_DEVICE_MTP_PROBE:-0}
 case "$mtp_probe:$spec_mode:$http" in
     0:*|1:mtp*:0) ;;
@@ -66,7 +66,7 @@ if [[ $spec_mode == *-tree && ($mtp_gpu_verify != 1 || $mtp_probe != 0 ||
     exit 2
 fi
 bench_mode=greedy
-if [[ $spec_mode == mtp* || $spec_mode == dflash* || $spec_mode == dspark* || $spec_mode == dfly2 || $spec_mode == lookup-sixteen ]]; then
+if [[ $spec_mode == mtp* || $spec_mode == dflash* || $spec_mode == dspark* || $spec_mode == dfly2* || $spec_mode == lookup-sixteen ]]; then
     bench_mode=speculative
 fi
 dflash_checkpoint=
@@ -145,7 +145,7 @@ elif [[ $spec_mode == dspark* ]]; then
 fi
 
 dfly2_checkpoint=
-if [[ $spec_mode == dfly2 ]]; then
+if [[ $spec_mode == dfly2* ]]; then
     dfly2_checkpoint=${VYBFORGE_DFLY2_GGUF:-/tmp/vybforge-dfly2-07c46b4b/model.gguf}
     [[ $dfly2_checkpoint =~ ^/[A-Za-z0-9_./-]+$ ]] || exit 2
     dfly2_sha=996cd15615e832e1bd2aa647e10c3369851a5b9d45bb6916904d7e8829686673
