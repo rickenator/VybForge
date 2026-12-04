@@ -129,6 +129,9 @@ if [[ $spec_mode == dflash* ]]; then
         bf582e4eacc1810f76656d1811693ff6c6737d2a)
             dflash_sha=b038e1d9d1e7833fa3880c2c0135ba9b673013f03da1b29fb831931584759dac
             ;;
+        4d4e6faa8c02a378921d2a819f9c222e12e6fc4f)
+            dflash_sha=ad025341c4ee1fc297b9f2bb95351c7ef5727d1232696b3e26c671d0faabc2a1
+            ;;
         *) printf 'Unsupported DFlash2 checkpoint revision\n' >&2; exit 2 ;;
     esac
 elif [[ $spec_mode == dspark* ]]; then
@@ -321,7 +324,10 @@ for node in "$rank0" "$rank1"; do
     fi
     if [[ -n $dflash_checkpoint ]]; then
         actual=$(ssh -o ConnectTimeout=5 "$node" "sha256sum $dflash_checkpoint")
-        [[ ${actual%% *} == "$dflash_sha" ]] || exit 3
+        if [[ ${actual%% *} != "$dflash_sha" ]]; then
+            printf 'Draft digest mismatch on %s for revision %s\n' "$node" "$dflash_revision" >&2
+            exit 3
+        fi
     fi
     ssh -o ConnectTimeout=5 "$node" "mkdir -p $stage"
     scp -q "$bundle" "$node:$stage/input.tar"
