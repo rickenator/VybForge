@@ -34,7 +34,13 @@ device_bf16_enqueue(stream<Int>, project<Int>, reduce<Int>, p<Int>, columns<Int>
 
 share(all)
 device_bf16_enqueue_rows(stream<Int>, project<Int>, reduce<Int>, p<Int>, columns<Int>, rows<Int>)<Int> -> {
-    projection_blocks<Int> = (columns + 255) / 256
+    return device_bf16_enqueue_tiled_rows(stream, project, reduce, p, columns, rows, 256)
+}
+
+share(all)
+device_bf16_enqueue_tiled_rows(stream<Int>, project<Int>, reduce<Int>, p<Int>, columns<Int>, rows<Int>,
+                              columns_per_block<Int>)<Int> -> {
+    projection_blocks<Int> = (columns + columns_per_block - 1) / columns_per_block
     reduction_blocks<Int> = (rows * columns + 255) / 256
     rc<Int> = launch1_on(stream, project, projection_blocks * 8, 256, p) as Int
     if (rc != 0) { return rc }
@@ -65,8 +71,9 @@ device_bf16_k4_name(rows<Int>)<String> -> {
 share(all)
 device_bf16_target_k4_name(rows<Int>)<String> -> {
     if ((env_get("VYBFORGE_DEVICE_TARGET_K8") else "0") == "1") {
-        if (rows != 4) { return "" }
-        return "glm_bf16_batch_four_k8"
+        if (rows == 4) { return "glm_bf16_batch_four_k8" }
+        if (rows == 8) { return "glm_bf16_batch_eight_k8" }
+        return ""
     }
     return device_bf16_k4_name(rows)
 }

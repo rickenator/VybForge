@@ -5,7 +5,7 @@ import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, ten
 import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync,
     cuda_dependency_record, cuda_stream_wait_event, CudaCaptureFork, cuda_capture_fork_empty}
 import device_bf16::{device_bf16_target_k4_name, device_parameter_block, device_bf16_params, device_bf16_enqueue,
-    device_bf16_params_rows, device_bf16_enqueue_rows}
+    device_bf16_params_rows, device_bf16_enqueue_tiled_rows}
 
 share(all)
 struct GlmKdaWeights {
@@ -265,6 +265,8 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
         project_name = device_bf16_target_k4_name(rows)
         if (project_name == "") { return empty }
     }
+    projection_tile<Int> = 256
+    if (project_name == "glm_bf16_batch_eight_k8") { projection_tile = 128 }
     project<Int> = module_func(bf16_module, project_name)
     packed<Int> = 0
     if (weights.packed_base != 0) {
@@ -451,9 +453,10 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
         function<Int> = project
         project_stream<Int> = stream
         if (overlap && i >= 3) { project_stream = fork.stream }
-        if (packed != 0 && i < 3) { function = packed }
-        if (rc == 0) { rc = device_bf16_enqueue_rows(project_stream, function, reduce,
-            params + projection_offset + i * 160, out_width[i], rows) }
+        tile<Int> = projection_tile
+        if (packed != 0 && i < 3) { function = packed; tile = 256 }
+        if (rc == 0) { rc = device_bf16_enqueue_tiled_rows(project_stream, function, reduce,
+            params + projection_offset + i * 160, out_width[i], rows, tile) }
     }
     if (overlap && rc == 0) {
         if (batch_beta) { rc = launch1_on(fork.stream, beta, batch_blocks, batch_threads, params + beta_args) as Int }
@@ -462,8 +465,8 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
     }
     for (i in 0..1) {
         if (rc == 0) { rc = launch1_on(stream, cast, (rows + 1) / 2, 256, params + (i + 1) * 80) as Int }
-        if (rc == 0) { rc = device_bf16_enqueue_rows(stream, project, reduce,
-            params + projection_offset + (5 + i) * 160, channels, rows) }
+        if (rc == 0) { rc = device_bf16_enqueue_tiled_rows(stream, project, reduce,
+            params + projection_offset + (5 + i) * 160, channels, rows, projection_tile) }
     }
     if (rc == 0 && batch_beta && !overlap) {
         rc = launch1_on(stream, beta, batch_blocks, batch_threads, params + beta_args) as Int
@@ -489,9 +492,10 @@ glm_device_kda_head_graph_with_batch_state(stream<Int>, kda_module<Int>, bf16_mo
         out_args<Int> = params + projection_offset + 7 * 160
         if (heads == 32) {
             output_project<Int> = project
-            if (weights.packed_output) { output_project = packed }
-            rc = launch1_on(stream, output_project, 4 * (4096 / 256), 256, out_args) as Int
-        } else { rc = device_bf16_enqueue_rows(stream, project, reduce, out_args, 4096, rows) }
+            tile<Int> = projection_tile
+            if (weights.packed_output) { output_project = packed; tile = 256 }
+            rc = launch1_on(stream, output_project, 4 * (4096 / tile), 256, out_args) as Int
+        } else { rc = device_bf16_enqueue_tiled_rows(stream, project, reduce, out_args, 4096, rows, projection_tile) }
     }
     graph<Int> = cuda_graph_end(stream, rc)
     if (graph == 0) { dev_free(params); return empty }
