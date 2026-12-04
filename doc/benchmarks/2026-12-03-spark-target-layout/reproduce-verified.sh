@@ -70,6 +70,13 @@ esac
 artifacts=$(realpath -m "${VYBFORGE_BENCH_ARTIFACT_ROOT:-$repo/artifacts/tp2}")
 draft=${VYBFORGE_BENCH_DRAFT_PATH:-/tmp/vybforge-dflash-context-dflash-context-v1/model.safetensors}
 draft_revision=${VYBFORGE_BENCH_DRAFT_REVISION:-7d74cdd881ed7e32c31175984a67823127b66cfe}
+if [[ $draft_revision == 2c0a63b99802d00a2f2786adb809b5e5abb47567 ]]; then
+    [[ $spec_mode == dflash-adaptive && $variant == vocab-panel-exl-pipeline-hc-dot4a && $draft_q4_query_output == 0 ]]
+    [[ -z $(git -C "$repo" status --porcelain) ]]
+    commit=$(git -C "$repo" rev-parse HEAD)
+    draft=${VYBFORGE_BENCH_DRAFT_PATH:-/tmp/vybforge-dspine2-2c0a63b/model.safetensors}
+    draft_q4=0
+fi
 compiler=$(realpath "${VYBFORGE_BENCH_BUILD_VYB:-/tmp/vyb-multiline-borrow/build/vyb-short-circuit}")
 stdlib=$(realpath "${VYBFORGE_BENCH_BUILD_STDLIB:-/tmp/vyb-multiline-borrow/stdlib}")
 compiler_sha=0f544e9efaaa5cc16b860e1d57ad95ac566764f4c344a4ed2775fa59911273bb
@@ -85,6 +92,7 @@ cd "$root"
 export VYB_STDLIB="$stdlib"
 kernels=(glm53-ptx)
 if [[ $draft_q4 != 0 ]]; then kernels+=(glm53-draft-q4-ptx); fi
+if [[ $draft_revision == 2c0a63b99802d00a2f2786adb809b5e5abb47567 ]]; then kernels+=(glm53-dspine-ptx); fi
 if [[ $draft_revision == dae6d319510889a7f1ac5242d5b7fb2d5d95eb05 ]]; then kernels+=(glm53-dflash-long-ptx); fi
 make -j3 -f native/Makefile VYB="$compiler" "${kernels[@]}"
 

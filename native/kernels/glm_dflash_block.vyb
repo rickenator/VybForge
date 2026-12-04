@@ -17,7 +17,7 @@ glm_dflash_grouped_conv(p<Int>) -> {
     coeff<Int> = delta + (row * 1024 + side * 512 + channel / 16) * 8
     leading<Float> = ld_bf16(base + channel * 2) + ld_f64(coeff)
     value<Float> = leading * ld_f64(input + pos * 8)
-    if (row % 8 > 0) {
+    if (row % rows > 0) {
         previous<Float> = ld_bf16(base + (4096 + channel) * 2) + ld_f64(coeff + 256 * 8)
         value = value + previous * ld_f64(input + (pos - 4096) * 8)
     }
@@ -27,13 +27,15 @@ glm_dflash_grouped_conv(p<Int>) -> {
 // The caller provides already normalized and rotated Q and K. The cache
 // contains committed context followed by this block's provisional keys.
 // One CTA owns a query and a head, and each warp evaluates one key at a time.
-glm_dflash_block_attention(p<Int>) -> { dflash_block_attention(p, false, false) }
+glm_dflash_block_attention(p<Int>) -> { dflash_block_attention(p, false, false, 8) }
 
-glm_dflash_causal_block_attention(p<Int>) -> { dflash_block_attention(p, false, true) }
+glm_dflash_causal_block_attention(p<Int>) -> { dflash_block_attention(p, false, true, 8) }
 
-glm_dspark_block_attention(p<Int>) -> { dflash_block_attention(p, true, true) }
+glm_dspark_block_attention(p<Int>) -> { dflash_block_attention(p, true, true, 8) }
 
-dflash_block_attention(p<Int>, dspark<Bool>, causal<Bool>) -> {
+glm_dspine_block_attention(p<Int>) -> { dflash_block_attention(p, false, false, 16) }
+
+dflash_block_attention(p<Int>, dspark<Bool>, causal<Bool>, block_rows<Int>) -> {
     queries<Int> = ld_i64(p)
     keys<Int> = ld_i64(p + 8)
     values<Int> = ld_i64(p + 16)
@@ -56,7 +58,7 @@ dflash_block_attention(p<Int>, dspark<Bool>, causal<Bool>) -> {
     }
     row<Int> = blk_x() / heads
     head<Int> = blk_x() % heads
-    if (past < 0 || rows < 1 || rows > 8 || row >= rows || past + rows > capacity ||
+    if (past < 0 || rows < 1 || rows > block_rows || row >= rows || past + rows > capacity ||
         window < 1 || window > 4096) { return }
     first<Int> = past + row - window + 1
     if (first < 0) { first = 0 }
@@ -93,7 +95,7 @@ dflash_block_attention(p<Int>, dspark<Bool>, causal<Bool>) -> {
         i = i + 8
     }
     kernel_barrier()
-    scratch<Int> = (window + 8) * 4
+    scratch<Int> = (window + block_rows) * 4
     peak<Float32> = -1e30 as Float32
     i = t
     while (i < count) {

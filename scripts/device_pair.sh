@@ -70,6 +70,7 @@ if [[ $spec_mode == mtp* || $spec_mode == dflash* || $spec_mode == dspark* || $s
     bench_mode=speculative
 fi
 dflash_checkpoint=
+dflash_dspine=0
 dflash_sha=
 dflash_selector=${VYBFORGE_DFLASH2_SELECTOR:-0}
 dflash_mma=${VYBFORGE_DFLASH2_MMA:-0}
@@ -137,6 +138,12 @@ if [[ $spec_mode == dflash* ]]; then
             ;;
         dae6d319510889a7f1ac5242d5b7fb2d5d95eb05)
             dflash_sha=3860c574465b7c7523896a22a3cc83dc4b9c14e019a6755061de2b8a4b061539
+            ;;
+        2c0a63b99802d00a2f2786adb809b5e5abb47567)
+            [[ $spec_mode == dflash-adaptive && $dflash_q4_mlp == 0 && $dflash_q4_query_output == 0 &&
+                $dflash_mma == 0 && $dflash_selector == 0 && $dflash_mlp_shards == 0 ]] || exit 2
+            dflash_dspine=1
+            dflash_sha=2987dd110a43d09dd0caf71f308e3b586bd10504eb13b553091cbfe131edc55e
             ;;
         *) printf 'Unsupported DFlash2 checkpoint revision\n' >&2; exit 2 ;;
     esac
@@ -351,6 +358,7 @@ fi
 kernels=(kda_decode glm_kda_batch dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 glm_exl3_stage_fused_reduce16 lm_head)
 if [[ -n $dflash_checkpoint ]]; then
     kernels+=(glm_dflash_block)
+    if [[ $dflash_dspine == 1 ]]; then kernels+=(glm_dspine_bridge); fi
     if [[ $dflash_q4_mlp != 0 ]]; then kernels+=(glm_dflash_q4); fi
     if [[ $dflash_mma == 1 ]]; then
         kernels+=(glm_dflash_mma)
@@ -452,6 +460,7 @@ rank_env=(
     "VYBFORGE_DEVICE_MTP_PROBE=$mtp_probe"
     "VYBFORGE_DEVICE_MTP_VERIFY_GPU=$mtp_gpu_verify"
     "VYBFORGE_DFLASH2_CHECKPOINT=$dflash_checkpoint"
+    "VYBFORGE_DFLASH2_DSPINE=$dflash_dspine"
     "VYBFORGE_DFLASH2_REVISION=${dflash_revision:-}"
     "VYBFORGE_DSPARK_CHECKPOINT=$dflash_checkpoint"
     "VYBFORGE_DFLASH2_SELECTOR=$dflash_selector"
