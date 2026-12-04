@@ -189,7 +189,7 @@ dsa_mla_value_core(p<Int>, packed<Bool>, head<Int>) -> {
 // admits every four-row pool in this range, so only score eligibility
 // matters. Incomplete tail rows are visible independently of pool scores.
 // APE, index keys and gates have 128 channels; queries have 32 heads.
-dsa_mla_mask_rows(p<Int>, rows<Int>, tree<Int>, group<Int>) -> {
+dsa_mla_mask_rows(p<Int>, rows<Int>, tree<Int>, group<Int>, donation<Int>) -> {
     keys<Int> = ld_i64(p)
     gates<Int> = ld_i64(p + 8)
     ape<Int> = ld_i64(p + 16)
@@ -200,6 +200,7 @@ dsa_mla_mask_rows(p<Int>, rows<Int>, tree<Int>, group<Int>) -> {
     start<Int> = group * 4
     tid<Int> = tid_x()
     if (start + 4 > rows) {
+        if (donation != 0 && start < rows && tid_x() == 0) { st_u32(donation + group * 4, 1 as UInt32) }
         if (start + tid < rows) { st_f64(mask + (start + tid) * 8, 1.0) }
         return
     }
@@ -258,6 +259,7 @@ dsa_mla_mask_rows(p<Int>, rows<Int>, tree<Int>, group<Int>) -> {
         while (j < 32) { sum = sum + ld_shared_f64(640 + j); j = j + 1 }
         include<Float> = 0.0
         if (sum > -1e30) { include = 1.0 }
+        if (donation != 0) { st_u32(donation + group * 4, include as UInt32) }
         j = 0
         while (j < 4) { st_f64(mask + (start + j) * 8, include); j = j + 1 }
     }
@@ -265,7 +267,7 @@ dsa_mla_mask_rows(p<Int>, rows<Int>, tree<Int>, group<Int>) -> {
 
 // The reference path supplies a fixed row count in the parameter image.
 dsa_mla_mix(p<Int>) -> { dsa_mla_mix_rows(p, ld_i64(p + 32), 0, blk_x(), false) }
-dsa_mla_index_mask(p<Int>) -> { dsa_mla_mask_rows(p, ld_i64(p + 48), 0, blk_x()) }
+dsa_mla_index_mask(p<Int>) -> { dsa_mla_mask_rows(p, ld_i64(p + 48), 0, blk_x(), 0) }
 
 // The resident path loads a request-wide row count. Each replay appends
 // exactly one latent, key and gate row before scoring. The three source
@@ -296,9 +298,18 @@ dsa_mla_mix_live(p<Int>) -> {
     if (rows >= 1 && rows <= ld_i64(p + 56)) { dsa_mla_mix_rows(p, rows, 0, blk_x(), false) }
 }
 
+// Index by the absolute context row. After verification a reader uses
+// only the committed row, so rejected candidates can be overwritten.
+dsa_mla_donation_row(p<Int>, rows<Int>)<Int> -> {
+    base<Int> = ld_i64(p + 72)
+    if (base == 0) { return 0 }
+    groups<Int> = (ld_i64(p + 64) + 3) / 4
+    return base + (rows - 1) * groups * 4
+}
+
 dsa_mla_mask_live(p<Int>) -> {
     rows<Int> = ld_i64(ld_i64(p + 48))
-    if (rows >= 1 && rows <= ld_i64(p + 64)) { dsa_mla_mask_rows(p, rows, 0, blk_x()) }
+    if (rows >= 1 && rows <= ld_i64(p + 64)) { dsa_mla_mask_rows(p, rows, 0, blk_x(), dsa_mla_donation_row(p, rows)) }
 }
 dsa_mla_mix_tree(p<Int>) -> {
     rows<Int> = ld_i64(ld_i64(p + 32))
@@ -307,7 +318,7 @@ dsa_mla_mix_tree(p<Int>) -> {
 
 dsa_mla_mask_tree(p<Int>) -> {
     rows<Int> = ld_i64(ld_i64(p + 48))
-    if (rows >= 1 && rows <= ld_i64(p + 64)) { dsa_mla_mask_rows(p, rows, ld_i64(p + 72), blk_x()) }
+    if (rows >= 1 && rows <= ld_i64(p + 64)) { dsa_mla_mask_rows(p, rows, ld_i64(p + 72), blk_x(), 0) }
 }
 
 // Adjacent CTAs cover different query rows at the same head or cache
@@ -326,7 +337,7 @@ dsa_mla_mask_batch(p<Int>) -> {
     args<Int> = dsa_batch_row_params(p, rows) + 80
     length<Int> = ld_i64(ld_i64(args + 48))
     if (length >= 1 && length <= ld_i64(args + 64)) {
-        dsa_mla_mask_rows(args, length, 0, blk_x() / rows)
+        dsa_mla_mask_rows(args, length, 0, blk_x() / rows, dsa_mla_donation_row(args, length))
     }
 }
 

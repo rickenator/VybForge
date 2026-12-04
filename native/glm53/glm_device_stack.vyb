@@ -35,7 +35,15 @@ import glm_device_moe::{glm_device_moe_enqueue, glm_device_moe_batch_enqueue, gl
 import glm_device_profile::{GlmDeviceLayerProfile, glm_device_profile_mark}
 import glm_device_layer::{glm_device_kda_layer_enqueue, glm_device_kda_dense_layer_enqueue, glm_device_dsa_layer_enqueue}
 
+// Non-owning view of one target DSA layer. Rows and groups refer to
+// absolute context positions. The caller supplies the committed row.
+share(all)
+struct GlmDsaDonation {
+    latent<Int>, selection<Int>, capacity<Int>
+}
+
 struct GlmStackAttention {
+    donation<GlmDsaDonation>,
     kda<GlmDeviceKda>, sharded<GlmDeviceKdaHeadShard>, dsa<Vec<GlmDeviceDsa>>, dsa_projection<GlmDeviceDsaProjection>, dsa_join<GlmDeviceSplitKOutput>
 }
 
@@ -190,7 +198,7 @@ workspace_attention_output(work<their<GlmStackWorkspace> const>)<Int> -> {
 }
 
 stack_empty_attention()<GlmStackAttention> -> {
-    return GlmStackAttention {
+    return GlmStackAttention { donation = GlmDsaDonation { latent = 0, selection = 0, capacity = 0 },
         kda = GlmDeviceKda { graph = 0, stream = 0, params = 0, output = 0 },
         sharded = glm_device_kda_head_shard_empty(), dsa = Vec(), dsa_join = glm_device_split_k_output_empty(), dsa_projection = GlmDeviceDsaProjection { prepare_graph = 0, output_graph = 0, stream = 0, params = 0 }
     }
@@ -231,7 +239,7 @@ stack_tree_dsa_layer(stack<their<GlmDeviceStack>>, state<Int>, rows<Int>, host<I
 
 stack_capture_dsa(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> const>,
                   modules<GlmStackModules>, projection<their<GlmDsaProjectionWeights> const>,
-                  weights<their<GlmDsaWeights> const>, state<Int>, tree_rows<Int>)<GlmStackAttention> -> {
+                  weights<their<GlmDsaWeights> const>, state<Int>, tree_rows<Int>, selection<Int>)<GlmStackAttention> -> {
     stream<Int> = stack.stream
     cap<Int> = stack.capacity
     rows<Int> = work.width
@@ -239,6 +247,9 @@ stack_capture_dsa(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> co
     channels<Int> = heads * 256
     attn<GlmStackAttention> = stack_empty_attention()
     attn.dsa_join = work.dsa_join
+    if (selection != 0) {
+        attn.donation = GlmDsaDonation { latent = state, selection = selection, capacity = cap }
+    }
     inputs<GlmDsaInputs> = GlmDsaInputs {
         new_cache_row = work.attn, query = work.attn + rows * 768 * 8,
         index_query = work.attn + rows * (768 + channels) * 8,
@@ -249,7 +260,7 @@ stack_capture_dsa(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> co
     if (rows > 1 && tree_rows == 0 && weights.packed_kv &&
         (env_get("VYBFORGE_DEVICE_DSA_BATCH") else "0") == "1") {
         cache<GlmDsaCache> = GlmDsaCache { latent = state, keys = state + cap * 512 * 8,
-            gates = state + cap * 640 * 8, row_count = stack.row_count + 8, capacity = cap }
+            gates = state + cap * 640 * 8, row_count = stack.row_count + 8, capacity = cap, donation = selection }
         core<GlmDeviceDsa> = glm_device_dsa_create_batch(stream, modules.dsa, work.dsa, mla_out,
             borrow(inputs), weights, borrow(cache), heads, rows)
         if (!stack_graph(stack, core.graph, core.params)) { return attn }
@@ -264,7 +275,7 @@ stack_capture_dsa(stack<their<GlmDeviceStack>>, work<their<GlmStackWorkspace> co
                 ancestry = stack.tree.ancestry + row * rows * 8
             }
             cache<GlmDsaCache> = GlmDsaCache { latent = state, keys = state + cap * 512 * 8,
-                gates = state + cap * 640 * 8, row_count = cursor, capacity = cap }
+                gates = state + cap * 640 * 8, row_count = cursor, capacity = cap, donation = selection }
             row_inputs<GlmDsaInputs> = GlmDsaInputs {
                 new_cache_row = inputs.new_cache_row + row * 768 * 8, query = inputs.query + row * channels * 8,
                 index_query = inputs.index_query + row * 4096 * 8, index_weights = inputs.index_weights + row * 32 * 8
@@ -486,6 +497,8 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
     kda_bytes<Int> = glm_device_kda_state_bytes_for(stack.kda_heads)
     cache_bytes<Int> = cap * 768 * 8
     dsa_layers<Int> = depth / 4
+    donate_dsa<Bool> = (env_get("VYBFORGE_DEVICE_DSA_DONATE") else "0") == "1"
+    if (donate_dsa && tree_view) { return false }
     rotating<Bool> = retain_prefix && !scalar_view && (env_get("VYBFORGE_DEVICE_KDA_ROTATE") else "0") == "1"
     if ((alternate_rows > 0 || tree_view) && !rotating) { return false }
     if (batch_rows > 1 && (env_get("VYBFORGE_DEVICE_KDA_OVERLAP") else "0") == "1") {
@@ -667,10 +680,15 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
                 attention_layout, rank, stack.dsa_heads)
             if (!stack_track(stack, dsa.arena)) { return false }
             first_weight = dsa.projection.q_a
-            attention = stack_capture_dsa(stack, borrow(primary), modules, borrow(dsa.projection), borrow(dsa.mla), state_ptr, 0)
+            selection<Int> = 0
+            if (donate_dsa && (layer == 35 || layer == 39 || layer == 43)) {
+                selection = stack_alloc(stack, cap * ((cap + 3) / 4) * 4)
+                if (selection == 0) { return false }
+            }
+            attention = stack_capture_dsa(stack, borrow(primary), modules, borrow(dsa.projection), borrow(dsa.mla), state_ptr, 0, selection)
             if (attention.dsa_projection.output_graph == 0) { return false }
             if (scalar_view) {
-                scalar_attention = stack_capture_dsa(stack, borrow(scalar), modules, borrow(dsa.projection), borrow(dsa.mla), state_ptr, 0)
+                scalar_attention = stack_capture_dsa(stack, borrow(scalar), modules, borrow(dsa.projection), borrow(dsa.mla), state_ptr, 0, selection)
                 if (scalar_attention.dsa_projection.output_graph == 0) { return false }
             }
             if (alternate_rows > 0 || tree_view) {
@@ -679,7 +697,7 @@ stack_build(stack<their<GlmDeviceStack>>, dir<String>, shards<Int>, depth<Int>, 
                     branch_rows = stack_tree_dsa_layer(stack, state_ptr, alternate_width, pinned)
                     if (branch_rows == 0) { return false }
                 }
-                alternate_attention = stack_capture_dsa(stack, borrow(alternate), alternate_modules, borrow(dsa.projection), borrow(dsa.mla), state_ptr, branch_rows)
+                alternate_attention = stack_capture_dsa(stack, borrow(alternate), alternate_modules, borrow(dsa.projection), borrow(dsa.mla), state_ptr, branch_rows, selection)
                 if (alternate_attention.dsa_projection.output_graph == 0) { return false }
             }
             state_ptr = state_ptr + cache_bytes
@@ -986,6 +1004,14 @@ glm_device_stack_enqueue(stack<their<GlmDeviceStack> const>, collective<their<Gl
         if (rc != 0) { return rc }
     }
     return 0
+}
+
+share(all)
+glm_device_stack_dsa_donation(stack<their<GlmDeviceStack> const>, layer<Int>)<GlmDsaDonation> -> {
+    if (layer < 0 || layer >= stack.layers.len()) {
+        return GlmDsaDonation { latent = 0, selection = 0, capacity = 0 }
+    }
+    return stack.layers.get(layer).attention.donation
 }
 
 share(all)

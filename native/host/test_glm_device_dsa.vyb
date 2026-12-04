@@ -39,12 +39,13 @@ main()<Int> -> {
     values<Int> = zero_on(stream, 512 * 64 * 256 * 8)
     rows<Int> = zero_on(stream, capacity * (512 + 128 + 128) * 8)
     row_count<Int> = dev_alloc(8)
+    selection<Int> = zero_on(stream, capacity * 2 * 4)
     new_row<Int> = zero_on(stream, (512 + 128 + 128) * 8)
     output<Int> = dev_alloc(64 * 256 * 8)
     scratch<Int> = dev_alloc(glm_device_dsa_workspace_bytes(capacity))
-    host<Int> = pinned_alloc((64 * 256 + 2) * 8)
+    host<Int> = pinned_alloc((64 * 256 + 3 + capacity) * 8)
     if (zeros == 0 || values == 0 || rows == 0 || row_count == 0 || new_row == 0 ||
-        output == 0 || scratch == 0 || host == 0) { return 3 }
+        output == 0 || scratch == 0 || host == 0 || selection == 0) { return 3 }
     freedom { at(from<loc<Float>>(host)) = 1.0 }
     if (tensor_upload_on(stream, values, host, 8) != 0 || cuda_stream_sync(stream) != 0) { return 4 }
     dsa_module<Int> = module_load_path("native/build/dsa_mla.ptx")
@@ -52,7 +53,7 @@ main()<Int> -> {
     weights<GlmDsaWeights> = GlmDsaWeights { key_absorb = zeros, value_expand = values, pool_ape = zeros,
         attention_scale = 0.0625, index_scale = 1.0, packed_kv = false }
     cache<GlmDsaCache> = GlmDsaCache { latent = rows, keys = rows + capacity * 512 * 8,
-        gates = rows + capacity * (512 + 128) * 8, row_count = row_count, capacity = capacity }
+        gates = rows + capacity * (512 + 128) * 8, row_count = row_count, capacity = capacity, donation = selection }
     graph<GlmDeviceDsa> = glm_device_dsa_create(stream, dsa_module, scratch, output, borrow(inputs), borrow(weights), borrow(cache))
     if (graph.graph == 0) { return 5 }
     for (count in 1..5) {
@@ -67,6 +68,22 @@ main()<Int> -> {
             cuda_stream_sync(stream) != 0) { return 6 }
         if (!check(host + 16, count)) { println("GLM_DEVICE_DSA_FAIL rows=" + count.to_string()); return 7 }
     }
+    donation_host<Int> = host + 16 + 64 * 256 * 8
+    if (tensor_download_on(stream, donation_host, selection, capacity * 2 * 4) != 0 ||
+        cuda_stream_sync(stream) != 0) { return 8 }
+    freedom {
+        for (row in 0..capacity - 1) {
+            for (group in 0..1) {
+                expected<UInt32> = 0
+                if (row < 5 && group * 4 <= row) { expected = 1 }
+                if (at(from<loc<UInt32>>(donation_host + (row * 2 + group) * 4)) != expected) {
+                    println("GLM_DEVICE_DSA_DONATION_FAIL row=" + row.to_string() + " group=" + group.to_string())
+                    return 8
+                }
+            }
+        }
+    }
+    println("GLM_DEVICE_DSA_DONATION_OK rows=1..5")
     println("GLM_DEVICE_DSA_OK rows=1..5 recovered_complete_pool_and_tail")
     return 0
 }

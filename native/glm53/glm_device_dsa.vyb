@@ -17,7 +17,7 @@ struct GlmDsaWeights {
 
 share(all)
 struct GlmDsaCache {
-    latent<Int>, keys<Int>, gates<Int>, row_count<Int>, capacity<Int>
+    latent<Int>, keys<Int>, gates<Int>, row_count<Int>, capacity<Int>, donation<Int>
 }
 
 share(all)
@@ -63,6 +63,7 @@ dsa_write_params(host<Int>, params<Int>, scratch<Int>, output<Int>, heads<Int>,
         cache.row_count, cache.capacity, 0, 0, 0])
     device_parameter_block(host + 80, [cache.keys, cache.gates, weights.pool_ape, inputs.index_query,
         inputs.index_weights, mask, cache.row_count, 0, cache.capacity])
+    freedom { at(from<loc<Int>>(host + 152)) = cache.donation }
     device_parameter_block(host + 160, [inputs.query, weights.key_absorb, q_abs, heads, 256, 512, 0, 0, 0])
     device_parameter_block(host + 240, [q_abs, cache.latent, mask, mixed, cache.row_count, 512, 0, cache.capacity, 0])
     device_parameter_block(host + 320, [mixed, weights.value_expand, output, heads, 256, 512, 0, 0, 0])
@@ -95,7 +96,7 @@ glm_device_dsa_create_tree(stream<Int>, dsa_module<Int>, scratch<Int>, output<In
     value<Int> = module_func(dsa_module, "dsa_mla_value")
     branched<Bool> = tree.candidates != 0
     if (branched) {
-        if (tree.past == 0 || tree.ancestry == 0) { return empty }
+        if (tree.past == 0 || tree.ancestry == 0 || cache.donation != 0) { return empty }
         rank_mask = module_func(dsa_module, "dsa_mla_mask_tree")
         mix = module_func(dsa_module, "dsa_mla_mix_tree")
     }
@@ -173,7 +174,7 @@ glm_device_dsa_create_batch(stream<Int>, dsa_module<Int>, scratch<Int>, output<I
             index_weights = inputs.index_weights + row * 32 * 8
         }
         row_cache<GlmDsaCache> = GlmDsaCache { latent = cache.latent, keys = cache.keys,
-            gates = cache.gates, row_count = cache.row_count + row * 8, capacity = cache.capacity }
+            gates = cache.gates, row_count = cache.row_count + row * 8, capacity = cache.capacity, donation = cache.donation }
         offset<Int> = 80 + row * 400
         dsa_write_params(host + offset, params + offset, scratch + row * span, output + row * channels * 8,
             heads, borrow(row_inputs), weights, borrow(row_cache), GlmDsaTreeRow { past = 0, candidates = 0, ancestry = 0 })
