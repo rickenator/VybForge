@@ -4092,3 +4092,13 @@ BF16 projections already overlapped other kernels. These
 measurements favor improving the verifier window and reducing
 weight traffic over another isolated KDA beta rewrite.
 [Per-kernel overlap accounting](benchmarks/2026-12-03-spark-target-layout/best-profile/exclusive.txt)
+
+The repaired live confidence verifier at 8bdac90 passed both
+45-layer mixed-width numerical captures and the full repeat suite.
+All eight requests completed on each Spark and all 1,280 outputs
+matched the native greedy baseline. It reached 15.1803 code and
+14.5719 math accepted tokens/s. The code run used five narrow
+windows out of 55. Keep the confidence selector opt-in. The
+batch-width choice is measured independently of the faster DSA
+panel result.
+[Fixed gate and HTTP receipts](benchmarks/2026-12-03-spark-target-layout/draft-confidence-fixed-http/)
