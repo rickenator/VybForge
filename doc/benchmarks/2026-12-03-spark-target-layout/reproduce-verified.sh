@@ -47,6 +47,12 @@ draft_vocab_q4=${VYBFORGE_BENCH_DFLASH_VOCAB_Q4:-0}
 hc_prefetch=${VYBFORGE_BENCH_HC_PREFETCH:-0}
 hc_defer_norm=${VYBFORGE_BENCH_HC_DEFER_NORM:-0}
 target_k8=${VYBFORGE_BENCH_TARGET_K8:-0}
+rows=${VYBFORGE_BENCH_DFLASH_ROWS:-4}
+case "$rows:$target_k8" in
+    4:0|4:1) spec_mode=dflash; gate_tree=1 ;;
+    8:0) spec_mode=dflash-wide; gate_tree=0 ;;
+    *) exit 2 ;;
+esac
 case "$draft_vocab_q4" in
     0) ;;
     1)
@@ -118,12 +124,12 @@ native=(
 if [[ -n ${SSH_AUTH_SOCK:-} ]]; then native+=("SSH_AUTH_SOCK=$SSH_AUTH_SOCK"); fi
 
 gate="$artifacts/$tag-gate"
-"${native[@]}" VYBFORGE_DEVICE_GATE_ROWS=4 VYBFORGE_DEVICE_GATE_TREE=1 VYBFORGE_DEVICE_GATE_ROLLBACK=1 \
+"${native[@]}" "VYBFORGE_DEVICE_GATE_ROWS=$rows" "VYBFORGE_DEVICE_GATE_TREE=$gate_tree" VYBFORGE_DEVICE_GATE_ROLLBACK=1 \
     bash scripts/device_gate_pair.sh "$tag-gate" "$gate"
 (cd "$gate" && sha256sum -c "$receipt/target-gate/numeric.sha256") | tee "$gate/numeric-check.log"
 
 trial="$artifacts/$tag-http"
-"${native[@]}" VYBFORGE_DEVICE_HTTP=1 VYBFORGE_DEVICE_SPEC_MODE=dflash VYBFORGE_DEVICE_MTP_VERIFY_GPU=1 \
+"${native[@]}" VYBFORGE_DEVICE_HTTP=1 "VYBFORGE_DEVICE_SPEC_MODE=$spec_mode" VYBFORGE_DEVICE_MTP_VERIFY_GPU=1 \
     "VYBFORGE_DFLASH2_CHECKPOINT=$draft" "VYBFORGE_DFLASH2_REVISION=$draft_revision" \
     "VYBFORGE_DEVICE_ARTIFACTS=$trial" \
     bash scripts/device_pair.sh code 160 "$tag-http"

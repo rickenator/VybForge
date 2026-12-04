@@ -1014,8 +1014,9 @@ draft_vocab_q4_bytes(packed<UInt32>)<UInt32> -> {
     return ((digits | high) - (134744072 as UInt32)) ^ high
 }
 
-glm_draft_vocab_project(p<Int>) -> { draft_vocab_project(p, false) }
-glm_draft_vocab_project_three(p<Int>) -> { draft_vocab_project(p, true) }
+glm_draft_vocab_project(p<Int>) -> { draft_vocab_project(p, 1) }
+glm_draft_vocab_project_three(p<Int>) -> { draft_vocab_project(p, 3) }
+glm_draft_vocab_project_seven(p<Int>) -> { draft_vocab_project(p, 7) }
 
 draft_vocab_dot4(low<UInt32>, high<UInt32>, x<Int>, dot<CInt>)<CInt> -> {
     return dp4a_s32(high, ld_u32(x + 4), dp4a_s32(low, ld_u32(x), dot))
@@ -1029,7 +1030,7 @@ draft_vocab_reduce(value<Float32>)<Float32> -> {
     return sum + shfl_down_f32(sum, 1)
 }
 
-draft_vocab_project(p<Int>, three<Bool>) -> {
+draft_vocab_project(p<Int>, rows<Int>) -> {
     activation<Int> = ld_i64(p)
     packed<Int> = ld_i64(p + 8)
     pairs<Int> = ld_i64(p + 16)
@@ -1043,6 +1044,10 @@ draft_vocab_project(p<Int>, three<Bool>) -> {
     sum<Float32> = 0.0
     sum1<Float32> = 0.0
     sum2<Float32> = 0.0
+    sum3<Float32> = 0.0
+    sum4<Float32> = 0.0
+    sum5<Float32> = 0.0
+    sum6<Float32> = 0.0
     vector_bytes<Int> = 128 * 36
     group<Int> = lane
     while (group < 128) {
@@ -1051,41 +1056,67 @@ draft_vocab_project(p<Int>, three<Bool>) -> {
         dot<CInt> = 0
         dot1<CInt> = 0
         dot2<CInt> = 0
+        dot3<CInt> = 0
+        dot4<CInt> = 0
+        dot5<CInt> = 0
+        dot6<CInt> = 0
         for (i in 0..3) {
             code<UInt32> = ld_u32(w + (i + 1) * 512)
             low<UInt32> = draft_vocab_q4_bytes(code)
             high<UInt32> = draft_vocab_q4_bytes(code >> 4)
             feature<Int> = x + 4 + i * 8
             dot = draft_vocab_dot4(low, high, feature, dot)
-            if (three) {
+            if (rows >= 3) {
                 dot1 = draft_vocab_dot4(low, high, feature + vector_bytes, dot1)
                 dot2 = draft_vocab_dot4(low, high, feature + 2 * vector_bytes, dot2)
+            }
+            if (rows == 7) {
+                dot3 = draft_vocab_dot4(low, high, feature + 3 * vector_bytes, dot3)
+                dot4 = draft_vocab_dot4(low, high, feature + 4 * vector_bytes, dot4)
+                dot5 = draft_vocab_dot4(low, high, feature + 5 * vector_bytes, dot5)
+                dot6 = draft_vocab_dot4(low, high, feature + 6 * vector_bytes, dot6)
             }
         }
         scale<Float32> = ld_f32(w)
         sum = sum + (dot as Float32) * scale * ld_f32(x)
-        if (three) {
+        if (rows >= 3) {
             sum1 = sum1 + (dot1 as Float32) * scale * ld_f32(x + vector_bytes)
             sum2 = sum2 + (dot2 as Float32) * scale * ld_f32(x + 2 * vector_bytes)
+        }
+        if (rows == 7) {
+            sum3 = sum3 + (dot3 as Float32) * scale * ld_f32(x + 3 * vector_bytes)
+            sum4 = sum4 + (dot4 as Float32) * scale * ld_f32(x + 4 * vector_bytes)
+            sum5 = sum5 + (dot5 as Float32) * scale * ld_f32(x + 5 * vector_bytes)
+            sum6 = sum6 + (dot6 as Float32) * scale * ld_f32(x + 6 * vector_bytes)
         }
         group = group + 32
     }
     sum = draft_vocab_reduce(sum)
-    if (three) {
+    if (rows >= 3) {
         sum1 = draft_vocab_reduce(sum1)
         sum2 = draft_vocab_reduce(sum2)
+    }
+    if (rows == 7) {
+        sum3 = draft_vocab_reduce(sum3)
+        sum4 = draft_vocab_reduce(sum4)
+        sum5 = draft_vocab_reduce(sum5)
+        sum6 = draft_vocab_reduce(sum6)
     }
     if (lane == 0) {
         id<Float> = (first + token) as Float
         head_packed_record(0, warp, id, sum as Float, logits, token, ld_i64(p + 32))
-        if (three) {
+        if (rows >= 3) {
             head_packed_record(1, warp, id, sum1 as Float, logits, token, ld_i64(p + 32))
             head_packed_record(2, warp, id, sum2 as Float, logits, token, ld_i64(p + 32))
         }
+        if (rows == 7) {
+            head_packed_record(3, warp, id, sum3 as Float, logits, token, ld_i64(p + 32))
+            head_packed_record(4, warp, id, sum4 as Float, logits, token, ld_i64(p + 32))
+            head_packed_record(5, warp, id, sum5 as Float, logits, token, ld_i64(p + 32))
+            head_packed_record(6, warp, id, sum6 as Float, logits, token, ld_i64(p + 32))
+        }
     }
     kernel_barrier()
-    rows<Int> = 1
-    if (three) { rows = 3 }
     if (thread < rows) {
         best<Float> = -2.0
         score<Float> = 0.0
