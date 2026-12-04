@@ -1062,7 +1062,17 @@ generate_lookup(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> 
     scalar_rounds<Int> = 0
     proposed<Int> = 0
     accepted<Int> = 0
+    trace<Bool> = client < 0 && (env_get("VYBFORGE_DEVICE_NSYS") else "0") == "1"
     while (emitted < limit) {
+        capture<Bool> = trace && rounds == 3
+        if (capture) {
+            if (cuda_stream_sync(stack.stream) != 0) { return -1 }
+            freedom { if (cuProfilerStart() != 0) { return -1 } }
+            // Both recorders start before the window under measurement.
+            if (cuda_memset_zero_on(stack.stream, verifier.head.tokens, 8) != 0 ||
+                glm_device_reduce_enqueue(collective, verifier.head.tokens, verifier.head.tokens, 1) != 0 ||
+                glm_device_reduce_join(collective) != 0 || cuda_stream_sync(stack.stream) != 0) { return -1 }
+        }
         remaining<Int> = limit - emitted
         wanted<Int> = width - 1
         if (remaining <= wanted) { wanted = remaining - 1 }
@@ -1098,6 +1108,12 @@ generate_lookup(stack<their<GlmDeviceStack> const>, token<their<GlmDeviceToken> 
         if (result.committed_rows <= 0) { return -1 }
         if (!scalar && !result.stopped && emitted + result.emitted.len() < limit &&
             glm_device_stack_retain_prefix(stack, result.committed_rows) != 0) { return -1 }
+        if (capture) {
+            if (cuda_stream_sync(stack.stream) != 0) { return -1 }
+            freedom { if (cuProfilerStop() != 0) { return -1 } }
+            println("GLM_DEVICE_LOOKUP_PROFILE rank=" + rank.to_string() + " round=3 rows=" + width.to_string() +
+                " proposed=" + drafts.len().to_string() + " emitted=" + result.emitted.len().to_string())
+        }
         rounds = rounds + 1
         if (scalar) { scalar_rounds = scalar_rounds + 1 }
         proposed = proposed + drafts.len()

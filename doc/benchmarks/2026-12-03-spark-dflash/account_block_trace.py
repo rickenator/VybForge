@@ -15,7 +15,7 @@ def active_time(intervals: list[tuple[int, int]]) -> int:
     return covered
 
 
-def report(path: Path, all_operations: bool) -> None:
+def report(path: Path, all_operations: bool, target_only: bool) -> None:
     with sqlite3.connect(path) as conn:
         kernels = conn.execute("""
             SELECT start, end, value FROM CUPTI_ACTIVITY_KIND_KERNEL K
@@ -32,18 +32,19 @@ def report(path: Path, all_operations: bool) -> None:
             if table in tables:
                 transfers.extend((start, end, label) for start, end in
                                  conn.execute(f"SELECT start, end FROM {table}"))
-    draft = next(start for start, _, name in kernels if name == "glm_dflash_embed_block")
-    target = next(start for start, _, name in kernels
-                  if name == "glm_embed_rows" and start > draft)
-    verdict = next(end for start, end, name in kernels
-                   if name == "glm_mtp_accept_greedy" and start > target)
-    done = max(end for start, end, _ in kernels if start >= verdict)
+    if target_only:
+        target = next(start for start, _, name in kernels if name == "glm_embed_rows")
+        verdict = next(end for start, end, name in kernels
+                       if name == "glm_head_pick_rank_pair" and start > target)
+        phases = [("target and verifier", target, verdict)]
+    else:
+        draft = next(start for start, _, name in kernels if name == "glm_dflash_embed_block")
+        target = next(start for start, _, name in kernels if name == "glm_embed_rows" and start > draft)
+        verdict = next(end for start, end, name in kernels if name == "glm_mtp_accept_greedy" and start > target)
+        done = max(end for start, end, _ in kernels if start >= verdict)
+        phases = [("draft", draft, target), ("target and verifier", target, verdict), ("context commit", verdict, done)]
     print(path.name)
-    for phase, begin, end in (
-        ("draft", draft, target),
-        ("target and verifier", target, verdict),
-        ("context commit", verdict, done),
-    ):
+    for phase, begin, end in phases:
         print(f"{phase}: {(end - begin) / 1e6:.3f} ms elapsed")
         totals = Counter()
         intervals = []
@@ -63,10 +64,11 @@ def report(path: Path, all_operations: bool) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--all", action="store_true", help="report every operation")
+    parser.add_argument("--target-only", action="store_true", help="trace a native lookup window")
     parser.add_argument("traces", nargs="+", type=Path)
     args = parser.parse_args()
     for trace in args.traces:
-        report(trace, args.all)
+        report(trace, args.all, args.target_only)
 
 
 if __name__ == "__main__":
