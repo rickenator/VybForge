@@ -728,14 +728,18 @@ glm_bf16_transpose_k8(p<Int>) -> {
     st_i64(dst, ld_i64(src))
 }
 
-glm_bf16_batch_four_k8(p<Int>) -> { glm_bf16_batch_k8(p, 1, false) }
-glm_bf16_batch_sixteen_k8(p<Int>) -> { glm_bf16_batch_k8(p, 4, false) }
+glm_bf16_batch_four_k8(p<Int>) -> { glm_bf16_batch_k8(p, 1, 4, false) }
+glm_bf16_batch_sixteen_k8(p<Int>) -> { glm_bf16_batch_k8(p, 4, 4, false) }
 
 // Each column group handles four verification rows. The second four
 // coefficients continue the first four's FP32 chain without a reduction.
-glm_bf16_batch_sixteen_k8_live(p<Int>) -> { glm_bf16_batch_k8(p, 4, true) }
+glm_bf16_batch_sixteen_k8_live(p<Int>) -> { glm_bf16_batch_k8(p, 4, 4, true) }
 
-glm_bf16_batch_k8(p<Int>, groups<Int>, prefix<Bool>) -> {
+// Two eight-row groups reuse each vector load across more output rows.
+glm_bf16_batch_sixteen_k8_reuse(p<Int>) -> { glm_bf16_batch_k8(p, 2, 8, false) }
+glm_bf16_batch_sixteen_k8_reuse_live(p<Int>) -> { glm_bf16_batch_k8(p, 2, 8, true) }
+
+glm_bf16_batch_k8(p<Int>, groups<Int>, group_rows<Int>, prefix<Bool>) -> {
     activations<Int> = ld_i64(p)
     weights<Int> = ld_i64(p + 8)
     partials<Int> = ld_i64(p + 16)
@@ -747,13 +751,13 @@ glm_bf16_batch_k8(p<Int>, groups<Int>, prefix<Bool>) -> {
     split<Int> = blk_x() / blocks
     column_block<Int> = blk_x() % blocks
     column<Int> = column_block * columns_per_block + tid_x() % columns_per_block
-    first_row<Int> = tid_x() / columns_per_block * 4
-    active<Int> = 4
+    first_row<Int> = tid_x() / columns_per_block * group_rows
+    active<Int> = group_rows
     if (prefix) {
         live<Int> = ld_i64(p + 72)
         if (live != 0) {
             count<Int> = ld_i64(live)
-            if (count > 0 && count < groups * 4) { active = count - first_row }
+            if (count > 0 && count < groups * group_rows) { active = count - first_row }
             if (groups == 4 && count > 0 && count <= 4) {
                 // A narrow prefix needs only one row group. Reuse the
                 // captured grid while all 256 lanes of each useful CTA
@@ -780,11 +784,19 @@ glm_bf16_batch_k8(p<Int>, groups<Int>, prefix<Bool>) -> {
     x1<Int> = x0 + row_stride
     x2<Int> = x1 + row_stride
     x3<Int> = x2 + row_stride
+    x4<Int> = x3 + row_stride
+    x5<Int> = x4 + row_stride
+    x6<Int> = x5 + row_stride
+    x7<Int> = x6 + row_stride
     w<Int> = weights + (tile * columns + column) * 16
     acc0<Float32> = 0.0
     acc1<Float32> = 0.0
     acc2<Float32> = 0.0
     acc3<Float32> = 0.0
+    acc4<Float32> = 0.0
+    acc5<Float32> = 0.0
+    acc6<Float32> = 0.0
+    acc7<Float32> = 0.0
     while (tile < limit && active > 0) {
         pair0<UInt32> = ld_v4_u32(w, 0)
         pair1<UInt32> = ld_v4_u32(w, 1)
@@ -808,6 +820,20 @@ glm_bf16_batch_k8(p<Int>, groups<Int>, prefix<Bool>) -> {
         if (active > 3) {
             acc3 = bf16_accumulate_k4(acc3, x3, w0, w1, w2, w3, false)
         }
+        if (group_rows == 8) {
+            if (active > 4) {
+                acc4 = bf16_accumulate_k4(acc4, x4, w0, w1, w2, w3, false)
+            }
+            if (active > 5) {
+                acc5 = bf16_accumulate_k4(acc5, x5, w0, w1, w2, w3, false)
+            }
+            if (active > 6) {
+                acc6 = bf16_accumulate_k4(acc6, x6, w0, w1, w2, w3, false)
+            }
+            if (active > 7) {
+                acc7 = bf16_accumulate_k4(acc7, x7, w0, w1, w2, w3, false)
+            }
+        }
         acc0 = bf16_accumulate_k4(acc0, x0 + 16, w4, w5, w6, w7, false)
         if (active > 1) {
             acc1 = bf16_accumulate_k4(acc1, x1 + 16, w4, w5, w6, w7, false)
@@ -818,16 +844,40 @@ glm_bf16_batch_k8(p<Int>, groups<Int>, prefix<Bool>) -> {
         if (active > 3) {
             acc3 = bf16_accumulate_k4(acc3, x3 + 16, w4, w5, w6, w7, false)
         }
+        if (group_rows == 8) {
+            if (active > 4) {
+                acc4 = bf16_accumulate_k4(acc4, x4 + 16, w4, w5, w6, w7, false)
+            }
+            if (active > 5) {
+                acc5 = bf16_accumulate_k4(acc5, x5 + 16, w4, w5, w6, w7, false)
+            }
+            if (active > 6) {
+                acc6 = bf16_accumulate_k4(acc6, x6 + 16, w4, w5, w6, w7, false)
+            }
+            if (active > 7) {
+                acc7 = bf16_accumulate_k4(acc7, x7 + 16, w4, w5, w6, w7, false)
+            }
+        }
         x0 = x0 + 32
         x1 = x1 + 32
         x2 = x2 + 32
         x3 = x3 + 32
+        x4 = x4 + 32
+        x5 = x5 + 32
+        x6 = x6 + 32
+        x7 = x7 + 32
         w = w + columns * 16
         tile = tile + 1
     }
-    dst<Int> = partials + ((split * groups * 4 + first_row) * columns + column) * 4
+    dst<Int> = partials + ((split * groups * group_rows + first_row) * columns + column) * 4
     st_f32(dst, acc0)
     st_f32(dst + columns * 4, acc1)
     st_f32(dst + columns * 8, acc2)
     st_f32(dst + columns * 12, acc3)
+    if (group_rows == 8) {
+        st_f32(dst + columns * 16, acc4)
+        st_f32(dst + columns * 20, acc5)
+        st_f32(dst + columns * 24, acc6)
+        st_f32(dst + columns * 28, acc7)
+    }
 }
