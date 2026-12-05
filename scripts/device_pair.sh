@@ -517,11 +517,20 @@ rank_program=(
 )
 
 if [[ -n $aot_runtime_sha ]]; then
+    # Keep Vyb module symbols such as io.open out of the executable
+    # dynamic symbol table so CUDA and NCCL resolve the libc interfaces.
+    symbol_map=aot-executable-symbols.map
     printf -v native_build '%q ' timeout 300s env "VYB_STDLIB=$toolchain/stdlib" \
-        "${rank_program[@]}" --build "$stage/glm_device_aot" --link cuda --link nccl
+        "${rank_program[@]}" --build "$stage/glm_device_aot" --link cuda --link nccl \
+        --link "-Wl,--version-script=$stage/$symbol_map"
     for node in "$rank0" "$rank1"; do
-        ssh -o ConnectTimeout=5 "$node" "cd $stage && $native_build" >"$artifacts/$node.aot-build.log" 2>&1
-        ssh -o ConnectTimeout=5 "$node" "sha256sum $stage/glm_device_aot" >"$artifacts/$node.aot.sha256"
+        ssh -o ConnectTimeout=5 "$node" "cd $stage && printf '%s\n' '{ local: *; };' >$symbol_map && $native_build" \
+            >"$artifacts/$node.aot-build.log" 2>&1
+        ssh -o ConnectTimeout=5 "$node" "sha256sum $stage/glm_device_aot $stage/$symbol_map" \
+            >"$artifacts/$node.aot.sha256"
+        ssh -o ConnectTimeout=5 "$node" "nm -D --defined-only $stage/glm_device_aot" \
+            >"$artifacts/$node.aot-exports.log"
+        [[ ! -s "$artifacts/$node.aot-exports.log" ]]
     done
     rank_program=("$stage/glm_device_aot")
 fi
