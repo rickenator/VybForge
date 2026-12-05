@@ -140,10 +140,24 @@ glm_device_batch_route_create_prefix(cuda_module<Int>, compute<Int>, hidden<Int>
         group_threads = ((rows * 8 + 31) / 32) * 32
     }
     group<Int> = module_func(cuda_module, group_name)
-    if (project == 0 || select_fn == 0 || group == 0) { return empty }
+    bounded<Bool> = coalesced && (env_get("VYBFORGE_DEVICE_ROUTER_INTERVAL") else "0") == "1"
+    compact_candidates<Int> = 0
+    exact_project<Int> = 0
     param_bytes<Int> = 160
+    scratch<Int> = 0
+    if (bounded) {
+        project = module_func(cuda_module, "glm_route_interval_project")
+        compact_candidates = module_func(cuda_module, "glm_route_interval_shortlist")
+        exact_project = module_func(cuda_module, "glm_route_interval_exact")
+        if (compact_candidates == 0 || exact_project == 0) { return empty }
+        blocks = rows * 18
+        threads = 256
+        param_bytes = 224
+        scratch = rows * (288 * 16 + 33 * 8) + 4
+    }
+    if (project == 0 || select_fn == 0 || group == 0) { return empty }
     slot_bytes<Int> = rows * 8 * 4
-    arena<Int> = dev_alloc(param_bytes + rows * (288 * 8 + 16 * 8 + 8 * 8 + 8) + 5 * slot_bytes + 4)
+    arena<Int> = dev_alloc(param_bytes + rows * (288 * 8 + 16 * 8 + 8 * 8 + 8) + 5 * slot_bytes + 4 + scratch)
     if (arena == 0) { return empty }
     host<Int> = pinned_alloc(param_bytes)
     if (host == 0) { dev_free(arena); return empty }
@@ -161,12 +175,24 @@ glm_device_batch_route_create_prefix(cuda_module<Int>, compute<Int>, hidden<Int>
     freedom {
         for (i in 0..18) { at(from<loc<Int>>(host + i * 8)) = args[i] }
         at(from<loc<Float>>(host + 56)) = 2.5
+        if (bounded) {
+            intervals<Int> = offsets + slot_bytes + 8
+            shortlist<Int> = intervals + rows * 288 * 16
+            extra<[Int;8]> = [hidden, gate, logits, bias, rows, active_rows, intervals, shortlist]
+            for (i in 0..7) { at(from<loc<Int>>(host + 160 + i * 8)) = extra[i] }
+        }
     }
     rc<Int> = tensor_upload_on(compute, arena, host, param_bytes)
     ready<Int> = cuda_stream_sync(compute)
     pinned_free(host)
     if (rc != 0 || ready != 0 || cuda_graph_begin_on(compute) != 0) { dev_free(arena); return empty }
-    rc = launch1_on(compute, project, blocks, threads, arena) as Int
+    args_base<Int> = arena
+    if (bounded) { args_base = arena + 160 }
+    rc = launch1_on(compute, project, blocks, threads, args_base) as Int
+    if (bounded) {
+        if (rc == 0) { rc = launch1_on(compute, compact_candidates, rows, 256, args_base) as Int }
+        if (rc == 0) { rc = launch1_on(compute, exact_project, rows * 32, 128, args_base) as Int }
+    }
     if (rc == 0) { rc = launch1_on(compute, select_fn, rows, 256, arena + 32) as Int }
     if (rc == 0) { rc = launch1_on(compute, group, 1, group_threads, arena + 64) as Int }
     graph<Int> = cuda_graph_end(compute, rc)
