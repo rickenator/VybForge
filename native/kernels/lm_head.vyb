@@ -1175,6 +1175,8 @@ glm_head_interval_lower(p<Int>) -> {
     }
 }
 
+// Compact each contiguous vocabulary tile before rescoring. The number of
+// CTAs stays fixed for graph replay, even when the survivor counts change.
 glm_head_interval_exact(p<Int>) -> {
     input<Int> = ld_i64(p)
     weights<Int> = ld_i64(p + 8)
@@ -1183,46 +1185,83 @@ glm_head_interval_exact(p<Int>) -> {
     pairs<Int> = ld_i64(p + 32)
     first<Int> = ld_i64(p + 40)
     live<Int> = ld_i64(p + 48)
-    row<Int> = blk_x() / 4840
+    row<Int> = blk_x() / 605
     out<Int> = pairs + blk_x() * 16
+    t<Int> = tid_x()
     if (!head_interval_active(live, row)) {
-        if (tid_x() == 0) { st_f64(out, -2.0); st_f64(out + 8, 0.0) }
+        if (t == 0) { st_f64(out, -2.0); st_f64(out + 8, 0.0) }
         return
     }
-    t<Int> = tid_x()
-    group<Int> = t / 16
-    lane<Int> = t % 16
-    word<Int> = blk_x() % 4840 * 16 + group
-    token<Float> = -2.0
-    a<Float32> = 0.0
-    b<Float32> = 0.0
+
+    base<Int> = blk_x() % 605 * 128
     floor<Float> = ld_f64(lower + row * 16 + 8)
-    if (ld_f64(upper + (row * 77440 + word) * 8) >= floor) {
-        source<Int> = input + row * 4096 * 8
-        weight<Int> = weights + word * 4096 * 2
-        k<Int> = lane * 2
-        while (k < 4096) {
-            pack<UInt32> = ld_u32(weight + k * 2)
-            left<Float32> = f32_from_bits(pack << 16)
-            right<Float32> = f32_from_bits(pack & (4294901760 as UInt32))
-            a = a + (ld_f64(source + k * 8) as Float32) * left
-            b = b + (ld_f64(source + (k + 1) * 8) as Float32) * right
-            k = k + 32
-        }
-        token = (first + word) as Float
-    }
-    score<Float> = head_half_warp_sum(a, b)
-    if (lane == 0) { head_packed_record(0, group, token, score, 0, word, 77440) }
+    lane<Int> = t % 32
+    warp<Int> = t / 32
+    qualifies<Bool> = ld_f64(upper + (row * 77440 + base + t) * 8) >= floor
+    mask<UInt32> = ballot_u32(qualifies)
+    if (lane == 0) { st_shared_u32(warp * 4, popc_u32(mask)) }
     kernel_barrier()
     if (t == 0) {
-        token = -2.0
-        score = 0.0
-        for (i in 0..15) {
-            id<Float> = ld_shared_f64(i * 2)
-            value<Float> = ld_shared_f64(i * 2 + 1)
-            if (pick_head_pair(id, value, token, score)) { token = id; score = value }
+        count<Int> = 0
+        for (w in 0..3) {
+            count_before<Int> = count
+            count = count + (ld_shared_u32(w * 4) as Int)
+            st_shared_u32(w * 4, count_before as UInt32)
         }
-        st_f64(out, token)
-        st_f64(out + 8, score)
+        st_shared_u32(16, count as UInt32)
+    }
+    kernel_barrier()
+    count<Int> = ld_shared_u32(16) as Int
+    if (qualifies) {
+        mask_before<UInt32> = ((1 as UInt32) << (lane as UInt32)) - 1
+        slot<Int> = (ld_shared_u32(warp * 4) as Int) + (popc_u32(mask & mask_before) as Int)
+        st_shared_u32(32 + slot * 4, (base + t) as UInt32)
+    }
+    kernel_barrier()
+
+    group<Int> = t / 16
+    half_lane<Int> = t % 16
+    source<Int> = input + row * 4096 * 8
+    best<Float> = -2.0
+    best_score<Float> = 0.0
+    batch<Int> = 0
+    while (batch * 8 < count) {
+        slot<Int> = batch * 8 + group
+        token<Float> = -2.0
+        a<Float32> = 0.0
+        b<Float32> = 0.0
+        if (slot < count) {
+            word<Int> = ld_shared_u32(32 + slot * 4) as Int
+            weight<Int> = weights + word * 4096 * 2
+            k<Int> = half_lane * 2
+            while (k < 4096) {
+                pack<UInt32> = ld_u32(weight + k * 2)
+                left<Float32> = f32_from_bits(pack << 16)
+                right<Float32> = f32_from_bits(pack & (4294901760 as UInt32))
+                a = a + (ld_f64(source + k * 8) as Float32) * left
+                b = b + (ld_f64(source + (k + 1) * 8) as Float32) * right
+                k = k + 32
+            }
+            token = (first + word) as Float
+        }
+        score<Float> = head_half_warp_sum(a, b)
+        if (score - score != 0.0) { token = -1.0 }
+        if (pick_head_pair(token, score, best, best_score)) { best = token; best_score = score }
+        batch = batch + 1
+    }
+    // Readers are finished with the packed list before reusing its storage.
+    kernel_barrier()
+    if (half_lane == 0) { head_packed_record(0, group, best, best_score, 0, 0, 77440) }
+    kernel_barrier()
+    if (t == 0) {
+        best = -2.0
+        best_score = 0.0
+        for (i in 0..7) {
+            id<Float> = ld_shared_f64(i * 2)
+            score<Float> = ld_shared_f64(i * 2 + 1)
+            if (pick_head_pair(id, score, best, best_score)) { best = id; best_score = score }
+        }
+        st_f64(out, best)
+        st_f64(out + 8, best_score)
     }
 }
