@@ -5393,3 +5393,60 @@ host compiled. The paired gate reached the ordinary reference
 timing but returned status 7 when entering the active-prefix head.
 540f3c1 adds initialization status and starts a clean rerun.
 [Wide vocabulary source](https://github.com/rickenator/VybForge/commit/540f3c1)
+
+### Interval fault fixes, composition and wider traffic
+
+CUDA status 716 in both new screens came from FP32 shared accesses.
+Vyb's FP32 shared intrinsics expect byte offsets, while the FP64
+intrinsics take element indexes. The emitted PTX exposed unaligned
+FP32 addresses. Commits bd1dec6 and 595433b restore four-byte
+alignment in the router and vocabulary reductions.
+
+Both corrected variants matched the 45-layer captures, rollback and
+all 160 frozen fixed-code IDs. They accepted all 149 supplied
+proposals in ten verification windows. The router measured 38.4205
+tokens/s and the vocabulary screen measured 39.1198. The router
+fixture also matched all 32 route pairs per Spark including exact
+ties and overflow fallback.
+[Router fixture](https://github.com/rickenator/VybForge/commit/107b785)
+[Router timing](https://github.com/rickenator/VybForge/tree/84cef75/doc/benchmarks/2026-12-03-spark-target-layout/router-interval-code)
+[Vocabulary timing](https://github.com/rickenator/VybForge/tree/47514a2/doc/benchmarks/2026-12-03-spark-target-layout/head-interval-code)
+
+The vocabulary candidate compaction at 21960f8 uses a four-warp
+ballot per 128-token tile, a shared prefix over the four warp counts,
+and exact half-warp rescoring of survivors. It reduces exact CTAs
+from 77,440 to 9,680 across sixteen rows. It passed both numerical
+captures and all 160 code IDs at 39.2264 supplied-proposal tokens/s.
+The eight-row dense weight reuse option at 7299692 also passed both
+captures and ID comparison, but reached only 37.0656. The phased KDA
+experiment recorded 37.3735. Neither dense alternative is promoted.
+[Compact vocabulary receipts](https://github.com/rickenator/VybForge/tree/454193f/doc/benchmarks/2026-12-03-spark-target-layout/head-candidate-tiles)
+[Dense K8 receipts](https://github.com/rickenator/VybForge/tree/590e571/doc/benchmarks/2026-12-03-spark-target-layout/k8-reuse-diagnostic)
+[Compact KDA receipts](https://github.com/rickenator/VybForge/tree/78292d7/doc/benchmarks/2026-12-03-spark-target-layout/kda-phases-diagnostic)
+
+The first combined gate stopped with CUDA status 700 at the first
+MoE layer, layer 3. Its EXL3 artifact hash differed from the passing
+standalone panel. The combined build had kept the 10,304-byte
+scratch limit after importing the kernel that needs 10,560 bytes.
+5cceaa1 restores the tested size and reproduces the standalone
+panel PTX hash 4e8bc446de7de011136970b1147d0bd6377f12ad67c0bbcc5cef3fa1c86eeebd.
+The new gate runner also terminates the paired benchmark peer once
+a failed rank exits without a capture marker. Simulated success and
+failure on either side passed. Its cleanup targets the recorded
+timeout process in the per-run staging directory.
+[EXL3 scratch fix](https://github.com/rickenator/VybForge/commit/5cceaa1)
+[Paired gate cleanup](https://github.com/rickenator/VybForge/commit/d264110)
+
+The Vyb traffic replay at 7f7e947 unions the archived exact expert
+IDs in adjacent windows. A 32-row grouping reduces logical routed
+bytes from 197.95 to 148.90 GB on code and 187.21 to 138.19 GB on
+math, down 24.78% and 26.19%. Those values price only the observed
+routed-weight footprint and use the measured streaming rate.
+They do not measure wider CUDA graph execution or draft acceptance.
+[Native traffic measurement](https://github.com/rickenator/VybForge/blob/7f7e947/doc/benchmarks/2026-12-03-spark-target-layout/verifier-oracle-traffic/wider-windows.md)
+
+The paired combined code and math diagnostics on 5cceaa1 are
+running. The real serving comparison at 1029b1a ports the exact
+router to the 7bf6d87 adaptive graph with parallel route grouping.
+The best verified serving result remains 19.9584 code and 19.3081
+math tokens/s until that comparison finishes.
