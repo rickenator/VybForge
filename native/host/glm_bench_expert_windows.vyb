@@ -4,7 +4,7 @@ import env::{env_get}
 import io::{open_read, read_all, close}
 
 struct ExpertWindowLayer {
-    round<Int>, layer<Int>, rows<Int>, emitted<Int>, ids<Vec<Int>>, assignments<Int>
+    round<Int>, layer<Int>, rows<Int>, emitted<Int>, ids<Vec<Int>>, uses<Vec<Int>>, assignments<Int>
 }
 
 read_text(path<String>)<String> -> {
@@ -46,6 +46,7 @@ read_windows(path<String>, rank<Int>)<Vec<ExpertWindowLayer>> -> {
             return Vec<ExpertWindowLayer>()
         }
         ids<Vec<Int>> = Vec()
+        frequencies<Vec<Int>> = Vec()
         assignments<Int> = 0
         previous<Int> = -1
         slot<Int> = 0
@@ -56,55 +57,64 @@ read_windows(path<String>, rank<Int>)<Vec<ExpertWindowLayer>> -> {
             uses<Int> = field_int(pair.get(1), "")
             if (expert <= previous || expert >= 288 || uses < 1 || uses > rows) { return Vec<ExpertWindowLayer>() }
             ids.push(expert)
+            frequencies.push(uses)
             assignments = assignments + uses
             previous = expert
             slot = slot + 1
         }
         layers.push(ExpertWindowLayer { round = round, layer = layer, rows = rows,
-            emitted = emitted, ids = ids, assignments = assignments })
+            emitted = emitted, ids = ids, uses = frequencies, assignments = assignments })
     }
     return layers
 }
 
-// Every expert is counted once per rank and layer across consecutive windows.
-// This projects weight reuse from observed routes without timing a wider graph.
-count_window_union(layers<their<Vec<ExpertWindowLayer>> const>, first<Int>,
-                   end_round<Int>, layer<Int>)<Int> -> {
-    seen<[Int;9]> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
-    unique<Int> = 0
+struct ExpertPanelCounts { unique<Int>, panels<Int> }
+
+// Count one expert weight traversal per panel, before hardware caching.
+count_window_panels(layers<their<Vec<ExpertWindowLayer>> const>, first<Int>,
+                    end_round<Int>, layer<Int>, panel_rows<Int>)<ExpertPanelCounts> -> {
+    counts<Vec<Int>> = Vec()
+    for (id in 0..287) { counts.push(0) }
     for (window in first..end_round - 1) {
         entry<ExpertWindowLayer> = layers.get(window * 42 + layer)
         i<Int> = 0
         while (i < entry.ids.len()) {
             id<Int> = entry.ids.get(i)
-            word<Int> = id / 32
-            bit<Int> = 1 << (id % 32)
-            if ((seen[word] & bit) == 0) {
-                seen[word] = seen[word] | bit
-                unique = unique + 1
-            }
+            counts.set(id, counts.get(id) + entry.uses.get(i))
             i = i + 1
         }
     }
-    return unique
+    unique<Int> = 0
+    panels<Int> = 0
+    for (i in 0..287) {
+        uses<Int> = counts.get(i)
+        if (uses > 0) {
+            unique = unique + 1
+            panels = panels + (uses + panel_rows - 1) / panel_rows
+        }
+    }
+    return ExpertPanelCounts { unique = unique, panels = panels }
 }
 
 print_window_union(left<their<Vec<ExpertWindowLayer>> const>,
-                   right<their<Vec<ExpertWindowLayer>> const>, factor<Int>,
+                   right<their<Vec<ExpertWindowLayer>> const>, factor<Int>, panel_rows<Int>,
                    emitted<Int>, expert_bytes<Int>, bandwidth<Float>) -> {
     windows<Int> = left.len() / 42
     rank_groups<Int> = 0
     balanced_groups<Int> = 0
+    rank_panels<Int> = 0
     first<Int> = 0
     while (first < windows) {
         stop<Int> = first + factor
         if (stop > windows) { stop = windows }
         for (layer in 0..41) {
-            l<Int> = count_window_union(left, first, stop, layer)
-            r<Int> = count_window_union(right, first, stop, layer)
-            balanced_groups = balanced_groups + (l + r + 1) / 2
-            if (l > r) { rank_groups = rank_groups + l }
-            else { rank_groups = rank_groups + r }
+            l<ExpertPanelCounts> = count_window_panels(left, first, stop, layer, panel_rows)
+            r<ExpertPanelCounts> = count_window_panels(right, first, stop, layer, panel_rows)
+            balanced_groups = balanced_groups + (l.unique + r.unique + 1) / 2
+            if (l.unique > r.unique) { rank_groups = rank_groups + l.unique }
+            else { rank_groups = rank_groups + r.unique }
+            if (l.panels > r.panels) { rank_panels = rank_panels + l.panels }
+            else { rank_panels = rank_panels + r.panels }
         }
         first = stop
     }
@@ -115,6 +125,12 @@ print_window_union(left<their<Vec<ExpertWindowLayer>> const>,
         " groups=" + ((windows + factor - 1) / factor).to_string() + " emitted_after_seed=" + emitted.to_string() +
         " sum_of_layer_max_bytes=" + bytes.to_string() + " balanced_bytes=" + ideal_bytes.to_string() +
         " routed_weight_only_tokens_s=" + speed.to_string_precise())
+    panel_bytes<Int> = rank_panels * expert_bytes
+    panel_speed<Float> = (emitted as Float) * bandwidth * 1e9 / (panel_bytes as Float)
+    println("BENCH_EXPERT_PANEL_TRAVERSALS panel_rows=" + panel_rows.to_string() +
+        " source_windows_per_group=" + factor.to_string() + " sum_of_layer_max_bytes=" + panel_bytes.to_string() +
+        " uncached_routed_weight_only_tokens_s=" + panel_speed.to_string_precise())
+
 }
 
 main()<Int> -> {
@@ -125,7 +141,8 @@ main()<Int> -> {
     if (left.len() == 0 || left.len() != right.len() || left.len() % 42 != 0 ||
         expected < 2 || bandwidth <= 0.0) { return 1 }
     merge<Int> = (env_get("VYBFORGE_BENCH_EXPERT_MERGE") else "0").to_int()
-    if (merge < 0 || merge > left.len() / 42) { return 1 }
+    panel_rows<Int> = (env_get("VYBFORGE_BENCH_EXPERT_PANEL_ROWS") else "4").to_int()
+    if (merge < 0 || merge > left.len() / 42 || panel_rows < 1 || panel_rows > 160) { return 1 }
     left_groups<Int> = 0
     right_groups<Int> = 0
     layer_max<Int> = 0
@@ -168,6 +185,6 @@ main()<Int> -> {
     println("BENCH_EXPERT_WINDOWS_WEIGHT_ONLY tokens_s=" + (emitted_total / elapsed).to_string_precise() +
         " perfectly_balanced_tokens_s=" + (emitted_total / ideal_elapsed).to_string_precise() +
         " estimated_perfect_balance_saved_ms=" + ((elapsed - ideal_elapsed) * 1000.0).to_string_precise())
-    if (merge > 0) { print_window_union(borrow(left), borrow(right), merge, emitted_total, expert_bytes, bandwidth) }
+    if (merge > 0) { print_window_union(borrow(left), borrow(right), merge, panel_rows, emitted_total, expert_bytes, bandwidth) }
     return 0
 }

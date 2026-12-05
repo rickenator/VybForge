@@ -37,3 +37,22 @@ for workload in code math; do
     done
 done
 ```
+
+## Four- and eight-row EXL3 traversals
+
+The current EXL3 kernel revisits an expert's weights for each panel of
+four routed rows. The verifier now counts these traversals separately
+from the unique experts. Each value is the larger rank's logical
+uncached footprint summed across layers and groups.
+
+| Maximum verifier rows | Code 4-row panels | Code 8-row panels | Math 4-row panels | Math 8-row panels |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 212.744 GB | 200.263 GB | 205.437 GB | 190.344 GB |
+| 32 | 173.787 GB | 154.403 GB | 169.055 GB | 146.326 GB |
+| 64 | 147.979 GB | 121.907 GB | 145.582 GB | 116.783 GB |
+
+For the default four-row kernel, set
+`VYBFORGE_BENCH_EXPERT_PANEL_ROWS=4` on the same replay command.
+Set it to `8` to count the proposed eight-row kernel. This changes
+the traversal model only. The reported bytes are not DRAM counters
+and may include requests served by cache.
