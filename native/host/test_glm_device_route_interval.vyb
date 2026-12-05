@@ -1,0 +1,118 @@
+import tensor::{tensor_init, module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free,
+    tensor_upload_on, tensor_download_on, launch1_on}
+import cuda_graph::{cuda_stream_nonblocking, cuda_stream_sync, cuda_stream_destroy}
+import device_bf16::{device_parameter_block}
+
+fixture_weight(k<Int>, expert<Int>)<Float32> -> {
+    if (k == 0 && expert < 8) { return (2.0 - (expert as Float) / 8.0) as Float32 }
+    if (k == 1) {
+        if (expert < 7) { return 2.0 }
+        if (expert < 9) { return 1.0 }
+    }
+    if (k == 2) {
+        if (expert % 2 == 0) { return 1.0 }
+        return -1.0
+    }
+    return 0.0
+}
+
+main()<Int> -> {
+    if (tensor_init() != 0) { return 1 }
+    stream<Int> = cuda_stream_nonblocking()
+    kernels<Int> = module_load_path("native/build/glm_route_select.ptx")
+    control<Int> = module_func(kernels, "glm_route_project_coalesced")
+    screen<Int> = module_func(kernels, "glm_route_interval_project")
+    shortlist<Int> = module_func(kernels, "glm_route_interval_shortlist")
+    exact<Int> = module_func(kernels, "glm_route_interval_exact")
+    select_route<Int> = module_func(kernels, "glm_route_select_warps")
+    if (stream == 0 || control == 0 || screen == 0 || shortlist == 0 || exact == 0 || select_route == 0) { return 2 }
+    rows<Int> = 4
+    hidden_bytes<Int> = rows * 4096 * 8
+    weight_bytes<Int> = 4096 * 288 * 2
+    bias_bytes<Int> = 288 * 8
+    logit_bytes<Int> = rows * 288 * 8
+    interval_bytes<Int> = rows * 288 * 16
+    shortlist_bytes<Int> = rows * 33 * 8
+    pair_bytes<Int> = rows * 16 * 8
+    input_bytes<Int> = hidden_bytes + weight_bytes + bias_bytes
+    resident<Int> = dev_alloc(input_bytes + 2 * logit_bytes + interval_bytes + shortlist_bytes + 2 * pair_bytes + 320)
+    host<Int> = pinned_alloc(input_bytes + 320 + 2 * pair_bytes + shortlist_bytes)
+    if (resident == 0 || host == 0) { return 2 }
+
+    bias<Int> = resident + hidden_bytes + weight_bytes
+    reference<Int> = resident + input_bytes
+    candidate<Int> = reference + logit_bytes
+    bounds<Int> = candidate + logit_bytes
+    candidates<Int> = bounds + interval_bytes
+    reference_pairs<Int> = candidates + shortlist_bytes
+    candidate_pairs<Int> = reference_pairs + pair_bytes
+    args<Int> = candidate_pairs + pair_bytes
+    stage<Int> = host + input_bytes
+    reference_results<Int> = stage + 320
+    candidate_results<Int> = reference_results + pair_bytes
+    shortlist_results<Int> = candidate_results + pair_bytes
+    freedom {
+        for (i in 0..rows * 4096 - 1) { at(from<loc<Float>>(host + i * 8)) = 0.0 }
+        at(from<loc<Float>>(host)) = 1.0
+        at(from<loc<Float>>(host + (2 * 4096 + 1) * 8)) = 1.0
+        at(from<loc<Float>>(host + (3 * 4096 + 2) * 8)) = 1e45
+        for (i in 0..287) { at(from<loc<Float>>(host + hidden_bytes + weight_bytes + i * 8)) = 0.0 }
+        for (k in 0..4095) {
+            for (expert in 0..287) {
+                at(from<loc<Float32>>(stage)) = fixture_weight(k, expert)
+                bits<UInt16> = (at(from<loc<UInt32>>(stage)) >> 16) as UInt16
+                at(from<loc<UInt16>>(host + hidden_bytes + (k * 288 + expert) * 2)) = bits
+            }
+        }
+    }
+    device_parameter_block(stage, [resident, resident + hidden_bytes, reference, rows, 0, 0, 0, 0, 0])
+    device_parameter_block(stage + 80, [resident, resident + hidden_bytes, candidate, bias, rows, 0, bounds, candidates, 0])
+    device_parameter_block(stage + 160, [reference, bias, reference_pairs, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(stage + 240, [candidate, bias, candidate_pairs, 0, 0, 0, 0, 0, 0])
+    freedom {
+        at(from<loc<Float>>(stage + 184)) = 2.5
+        at(from<loc<Float>>(stage + 264)) = 2.5
+    }
+    rc0<Int> = tensor_upload_on(stream, resident, host, input_bytes) as Int
+    if (rc0 != 0) { println("GLM_ROUTE_FIXTURE_CUDA_FAIL step=0 rc=" + rc0.to_string()); return 3 }
+    rc1<Int> = tensor_upload_on(stream, args, stage, 320) as Int
+    if (rc1 != 0) { println("GLM_ROUTE_FIXTURE_CUDA_FAIL step=1 rc=" + rc1.to_string()); return 3 }
+    rc2<Int> = launch1_on(stream, control, rows * 18, 32, args) as Int
+    if (rc2 != 0) { println("GLM_ROUTE_FIXTURE_CUDA_FAIL step=2 rc=" + rc2.to_string()); return 3 }
+    rc3<Int> = launch1_on(stream, select_route, rows, 256, args + 160) as Int
+    if (rc3 != 0) { println("GLM_ROUTE_FIXTURE_CUDA_FAIL step=3 rc=" + rc3.to_string()); return 3 }
+    rc4<Int> = launch1_on(stream, screen, rows * 18, 256, args + 80) as Int
+    if (rc4 != 0) { println("GLM_ROUTE_FIXTURE_CUDA_FAIL step=4 rc=" + rc4.to_string()); return 3 }
+    rc5<Int> = launch1_on(stream, shortlist, rows, 256, args + 80) as Int
+    if (rc5 != 0) { println("GLM_ROUTE_FIXTURE_CUDA_FAIL step=5 rc=" + rc5.to_string()); return 3 }
+    rc6<Int> = launch1_on(stream, exact, rows * 32, 128, args + 80) as Int
+    if (rc6 != 0) { println("GLM_ROUTE_FIXTURE_CUDA_FAIL step=6 rc=" + rc6.to_string()); return 3 }
+    rc7<Int> = launch1_on(stream, select_route, rows, 256, args + 240) as Int
+    if (rc7 != 0) { println("GLM_ROUTE_FIXTURE_CUDA_FAIL step=7 rc=" + rc7.to_string()); return 3 }
+    rc8<Int> = tensor_download_on(stream, reference_results, reference_pairs, pair_bytes) as Int
+    if (rc8 != 0) { println("GLM_ROUTE_FIXTURE_CUDA_FAIL step=8 rc=" + rc8.to_string()); return 3 }
+    rc9<Int> = tensor_download_on(stream, candidate_results, candidate_pairs, pair_bytes) as Int
+    if (rc9 != 0) { println("GLM_ROUTE_FIXTURE_CUDA_FAIL step=9 rc=" + rc9.to_string()); return 3 }
+    rc10<Int> = tensor_download_on(stream, shortlist_results, candidates, shortlist_bytes) as Int
+    if (rc10 != 0) { println("GLM_ROUTE_FIXTURE_CUDA_FAIL step=10 rc=" + rc10.to_string()); return 3 }
+    rc11<Int> = cuda_stream_sync(stream) as Int
+    if (rc11 != 0) { println("GLM_ROUTE_FIXTURE_CUDA_FAIL step=11 rc=" + rc11.to_string()); return 3 }
+
+    expected<[Int;4]> = [8, -1, 9, -1]
+    freedom {
+        for (row in 0..rows - 1) {
+            count<Int> = at(from<loc<Int>>(shortlist_results + row * 33 * 8))
+            println("GLM_ROUTER_INTERVAL_FIXTURE row=" + row.to_string() + " exact_candidates=" + count.to_string())
+            if (count != expected[row]) { return 4 }
+        }
+        for (word in 0..rows * 16 - 1) {
+            if (at(from<loc<Int>>(reference_results + word * 8)) !=
+                at(from<loc<Int>>(candidate_results + word * 8))) { return 5 }
+        }
+    }
+    pinned_free(host)
+    dev_free(resident)
+    cuda_stream_destroy(stream)
+    println("GLM_ROUTER_INTERVAL_FIXTURE_OK rows=4 exact_pairs=32")
+    return 0
+}
