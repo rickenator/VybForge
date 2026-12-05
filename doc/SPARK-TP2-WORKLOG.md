@@ -5487,3 +5487,17 @@ eight output rows in 6,720 shared bytes. The SM86 assembler reports
 52 registers in the entry, no spills, and the expected shared size.
 The paired fidelity and verifier comparison is the next gate.
 [EXL3 traversal receipts](https://github.com/rickenator/VybForge/blob/32d4a71/doc/benchmarks/2026-12-03-spark-target-layout/verifier-oracle-traffic/wider-windows.md)
+
+The eight-row EXL3 test at fe0f692 passed both exact 45-layer
+
+captures, changing-prefix rollback and all 160 code IDs. It accepted
+
+all 149 supplied proposals and measured 40.5177 target tokens/s
+
+against 40.2459 with four-row panels in the combined build.
+
+This is one uninstrumented diagnostic per build. Wider target
+
+graphs and live draft acceptance still determine the path to 100.
+
+[Eight-row EXL3 receipts](https://github.com/rickenator/VybForge/tree/codex/spark-exl3-eight-row-phases/doc/benchmarks/2026-12-03-spark-target-layout/exl3-eight-row-phases)
