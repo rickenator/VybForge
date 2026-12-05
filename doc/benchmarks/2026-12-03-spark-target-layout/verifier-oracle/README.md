@@ -21,3 +21,9 @@ bash "$script" RUN_TAG_MATH math
 ```
 
 [Code timing](code/oracle-timing.log) · [Code token check](code/parity.log)
+
+Math also matched all 160 native greedy IDs and accepted all 149
+supplied proposals across 10 target passes. It measured 38.5027
+tokens/s over 144 CLI arrivals with a 413 ms median positive gap.
+Time to first token was 2,901 ms for code and 3,480 ms for math.
+[Math timing](math/oracle-timing.log) · [Math token check](math/parity.log)
