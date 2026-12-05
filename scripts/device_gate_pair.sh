@@ -297,21 +297,50 @@ gate_program=(
     "$test_source"
 )
 
+terminate_gate_rank() {
+    local rank=$1
+    # The timeout PID belongs to this run directory. Check its working
+    # directory and executable name before signaling it.
+    ssh -o ConnectTimeout=5 "${nodes[rank]}" \
+        "cd $remote_stage && if read -r pid < gate.pid &&
+            [[ \$pid =~ ^[1-9][0-9]*\$ && \$(readlink /proc/\$pid/cwd) == $remote_stage &&
+                \$(cat /proc/\$pid/comm 2>/dev/null) == timeout ]]; then
+            kill -TERM \$pid
+        fi" || true
+}
+
 pids=()
 printf -v remote_stage '%q' "$stage"
 for rank in 0 1; do
     printf -v launch '%q ' timeout -k 30s 1800s env "${gate_env[@]}" \
         "VYBFORGE_DEVICE_GATE_CAPTURE=$stage/rank$rank.numeric" "RANK=$rank" "${gate_program[@]}"
-    ssh -o ConnectTimeout=5 "${nodes[rank]}" "cd $remote_stage && $launch" \
+    ssh -o ConnectTimeout=5 "${nodes[rank]}" \
+        "cd $remote_stage && printf '%s\\n' \"\$\$\" >gate.pid && exec $launch" \
         >"$artifacts/rank$rank.log" 2>&1 &
     pids+=("$!")
     if [[ $rank == 0 ]]; then sleep 4; fi
 done
 
 rc=0
+pending=(1 1)
+while (( pending[0] || pending[1] )); do
+    for rank in 0 1; do
+        if (( ! pending[rank] )) || kill -0 "${pids[rank]}" 2>/dev/null; then continue; fi
+        pending[rank]=0
+        if ! wait "${pids[rank]}" ||
+            ! grep -q "^GLM_DEVICE_GATE_CAPTURE_OK rank=$rank tensors=138$" "$artifacts/rank$rank.log"; then
+            if (( rc == 0 )); then
+                printf 'Paired gate rank %s failed before completing its capture\n' "$rank" >&2
+                peer=$((1 - rank))
+                if (( pending[peer] )); then terminate_gate_rank "$peer"; fi
+            fi
+            rc=1
+        fi
+    done
+    if (( pending[0] || pending[1] )); then sleep 1; fi
+done
+
 for rank in 0 1; do
-    if ! wait "${pids[rank]}"; then rc=1; fi
-    if ! grep -q "^GLM_DEVICE_GATE_CAPTURE_OK rank=$rank tensors=138$" "$artifacts/rank$rank.log"; then rc=1; fi
     if scp -q "${nodes[rank]}:$stage/rank$rank.numeric" "$artifacts/rank$rank.numeric.partial"; then
         mv -- "$artifacts/rank$rank.numeric.partial" "$artifacts/rank$rank.numeric" || rc=1
     else
