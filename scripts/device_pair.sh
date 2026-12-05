@@ -324,6 +324,7 @@ if [[ -n $dflash_checkpoint ]]; then
         kernels+=(glm_dflash_mma)
     fi
 fi
+if [[ ${VYBFORGE_DEVICE_HEAD_INTERVAL:-0} == 1 ]]; then kernels+=(glm_head_interval_mma); fi
 ptx=()
 for kernel in "${kernels[@]}"; do ptx+=("native/build/$kernel.ptx"); done
 if [[ $attn_prefetch == 1 ]]; then ptx+=(native/build/glm_attention_prefetch.ptx); fi
@@ -383,6 +384,7 @@ rank_env=(
     "VYBFORGE_DEVICE_ROUTER_PRODUCTS=$router_products"
     "VYBFORGE_DEVICE_ROUTER_LIVE=${VYBFORGE_DEVICE_ROUTER_LIVE:-0}"
     "VYBFORGE_DEVICE_ROUTE_PREFIX=$route_prefix"
+    "VYBFORGE_DEVICE_HEAD_INTERVAL=${VYBFORGE_DEVICE_HEAD_INTERVAL:-0}"
     "VYBFORGE_DEVICE_WIDE_TARGET_K8=$wide_target_k8"
     "VYBFORGE_DEVICE_ROUTER_WARPS=$router_warps"
     "VYBFORGE_DEVICE_KDA_BETA_STAGE=$kda_beta_stage"

@@ -190,6 +190,7 @@ nodes=("${TP_LEFTY:-lefty.tail62b3b3.ts.net}" "${TP_RIGHTY:-righty.tail62b3b3.ts
 peer=${TP_LEFTY_PEER_IP:-192.168.192.1}
 port=${TP_DEVICE_PORT:-18446}
 ptx=(native/build/{kda_decode,glm_kda_batch,dsa_mla,bfgemm,glm_bf16_row,layer,glm_shared_ffn,glm_route_select,exl3,exl3mv,glm_exl3_stage,glm_exl3_stage_pair,glm_exl3_stage_trellis,glm_exl3_stage_fused,glm_exl3_stage_fused_wide,glm_exl3_stage_fused_reduce,glm_exl3_stage_fused_reduce2,glm_exl3_stage_fused_reduce16,lm_head}.ptx)
+if [[ ${VYBFORGE_DEVICE_HEAD_INTERVAL:-0} == 1 ]]; then ptx+=(native/build/glm_head_interval_mma.ptx); fi
 if [[ ${VYBFORGE_DEVICE_EXL3_PANEL:-0} == 1 ]]; then ptx+=(native/build/glm_exl3_stage_fused_reduce_panel.ptx); fi
 if [[ $attn_prefetch == 1 ]]; then ptx+=(native/build/glm_attention_prefetch.ptx); fi
 sm121=${VYBFORGE_DEVICE_SM121:-0}
@@ -242,6 +243,7 @@ gate_env=(
     "VYBFORGE_DEVICE_ROUTER_PRODUCTS=$router_products"
     "VYBFORGE_DEVICE_ROUTER_LIVE=${VYBFORGE_DEVICE_ROUTER_LIVE:-0}"
     "VYBFORGE_DEVICE_ROUTE_PREFIX=$route_prefix"
+    "VYBFORGE_DEVICE_HEAD_INTERVAL=${VYBFORGE_DEVICE_HEAD_INTERVAL:-0}"
     "VYBFORGE_DEVICE_WIDE_TARGET_K8=$wide_target_k8"
     "VYBFORGE_DEVICE_ROUTER_WARPS=$router_warps"
     "VYBFORGE_DEVICE_KDA_BETA_STAGE=$kda_beta_stage"

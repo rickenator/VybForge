@@ -1046,3 +1046,183 @@ glm_mtp_residual_norm(p<Int>) -> {
         i = i + dim_x()
     }
 }
+
+head_interval_active(live<Int>, row<Int>)<Bool> -> {
+    if (live == 0) { return true }
+    count<Int> = ld_i64(live)
+    return count <= 0 || row < count
+}
+
+head_interval_square_sum(local<Float32>)<Float32> -> {
+    t<Int> = tid_x()
+    sum<Float32> = local
+    st_shared_f32(t, sum)
+    kernel_barrier()
+    stride<Int> = 128
+    while (stride > 0) {
+        if (t < stride) {
+            sum = sum + ld_shared_f32(t + stride)
+            st_shared_f32(t, sum)
+        }
+        kernel_barrier()
+        stride = stride / 2
+    }
+    return ld_shared_f32(0)
+}
+
+// Vocabulary norms are fixed across all requests. Padding covers the
+// positive FP32 square sum and sqrt rounding.
+glm_head_interval_weight_norm(p<Int>) -> {
+    weights<Int> = ld_i64(p) + blk_x() * 4096 * 2
+    norms<Int> = ld_i64(p + 8)
+    t<Int> = tid_x()
+    square<Float32> = 0.0
+    k<Int> = t
+    while (k < 4096) {
+        value<Float32> = ld_bf16(weights + k * 2) as Float32
+        square = square + value * value
+        k = k + 256
+    }
+    total<Float32> = head_interval_square_sum(square)
+    if (t == 0) {
+        norm<Float> = 1.001 * ((sqrt_f32(total) as Float) + 1e-16)
+        st_f64(norms + blk_x() * 8, norm)
+    }
+}
+
+glm_head_interval_activation(p<Int>) -> {
+    row<Int> = blk_x()
+    input<Int> = ld_i64(p) + row * 4096 * 8
+    rounded<Int> = ld_i64(p + 8) + row * 4096 * 2
+    radii<Int> = ld_i64(p + 16)
+    live<Int> = ld_i64(p + 24)
+    xnorm<Float32> = 0.0
+    difference<Float32> = 0.0
+    t<Int> = tid_x()
+    k<Int> = t
+    active<Bool> = head_interval_active(live, row)
+    while (k < 4096) {
+        x<Float32> = 0.0
+        if (active) { x = ld_f64(input + k * 8) as Float32 }
+        bits<UInt32> = f32_bits(x)
+        code<UInt32> = (bits + 32767 + ((bits >> 16) & 1)) >> 16
+        st_u16(rounded + k * 2, code as UInt16)
+        y<Float32> = f32_from_bits(code << 16)
+        delta<Float32> = x - y
+        xnorm = xnorm + x * x
+        difference = difference + delta * delta
+        k = k + 256
+    }
+    sum_x<Float32> = head_interval_square_sum(xnorm)
+    // Every lane consumes the first reduction before reusing its shared slots.
+    kernel_barrier()
+    sum_delta<Float32> = head_interval_square_sum(difference)
+    if (t == 0) {
+        // The input rounding term is separate from the accumulation
+        // error of the approximate and the reference projections.
+        radius<Float> = 1.001 * (1.002 * (sqrt_f32(sum_delta) as Float) + 0.002 * (sqrt_f32(sum_x) as Float) + 1e-16)
+        st_f64(radii + row * 8, radius)
+    }
+}
+
+glm_head_interval_lower(p<Int>) -> {
+    partials<Int> = ld_i64(p)
+    norms<Int> = ld_i64(p + 8)
+    radii<Int> = ld_i64(p + 16)
+    upper<Int> = ld_i64(p + 24)
+    pairs<Int> = ld_i64(p + 32)
+    first<Int> = ld_i64(p + 40)
+    live<Int> = ld_i64(p + 48)
+    row<Int> = blk_x() / 303
+    t<Int> = tid_x()
+    word<Int> = blk_x() % 303 * 256 + t
+    best<Float> = -1e100
+    token<Float> = -2.0
+    if (word < 77440 && head_interval_active(live, row)) {
+        index<Int> = row * 77440 + word
+        estimate<Float> = 0.0
+        for (split in 0..7) {
+            estimate = estimate + (ld_f32(partials + (split * 16 * 77440 + index) * 4) as Float)
+        }
+        error<Float> = ld_f64(norms + word * 8) * ld_f64(radii + row * 8) + 1e-30
+        high<Float> = 1e100
+        if (estimate - estimate == 0.0 && error >= 0.0 && error < 1e32) {
+            best = estimate - error
+            high = estimate + error
+        }
+        token = (word + first) as Float
+        st_f64(upper + index * 8, high)
+    }
+    st_shared_f64(t * 2, token)
+    st_shared_f64(t * 2 + 1, best)
+    kernel_barrier()
+    stride<Int> = 128
+    while (stride > 0) {
+        if (t < stride) {
+            offset<Int> = (t + stride) * 2
+            other<Float> = ld_shared_f64(offset)
+            score<Float> = ld_shared_f64(offset + 1)
+            if (pick_head_pair(other, score, token, best)) { token = other; best = score }
+            st_shared_f64(t * 2, token)
+            st_shared_f64(t * 2 + 1, best)
+        }
+        kernel_barrier()
+        stride = stride / 2
+    }
+    if (t == 0) {
+        st_f64(pairs + blk_x() * 16, token)
+        st_f64(pairs + blk_x() * 16 + 8, best)
+    }
+}
+
+glm_head_interval_exact(p<Int>) -> {
+    input<Int> = ld_i64(p)
+    weights<Int> = ld_i64(p + 8)
+    upper<Int> = ld_i64(p + 16)
+    lower<Int> = ld_i64(p + 24)
+    pairs<Int> = ld_i64(p + 32)
+    first<Int> = ld_i64(p + 40)
+    live<Int> = ld_i64(p + 48)
+    row<Int> = blk_x() / 4840
+    out<Int> = pairs + blk_x() * 16
+    if (!head_interval_active(live, row)) {
+        if (tid_x() == 0) { st_f64(out, -2.0); st_f64(out + 8, 0.0) }
+        return
+    }
+    t<Int> = tid_x()
+    group<Int> = t / 16
+    lane<Int> = t % 16
+    word<Int> = blk_x() % 4840 * 16 + group
+    token<Float> = -2.0
+    a<Float32> = 0.0
+    b<Float32> = 0.0
+    floor<Float> = ld_f64(lower + row * 16 + 8)
+    if (ld_f64(upper + (row * 77440 + word) * 8) >= floor) {
+        source<Int> = input + row * 4096 * 8
+        weight<Int> = weights + word * 4096 * 2
+        k<Int> = lane * 2
+        while (k < 4096) {
+            pack<UInt32> = ld_u32(weight + k * 2)
+            left<Float32> = f32_from_bits(pack << 16)
+            right<Float32> = f32_from_bits(pack & (4294901760 as UInt32))
+            a = a + (ld_f64(source + k * 8) as Float32) * left
+            b = b + (ld_f64(source + (k + 1) * 8) as Float32) * right
+            k = k + 32
+        }
+        token = (first + word) as Float
+    }
+    score<Float> = head_half_warp_sum(a, b)
+    if (lane == 0) { head_packed_record(0, group, token, score, 0, word, 77440) }
+    kernel_barrier()
+    if (t == 0) {
+        token = -2.0
+        score = 0.0
+        for (i in 0..15) {
+            id<Float> = ld_shared_f64(i * 2)
+            value<Float> = ld_shared_f64(i * 2 + 1)
+            if (pick_head_pair(id, value, token, score)) { token = id; score = value }
+        }
+        st_f64(out, token)
+        st_f64(out + 8, score)
+    }
+}

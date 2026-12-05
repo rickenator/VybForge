@@ -1,6 +1,6 @@
 // Packed vocabulary shards and token selection for the resident stack.
 import env::{env_get}
-import tensor::{module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
+import tensor::{module_load_path, module_func, dev_alloc, dev_free, pinned_alloc, pinned_free, tensor_upload_on, launch1_on}
 import cuda_graph::{cuda_graph_begin_on, cuda_graph_end, cuda_graph_enqueue, cuda_graph_release, cuda_stream_sync}
 import gx::{GxLoc, gx_resolve}
 import glm_device_kda_load::{glm_device_read_slice}
@@ -178,8 +178,80 @@ glm_device_head_normalized_rows_create(state<their<GlmDeviceToken> const>, lm<In
 share(all)
 glm_device_head_batch_active_create(state<their<GlmDeviceToken> const>, lm<Int>, residual<Int>,
                                     rows<Int>, live<Int>)<GlmDeviceHeadBatch> -> {
+    if (rows == 16 && live != 0 && (env_get("VYBFORGE_DEVICE_HEAD_INTERVAL") else "0") == "1") {
+        return glm_device_head_interval_create(state, lm, residual, live)
+    }
     return glm_device_head_rows_create(state, lm, residual, rows, false, false, live)
 }
+
+glm_device_head_interval_create(state<their<GlmDeviceToken> const>, lm<Int>, residual<Int>,
+                               live<Int>)<GlmDeviceHeadBatch> -> {
+    empty<GlmDeviceHeadBatch> = glm_device_head_empty()
+    if (state.arena == 0 || lm == 0 || residual == 0 || live == 0) { return empty }
+    mma_module<Int> = module_load_path("native/build/glm_head_interval_mma.ptx")
+    if (mma_module == 0) { return empty }
+    mma<Int> = module_func(mma_module, "glm_head_interval_mma")
+    normalize<Int> = module_func(lm, "glm_head_normalize_one")
+    norm<Int> = module_func(lm, "glm_head_interval_weight_norm")
+    round_input<Int> = module_func(lm, "glm_head_interval_activation")
+    lower<Int> = module_func(lm, "glm_head_interval_lower")
+    exact<Int> = module_func(lm, "glm_head_interval_exact")
+    pick<Int> = module_func(lm, "glm_head_pick")
+    if (mma == 0 || normalize == 0 || norm == 0 || round_input == 0 ||
+        lower == 0 || exact == 0 || pick == 0) { return empty }
+
+    rows<Int> = 16
+    width<Int> = 4096
+    words<Int> = 77440
+    lower_blocks<Int> = (words + 255) / 256
+    exact_blocks<Int> = words / 16
+    arg_bytes<Int> = 720
+    // One persistent arena for the projections, interval bounds and rank candidates.
+    arena_bytes<Int> = rows * width * 10 + rows * 8 + words * 8 +
+        rows * words * 40 + rows * exact_blocks * 16 + rows * 56 + arg_bytes
+    arena<Int> = dev_alloc(arena_bytes)
+    if (arena == 0) { return empty }
+    host<Int> = pinned_alloc(arg_bytes)
+    if (host == 0) { dev_free(arena); return empty }
+    rounded<Int> = arena + rows * width * 8
+    radii<Int> = rounded + rows * width * 2
+    norms<Int> = radii + rows * 8
+    partials<Int> = norms + words * 8
+    upper<Int> = partials + rows * words * 8 * 4
+    blocks<Int> = upper + rows * words * 8
+    candidates<Int> = blocks + rows * exact_blocks * 16
+    gathered<Int> = candidates + rows * 16
+    tokens<Int> = gathered + rows * 32
+    params<Int> = tokens + rows * 8
+    device_parameter_block(host, [residual, state.head_norm, arena, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 80, [arena, rounded, radii, live, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 160, [rounded, state.head_weights, partials, rows, words, width, 0, 0, 0])
+    device_parameter_block(host + 240, [gathered, tokens, rows, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 320, [partials, norms, radii, upper, blocks, state.first_vocab, live, 0, 0])
+    device_parameter_block(host + 400, [blocks, candidates, lower_blocks, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 480, [arena, state.head_weights, upper, candidates, blocks,
+        state.first_vocab, live, 0, 0])
+    device_parameter_block(host + 560, [blocks, candidates, exact_blocks, 0, 0, 0, 0, 0, 0])
+    device_parameter_block(host + 640, [state.head_weights, norms, 0, 0, 0, 0, 0, 0, 0])
+    stream<Int> = state.stream
+    rc<Int> = tensor_upload_on(stream, params, host, arg_bytes)
+    if (rc == 0) { rc = launch1_on(stream, norm, words, 256, params + 640) as Int }
+    ready<Int> = cuda_stream_sync(stream)
+    pinned_free(host)
+    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(arena); return empty }
+    rc = launch1_on(stream, normalize, rows, 256, params) as Int
+    if (rc == 0) { rc = launch1_on(stream, round_input, rows, 256, params + 80) as Int }
+    if (rc == 0) { rc = launch1_on(stream, mma, words / 128 * 8, 256, params + 160) as Int }
+    if (rc == 0) { rc = launch1_on(stream, lower, rows * lower_blocks, 256, params + 320) as Int }
+    if (rc == 0) { rc = launch1_on(stream, pick, rows, 256, params + 400) as Int }
+    if (rc == 0) { rc = launch1_on(stream, exact, rows * exact_blocks, 256, params + 480) as Int }
+    if (rc == 0) { rc = launch1_on(stream, pick, rows, 256, params + 560) as Int }
+    graph<Int> = cuda_graph_end(stream, rc)
+    if (graph == 0) { dev_free(arena); return empty }
+    return GlmDeviceHeadBatch { arena = arena, graph = graph, stream = stream, params = params, rows = rows,
+        pick = state.pick_fn, candidates = candidates, gathered = gathered, tokens = tokens, logits = 0 }
+}
+
 
 glm_device_head_rows_create(state<their<GlmDeviceToken> const>, lm<Int>, residual<Int>,
                              rows<Int>, capture<Bool>, normalized<Bool>, live<Int>)<GlmDeviceHeadBatch> -> {

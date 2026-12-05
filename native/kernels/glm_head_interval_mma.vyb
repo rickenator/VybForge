@@ -1,0 +1,66 @@
+glm_head_interval_mma(p<Int>) -> {
+    input<Int> = ld_i64(p)
+    weights<Int> = ld_i64(p + 8)
+    partial<Int> = ld_i64(p + 16)
+    columns<Int> = ld_i64(p + 32)
+    width<Int> = ld_i64(p + 40)
+    blocks<Int> = columns / 128
+    split<Int> = blk_x() / blocks
+    column_base<Int> = (blk_x() % blocks) * 128 + (tid_x() / 32) * 16
+    lane<Int> = tid_x() % 32
+    group<Int> = lane / 4
+    pair<Int> = (lane % 4) * 2
+    column<Int> = column_base + group
+    span<Int> = width / 8
+    k_start<Int> = split * span
+    tile<Int> = k_start
+    d0<Float32> = 0.0
+    d1<Float32> = 0.0
+    d2<Float32> = 0.0
+    d3<Float32> = 0.0
+    c0<Float32> = 0.0
+    c1<Float32> = 0.0
+    c2<Float32> = 0.0
+    c3<Float32> = 0.0
+    while (tile < k_start + span) {
+        k<Int> = tile + pair
+        weight<Int> = weights + (column * width + k) * 2
+        a0<UInt32> = ld_u32(weight)
+        a1<UInt32> = ld_u32(weight + width * 16)
+        a2<UInt32> = ld_u32(weight + 16)
+        a3<UInt32> = ld_u32(weight + width * 16 + 16)
+        b<Int> = input + (group * width + k) * 2
+        b0<UInt32> = ld_u32(b)
+        b1<UInt32> = ld_u32(b + 16)
+        next0<Float32> = mma_16816_bf16(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3, 0)
+        next1<Float32> = mma_16816_bf16(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3, 1)
+        next2<Float32> = mma_16816_bf16(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3, 2)
+        next3<Float32> = mma_16816_bf16(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3, 3)
+        c0 = next0
+        c1 = next1
+        c2 = next2
+        c3 = next3
+        second<Int> = b + 8 * width * 2
+        second0<UInt32> = ld_u32(second)
+        second1<UInt32> = ld_u32(second + 16)
+        lower0<Float32> = mma_16816_bf16(a0, a1, a2, a3, second0, second1, d0, d1, d2, d3, 0)
+        lower1<Float32> = mma_16816_bf16(a0, a1, a2, a3, second0, second1, d0, d1, d2, d3, 1)
+        lower2<Float32> = mma_16816_bf16(a0, a1, a2, a3, second0, second1, d0, d1, d2, d3, 2)
+        lower3<Float32> = mma_16816_bf16(a0, a1, a2, a3, second0, second1, d0, d1, d2, d3, 3)
+        d0 = lower0
+        d1 = lower1
+        d2 = lower2
+        d3 = lower3
+        tile = tile + 16
+    }
+    dst<Int> = partial + ((split * 16 + pair) * columns + column) * 4
+    st_f32(dst, c0)
+    st_f32(dst + columns * 4, c1)
+    st_f32(dst + 32, c2)
+    st_f32(dst + (columns + 8) * 4, c3)
+    next<Int> = dst + columns * 32
+    st_f32(next, d0)
+    st_f32(next + columns * 4, d1)
+    st_f32(next + 32, d2)
+    st_f32(next + (columns + 8) * 4, d3)
+}
