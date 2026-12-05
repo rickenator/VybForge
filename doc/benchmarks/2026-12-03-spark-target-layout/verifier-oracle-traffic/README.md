@@ -24,3 +24,8 @@ script=doc/benchmarks/2026-12-03-spark-target-layout/reproduce-verifier-oracle.s
 VYBFORGE_BENCH_ORACLE_TRAFFIC=1 bash "$script" RUN_TAG_CODE code
 VYBFORGE_BENCH_ORACLE_TRAFFIC=1 bash "$script" RUN_TAG_MATH math
 ```
+
+Math used 187,214,376,960 logical bytes along the rank critical path,
+or 173,850,034,176 with perfect balance. At the same bandwidth the
+routed-only estimates are 191.98 and 206.74 tokens/s. Each rank
+verified ten windows and emitted all 160 expected greedy IDs.
