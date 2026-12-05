@@ -189,7 +189,7 @@ glm_device_head_interval_create(state<their<GlmDeviceToken> const>, lm<Int>, res
     empty<GlmDeviceHeadBatch> = glm_device_head_empty()
     if (state.arena == 0 || lm == 0 || residual == 0 || live == 0) { return empty }
     mma_module<Int> = module_load_path("native/build/glm_head_interval_mma.ptx")
-    if (mma_module == 0) { return empty }
+    if (mma_module == 0) { println("GLM_HEAD_INTERVAL_INIT_FAIL stage=module"); return empty }
     mma<Int> = module_func(mma_module, "glm_head_interval_mma")
     normalize<Int> = module_func(lm, "glm_head_normalize_one")
     norm<Int> = module_func(lm, "glm_head_interval_weight_norm")
@@ -198,7 +198,10 @@ glm_device_head_interval_create(state<their<GlmDeviceToken> const>, lm<Int>, res
     exact<Int> = module_func(lm, "glm_head_interval_exact")
     pick<Int> = module_func(lm, "glm_head_pick")
     if (mma == 0 || normalize == 0 || norm == 0 || round_input == 0 ||
-        lower == 0 || exact == 0 || pick == 0) { return empty }
+        lower == 0 || exact == 0 || pick == 0) {
+        println("GLM_HEAD_INTERVAL_INIT_FAIL stage=functions")
+        return empty
+    }
 
     rows<Int> = 16
     width<Int> = 4096
@@ -210,7 +213,7 @@ glm_device_head_interval_create(state<their<GlmDeviceToken> const>, lm<Int>, res
     arena_bytes<Int> = rows * width * 10 + rows * 8 + words * 8 +
         rows * words * 40 + rows * exact_blocks * 16 + rows * 56 + arg_bytes
     arena<Int> = dev_alloc(arena_bytes)
-    if (arena == 0) { return empty }
+    if (arena == 0) { println("GLM_HEAD_INTERVAL_INIT_FAIL stage=arena bytes=" + arena_bytes.to_string()); return empty }
     host<Int> = pinned_alloc(arg_bytes)
     if (host == 0) { dev_free(arena); return empty }
     rounded<Int> = arena + rows * width * 8
@@ -238,7 +241,16 @@ glm_device_head_interval_create(state<their<GlmDeviceToken> const>, lm<Int>, res
     if (rc == 0) { rc = launch1_on(stream, norm, words, 256, params + 640) as Int }
     ready<Int> = cuda_stream_sync(stream)
     pinned_free(host)
-    if (rc != 0 || ready != 0 || cuda_graph_begin_on(stream) != 0) { dev_free(arena); return empty }
+    if (rc != 0 || ready != 0) {
+        println("GLM_HEAD_INTERVAL_INIT_FAIL stage=prepare rc=" + rc.to_string() + " sync=" + ready.to_string())
+        dev_free(arena)
+        return empty
+    }
+    if (cuda_graph_begin_on(stream) != 0) {
+        println("GLM_HEAD_INTERVAL_INIT_FAIL stage=capture_begin")
+        dev_free(arena)
+        return empty
+    }
     rc = launch1_on(stream, normalize, rows, 256, params) as Int
     if (rc == 0) { rc = launch1_on(stream, round_input, rows, 256, params + 80) as Int }
     if (rc == 0) { rc = launch1_on(stream, mma, words / 128 * 8, 256, params + 160) as Int }
@@ -247,7 +259,12 @@ glm_device_head_interval_create(state<their<GlmDeviceToken> const>, lm<Int>, res
     if (rc == 0) { rc = launch1_on(stream, exact, rows * exact_blocks, 256, params + 480) as Int }
     if (rc == 0) { rc = launch1_on(stream, pick, rows, 256, params + 560) as Int }
     graph<Int> = cuda_graph_end(stream, rc)
-    if (graph == 0) { dev_free(arena); return empty }
+    if (graph == 0) {
+        println("GLM_HEAD_INTERVAL_INIT_FAIL stage=capture_end rc=" + rc.to_string())
+        dev_free(arena)
+        return empty
+    }
+    println("GLM_HEAD_INTERVAL_READY bytes=" + arena_bytes.to_string())
     return GlmDeviceHeadBatch { arena = arena, graph = graph, stream = stream, params = params, rows = rows,
         pick = state.pick_fn, candidates = candidates, gathered = gathered, tokens = tokens, logits = 0 }
 }
