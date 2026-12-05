@@ -481,3 +481,172 @@ route_group_batch(p<Int>, wide<Bool>, active_prefix<Bool>) -> {
     st_u32(offsets + group * 4, assigned as UInt32)
     for (i in 0..rows - 1) { st_f64(status + i * 8, 0.0) }
 }
+
+route_interval_active(p<Int>, row<Int>)<Bool> -> {
+    active<Int> = ld_i64(p + 40)
+    if (active == 0) { return true }
+    count<Int> = ld_i64(active)
+    return count <= 0 || row < count
+}
+
+// The first pass only bounds scores. It never supplies logits used to
+// form expert weights. One CTA owns sixteen coalesced experts.
+glm_route_interval_project(p<Int>) -> {
+    row<Int> = blk_x() / 18
+    if (!route_interval_active(p, row)) { return }
+    hidden<Int> = ld_i64(p) + row * 4096 * 8
+    weights<Int> = ld_i64(p + 8)
+    bias<Int> = ld_i64(p + 24)
+    intervals<Int> = ld_i64(p + 48) + row * 288 * 16
+    t<Int> = tid_x()
+    expert<Int> = blk_x() % 18 * 16 + t % 16
+    lane<Int> = t / 16
+    dot<Float32> = 0.0
+    magnitude<Float32> = 0.0
+    k<Int> = lane
+    while (k < 4096) {
+        x<Float32> = ld_f64(hidden + k * 8) as Float32
+        weight<Float32> = ld_bf16(weights + (k * 288 + expert) * 2) as Float32
+        term<Float32> = x * weight
+        dot = dot + term
+        absolute<Float32> = term
+        if (absolute < (0.0 as Float32)) { absolute = -absolute }
+        magnitude = magnitude + absolute
+        k = k + 16
+    }
+    st_shared_f32(t, dot)
+    st_shared_f32(t + 256, magnitude)
+    kernel_barrier()
+    stride<Int> = 128
+    while (stride >= 16) {
+        if (t < stride) {
+            dot = dot + ld_shared_f32(t + stride)
+            magnitude = magnitude + ld_shared_f32(t + 256 + stride)
+            st_shared_f32(t, dot)
+            st_shared_f32(t + 256, magnitude)
+        }
+        kernel_barrier()
+        stride = stride / 2
+    }
+    if (t < 16) {
+        b<Float> = ld_f64(bias + expert * 8)
+        lower<Float> = -1e60
+        upper<Float> = 1e60
+        if (magnitude - magnitude == (0.0 as Float32) && dot - dot == (0.0 as Float32) &&
+            b >= -1024.0 && b <= 1024.0) {
+            // At most 256 FP32 terms per lane and four levels of sums.
+            // The multiplier covers input rounding, products, both
+            // reductions, and the reference FP64 dot. The score radius
+            // also covers the clamped sigmoid's degree-eight exp error.
+            radius<Float> = 0.000025 * (1.0 + (magnitude as Float)) + 0.0000001
+            center<Float> = route_score(dot as Float) + b
+            lower = center - radius
+            upper = center + radius
+        }
+        st_f64(intervals + expert * 16, lower)
+        st_f64(intervals + expert * 16 + 8, upper)
+    }
+}
+
+// The eighth-largest lower bound is a safe cutoff. Keep every expert
+// whose upper bound can meet it, including ties. Large candidate sets
+// use the original full exact computation.
+glm_route_interval_shortlist(p<Int>) -> {
+    row<Int> = blk_x()
+    if (!route_interval_active(p, row)) { return }
+    intervals<Int> = ld_i64(p + 48) + row * 288 * 16
+    logits<Int> = ld_i64(p + 16) + row * 288 * 8
+    shortlist<Int> = ld_i64(p + 56) + row * 33 * 8
+    t<Int> = tid_x()
+    lane<Int> = t % 32
+    warp<Int> = t / 32
+    expert<Int> = t
+    while (expert < 288) {
+        st_shared_f64(expert, ld_f64(intervals + expert * 16))
+        st_f64(logits + expert * 8, f64_from_bits(-4503599627370496))
+        expert = expert + 256
+    }
+    kernel_barrier()
+    for (pick in 0..7) {
+        best<Float> = -1e60
+        id<Int> = -1
+        expert = t
+        while (expert < 288) {
+            value<Float> = ld_shared_f64(expert)
+            if (route_better(value, expert, best, id)) { best = value; id = expert }
+            expert = expert + 256
+        }
+        step<Int> = 16
+        while (step > 0) {
+            other<Float> = shfl_down_f64(best, step)
+            other_id<Int> = (shfl_down_u32((id + 1) as UInt32, step) as Int) - 1
+            if (lane + step < 32 && route_better(other, other_id, best, id)) { best = other; id = other_id }
+            step = step / 2
+        }
+        if (lane == 0) {
+            st_shared_f64(288 + warp, best)
+            st_shared_f64(296 + warp, id as Float)
+        }
+        kernel_barrier()
+        if (t == 0) {
+            best = -1e60
+            id = -1
+            for (group in 0..7) {
+                value<Float> = ld_shared_f64(288 + group)
+                candidate<Int> = ld_shared_f64(296 + group) as Int
+                if (route_better(value, candidate, best, id)) { best = value; id = candidate }
+            }
+            if (id >= 0) { st_shared_f64(id, -1e60) }
+            st_shared_f64(304, best)
+        }
+        kernel_barrier()
+    }
+    if (t == 0) {
+        cutoff<Float> = ld_shared_f64(304)
+        count<Int> = 0
+        for (i in 0..287) {
+            if (ld_f64(intervals + i * 16 + 8) >= cutoff) {
+                if (count < 32) { st_i64(shortlist + (count + 1) * 8, i) }
+                count = count + 1
+            }
+        }
+        if (count < 8 || count > 32) { count = -1 }
+        st_i64(shortlist, count)
+    }
+}
+
+// Materialize the original ordered FP64 dots only for retained experts.
+// The CUDA block stages products in order and does not reassociate sums.
+glm_route_interval_exact(p<Int>) -> {
+    row<Int> = blk_x() / 32
+    if (!route_interval_active(p, row)) { return }
+    slot<Int> = blk_x() % 32
+    shortlist<Int> = ld_i64(p + 56) + row * 33 * 8
+    count<Int> = ld_i64(shortlist)
+    if (count >= 0 && slot >= count) { return }
+    hidden<Int> = ld_i64(p) + row * 4096 * 8
+    weights<Int> = ld_i64(p + 8)
+    logits<Int> = ld_i64(p + 16) + row * 288 * 8
+    t<Int> = tid_x()
+    expert<Int> = slot
+    end<Int> = 288
+    if (count >= 0) {
+        expert = ld_i64(shortlist + (slot + 1) * 8)
+        end = expert + 1
+    }
+    while (expert < end) {
+        total<Float> = 0.0
+        for (tile in 0..31) {
+            k<Int> = tile * 128 + t
+            product<Float> = ld_f64(hidden + k * 8) * ld_bf16(weights + (k * 288 + expert) * 2)
+            st_shared_f64(t, product)
+            kernel_barrier()
+            if (t == 0) {
+                for (i in 0..127) { total = total + ld_shared_f64(i) }
+            }
+            kernel_barrier()
+        }
+        if (t == 0) { st_f64(logits + expert * 8, total) }
+        expert = expert + 32
+    }
+}
