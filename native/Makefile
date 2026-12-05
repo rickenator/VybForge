@@ -32,10 +32,10 @@ S02MODS := --module-path native/config --module-path native/json --module-path n
 # state path), iq2s.ptx and iq3s.ptx (W1: Ridge's FFN types, staged through the grid launcher)
 # unconditionally, so all three belong here: q8_0 was a latent gap — the file existed on disk from
 # an explicit `make q8_0` but a fresh `make verify` did not build it.
-KERNELS := gemm rmsnorm rmsnorm_blk math_probe layer deq q4k q6k qwen3 backprop train dtcvt gdn rope q5k attn35 q8_0 iq2s iq3s exl3 moe bfgemm glm_bf16_row lm_head glm_dflash_block kda_decode glm_kda_batch dsa_mla glm_route_select glm_shared_ffn bf16 exl3dq exl3mv exl3mv_compact glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 glm_exl3_stage_fused_reduce16 glm_exl3_stage_fused_reduce_panel
+KERNELS := gemm rmsnorm rmsnorm_blk math_probe layer deq q4k q6k qwen3 backprop train dtcvt gdn rope q5k attn35 q8_0 iq2s iq3s exl3 moe bfgemm glm_bf16_row lm_head glm_dflash_block kda_decode glm_kda_batch dsa_mla glm_route_select glm_shared_ffn bf16 exl3dq exl3mv exl3mv_compact glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 glm_exl3_stage_fused_reduce16 glm_exl3_stage_fused_reduce_panel glm_exl3_stage_fused_reduce_panel8
 PTX     := $(addprefix $(ROOT)/native/build/, $(addsuffix .ptx, $(KERNELS)))
 
-GLM53_KERNELS := gemm bf16 exl3 exl3dq exl3mv exl3mv_compact glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 glm_exl3_stage_fused_reduce16 glm_exl3_stage_fused_reduce_panel layer rmsnorm_blk bfgemm glm_bf16_row lm_head glm_dflash_block kda_decode glm_kda_batch dsa_mla glm_route_select glm_shared_ffn
+GLM53_KERNELS := gemm bf16 exl3 exl3dq exl3mv exl3mv_compact glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 glm_exl3_stage_fused_reduce16 glm_exl3_stage_fused_reduce_panel layer rmsnorm_blk bfgemm glm_bf16_row lm_head glm_dflash_block kda_decode glm_kda_batch dsa_mla glm_route_select glm_shared_ffn glm_exl3_stage_fused_reduce_panel8
 
 .PHONY: glm53-ptx glm53-dspine-ptx glm53-prefetch-ptx glm53-draft-q4-ptx glm53-tensorcore-ptx glm53-dflash-mma-ptx glm53-head-interval-mma-ptx ridge-tensors ridge-tensors-check all verify gemm rmsnorm mathprobe layer gguf gguf-real q4k stack tensor decode gdecode ridge-kernels clean
 
@@ -91,8 +91,10 @@ $(ROOT)/native/build/glm_exl3_stage_fused_reduce.ptx: KERNEL_FLAGS = --kernel-sh
 $(ROOT)/native/build/glm_exl3_stage_fused_reduce2.ptx: KERNEL_FLAGS = --kernel-shared 6208
 $(ROOT)/native/build/glm_exl3_stage_fused_reduce16.ptx: KERNEL_FLAGS = --kernel-shared 34880
 $(ROOT)/native/build/glm_exl3_stage_fused_reduce_panel.ptx: KERNEL_FLAGS = --kernel-shared 10560
+# Trellis storage plus eight rows of (128 split terms + 16 padding) FP32 words.
+$(ROOT)/native/build/glm_exl3_stage_fused_reduce_panel8.ptx: KERNEL_FLAGS = --kernel-shared 6720
 $(ROOT)/native/build/glm_exl3_stage_fused.ptx $(ROOT)/native/build/glm_exl3_stage_fused_wide.ptx: $(ROOT)/native/kernels/exl3_stage_trellis_dot.vyb
-$(ROOT)/native/build/glm_exl3_stage_fused_reduce.ptx $(ROOT)/native/build/glm_exl3_stage_fused_reduce2.ptx $(ROOT)/native/build/glm_exl3_stage_fused_reduce16.ptx $(ROOT)/native/build/glm_exl3_stage_fused_reduce_panel.ptx: $(ROOT)/native/kernels/exl3_fused_reduce.vyb $(ROOT)/native/kernels/exl3_stage_trellis_dot.vyb
+$(ROOT)/native/build/glm_exl3_stage_fused_reduce.ptx $(ROOT)/native/build/glm_exl3_stage_fused_reduce2.ptx $(ROOT)/native/build/glm_exl3_stage_fused_reduce16.ptx $(ROOT)/native/build/glm_exl3_stage_fused_reduce_panel.ptx $(ROOT)/native/build/glm_exl3_stage_fused_reduce_panel8.ptx: $(ROOT)/native/kernels/exl3_fused_reduce.vyb $(ROOT)/native/kernels/exl3_stage_trellis_dot.vyb
 $(ROOT)/native/build/glm_exl3_stage_trellis.ptx: KERNEL_FLAGS = --kernel-shared 9216
 $(ROOT)/native/build/exl3mv.ptx $(ROOT)/native/build/glm_exl3_stage.ptx $(ROOT)/native/build/glm_exl3_stage_pair.ptx $(ROOT)/native/build/glm_exl3_stage_trellis.ptx: $(ROOT)/native/kernels/exl3_stage_routed.vyb
 $(ROOT)/native/build/exl3mv_compact.ptx: KERNEL_FLAGS = --kernel-shared 9216

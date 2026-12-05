@@ -316,6 +316,7 @@ fi
 
 kernels=(kda_decode glm_kda_batch dsa_mla bfgemm glm_bf16_row layer glm_shared_ffn glm_route_select exl3 exl3mv glm_exl3_stage glm_exl3_stage_pair glm_exl3_stage_trellis glm_exl3_stage_fused glm_exl3_stage_fused_wide glm_exl3_stage_fused_reduce glm_exl3_stage_fused_reduce2 glm_exl3_stage_fused_reduce16 lm_head)
 if [[ ${VYBFORGE_DEVICE_EXL3_PANEL:-0} == 1 ]]; then kernels+=(glm_exl3_stage_fused_reduce_panel); fi
+if [[ ${VYBFORGE_DEVICE_EXL3_PANEL_ROWS:-4} == 8 ]]; then kernels+=(glm_exl3_stage_fused_reduce_panel8); fi
 if [[ -n $dflash_checkpoint ]]; then
     kernels+=(glm_dflash_block)
     if [[ $dflash_dspine == 1 ]]; then kernels+=(glm_dspine_bridge); fi
@@ -385,6 +386,7 @@ rank_env=(
     "VYBFORGE_DEVICE_ROUTER_LIVE=${VYBFORGE_DEVICE_ROUTER_LIVE:-0}"
     "VYBFORGE_DEVICE_ROUTE_PREFIX=$route_prefix"
     "VYBFORGE_DEVICE_ROUTER_INTERVAL=${VYBFORGE_DEVICE_ROUTER_INTERVAL:-0}"
+    "VYBFORGE_DEVICE_EXL3_PANEL_ROWS=${VYBFORGE_DEVICE_EXL3_PANEL_ROWS:-4}"
     "VYBFORGE_DEVICE_EXL3_PANEL_THREADS=${VYBFORGE_DEVICE_EXL3_PANEL_THREADS:-256}"
     "VYBFORGE_DEVICE_HEAD_INTERVAL=${VYBFORGE_DEVICE_HEAD_INTERVAL:-0}"
     "VYBFORGE_DEVICE_WIDE_TARGET_K8=$wide_target_k8"

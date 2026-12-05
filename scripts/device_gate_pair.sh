@@ -192,6 +192,7 @@ port=${TP_DEVICE_PORT:-18446}
 ptx=(native/build/{kda_decode,glm_kda_batch,dsa_mla,bfgemm,glm_bf16_row,layer,glm_shared_ffn,glm_route_select,exl3,exl3mv,glm_exl3_stage,glm_exl3_stage_pair,glm_exl3_stage_trellis,glm_exl3_stage_fused,glm_exl3_stage_fused_wide,glm_exl3_stage_fused_reduce,glm_exl3_stage_fused_reduce2,glm_exl3_stage_fused_reduce16,lm_head}.ptx)
 if [[ ${VYBFORGE_DEVICE_HEAD_INTERVAL:-0} == 1 ]]; then ptx+=(native/build/glm_head_interval_mma.ptx); fi
 if [[ ${VYBFORGE_DEVICE_EXL3_PANEL:-0} == 1 ]]; then ptx+=(native/build/glm_exl3_stage_fused_reduce_panel.ptx); fi
+if [[ ${VYBFORGE_DEVICE_EXL3_PANEL_ROWS:-4} == 8 ]]; then ptx+=(native/build/glm_exl3_stage_fused_reduce_panel8.ptx); fi
 if [[ $attn_prefetch == 1 ]]; then ptx+=(native/build/glm_attention_prefetch.ptx); fi
 sm121=${VYBFORGE_DEVICE_SM121:-0}
 case "$sm121" in 0|1) ;; *) exit 2 ;; esac
@@ -244,6 +245,7 @@ gate_env=(
     "VYBFORGE_DEVICE_ROUTER_LIVE=${VYBFORGE_DEVICE_ROUTER_LIVE:-0}"
     "VYBFORGE_DEVICE_ROUTE_PREFIX=$route_prefix"
     "VYBFORGE_DEVICE_ROUTER_INTERVAL=${VYBFORGE_DEVICE_ROUTER_INTERVAL:-0}"
+    "VYBFORGE_DEVICE_EXL3_PANEL_ROWS=${VYBFORGE_DEVICE_EXL3_PANEL_ROWS:-4}"
     "VYBFORGE_DEVICE_EXL3_PANEL_THREADS=${VYBFORGE_DEVICE_EXL3_PANEL_THREADS:-256}"
     "VYBFORGE_DEVICE_GATE_SYNC_LAYERS=${VYBFORGE_DEVICE_GATE_SYNC_LAYERS:-0}"
     "VYBFORGE_DEVICE_HEAD_INTERVAL=${VYBFORGE_DEVICE_HEAD_INTERVAL:-0}"
