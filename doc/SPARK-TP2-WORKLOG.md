@@ -5450,3 +5450,40 @@ running. The real serving comparison at 1029b1a ports the exact
 router to the 7bf6d87 adaptive graph with parallel route grouping.
 The best verified serving result remains 19.9584 code and 19.3081
 math tokens/s until that comparison finishes.
+
+### Combined target and live serving results
+
+At 5cceaa1 the pair passed both 138-tensor captures and the
+changing-prefix rollback tests. The uninstrumented supplied-proposal
+runs verified ten windows and reproduced 160 output IDs on each
+workload. Code measured 40.2459 tokens/s and math 40.2797 over 144
+timed output tokens. Final acceptance includes drafting and caller
+latency, which these diagnostic rates exclude.
+
+The separate code Nsight window took 407.006 ms on each rank.
+Uncovered intervals totalled 3.458 and 2.975 ms. Routed EXL3
+matvecs took 132.829 and 123.719 ms exclusively. Lefty also spent
+36.311 ms exclusively in lossless packed BF16 projections and
+22.854 ms in K8 BF16 projections. See the profile for overlap,
+collectives and the exact scopes of these intervals.
+[Combined verifier receipts and profile](https://github.com/rickenator/VybForge/tree/bc75c15/doc/benchmarks/2026-12-03-spark-target-layout/combined-wide-verifier)
+
+The router screen on the two/four-row native serving graph at
+1029b1a passed both numerical captures, mixed rollback and all
+1,280 caller-visible output IDs. Fixed workload medians were
+19.5785 code and 18.7891 math. Extended code and math reached
+18.3136 and 16.3897. Peak sampled device bytes were
+128,668,409,856 on Lefty and 129,896,292,352 on Righty. The existing
+19.9584 code and 19.3081 math baseline remains faster.
+[Exact native serving comparison](https://github.com/rickenator/VybForge/tree/4638437/doc/benchmarks/2026-12-03-spark-target-layout/serving-router-screen)
+
+At 32 planned rows in the archived route replay, four-row EXL3 panels
+imply 173.787 GB of uncached logical traversals for code and 169.055 GB
+for math. Eight-row panels lower those counts to 154.403 and
+146.326 GB. These are calculated traversals before hardware caching.
+Kernel fe0f692 keeps the 128-thread geometry and the original FP32
+addition order, reusing shared memory after each split phase to hold
+eight output rows in 6,720 shared bytes. The SM86 assembler reports
+52 registers in the entry, no spills, and the expected shared size.
+The paired fidelity and verifier comparison is the next gate.
+[EXL3 traversal receipts](https://github.com/rickenator/VybForge/blob/32d4a71/doc/benchmarks/2026-12-03-spark-target-layout/verifier-oracle-traffic/wider-windows.md)
