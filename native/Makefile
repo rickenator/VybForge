@@ -76,7 +76,7 @@ $(ROOT)/native/build/glm_dflash_block.ptx: KERNEL_FLAGS = --kernel-shared 9280
 $(ROOT)/native/build/glm_dspine_bridge.ptx: KERNEL_FLAGS = --kernel-shared 1024
 $(ROOT)/native/build/dsa_mla.ptx: KERNEL_FLAGS = --kernel-shared 8192
 $(ROOT)/native/build/kda_decode.ptx: KERNEL_FLAGS = --kernel-shared 4096
-$(ROOT)/native/build/glm_kda_batch.ptx: KERNEL_FLAGS = --kernel-shared 32768
+$(ROOT)/native/build/glm_kda_batch.ptx: KERNEL_FLAGS = --kernel-shared 33024
 $(ROOT)/native/build/glm_route_select.ptx: KERNEL_FLAGS = --kernel-shared 8192
 $(ROOT)/native/build/glm_shared_ffn.ptx: KERNEL_FLAGS = --kernel-shared 4096
 
