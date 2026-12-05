@@ -5354,3 +5354,42 @@ previously returned zero. The CUDA initializer disassembly is the
 same in both executables apart from addresses. A driver result
 probe and a paired CUDA/NCCL linkage control are queued under the
 same hardware lock.
+
+### AOT driver fix and wide verifier comparisons
+
+The full AOT process returned CUDA driver error 999 from
+`cuDevicePrimaryCtxRetain` on Lefty. The same initializer succeeded
+in a minimal CUDA/NCCL process. The full ELF exported Vyb's
+`open`, `close` and `isdigit`, allowing them to interpose on
+libc calls inside the driver. Relinking with a private symbol map
+restored a zero return on both Sparks. The upstream Vyb fix at
+1b9ae2ad hides program symbols in executable builds and preserves
+the exports of standalone compile objects. A small C shared library
+reproduces the issue with the original compiler and passes with the fix.
+[Vyb compiler regression](https://github.com/rickenator/Vyb/commit/1b9ae2ad)
+
+The clean paired AOT run at b32333a passed the exact full-stack
+gate, mixed rollback and all 1,280 output ID comparisons. Its single
+stream reached 19.7965 code and 19.0830 math tokens/s. Extended code
+and math reached 18.5495 and 16.6128. Peak sampled device bytes
+were 129,445,707,776 on Lefty and 129,859,244,032 on Righty.
+The JIT serving best remains 19.9584 code and 19.3081 math.
+[AOT raw receipts](https://github.com/rickenator/VybForge/tree/d799a2c/doc/benchmarks/2026-12-03-spark-target-layout/adaptive-aot)
+
+For the fixed code diagnostic with supplied proposals, EXL3 panel
+padding measured 37.7062 tokens/s. The 128-thread panel measured
+38.94, and compact KDA phasing measured 37.3735. The original
+verifier measured 38.2572. These are single diagnostic runs with
+exact target IDs, without a live draft model.
+[128-thread EXL3 receipts](https://github.com/rickenator/VybForge/tree/1776c03/doc/benchmarks/2026-12-03-spark-target-layout/exl3-panel-128)
+
+The router interval gate crashed after checkpoint vocabulary
+resolution on both ranks. The corrected standalone fixture ran but
+returned status 3 before score comparison. Instrument the fixture
+launch and synchronization statuses before retrying a full load.
+
+At 1b30bf1 both wide-head PTX modules assembled and the serving
+host compiled. The paired gate reached the ordinary reference
+timing but returned status 7 when entering the active-prefix head.
+540f3c1 adds initialization status and starts a clean rerun.
+[Wide vocabulary source](https://github.com/rickenator/VybForge/commit/540f3c1)
