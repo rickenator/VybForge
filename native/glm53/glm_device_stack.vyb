@@ -1143,10 +1143,21 @@ glm_device_stack_gate_enqueue_rows(stack<their<GlmDeviceStack> const>, collectiv
         stack.stream != collective.compute) { return -1 }
     advanced<Int> = stack_advance_batch(stack)
     if (advanced != 0) { return advanced }
+    diagnose<Bool> = (env_get("VYBFORGE_DEVICE_GATE_SYNC_LAYERS") else "0") == "1"
     bytes<Int> = 4 * 4096 * 8
     for (i in 0..stack.layers.len() - 1) {
         rc<Int> = stack_submit(stack, collective, i)
-        if (rc != 0) { return rc }
+        if (rc != 0) {
+            println("GLM_DEVICE_GATE_LAYER_FAIL stage=submit layer=" + i.to_string() + " rc=" + rc.to_string())
+            return rc
+        }
+        if (diagnose) {
+            rc = cuda_stream_sync(stack.stream)
+            if (rc != 0) {
+                println("GLM_DEVICE_GATE_LAYER_FAIL stage=sync layer=" + i.to_string() + " rc=" + rc.to_string())
+                return rc
+            }
+        }
         value<Int> = stack.input + (1 - i % 2) * stack.batch_rows * bytes
         if (tensor_download_on(stack.stream, host + (i * rows + row) * bytes,
             value, capture_rows * bytes) != 0) { return -1 }
