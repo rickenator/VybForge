@@ -5304,3 +5304,53 @@ A standalone AOT executable on Lefty initialized CUDA with return code
 zero. A separate build using the server entry guards also accepted
 the intended mode and 60-token prompt. The complete instrumented AOT
 benchmark at d0ea34c is queued on both ranks.
+
+### Perfect-proposal verifier and routed traffic
+
+The uninstrumented target-only diagnostic at 484ba77 verified ten
+windows on each frozen workload, with all 149 supplied proposals
+accepted and all 160 emitted IDs exact. It measured 38.2572 tokens/s
+on code and 38.5027 on math over 144 CLI arrivals. Median positive
+gaps were 417 and 413 ms. This is a timing of the current target
+with supplied proposals and zero draft-model execution.
+[Code and math target timing](https://github.com/rickenator/VybForge/tree/c5b3c19/doc/benchmarks/2026-12-03-spark-target-layout/verifier-oracle)
+
+The separate code inventory at 3ece633 recorded 197,953,806,336
+logical routed weight bytes along the larger rank at each layer,
+or 183,466,303,488 with perfect placement. The prior narrow
+DFlash code inventory recorded 414,004,371,456 bytes for the same
+emitted sequence. At 226.051 GB/s, the wide layout estimates
+181.57 tokens/s for routed weights alone. The estimate leaves
+dense weights, state, activations and all other operations outside
+its scope. CUDA DRAM profiling remains restricted on these hosts.
+[Routed weight inventory](https://github.com/rickenator/VybForge/tree/fdadf9d/doc/benchmarks/2026-12-03-spark-target-layout/verifier-oracle-traffic)
+
+Adaptive active-width DSpine at 3c1eac1 matched both full captures
+and all 1,280 output IDs at 10.669 code and 10.8328 math tokens/s.
+The measured fast two- and four-row target combined with the
+DSpine2 draft at be7be73 matched both captures, mixed rollback and
+all 1,280 IDs at 18.0496 code and 17.5889 math. No DSpine variant
+has crossed the current 19.9584 and 19.3081 native serving result.
+[Adaptive DSpine receipts](https://github.com/rickenator/VybForge/tree/69b2750/doc/benchmarks/2026-12-03-spark-target-layout/dspine2-active)
+[Fast short-graph DSpine receipts](https://github.com/rickenator/VybForge/tree/0effb560300b3cf51dab7a9ba0cd18ea4dbd765a/doc/benchmarks/2026-12-03-spark-target-layout/dspine2-fast-target)
+
+The EXL3 shared-bank layout at a65a738 and four-warp kernel at
+e0aa4e6 both pass the full sixteen-row numerical and changing-prefix
+rollback gate. The SM121 assembler reports 62 registers and zero
+spill loads or stores for the new four-warp kernel. Their fixed-code
+verifier comparisons are queued. Source 92dc19b also parallelizes
+the compact KDA state updates without reassociating the dot products.
+
+The Vyb router candidate at fa1a82c computes conservative score
+intervals, then recomputes the original ordered FP64 dot for every
+expert that can reach the eighth-largest lower bound. If more than
+32 experts qualify, the graph evaluates all 288 exact scores.
+The frozen numerical and verifier comparison is queued.
+[Router intervals and reproduction](https://github.com/rickenator/VybForge/blob/fa1a82c/doc/benchmarks/2026-12-03-spark-target-layout/router-interval.md)
+
+The instrumented paired AOT run at d0ea34c fails in rank zero
+cuDevicePrimaryCtxRetain. A standalone CUDA-only AOT build
+previously returned zero. The CUDA initializer disassembly is the
+same in both executables apart from addresses. A driver result
+probe and a paired CUDA/NCCL linkage control are queued under the
+same hardware lock.
