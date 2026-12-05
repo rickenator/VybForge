@@ -66,6 +66,57 @@ read_windows(path<String>, rank<Int>)<Vec<ExpertWindowLayer>> -> {
     return layers
 }
 
+// Every expert is counted once per rank and layer across consecutive windows.
+// This projects weight reuse from observed routes without timing a wider graph.
+count_window_union(layers<their<Vec<ExpertWindowLayer>> const>, first<Int>,
+                   end_round<Int>, layer<Int>)<Int> -> {
+    seen<[Int;9]> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    unique<Int> = 0
+    for (window in first..end_round - 1) {
+        entry<ExpertWindowLayer> = layers.get(window * 42 + layer)
+        i<Int> = 0
+        while (i < entry.ids.len()) {
+            id<Int> = entry.ids.get(i)
+            word<Int> = id / 32
+            bit<Int> = 1 << (id % 32)
+            if ((seen[word] & bit) == 0) {
+                seen[word] = seen[word] | bit
+                unique = unique + 1
+            }
+            i = i + 1
+        }
+    }
+    return unique
+}
+
+print_window_union(left<their<Vec<ExpertWindowLayer>> const>,
+                   right<their<Vec<ExpertWindowLayer>> const>, factor<Int>,
+                   emitted<Int>, expert_bytes<Int>, bandwidth<Float>) -> {
+    windows<Int> = left.len() / 42
+    rank_groups<Int> = 0
+    balanced_groups<Int> = 0
+    first<Int> = 0
+    while (first < windows) {
+        stop<Int> = first + factor
+        if (stop > windows) { stop = windows }
+        for (layer in 0..41) {
+            l<Int> = count_window_union(left, first, stop, layer)
+            r<Int> = count_window_union(right, first, stop, layer)
+            balanced_groups = balanced_groups + (l + r + 1) / 2
+            if (l > r) { rank_groups = rank_groups + l }
+            else { rank_groups = rank_groups + r }
+        }
+        first = stop
+    }
+    bytes<Int> = rank_groups * expert_bytes
+    ideal_bytes<Int> = balanced_groups * expert_bytes
+    speed<Float> = (emitted as Float) * bandwidth * 1e9 / (bytes as Float)
+    println("BENCH_EXPERT_WINDOW_UNION source_windows_per_group=" + factor.to_string() +
+        " groups=" + ((windows + factor - 1) / factor).to_string() + " emitted_after_seed=" + emitted.to_string() +
+        " sum_of_layer_max_bytes=" + bytes.to_string() + " balanced_bytes=" + ideal_bytes.to_string() +
+        " routed_weight_only_tokens_s=" + speed.to_string_precise())
+}
+
 main()<Int> -> {
     left<Vec<ExpertWindowLayer>> = read_windows(env_get("VYBFORGE_BENCH_EXPERT_LEFT") else "", 0)
     right<Vec<ExpertWindowLayer>> = read_windows(env_get("VYBFORGE_BENCH_EXPERT_RIGHT") else "", 1)
@@ -73,6 +124,8 @@ main()<Int> -> {
     bandwidth<Float> = (env_get("VYBFORGE_BENCH_EXPERT_GB_S") else "226.051").to_float()
     if (left.len() == 0 || left.len() != right.len() || left.len() % 42 != 0 ||
         expected < 2 || bandwidth <= 0.0) { return 1 }
+    merge<Int> = (env_get("VYBFORGE_BENCH_EXPERT_MERGE") else "0").to_int()
+    if (merge < 0 || merge > left.len() / 42) { return 1 }
     left_groups<Int> = 0
     right_groups<Int> = 0
     layer_max<Int> = 0
@@ -91,6 +144,7 @@ main()<Int> -> {
             if (x < y) { a = a + 1 }
             else { b = b + 1 }
         }
+        if (merge > 0 && l.emitted != l.rows) { return 2 }
         if (l.layer == 3) { emitted_total = emitted_total + l.emitted }
         left_groups = left_groups + l.ids.len()
         right_groups = right_groups + r.ids.len()
@@ -114,5 +168,6 @@ main()<Int> -> {
     println("BENCH_EXPERT_WINDOWS_WEIGHT_ONLY tokens_s=" + (emitted_total / elapsed).to_string_precise() +
         " perfectly_balanced_tokens_s=" + (emitted_total / ideal_elapsed).to_string_precise() +
         " estimated_perfect_balance_saved_ms=" + ((elapsed - ideal_elapsed) * 1000.0).to_string_precise())
+    if (merge > 0) { print_window_union(borrow(left), borrow(right), merge, emitted_total, expert_bytes, bandwidth) }
     return 0
 }
